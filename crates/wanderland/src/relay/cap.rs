@@ -218,6 +218,15 @@
 //!   a queue, the queue empties, the subflows see the floor (a quarter of a
 //!   second of the rate in five minutes at most). A floor that truly rose
 //!   (another route) is taken then.
+//! - Where the tunnel is at its send limit ([`LIMIT_NEAR`], [`LIMIT_FULL`]),
+//!   what the legs take goes into their sockets, in bursts, and no probe
+//!   sees what waits there. Their rate is what the subflows carry then, what
+//!   they keep per byte stays as it was known, no line gets faster, and the
+//!   window has a top ([`Peer::top`]). Their share of it tells no stuck lane
+//!   either: a push asks for one at once where they carry less than they
+//!   did, and else every [`PUSH_MAX`] ticks. After one that freed a lane the
+//!   window grows by what each push carried more than the legs do after it.
+//!   A round trip over the aim takes the window down as ever.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -233,6 +242,7 @@ use wanderlan_core::relay;
 
 use super::splice::Counts;
 use super::subflows::Rtts;
+use crate::sendlimit::Passed;
 
 /// How long what a peer's legs found holds without a busy tick.
 pub const PRIOR_HOLD: Duration = Duration::from_secs(600);
@@ -548,6 +558,17 @@ const LIMIT_NEAR: f64 = 0.8;
 /// (One second may carry less, and each such would take the share down, with
 /// none that brings it back.)
 const LIMIT_HOLDS: Duration = Duration::from_secs(5);
+/// The same where all that left the tunnel, whatever it was, is this much
+/// of what the limit let out in that time ([`Caps::let_out`]). Beside a
+/// stream the legs never carry [`LIMIT_NEAR`] of it: one connection beside
+/// 40 Mbit/s of UDP at 98 Mbit/s had 4 MB in its socket within 3 s, the
+/// push that asked for a stuck lane took two thirds of them back, what it
+/// wrote once there was room again counted as a faster line, and after the
+/// new start it had 31 Mbit/s for 10 s where it has 50.
+const LIMIT_FULL: f64 = 0.9;
+/// What 1 to 4 legs keep on the way per byte of buffer at least, for the
+/// most they get there ([`Peer::top`]): four on real lines had 0.5 to 0.9.
+const LIMIT_KEEPS: [f64; 4] = [0.8, 0.7, 0.6, 0.5];
 
 /// Another's upload keeps a queue on the line where a dip leaves the probes
 /// over the one without load by more than [`OVER_BUSY`], more than any aim:
@@ -684,6 +705,10 @@ pub struct Caps {
     /// [`Self::set_limits`]), and the legs that sent in the last tick.
     limits: BTreeMap<Ipv4Addr, u64>,
     sending: BTreeSet<u64>,
+    /// What those limits let out: their counters at the last tick, and what
+    /// they counted up to it since the one before ([`Self::let_out`]).
+    counted: BTreeMap<Ipv4Addr, Passed>,
+    passed: BTreeMap<Ipv4Addr, Passed>,
     /// When a tick saw each split first.
     began: HashMap<u64, Instant>,
     /// The legs' buffer as set: the most a cap gives.
@@ -866,6 +891,8 @@ struct Push {
     aim: f64,
     before: Tick,
     with: Option<Tick>,
+    /// It only asks, at a send limit: the legs carry what they did.
+    asks: bool,
 }
 
 /// An aim that a push raised (µs), until when it holds, and for how long
@@ -1032,8 +1059,13 @@ struct Peer {
     /// The probes of that first time ([`RECENT_GROW`]).
     early: VecDeque<(f64, f64)>,
     /// When the tunnel last carried what its send limit lets out
-    /// ([`LIMIT_NEAR`]).
+    /// ([`LIMIT_NEAR`], [`LIMIT_FULL`]), and that limit (bytes per second;
+    /// 0: it has none).
     at_limit: Option<Instant>,
+    lets_out: f64,
+    /// The window grows by the pushes at a send limit, since one freed a
+    /// lane.
+    growing: bool,
     /// The steady ticks until the start's try may come once more, and how
     /// many they were after the last one ([`Peer::tries`]).
     tries: (u32, u32),
@@ -1477,7 +1509,7 @@ impl Peer {
         self.early.clear();
         self.recent.clear();
         self.ticks.clear();
-        self.push = None;
+        self.end_push();
         self.above = None;
         // (What they had beside another's upload was the line before: back at
         // it, a fall looked like the other's return, with no check for 30 s.)
@@ -1557,7 +1589,12 @@ impl Peer {
                 // (What the legs took in it filled the larger window too,
                 // also where they keep little of it on the way.)
                 let share = self.share(self.legs).max(usual(self.legs));
-                let filled = self.window.unwrap_or(0.0) * (PUSH - 1.0) * share;
+                // (At a send limit the rate is that of the line.)
+                let filled = if self.at_limit.is_some() {
+                    0.0
+                } else {
+                    self.window.unwrap_or(0.0) * (PUSH - 1.0) * share
+                };
                 if let Some(push) = &mut self.push {
                     push.with = Some(Tick {
                         rate: (tick.rate - filled).max(0.0),
@@ -1678,18 +1715,25 @@ impl Peer {
         // whose queue that is: a push would put three times the window on a
         // line that is full already.)
         let ask = over == Some(true) && !self.asked && !unknown && self.short();
-        if self.next_push == 0
+        // (At a send limit the share does not tell that a lane is stuck: what
+        // it has too little on the way waits in the sockets with the rest. A
+        // push asks for one at once where the legs carry less on the line
+        // than they did, and now and then whatever they carry: one that is
+        // stuck from the start on never had more.)
+        let held = self.at_limit.is_some();
+        if (self.next_push == 0 || held && low)
             && full
             && !ask
             && self.ticks.len() >= STEADY
             && let Some(before) = mean_of(self.ticks.make_contiguous())
-            && (low || unknown || self.check || self.stuck(before.share))
+            && (low || unknown || self.check || held || self.stuck(before.share))
         {
             self.check = false;
             self.push = Some(Push {
                 aim,
                 before,
                 with: None,
+                asks: held && !low,
             });
             self.prior = Some((before, self.loaded));
             self.ticks.clear();
@@ -1788,9 +1832,8 @@ impl Peer {
         self.window = Some(window);
         self.anew = self.anew.wrapping_add(1);
         self.phase = Phase::Settle;
-        self.push = None;
+        self.end_push();
         self.dip = None;
-        self.prior = None;
         self.above = None;
         self.first = false;
         self.seeded = None;
@@ -2178,7 +2221,8 @@ impl Peer {
             return;
         };
         let unloaded = self.unloaded().map_or(before.least, |u| u.0);
-        let stuck = self.stuck(before.share);
+        let held = self.at_limit.is_some();
+        let stuck = !held && self.stuck(before.share);
         let known = self.idle.rtts.len() >= IDLE_MIN;
         let over = if known { OVER_MAX } else { WAIT_MAX };
         // (Legs that are short of their rate and have no stuck lane keep no
@@ -2195,6 +2239,7 @@ impl Peer {
         let what = if lasts && after.rate >= best * SHORT {
             self.full = 0;
             self.interval = PUSH_FIRST;
+            self.growing = held;
             "it lasts"
         } else if rise >= PUSH_RISE
             && (stuck || rise.ln() >= PUSH_SHARE * (rise.ln() + longer.ln()))
@@ -2231,8 +2276,11 @@ impl Peer {
                 "their window is the limit"
             }
         } else {
-            self.full += 1;
-            if self.full >= 2 || (longer >= PUSH_LONGER && rise < PUSH_SAME) {
+            // (One that only asked, at a send limit, says nothing of the best
+            // rate: where a lane got stuck in that second the others' rate
+            // became it, and the lane stayed stuck for half a minute.)
+            self.full += u8::from(!push.asks);
+            if self.full >= 2 || !push.asks && longer >= PUSH_LONGER && rise < PUSH_SAME {
                 self.full = 0;
                 known.best = Some(after.rate.max(before.rate));
             }
@@ -2248,9 +2296,24 @@ impl Peer {
                 let uses = best.max(after.rate) * push.aim / 1e6 / share;
                 self.window = self.window.map(|w| w.min(uses.max(w / PUSH)));
             }
-            self.interval = (self.interval * 2).clamp(PUSH_FIRST, PUSH_MAX);
+            let first = if held { PUSH_MAX } else { PUSH_FIRST };
+            self.interval = (self.interval * 2).clamp(first, PUSH_MAX);
             "the path is the limit"
         };
+        // (At a send limit no line gets faster, and no probe sees a window
+        // filled: after a push that freed a lane, what the subflows carried
+        // with the larger window says, push by push. A lane stuck since the
+        // start left the window of then: four legs kept 0.78 to 0.95 of what
+        // the limit had left for them.)
+        self.growing &= held && with.rate >= after.rate * PUSH_SAME;
+        if self.growing {
+            // (Squared: what waits in the sockets fills a larger window only
+            // in part, and by the plain ratio four legs stayed at 0.98.)
+            self.window = self
+                .window
+                .map(|w| w * (with.rate / after.rate).powi(2).min(PUSH));
+            self.interval = PUSH_FIRST;
+        }
         self.next_push = self.interval;
         debug!(
             "Lane relay: a push of the legs to {peer}: {:.1} Mbit/s at {:.0} ms before, {:.1} at {:.0} ms with it, {:.1} at {:.0} ms after it: {what}",
@@ -2276,6 +2339,29 @@ impl Peer {
         })
     }
 
+    /// What the window of legs that a send limit holds back has at most: what
+    /// that lets out at the aim, all of it theirs, and half again. What they
+    /// have beyond it waits in their sockets, where no probe sees it. (Not by
+    /// what they carry: legs that begin while a stream fills the limit carry
+    /// nothing yet.)
+    fn top(&self, aim: f64) -> f64 {
+        if self.at_limit.is_none() {
+            return f64::INFINITY;
+        }
+        let keeps = LIMIT_KEEPS[self.legs.clamp(1, 4) - 1];
+        self.lets_out * aim / 1e6 / self.share(self.legs).min(keeps) * ROOM
+    }
+
+    /// A push compares the same set of rates before, during and after it.
+    /// A pause or a switch between one and several busy legs ends that
+    /// comparison, including the count of inconclusive pushes.
+    fn end_push(&mut self) {
+        self.push = None;
+        self.prior = None;
+        self.full = 0;
+        self.growing = false;
+    }
+
     /// Nothing of the last transfer holds any more (the floor and the probes
     /// go on).
     fn forget(&mut self) {
@@ -2287,7 +2373,7 @@ impl Peer {
         self.known = [Known::default(); 2];
         self.next_push = 0;
         self.interval = 0;
-        self.full = 0;
+        self.end_push();
         self.next_dip = 0;
         self.dip_every = 0;
         self.above = None;
@@ -2327,6 +2413,8 @@ impl Peer {
             self.phase,
             if self.beside.is_some() {
                 " beside another"
+            } else if self.at_limit.is_some() {
+                " at the send limit"
             } else {
                 ""
             },
@@ -2375,6 +2463,8 @@ impl Caps {
             queues: BTreeMap::new(),
             limits: BTreeMap::new(),
             sending: BTreeSet::new(),
+            counted: BTreeMap::new(),
+            passed: BTreeMap::new(),
             began: HashMap::new(),
             max,
             peers: BTreeMap::new(),
@@ -2503,6 +2593,17 @@ impl Caps {
     /// takes in that time, where that is more.
     pub fn set_limits(&mut self, limits: BTreeMap<Ipv4Addr, u64>) {
         self.limits = limits;
+    }
+
+    /// What the send limits counted up to now, for the next tick: whether
+    /// all that a tunnel carries fills its limit, the legs or a stream
+    /// beside them.
+    pub fn let_out(&mut self, counted: BTreeMap<Ipv4Addr, Passed>) {
+        self.passed = counted
+            .iter()
+            .filter_map(|(peer, now)| Some((*peer, now.since(self.counted.get(peer)?))))
+            .collect();
+        self.counted = counted;
     }
 
     /// What a leg to `peer` may hold at most under the send limit of its
@@ -2806,7 +2907,10 @@ impl Caps {
         // 3 s. It grows up to what the rate of the legs needs at the aim,
         // with their most on the way per byte, and half again.)
         let most = p.most[usize::from(!blind)];
-        if fills && !start && seen < below && rtt < below && p.got_faster(load.rate()) {
+        // (At a send limit what the legs take into their sockets once there
+        // is room again is no faster line.)
+        let open = p.at_limit.is_none();
+        if fills && !start && open && seen < below && rtt < below && p.got_faster(load.rate()) {
             p.faster();
             debug!(
                 "Lane relay: the line to {peer} got faster ({:.1} Mbit/s at {:.0} ms): the window of the legs begins a new start",
@@ -2832,7 +2936,7 @@ impl Caps {
             } else {
                 f64::INFINITY
             };
-            let w = (w * step).min(top.max(w));
+            let w = (w * step).min(top.min(p.top(aim)).max(w));
             p.window = Some(w);
             trace!(
                 "Lane relay: the legs to {peer} grow to {:.0} bytes (round trip {:.1} ms, {:.1} of the last, aimed at {:.1}, {:.1} Mbit/s)",
@@ -2885,6 +2989,7 @@ impl Caps {
     ) {
         let (queues, default) = (&self.queues, self.queue_ms);
         let limits = &self.limits;
+        let passed = std::mem::take(&mut self.passed);
         let mut samples: BTreeMap<Ipv4Addr, BTreeMap<u8, u32>> = BTreeMap::new();
         for ((peer, lane), us) in floors {
             samples.entry(*peer).or_default().insert(*lane, *us);
@@ -2961,9 +3066,8 @@ impl Caps {
                 p.most = [0.0; 2];
                 p.early.clear();
                 p.answered = None;
-                p.push = None;
+                p.end_push();
                 p.dip = None;
-                p.prior = None;
                 p.above = None;
                 p.beside = None;
                 p.freed = None;
@@ -2980,10 +3084,24 @@ impl Caps {
             let wire = carried[0] as f64 / took;
             // (0: `auto` knows no rate yet.)
             let limit = limits.get(peer).map_or(0.0, |bps| *bps as f64 / 8.0);
-            if limit > 0.0 && wire >= limit * LIMIT_NEAR {
+            let passed = passed.get(peer);
+            p.lets_out = passed.map_or(limit, |p| p.rate as f64 / 8.0);
+            let full = passed
+                .is_some_and(|p| p.allowed > 0 && p.bytes as f64 >= p.allowed as f64 * LIMIT_FULL);
+            if limit > 0.0 && wire >= limit * LIMIT_NEAR || full {
                 p.at_limit = Some(now);
             }
-            p.at_limit = p.at_limit.filter(|at| now < *at + LIMIT_HOLDS);
+            // (A tunnel that has no limit any more holds nothing back.)
+            let held = p.at_limit.is_some();
+            p.at_limit = p
+                .at_limit
+                .filter(|at| p.lets_out > 0.0 && now < *at + LIMIT_HOLDS);
+            if held && p.at_limit.is_none() {
+                // (The pushes come as rarely as the limit needs them: from
+                // here on the legs tell when one has to.)
+                (p.next_push, p.interval) = (0, 0);
+                p.growing = false;
+            }
             if check && let Some(b) = &mut p.beside {
                 b.next = b.next.min(1);
             }
@@ -3011,16 +3129,21 @@ impl Caps {
                     p.window = p.window(p.busy);
                     if (p.legs > 1) != (p.busy > 1) {
                         p.ticks.clear();
+                        p.end_push();
                     }
                     p.legs = p.busy;
                 }
                 let full = load.ns >= ns(FULL_MIN);
                 if let Some((rtt, least)) = seen {
-                    let rate = load.rate();
-                    let share = if p.at_limit.is_some() {
-                        p.share(p.legs)
+                    // (At a send limit the legs take what their sockets have
+                    // room for, in bursts: what they carry on the line is
+                    // their rate.)
+                    let (rate, share) = if p.at_limit.is_some() {
+                        (wire, p.share(p.legs))
                     } else {
-                        rate * rtt / 1e6 / p.window.unwrap_or(f64::INFINITY)
+                        let rate = load.rate();
+                        let window = p.window.unwrap_or(f64::INFINITY);
+                        (rate, rate * rtt / 1e6 / window)
                     };
                     let tick = Tick {
                         rate,
@@ -3037,7 +3160,10 @@ impl Caps {
                 }
                 let most = max * count(p.legs);
                 let least = (f64::from(relay::LEG_CAP_MIN) * count(p.legs)).min(most);
-                p.window = p.window.map(|w| w.clamp(least, most));
+                let top = p
+                    .aim(p.legs, queue_ms)
+                    .map_or(f64::INFINITY, |aim| p.top(aim));
+                p.window = p.window.map(|w| w.min(top).clamp(least, most));
                 if p.phase == Phase::Steady && p.beside.is_none() && p.floor.wants_drain(now) {
                     p.floor.drained = true;
                     p.phase = Phase::Drain;
@@ -3054,9 +3180,8 @@ impl Caps {
                 p.untried();
                 p.most = [0.0; 2];
                 p.early.clear();
-                p.push = None;
+                p.end_push();
                 p.dip = None;
-                p.prior = None;
                 p.above = None;
                 if p.phase != Phase::Start {
                     p.phase = Phase::Settle;
@@ -3462,6 +3587,23 @@ mod tests {
         /// How long a packet waits there at most (ms), the rest stays in
         /// the sockets.
         in_box: f64,
+        /// What a stream beside the legs takes of the limit first (bytes
+        /// per second), whether others take what both leave of it, the
+        /// limit in force in times itself (`auto` tries more), and what it
+        /// counted.
+        stream: f64,
+        filled: bool,
+        tried: f64,
+        counted: Passed,
+        /// The bytes in the sockets of the legs, where their writers fill
+        /// them only once a third is free: they take them in bursts.
+        sockets: Option<f64>,
+        /// A lane is stuck: the legs get this part of what there is until
+        /// they have more than twice the window of the second before, which
+        /// is here, and the tick when they had.
+        stuck: f64,
+        before: f64,
+        freed: Option<usize>,
         /// An outage of the path: in how many ms, for how long, and whether
         /// the path holds the probes until it is back (a mobile cell), not
         /// loses them.
@@ -3500,6 +3642,14 @@ mod tests {
                 bandwidth: 0.0,
                 least: VecDeque::new(),
                 limit: f64::INFINITY,
+                stream: 0.0,
+                filled: false,
+                tried: 1.0,
+                counted: Passed::default(),
+                sockets: None,
+                stuck: 1.0,
+                before: f64::INFINITY,
+                freed: None,
                 in_box: 100.0,
                 outage: None,
             }
@@ -3571,6 +3721,17 @@ mod tests {
             self.ticks += 1;
             let out = std::mem::take(&mut self.wire) as u64;
             self.caps.carried(Some([(PEER, [out, back])].into()));
+            let mut counted = BTreeMap::new();
+            if self.limit.is_finite() {
+                let allowed = self.limit * self.tried;
+                let left = out as f64 + self.stream;
+                let left = if self.filled { left.max(allowed) } else { left };
+                self.counted.bytes += left as u64;
+                self.counted.allowed += allowed as u64;
+                self.counted.rate = (self.limit * 8.0) as u64;
+                counted.insert(PEER, self.counted);
+            }
+            self.caps.let_out(counted);
             self.caps.tick(self.at, &floors, rtts, &legs);
         }
 
@@ -3634,10 +3795,21 @@ mod tests {
                     let holds = self.bandwidth.max(least) * path.max(self.line.base) / 1e3;
                     on_way = on_way.min(self.keeps * holds);
                     let mut waits = 0.0;
-                    if self.limit < self.line.rate {
+                    if i == 1 && self.stuck < 1.0 {
+                        if room > self.before * 2.0 {
+                            self.stuck = 1.0;
+                            self.freed = Some(self.ticks);
+                        }
+                        self.before = room;
+                    }
+                    if let Some(held) = self.sockets {
+                        on_way = on_way.min(held.max(3_000.0));
+                    }
+                    let limit = (self.limit * self.tried - self.stream).max(1.0) * self.stuck;
+                    if limit < self.line.rate {
                         let rtt = rtts.last().copied().unwrap_or(path);
-                        let passes = on_way.min(self.limit * rtt.max(path) / 1e3);
-                        waits = ((on_way - passes) / self.limit * 1e3).min(self.in_box);
+                        let passes = on_way.min(limit * rtt.max(path) / 1e3);
+                        waits = ((on_way - passes) / limit * 1e3).min(self.in_box);
                         on_way = passes;
                     }
                     let (gone, back) = self.away();
@@ -3665,8 +3837,17 @@ mod tests {
                     let (rtt, took) = self.line.step(on_way);
                     self.bandwidth = (self.bandwidth * 0.985).max(took * 100.0);
                     rtts.push(rtt);
-                    bytes += took;
                     all += took;
+                    if let Some(held) = &mut self.sockets {
+                        let full = room * self.share;
+                        *held = (*held - took).max(0.0);
+                        if *held <= full * 2.0 / 3.0 {
+                            bytes += full - *held;
+                            *held = full;
+                        }
+                    } else {
+                        bytes += took;
+                    }
                     smooth = if smooth == 0.0 {
                         rtt + waits
                     } else {
@@ -4604,6 +4785,255 @@ mod tests {
                             "{line} to {low} Mbit/s under {limit} after {n} s and {ms} ms, {legs} legs, {in_box} ms in the box: {under:.3} of the limit before, back after {back} s, {after:.3} of the line"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Legs behind a send limit of `limit` Mbit/s that a stream takes
+    /// `stream` of, on a line of 300 Mbit/s and `base` ms.
+    fn beside_a_stream(limit: f64, stream: f64, base: f64, legs: usize) -> Lab {
+        let mut lab = with_bbr(300.0, base, legs);
+        lab.sockets = Some(0.0);
+        lab.limited(Some(limit));
+        lab.stream = stream * 125_000.0;
+        lab.idle(5);
+        lab
+    }
+
+    #[test]
+    fn a_push_of_four_legs_cannot_set_the_best_rate_of_one() {
+        // A lane stopped in one direction. Six ticks after a push began
+        // with four busy legs, only one was busy. It took 4.8 Mbit/s for a
+        // second into its socket with nothing on the line. Its best became
+        // the 37.6 Mbit/s of all four before the push.
+        let mut lab = beside_a_stream(98.0, 40.0, 40.0, 4);
+        lab.begin(4);
+        let p = lab.caps.peers.get_mut(&PEER).unwrap();
+        p.legs = 4;
+        p.window = Some(377_753.0);
+        p.phase = Phase::Push;
+        p.full = 1;
+        p.at_limit = Some(lab.at - 2 * S);
+        p.known[1].best = Some(46.3 * 125_000.0);
+        let before = Tick {
+            rate: 37.6 * 125_000.0,
+            wire: 37.6 * 125_000.0,
+            rtt: 40_200.0,
+            least: 40_100.0,
+            share: 1.7,
+        };
+        p.push = Some(Push {
+            before,
+            with: None,
+            aim: 50_600.0,
+            asks: false,
+        });
+        p.prior = Some((before, None));
+        for (busy, took, wire) in [
+            (3, 11.5, 1.0),
+            (3, 0.0, 0.0),
+            (4, 0.0, 0.0),
+            (1, 0.0, 0.0),
+            (1, 4.8, 0.0),
+            (1, 0.0, 0.0),
+        ] {
+            // The fourth leg was quiet in the first two ticks. It is the
+            // one still counted after the other three have stood for three.
+            let first = if busy == 1 { 3 } else { 0 };
+            for l in &lab.legs[first..first + busy] {
+                backlog(l, 1000, (took * 125_000.0) as u64 / busy as u64);
+            }
+            lab.at += S;
+            lab.wire = wire * 125_000.0;
+            lab.caps.peers.get_mut(&PEER).unwrap().rtts.push(40_200.0);
+            lab.tick(&Rtts::new());
+            assert_eq!(lab.caps.peers[&PEER].busy, busy);
+        }
+        let p = &lab.caps.peers[&PEER];
+        assert!(p.push.is_none());
+        let best = p.known[0].best.unwrap_or(0.0) * 8e-6;
+        assert!(best <= 4.8, "one leg learned {best} Mbit/s");
+    }
+
+    #[test]
+    fn after_forty_seconds_without_delivery_the_same_legs_keep_their_rate() {
+        for legs in [1, 4] {
+            for stream in [0.0, 40.0] {
+                let mut lab = beside_a_stream(98.0, stream, 40.0, legs);
+                lab.run(legs, 25);
+                // The TCP legs cannot send. The tunnel still carries the
+                // other stream and answers probes throughout the pause.
+                for _ in 0..40 {
+                    for _ in 0..5 {
+                        lab.at += S / 5;
+                        lab.take(200, 0.0);
+                        lab.caps.answered(lab.at, PEER, S / 25, &lab.legs);
+                    }
+                    lab.tick(&Rtts::new());
+                }
+                assert!(lab.caps.peers[&PEER].at_limit.is_none());
+                let resumed = lab.more(180, 40.0);
+                for (i, ten) in resumed.chunks_exact(10).enumerate() {
+                    let rate = sums(ten).0 * 300.0;
+                    let least = if i == 0 { 0.85 } else { 0.95 };
+                    assert!(
+                        rate >= least * (98.0 - stream),
+                        "{legs} legs, stream {stream}, block {i}: {rate} Mbit/s"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_send_limit_is_full_by_all_that_left_the_tunnel() {
+        let mut lab = beside_a_stream(98.0, 45.0, 40.0, 1);
+        let held = |lab: &Lab| lab.caps.peers[&PEER].at_limit.is_some();
+        lab.run(1, 10);
+        assert!(held(&lab));
+        // Less than nine tenths: for as long as one second may carry less.
+        lab.line.change = Some((0.0, 30.0 * 125_000.0));
+        lab.more(4, 40.0);
+        assert!(held(&lab));
+        lab.more(4, 40.0);
+        assert!(!held(&lab));
+        // Full again, then the limit is gone: so is what it held back.
+        lab.line.change = Some((0.0, 300.0 * 125_000.0));
+        lab.more(10, 40.0);
+        assert!(held(&lab));
+        lab.limited(None);
+        lab.more(1, 40.0);
+        assert!(!held(&lab));
+    }
+
+    #[test]
+    fn beside_a_stream_that_fills_the_send_limit_the_window_stays_at_what_that_lets_out() {
+        // (What waits in the sockets looked like a lane that is stuck, what
+        // the legs took after the push for it like a faster line: the window
+        // had 4 MB, and the rate of one connection fell by a third for 10 s.)
+        for legs in [1, 4] {
+            for (limit, stream, base, most) in [
+                (98.0, 10.0, 40.0, 1500.0),
+                (98.0, 20.0, 40.0, 1500.0),
+                (98.0, 45.0, 40.0, 1500.0),
+                (98.0, 70.0, 40.0, 1500.0),
+                (47.0, 20.0, 60.0, 950.0),
+            ] {
+                // (And where `auto` tries more for a second, then less.)
+                for auto in [false, true] {
+                    let mut lab = beside_a_stream(limit, stream, base, legs);
+                    let (mut used, mut window) = (Vec::new(), 0.0f64);
+                    for i in 0..60 {
+                        lab.tried = match i % 8 {
+                            4 if auto => 1.08,
+                            5 if auto => 1.32,
+                            6 | 7 if auto => 0.85,
+                            _ => 1.0,
+                        };
+                        let got = if i == 0 {
+                            lab.run(legs, 1)
+                        } else {
+                            lab.more(1, base)
+                        };
+                        let free = (limit * lab.tried - stream) / 300.0;
+                        used.push((got[0].used / free).min(1.1));
+                        window = window.max(lab.caps.peers[&PEER].window.unwrap());
+                    }
+                    let rate = used[5..].iter().sum::<f64>() / 55.0;
+                    let anew = lab.caps.peers[&PEER].anew;
+                    assert!(
+                        rate >= 0.98 && window <= most * 1024.0 && anew == 0,
+                        "{legs} legs beside {stream} of {limit} Mbit/s, {base} ms, auto {auto}: {rate:.3} of the rest, a window of {:.0} KB, {anew} new starts",
+                        window / 1024.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legs_that_begin_where_a_stream_fills_the_send_limit_get_the_rest_at_once() {
+        // (They carry nothing yet: their own rate says nothing of the window
+        // they need.)
+        for legs in [1, 4] {
+            for stream in [60.0, 90.0] {
+                let mut lab = beside_a_stream(98.0, stream, 40.0, legs);
+                lab.idle(20);
+                let got = sums(&lab.run(legs, 10)).0 * 300.0 / (98.0 - stream);
+                assert!(
+                    got >= 0.97,
+                    "{legs} legs beside {stream} Mbit/s: {got:.3} of the rest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lane_that_is_stuck_at_the_send_limit_gets_its_push() {
+        // Also where others take what the legs leave of it, so that it stays
+        // full: in a transfer, and from its start on.
+        for legs in [1, 4] {
+            for (stream, filled) in [(40.0, true), (40.0, false), (0.0, true), (0.0, false)] {
+                for part in [0.67, 0.25] {
+                    for from in [0, 20, 23, 26, 29, 32, 35] {
+                        let mut lab = beside_a_stream(98.0, stream, 40.0, legs);
+                        lab.filled = filled;
+                        if from > 0 {
+                            lab.run(legs, from);
+                        }
+                        lab.stuck = part;
+                        let at = lab.ticks;
+                        if from > 0 {
+                            lab.more(20, 40.0);
+                        } else {
+                            lab.run(legs, 20);
+                        }
+                        let freed = lab.freed.map(|tick| tick - at);
+                        let most = if from > 0 { 8 } else { 16 };
+                        assert!(
+                            freed.is_some_and(|s| s <= most),
+                            "{legs} legs beside {stream} Mbit/s, others {filled}, {part} of the rate from {from} s on: freed after {freed:?} s"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legs_whose_lane_was_stuck_from_the_start_get_all_the_limit_leaves_them() {
+        // (The start ended on the window for a quarter of the rate, and at
+        // the limit nothing let it grow once the lane was free: 0.95.)
+        for legs in [1, 4] {
+            for filled in [true, false] {
+                let mut lab = beside_a_stream(98.0, 0.0, 40.0, legs);
+                lab.filled = filled;
+                lab.stuck = 0.25;
+                lab.run(legs, 40);
+                let got = sums(&lab.more(10, 40.0)).0 * 300.0 / 98.0;
+                assert!(
+                    lab.freed.is_some() && got >= 0.99,
+                    "{legs} legs, others {filled}: {got:.3} of what the limit leaves them"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_falls_below_the_send_limit_beside_a_stream_gets_its_short_round_trip_back() {
+        for legs in [1, 4] {
+            for (stream, low) in [(20.0, 20.0), (45.0, 25.0)] {
+                for n in [20, 23, 26] {
+                    let mut lab = beside_a_stream(98.0, stream, 40.0, legs);
+                    lab.run(legs, n);
+                    lab.line.change = Some((340.0, low * 125_000.0));
+                    let got = lab.more(40, 40.0);
+                    let (back, after) = (back_after(&got[1..], 75.0), sums(&got[5..]).0);
+                    assert!(
+                        back <= 9 && after >= 0.95,
+                        "{legs} legs beside {stream} Mbit/s, {low} left of the line after {n} s: back after {back} s, {after:.3} of the line"
+                    );
                 }
             }
         }

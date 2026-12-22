@@ -375,7 +375,13 @@ impl Splitter {
             caps.set_limits(
                 peers
                     .iter()
-                    .filter_map(|p| Some((p.inner, p.limit_bps?)))
+                    .filter_map(|p| Some((p.inner, p.limit?.0)))
+                    .collect(),
+            );
+            caps.let_out(
+                peers
+                    .iter()
+                    .filter_map(|p| Some((p.inner, p.limit?.1)))
                     .collect(),
             );
             caps.probed(

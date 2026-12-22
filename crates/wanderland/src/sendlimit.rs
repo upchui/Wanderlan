@@ -235,6 +235,32 @@ struct Shown {
     rate: Option<u64>,
     note: Option<String>,
     counts: Counters,
+    passed: Passed,
+}
+
+/// Bytes sent by the whole tunnel and the allowance over the same time.
+/// A relay tick can span several rates while `auto` tries a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Passed {
+    pub bytes: u64,
+    pub allowed: u64,
+    /// The steady rate without a temporary trial (bits/s, 0 if unknown).
+    pub rate: u64,
+}
+
+impl Passed {
+    /// A new tunnel starts its counters over.
+    pub fn since(&self, last: &Self) -> Self {
+        let mut delta = Self {
+            rate: self.rate,
+            ..Self::default()
+        };
+        if self.bytes >= last.bytes && self.allowed >= last.allowed {
+            delta.bytes = self.bytes - last.bytes;
+            delta.allowed = self.allowed - last.allowed;
+        }
+        delta
+    }
 }
 
 /// The send limits of the box: the handle of their task.
@@ -380,6 +406,17 @@ impl SendLimits {
         })
     }
 
+    /// The current rate for the socket bound and the counters for the
+    /// window controller, from the same observation.
+    pub fn for_relay(&self, network: &str, peer: SiteId) -> Option<(u64, Passed)> {
+        self.inner
+            .shown
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(network.to_string(), peer))
+            .map(|s| (s.rate.unwrap_or(0), s.passed))
+    }
+
     /// Ends every limit and the task, which writes what it learned.
     pub async fn stop(&self) {
         self.inner
@@ -428,6 +465,7 @@ struct Live {
     /// have the number of their round, and when (ns).
     written: Option<((u64, bool), u64)>,
     counts: Counters,
+    passed: Passed,
     /// What had left, over the last moments (s, bytes).
     path: VecDeque<(f64, u64)>,
     asked: VecDeque<Asked>,
@@ -453,6 +491,7 @@ impl Live {
             limit,
             written: None,
             counts: Counters::default(),
+            passed: Passed::default(),
             path: VecDeque::new(),
             asked: VecDeque::new(),
             seq: 0,
@@ -486,13 +525,30 @@ impl Live {
     }
 
     /// Takes the counters at `now`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn count(&mut self, counts: Counters, now: f64) {
+        // Count only intervals covered by the rate actually written to the
+        // map. Skip the first reading after a reset or an expired lease.
+        if let Some(&(at, before)) = self.path.back()
+            && let Some(((rate, _), written)) = self.written
+            && rate > 0
+            && secs(written) <= at
+            && now <= secs(written + LEASE_NS)
+            && let Some(bytes) = counts.bytes.checked_sub(before)
+        {
+            self.passed.bytes = self.passed.bytes.saturating_add(bytes);
+            let allowed = (rate as f64 / 8.0 * (now - at).max(0.0)) as u64;
+            self.passed.allowed = self.passed.allowed.saturating_add(allowed);
+        }
         self.counts = counts;
         self.path.push_back((now, counts.bytes));
         while self.path.len() > 2 && self.path.get(1).is_some_and(|(t, _)| now - t >= BUSY_SPAN) {
             self.path.pop_front();
         }
-        #[allow(clippy::cast_precision_loss)]
         let rate = self.path.front().map_or(0.0, |(t, bytes)| {
             counts.bytes.saturating_sub(*bytes) as f64 / (now - t).max(0.05)
         });
@@ -1000,12 +1056,17 @@ impl Core {
                 let rate = self.rate(key, live, now);
                 let law = self.law.tunnels.get(key);
                 let note = note(live, law, now);
+                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::learned).unwrap_or(r)));
                 (
                     key.clone(),
                     Shown {
                         rate: rate.map(bits),
                         note,
                         counts: live.counts,
+                        passed: Passed {
+                            rate: steady,
+                            ..live.passed
+                        },
                     },
                 )
             })
@@ -1317,8 +1378,7 @@ mod tests {
         assert!(kept("").is_empty());
     }
 
-    #[test]
-    fn a_tunnel_is_busy_with_traffic_and_mute_without_answers() {
+    fn tunnel() -> Live {
         let fed = Fed {
             peer: SiteId::from_bytes([1; 32]),
             name: "lab".into(),
@@ -1332,7 +1392,43 @@ mod tests {
             missing: None,
             lifted: false,
         };
-        let mut live = Live::new(fed, limit);
+        Live::new(fed, limit)
+    }
+
+    #[test]
+    fn what_a_limit_let_out_is_counted_by_the_rates_that_held() {
+        let mut live = tunnel();
+        let mut tick = |t: u64, bytes, rate| {
+            let now = t * 1_000_000_000;
+            live.count(
+                Counters {
+                    bytes,
+                    ..Counters::default()
+                },
+                secs(now),
+            );
+            live.written = Some(((rate, false), now));
+            live.passed
+        };
+        assert_eq!(tick(1, 5_000, 0), Passed::default());
+        let start = tick(2, 9_000, 80_000);
+        assert_eq!(start, Passed::default());
+        let first = tick(3, 18_000, 120_000);
+        assert_eq!((first.bytes, first.allowed), (9_000, 10_000));
+        let second = tick(4, 33_000, 80_000);
+        let trial = second.since(&first);
+        assert_eq!((trial.bytes, trial.allowed), (15_000, 15_000));
+        // Expired lease, new counters, then an open tunnel.
+        assert_eq!(tick(8, 77_000, 80_000), second);
+        assert_eq!(tick(9, 100, 0), second);
+        assert_eq!(tick(10, 70_000, 80_000), second);
+        assert_eq!(tick(11, 80_000, 0).since(&second).allowed, 10_000);
+        assert_eq!(first.since(&second), Passed::default());
+    }
+
+    #[test]
+    fn a_tunnel_is_busy_with_traffic_and_mute_without_answers() {
+        let mut live = tunnel();
         let mut bytes = 0;
         let mut at = |live: &mut Live, t: f64, more: u64| {
             bytes += more;

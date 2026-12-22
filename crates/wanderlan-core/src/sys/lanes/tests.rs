@@ -233,6 +233,30 @@ fn a_striped_flow_goes_round_the_live_lanes_from_its_own() {
     assert_eq!(striped(&live, word).unwrap().1, 5);
 }
 
+/// A lost direction need not take a lane out of the live set. Test
+/// three ARP attempts a second apart, then the full 40 s of a lane
+/// outage. Include a set with a gap in its lane numbers.
+#[test]
+fn arp_retries_reach_another_lane_during_a_one_way_outage() {
+    for mut peer in steer(true).peers {
+        for n in (1..=peer.lanes.len()).rev() {
+            peer.lanes.truncate(n);
+            let lanes = live(&peer);
+            for start in (0..(1u64 << ARP_SHIFT)).step_by(1_000_000) {
+                let mut last = None;
+                let mut lost = 0;
+                for sec in 0..40 {
+                    let at = start + sec * 1_000_000_000;
+                    let lane = lanes[(at >> ARP_SHIFT) as usize % lanes.len()];
+                    lost = if last == Some(lane) { lost + 1 } else { 1 };
+                    assert!(lost < 3, "{lanes:?}, {start}, {sec}");
+                    last = Some(lane);
+                }
+            }
+        }
+    }
+}
+
 /// The keys of the maps as the programs build them.
 #[test]
 fn the_keys_are_those_of_the_programs() {
@@ -1026,6 +1050,51 @@ mod in_kernel {
                 assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()));
             }
             assert_eq!(pin(base + 41), None);
+        }
+    }
+
+    /// ARP requests and replies use the lane of the clock even if a flow
+    /// with the same hash already has a pin. No change to that flow, or
+    /// to a short IP fragment whose payload looks like an ARP header.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn arp_uses_the_clock_instead_of_the_flow_pin() {
+        use crate::sys::pacer::monotonic_ns;
+
+        let maps = maps();
+        let steer = steer(true);
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            for peer in &steer.peers {
+                let lanes = live(peer);
+                let lane = || lanes[(monotonic_ns() >> ARP_SHIFT) as usize % lanes.len()];
+                let send = |f: &[u8]| lane_of(test_run(&prog, f).unwrap().0);
+                let mut f = packet(peer.inner, 42, steer.port, 17);
+                f.resize(96, 0);
+                f[3] = 96;
+                f[25] = 76;
+                f[28] = 8;
+                let pinned = send(&f);
+                for tag in [false, true] {
+                    let mut frame = f.clone();
+                    let at = if tag { 52 } else { 48 };
+                    if tag {
+                        frame[48..52].copy_from_slice(&[0x81, 0, 0, 20]);
+                    }
+                    for op in [1, 2] {
+                        frame[at..at + 10].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, op]);
+                        let before = lane();
+                        let got = send(&frame);
+                        assert!(got == before || got == lane(), "{access:?}, {tag}, {op}");
+                    }
+                    frame[7] = 1;
+                    assert_eq!(send(&frame), pinned);
+                    frame[7] = 0;
+                    frame[at + 1] = 0;
+                    assert_eq!(send(&frame), pinned);
+                    assert_eq!(pin_of(&maps, peer.inner, 42), (pinned.into(), 0));
+                }
+            }
         }
     }
 

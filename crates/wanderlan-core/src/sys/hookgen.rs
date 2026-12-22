@@ -2204,20 +2204,20 @@ mod tests {
 
     /// Without the resequencing the programs of the lanes are those of
     /// before it came (with the striping of commit feaa6be), byte for
-    /// byte: the same hashes, the same names. (The steering with one change
-    /// since: it takes the fragments of a packet too.)
+    /// byte: the same hashes, the same names. (The steering now takes
+    /// fragments too and sends ARP independently of the flow pins.)
     #[test]
     fn without_the_resequencing_the_lanes_stay_as_they_were() {
         assert_eq!(
             lane_hashes(),
             [
-                0xcc38_1bfd,
-                0x72f7_da93,
-                0x97fa_1b1b,
+                0xcb18_ad1c,
+                0x688a_0270,
+                0x71a2_cbc7,
                 0xf7ef_f1ae,
-                0x73df_a922,
-                0xfe67_0df0,
-                0x9e41_643a,
+                0x1440_fad1,
+                0xac78_8415,
+                0x0949_1a48,
                 0xf7ef_f1ae,
             ]
         );
