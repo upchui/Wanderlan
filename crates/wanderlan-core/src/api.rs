@@ -2156,8 +2156,11 @@ pub struct RelayStatus {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
     /// The packets of the legs go without the MPTCP option both ways, each
-    /// with 28 bytes more of data (both boxes take them so); false: with it,
-    /// with why (`short_why`); none from a daemon before 1.4.0.
+    /// with 28 bytes more of data (both boxes take them so), on every lane
+    /// whose data gets answers; false: with it, or on some lane that carries
+    /// data, with why (`short_why`, also of the lanes without an answer while
+    /// this is true); none from a daemon before 1.4.0. Per lane:
+    /// [`RelayLaneStatus::short`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2216,6 +2219,11 @@ pub struct RelayLaneStatus {
     pub tx_bytes: u64,
     #[serde(default)]
     pub rx_bytes: u64,
+    /// Its packets are [`crate::sys::headers::ROOM`] bytes larger, without
+    /// the MPTCP option ([`RelayStatus::short`]); none from a daemon before
+    /// 1.5.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<bool>,
 }
 
 impl RelayStatus {
@@ -2297,7 +2305,10 @@ impl RelayStatus {
             (None, _) => {}
         }
         match (self.short, &self.short_why) {
-            (Some(true), _) => out.push_str("; packets without the MPTCP option"),
+            (Some(true), Some(why)) => out.push_str(&format!(
+                "; packets without the MPTCP option (with it on {why})"
+            )),
+            (Some(true), None) => out.push_str("; packets without the MPTCP option"),
             (Some(false), Some(why)) => {
                 out.push_str(&format!("; packets with the MPTCP option ({why})"));
             }
@@ -5145,7 +5156,29 @@ mod tests {
             subflows: 2,
             tx_bytes: 19_000_000,
             rx_bytes: 400_000,
+            short: None,
         };
         assert_eq!(lane.text(), "lane 2: 2 subflows, 19.0 MB out, 400.0 KB in");
+        assert!(serde_json::to_value(&lane).unwrap().get("short").is_none());
+        // The packets without the MPTCP option: on all lanes, on those whose
+        // data gets answers, on none.
+        let of = |short, why: Option<&str>| {
+            let s = RelayStatus {
+                short: Some(short),
+                short_why: why.map(Into::into),
+                ..waiting.clone()
+            };
+            let text = s.text();
+            text.split_once("1 warm leg").unwrap().1.to_string()
+        };
+        assert_eq!(of(true, None), "; packets without the MPTCP option");
+        assert_eq!(
+            of(true, Some("lane 4: 1 subflow got no answer for a second")),
+            "; packets without the MPTCP option (with it on lane 4: 1 subflow got no answer for a second)"
+        );
+        assert_eq!(
+            of(false, Some("no leg yet")),
+            "; packets with the MPTCP option (no leg yet)"
+        );
     }
 }

@@ -13,7 +13,8 @@
 //!
 //! The kernel's MPTCP knows nothing of it. The daemon gives the routes of
 //! the legs to a peer 28 bytes more MTU while every subflow to it goes this
-//! way (`relay::setup` of the daemon), so that the kernel fills the packet.
+//! way (`relay::headers` of the daemon), so that the kernel fills the packet:
+//! per lane, without those whose data gets no answer.
 //!
 //! # Addresses
 //!

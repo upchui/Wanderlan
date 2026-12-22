@@ -2545,10 +2545,19 @@ the programs and the ranges are in place here and every established
 subflow to the peer goes without the option both ways. The relay looks at
 that every second, in the table of the programs, and takes the 28 bytes
 back at the first subflow for which it does not hold, also where the
-programs count nothing while the sockets send, for half a minute where
-the data of a subflow got no answer for a second, and for ten minutes
+programs count nothing while the sockets send, and for ten minutes
 where large packets leave with the option all the same. The warm legs that
 stood before the programs were in place are dialed anew.
+Where the data of a subflow got no answer for a second, the routes of its
+lane give the 28 bytes back, and only those: what is sent again there goes
+whole and has to fit, while the other lanes go on as they are. If nothing
+at all was heard of the peer since the last look, it may be gone with its
+programs, and all lanes give them back. A lane gets them again with the
+first data the peer acknowledges on it; if it was out twice within half a
+minute, only half a minute after the second time, because each change
+costs every busy subflow of the lane a block that is sent twice. The
+status names such a lane (`packets without the MPTCP option (with it on
+lane 4: 1 subflow got no answer for a second)`).
 Where the path gets smaller, the routes have the MTU without the 28 bytes
 for the first five seconds and the warm legs from before are dialed anew:
 a subflow learns of it only as it sends, the kernel fragments what it

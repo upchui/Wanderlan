@@ -45,6 +45,14 @@ All notable changes to wanderlan are documented in this file.
   lane count and any explicit tunnel `auto` or count above four.
 - A box of 1.5.0 or older at the other end keeps what it had: four lanes at
   most, and no test.
+- One lane that is out no longer takes the room of 28 bytes per packet from
+  the legs on the other lanes, for half a minute at least: only the lane
+  whose data gets no answer sends whole packets, until the peer acknowledges
+  data on it again. In the status `relay.short` stays `true` meanwhile and
+  `short_why` names the lane; before it was `false` then. New: `short` per
+  lane under `relay.lanes`. Many connections waiting on such a lane no
+  longer count as large packets that left with the MPTCP option, which took
+  the room away for ten minutes.
 
 ## [1.5.0] - 2026-12-22
 

@@ -567,9 +567,13 @@ devices' TCP connections through it:
   the programs: …`; `the programs are not in place yet` and `2 subflows
   began without it` pass within seconds of a start, or once a long
   transfer from before it ends; `large packets left with it, tried again
-  in a while`: ten minutes long, the log says when it began. `…; packets
+  in a while`: ten minutes long, the log says when it began; `lane 4: its
+  data got no answer twice in a short time, tried again in a while`: that
+  lane comes and goes, half a minute long. `…; packets
   without the MPTCP option`: it is in use both ways
-  ([how](how-it-works.md#the-legs-packets-without-the-mptcp-option)). `(5
+  ([how](how-it-works.md#the-legs-packets-without-the-mptcp-option)).
+  `(with it on lane 4: 1 subflow got no answer for a second)`: nothing gets
+  through on that lane now, the others go on without the option. `(5
   that did not fit dropped)` counts the packets the programs dropped
   because they did not belong to a subflow as it is now; TCP sends them
   again. Many of them, or transfers that stall, are worth a report: set

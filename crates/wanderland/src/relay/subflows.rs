@@ -69,6 +69,10 @@ const MIN_RTT_AT: usize = 148;
 const SENT_AT: usize = 44;
 /// `tcpi_pmtu`.
 const PMTU_AT: usize = 60;
+/// `tcpi_unacked`.
+const UNACKED_AT: usize = 24;
+/// `tcpi_total_retrans`.
+const RETRANS_AT: usize = 100;
 /// `tcpi_backoff`.
 const BACKOFF_AT: usize = 4;
 /// A subflow that sent data this recently sends ([`sending`]; ms).
@@ -101,6 +105,10 @@ pub struct Subflow {
     /// How often its retransmission timer doubled since the peer last
     /// acknowledged something new (0: it does not wait for one).
     pub doublings: u8,
+    /// The segments on their way (sent, not acknowledged).
+    pub unacked: u32,
+    /// The segments it sent again since it began.
+    pub retrans: u32,
     /// The token of its connection on this box, the same for all of its
     /// subflows (0: not told, which needs `CAP_NET_ADMIN`).
     pub token: u32,
@@ -348,6 +356,8 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         sent_ms: u32::MAX,
         pmtu: 0,
         doublings: 0,
+        unacked: 0,
+        retrans: 0,
         token: 0,
     };
     for (kind, info) in attrs(&msg[DIAG_MSG..]) {
@@ -362,6 +372,8 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             s.sent_ms = u32_at(info, SENT_AT).unwrap_or(u32::MAX);
             s.pmtu = u32_at(info, PMTU_AT).unwrap_or(0);
             s.doublings = info.get(BACKOFF_AT).copied().unwrap_or(0);
+            s.unacked = u32_at(info, UNACKED_AT).unwrap_or(0);
+            s.retrans = u32_at(info, RETRANS_AT).unwrap_or(0);
         }
     }
     Some(s)
@@ -671,6 +683,7 @@ impl Tally {
                     subflows,
                     tx_bytes,
                     rx_bytes,
+                    short: None,
                 }
             })
             .collect()
@@ -758,6 +771,8 @@ mod tests {
             .copy_from_slice(&u32::from(sport % 7 + 28_000).to_ne_bytes());
         info[SENT_AT..SENT_AT + 4].copy_from_slice(&u32::from(dport / 100).to_ne_bytes());
         info[PMTU_AT..PMTU_AT + 4].copy_from_slice(&1468u32.to_ne_bytes());
+        info[UNACKED_AT..UNACKED_AT + 4].copy_from_slice(&5u32.to_ne_bytes());
+        info[RETRANS_AT..RETRANS_AT + 4].copy_from_slice(&6u32.to_ne_bytes());
         m.extend_from_slice(&u16::try_from(4 + info.len()).unwrap().to_ne_bytes());
         m.extend_from_slice(&INFO.to_ne_bytes());
         m.extend_from_slice(&info);
@@ -813,6 +828,8 @@ mod tests {
                     sent_ms: 518,
                     pmtu: 1468,
                     doublings: 3,
+                    unacked: 5,
+                    retrans: 6,
                     token: 9,
                 },
                 Subflow {
@@ -826,6 +843,8 @@ mod tests {
                     sent_ms: 400,
                     pmtu: 1468,
                     doublings: 3,
+                    unacked: 5,
+                    retrans: 6,
                     token: 9,
                 },
             ]
@@ -1042,6 +1061,8 @@ mod tests {
             sent_ms: 0,
             pmtu: 0,
             doublings: 0,
+            unacked: 0,
+            retrans: 0,
             token: 0,
         };
         let mut t = Tally::default();
@@ -1072,6 +1093,8 @@ mod tests {
             sent_ms: 0,
             pmtu: 0,
             doublings: 0,
+            unacked: 0,
+            retrans: 0,
             token: 0,
         };
         let moved = |bytes| BTreeMap::from([(peer, Moved { bytes, spread: 0 })]);
@@ -1103,6 +1126,8 @@ mod tests {
                 sent_ms: 0,
                 pmtu: 0,
                 doublings: 0,
+                unacked: 0,
+                retrans: 0,
                 token,
             })
         };
