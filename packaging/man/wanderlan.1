@@ -787,7 +787,7 @@ The lanes auto starts with: cores (the smaller usable count, up to 8) or 2 to 16
 Whether auto takes more lanes than cores only while no core is full: on or off: \fB<value>\fR, or \fB<site> <value>\fR.
 .TP
 \fBlanes\-retest\fR
-When auto tests again: auto (after 5 minutes, then twice as long each time up to an hour), a time such as 30m, or never (the first result stays): \fB<value>\fR, or \fB<site> <value>\fR.
+When auto tests again: auto (after 30 minutes, then twice as long each time up to 8 hours), a time such as 30m, or never (the first result stays): \fB<value>\fR, or \fB<site> <value>\fR.
 .TP
 \fBlanes\-gain\fR
 The gain from which on auto keeps more lanes (3% to 100%; 10% where nothing is set): \fB<value>\fR, or \fB<site> <value>\fR.
@@ -1498,7 +1498,7 @@ How many lanes such a tunnel starts with. The default \fB"cores"\fR uses the sma
 \fB"on"\fR: more lanes than cores only while no core is full, and back to the cores where one is and the lanes above them bring nothing; \fB"off"\fR: whatever the cores do. \fBwanderlan settings lanes\-cpu on|off|default\fR. Default: \fBon\fR.
 .TP
 \fBlanes_retest\fR = \fI"auto", a duration (1m to 7days) or "never"\fR
-When another number of lanes is tested again: \fB"auto"\fR 5 minutes after the last test, then twice as long each time up to an hour; a time such as \fB"30m"\fR: always after it; \fB"never"\fR: the first result stays until the line is another one. \fBwanderlan settings lanes\-retest <time>|auto|never\fR. Default: \fBauto\fR.
+When another number of lanes is tested again: \fB"auto"\fR 30 minutes after the last test, then twice as long each time up to 8 hours; a time such as \fB"30m"\fR: always after it; \fB"never"\fR: the first result stays until the line is another one. \fBwanderlan settings lanes\-retest <time>|auto|never\fR. Default: \fBauto\fR.
 .TP
 \fBlanes_gain\fR = \fIshare in percent, "3%" to "100%"\fR
 The gain from which on more lanes stay. \fBwanderlan settings lanes\-gain <percent>|default\fR. Default: \fB10%\fR.

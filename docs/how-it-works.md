@@ -1551,11 +1551,18 @@ its own for it.
   half an hour.
 * The caps of the relay's connections and a `shape = auto` try something on
   the line all the time too, so they take turns with it. Where a test is due
-  they are asked to hold still: the caps begin nothing that can wait, and what
-  `shape = auto` found steps aside. After three pairs, or where they have to do
-  something for the ping, they have the line for 10 s. Where they do not hold
-  still for 20 s, they are left alone for 30 s, twice as long each time, up to
-  5 minutes.
+  they are asked to hold still: they begin nothing that can wait. After three
+  pairs, or where they have to do something for the ping, they have the line
+  for 10 s. Where they do not hold still for 20 s, they are left alone for
+  30 s, twice as long each time, up to 5 minutes.
+* The [send limit](performance.md#the-send-limit) holds during a test too, so
+  that no more is lost than otherwise, and each of the two numbers has one of
+  its own. That fewer lanes carry as much shows at the limit that was found
+  with more. Where they carry less, theirs goes down to that. With more lanes
+  it goes up as far as nothing is lost, in steps of 8, 24 and 64 %, and only
+  while the tunnel sends on them. The limit of the number that wins stays, so
+  nothing has to be found anew. A test begins only once the limit has found
+  what the line carries.
 * The window of the relay's connections stays as it is on the lanes there are
   and on fewer. On more lanes it follows the round trip the caps aim at, from
   half to twice as large, as they may carry more. The test gives
@@ -1566,8 +1573,11 @@ its own for it.
   tests nothing until that is over: more lanes would carry more there, but
   only what they take from the other.
 * More lanes stay from a gain of 10 % on (`lanes_gain`). The next test comes
-  after 5 minutes, then twice as long each time, up to an hour
-  (`lanes_retest`); at once where the line became another one.
+  after 30 minutes, then twice as long each time, up to 8 hours
+  (`lanes_retest`); after 5 minutes to an hour where a test had no clear
+  result. At once where the line became another one: it has another address,
+  carries half or twice as much, or the send limit was found at a place a
+  quarter higher or a fifth lower.
 * More lanes than the relay's running connections have subflows for are tested
   with the next ones: from the first test on that kept the number, the next
   larger one is set up ahead, and connections that begin then can use it.

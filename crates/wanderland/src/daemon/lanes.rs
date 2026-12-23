@@ -1039,16 +1039,7 @@ impl Controller {
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
-                    // A suspended learned rate must not survive as a
-                    // second ceiling on the leg buffers, nor its counters
-                    // as a top of their window. Fixed rates stay.
-                    limit: if self.lane_lifted.contains(&t.peer)
-                        && cfg.local.shape_of(t.peer) == wanderlan_core::config::Shape::Auto
-                    {
-                        None
-                    } else {
-                        self.limits.for_relay(&self.network, t.peer)
-                    },
+                    limit: self.limits.for_relay(&self.network, t.peer),
                     probed: self.probes.read().ok().and_then(|probes| {
                         let p = probes.get(&t.peer)?;
                         let rtt = std::time::Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;

@@ -650,8 +650,8 @@ key = "lanes_retest"
 type = "\"auto\", a duration (1m to 7days) or \"never\""
 default = "auto"
 meaning = """
-When another number of lanes is tested again: `"auto"` 5 minutes after the \
-last test, then twice as long each time up to an hour; a time such as \
+When another number of lanes is tested again: `"auto"` 30 minutes after the \
+last test, then twice as long each time up to 8 hours; a time such as \
 `"30m"`: always after it; `"never"`: the first result stays until the line \
 is another one. `wanderlan settings lanes-retest <time>|auto|never`."""
 

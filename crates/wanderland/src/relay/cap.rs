@@ -6387,6 +6387,8 @@ mod tests {
                 room: true,
                 free: !worked.beside,
                 tries: worked.tries,
+                learns: false,
+                firm: 0.0,
             };
             if let Some(change) = law.tick(t as f64, &s) {
                 changes.push((t, change.to));

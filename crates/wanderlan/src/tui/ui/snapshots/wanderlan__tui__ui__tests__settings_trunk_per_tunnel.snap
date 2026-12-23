@@ -6,7 +6,7 @@ expression: render(&app)
 "┌ Settings (Enter: change, Up/Down: more) ─────────────────────────────────────┐"
 "│  Auto: first lanes    cores (as many as the box with fewer has)  (default)   ║"
 "│  Auto: CPU rule       on  (default)                                          ║"
-"│  Auto: test again     auto (5m to 1h)  (default)                             ║"
+"│  Auto: test again     auto (30m to 8h)  (default)                            ║"
 "│  Auto: gain to keep   10%  (default)                                         ║"
 "│  Control port         51821 (UDP, TCP)  (network default)                    ║"
 "│  Tunnel port          51822 (UDP)  (follows the control port)                ║"

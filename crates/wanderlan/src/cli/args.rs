@@ -1385,8 +1385,8 @@ pub enum SettingName {
     /// Whether auto takes more lanes than cores only while no core is full:
     /// on or off: `<value>`, or `<site> <value>`.
     LanesCpu,
-    /// When auto tests again: auto (after 5 minutes, then twice as long each
-    /// time up to an hour), a time such as 30m, or never (the first result
+    /// When auto tests again: auto (after 30 minutes, then twice as long each
+    /// time up to 8 hours), a time such as 30m, or never (the first result
     /// stays): `<value>`, or `<site> <value>`.
     LanesRetest,
     /// The gain from which on auto keeps more lanes (3% to 100%; 10% where

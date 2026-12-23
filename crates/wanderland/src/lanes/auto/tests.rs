@@ -113,6 +113,8 @@ impl Line {
             room: true,
             free: true,
             tries: false,
+            learns: false,
+            firm: 0.0,
         }
     }
 }
@@ -660,9 +662,9 @@ fn it_tests_again_as_often_as_is_set() {
         assert_eq!(t.went(), [2]);
         (runs, t.law.test(t.now))
     };
-    // 5, 10, 20, 40 minutes, then each hour.
+    // After 30 minutes, 1, 2 and 4 hours.
     let (auto, _) = trials(limits());
-    assert!((5..=10).contains(&auto), "{auto}");
+    assert!((3..=4).contains(&auto), "{auto}");
     let every = LaneRetest::Every(Duration::from_secs(600));
     let (every, _) = trials(set(|s| s.retest = Some(every)));
     assert!((28..=36).contains(&every), "{every}");
@@ -693,6 +695,106 @@ fn a_line_that_becomes_another_one_is_tested_at_once() {
     t.run(600);
     assert!(left > 600.0, "{left}");
     assert_eq!(t.law.active(), 8);
+}
+
+#[test]
+fn a_send_limit_at_another_place_is_another_line() {
+    // (The rate shows it only from half or twice as much on.)
+    let mut t = Tunnel::new(limits(), Line::new(101));
+    t.with = |s| s.firm = 98.0 * MBIT;
+    t.run(1200);
+    assert_eq!(t.went(), [2]);
+    // A little off, or not known for a while: the same one.
+    t.with = |s| s.firm = 90.0 * MBIT;
+    t.run(120);
+    assert!(matches!(t.law.test(t.now), Test::Waiting(left) if left > 60.0));
+    t.with = |_| {};
+    t.run(120);
+    assert!(matches!(t.law.test(t.now), Test::Waiting(left) if left > 60.0));
+    t.with = |s| s.firm = 75.0 * MBIT;
+    t.run(20);
+    assert!(t.law.trying());
+    // Once more within a few minutes: not at once, and later each time.
+    let mut trials = 0;
+    let mut before = true;
+    for n in 0..4 * 3600 {
+        if n / 300 % 2 == 0 {
+            t.with = |s| s.firm = 75.0 * MBIT;
+        } else {
+            t.with = |s| s.firm = 98.0 * MBIT;
+        }
+        t.run(1);
+        trials += u32::from(t.law.trying() && !before);
+        before = t.law.trying();
+    }
+    assert!((4..=9).contains(&trials), "{trials}");
+}
+
+#[test]
+fn an_open_result_is_looked_at_again_sooner_than_a_clear_one() {
+    let after = |clear: bool, tests: u32| {
+        let mut due = Due::from(0.0);
+        for _ in 0..tests {
+            due.rest(0.0, LaneRetest::Auto, clear);
+        }
+        due.at / 60.0
+    };
+    let of = |clear| [1, 2, 3, 4, 5, 9].map(|n| after(clear, n));
+    assert_eq!(of(true), [30.0, 60.0, 120.0, 240.0, 480.0, 480.0]);
+    assert_eq!(of(false), [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]);
+}
+
+#[test]
+fn a_test_waits_until_the_send_limit_found_the_line() {
+    let mut t = Tunnel::new(limits(), Line::new(102));
+    t.with = |s| s.learns = true;
+    t.run(120);
+    // (Nor is it asked to hold still: it has to try.)
+    assert_eq!((t.law.needs(), t.law.trying()), (None, false));
+    t.with = |_| {};
+    t.run(1);
+    assert_eq!(t.law.needs(), Some(Needs::Quiet));
+}
+
+#[test]
+fn the_send_limit_goes_by_the_lanes_of_now() {
+    let lanes = |now, other, still| Lanes {
+        usual: 4,
+        now,
+        other,
+        still,
+    };
+    let throttled = Line {
+        per_flow: 12.0,
+        ..Line::new(103)
+    };
+    let mut t = Tunnel::new(limits(), throttled);
+    assert_eq!(t.law.for_limit(), lanes(4, None, false));
+    t.run(25);
+    assert_eq!(t.law.for_limit(), lanes(4, None, true));
+    t.run_to_a_trial();
+    assert_eq!(t.law.for_limit(), lanes(2, Some(2), true));
+    // Fewer carry half, that is over. Then more: what is known of them is
+    // kept while the others have their turn, and until the second trial.
+    while t.law.lanes() != 8 {
+        t.run(1);
+        assert!(t.now < 1200.0);
+    }
+    assert_eq!(t.law.for_limit(), lanes(8, Some(8), true));
+    let mut rested = 0;
+    while t.law.active() == 4 {
+        let now = t.law.for_limit();
+        assert_eq!(now.other, Some(8));
+        rested += u32::from(!now.still);
+        t.run(1);
+        assert!(t.now < 1200.0);
+    }
+    assert!(rested >= 20, "{rested}");
+    let eight = Lanes {
+        usual: 8,
+        ..lanes(8, None, false)
+    };
+    assert_eq!(t.law.for_limit(), eight);
 }
 
 #[test]

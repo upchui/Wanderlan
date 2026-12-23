@@ -40,6 +40,7 @@ use wanderlan_core::sys::limit::{self, Counters, Ctl, LimitMaps, ROUNDS};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::pacer::monotonic_ns;
 
+pub use self::law::Lanes;
 use self::law::{Law, Learned, Left, Said, Sample, Tunnel};
 use crate::probe::Teller;
 
@@ -205,6 +206,8 @@ pub struct FedLimit {
     pub missing: Option<String>,
     /// The tunnel is measured: no limit meanwhile.
     pub lifted: bool,
+    /// The lanes the tunnel sends on, where `lanes = auto` finds how many.
+    pub lanes: Lanes,
 }
 
 impl FedLimit {
@@ -236,10 +239,12 @@ struct Shown {
     note: Option<String>,
     counts: Counters,
     passed: Passed,
-    /// `auto` looks for the rate of the path, or tries a little more; it
-    /// `checks` whether a loss went with a lower one.
+    /// `auto` looks for the rate of the path, or tries a little more, on the
+    /// number of lanes that holds; it `learns` that rate first.
     tries: bool,
-    checks: bool,
+    learns: bool,
+    /// The last limit that was found several times there (bytes/s, 0: none).
+    firm: f64,
 }
 
 /// Bytes sent by the whole tunnel and the allowance over the same time.
@@ -421,41 +426,44 @@ impl SendLimits {
             .map(|s| (s.rate.unwrap_or(0), s.passed))
     }
 
-    /// The limit of the tunnel of `network` to `peer` is `lifted` from now on
-    /// or not, as its next feed says too.
-    pub fn lift(&self, network: &str, peer: SiteId, lifted: bool) {
+    /// The tunnel of `network` to `peer` sends on `lanes` from now on, as its
+    /// next feed says too.
+    pub fn set_lanes(&self, network: &str, peer: SiteId, lanes: Lanes) {
         let mut feeds = self.feeds();
         let tunnels = feeds.networks.get_mut(network).map(|(_, t)| t);
         let limit = tunnels
             .and_then(|t| t.iter_mut().find(|t| t.peer == peer)?.limit.as_mut())
-            .filter(|l| l.lifted != lifted);
+            .filter(|l| l.lanes != lanes);
         let Some(limit) = limit else {
             return;
         };
-        limit.lifted = lifted;
-        if lifted && let Some(maps) = limit::made_limit_maps() {
-            let _ = maps.end(limit.slot, false);
-        }
+        limit.lanes = lanes;
         feeds.generation += 1;
         drop(feeds);
         self.inner.wake.notify_one();
     }
 
     /// Whether the limit of the tunnel of `network` to `peer` tries other
-    /// rates right now.
+    /// rates right now, on the number of lanes that holds.
     pub fn tries(&self, network: &str, peer: SiteId) -> bool {
-        let shown = self.inner.shown.read();
-        let shown = shown.unwrap_or_else(PoisonError::into_inner);
-        let key = (network.to_string(), peer);
-        shown.get(&key).is_some_and(|s| s.tries)
+        self.shows(network, peer, |s| s.tries)
     }
 
-    /// Whether it just went down for a loss, and looks whether that is gone.
-    pub fn checks(&self, network: &str, peer: SiteId) -> bool {
+    /// Whether it is still on its way to what the path carries.
+    pub fn learns(&self, network: &str, peer: SiteId) -> bool {
+        self.shows(network, peer, |s| s.learns)
+    }
+
+    /// The last limit that was found several times (bytes/s, 0: none).
+    pub fn firm(&self, network: &str, peer: SiteId) -> f64 {
+        self.shows(network, peer, |s| s.firm)
+    }
+
+    fn shows<T: Default>(&self, network: &str, peer: SiteId, what: fn(&Shown) -> T) -> T {
         let shown = self.inner.shown.read();
         let shown = shown.unwrap_or_else(PoisonError::into_inner);
         let key = (network.to_string(), peer);
-        shown.get(&key).is_some_and(|s| s.checks)
+        shown.get(&key).map(what).unwrap_or_default()
     }
 
     /// Ends every limit and the task, which writes what it learned.
@@ -758,6 +766,13 @@ impl Core {
             } else {
                 self.unlearn(&key, now);
             }
+            let lanes = limit.lanes;
+            if let Some(t) = self.law.tunnels.get_mut(&key)
+                && t.set_lanes(lanes, now)
+                && let Some(live) = self.live.get_mut(&key)
+            {
+                live.asked.clear();
+            }
             match self.live.get_mut(&key) {
                 Some(live) => {
                     if (live.limit.holds(), &live.fed.devices) != (limit.holds(), &fed.devices)
@@ -955,7 +970,14 @@ impl Core {
             }
         }
         for (key, said) in self.law.tick(now) {
-            if let Some(live) = self.live.get_mut(&key) {
+            let Some(live) = self.live.get_mut(&key) else {
+                continue;
+            };
+            if self.law.tunnels.get(&key).is_some_and(Tunnel::on_other) {
+                // (What another number of lanes carries, for some seconds.)
+                let name = &live.fed.name;
+                debug!("The tunnel to \"{name}\" on the lanes that are compared: {said:?}");
+            } else {
                 tell(live, said);
             }
         }
@@ -1100,6 +1122,9 @@ impl Core {
                 let rate = self.rate(key, live, now);
                 let law = self.law.tunnels.get(key);
                 let note = note(live, law, now);
+                let finds = law.filter(|t| {
+                    live.limit.setting == Shape::Auto && live.limit.holds() && !t.on_other()
+                });
                 let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::learned).unwrap_or(r)));
                 (
                     key.clone(),
@@ -1111,10 +1136,9 @@ impl Core {
                             rate: steady,
                             ..live.passed
                         },
-                        tries: live.limit.setting == Shape::Auto
-                            && law.is_some_and(|t| t.checking() || t.trying()),
-                        checks: live.limit.setting == Shape::Auto
-                            && law.is_some_and(Tunnel::checking),
+                        tries: finds.is_some_and(|t| t.checking() || t.trying()),
+                        learns: finds.is_some_and(|t| t.learns(now)),
+                        firm: law.map_or(0.0, |t| t.usual().firm()),
                     },
                 )
             })
@@ -1179,6 +1203,7 @@ impl Core {
 
 /// What of `t` is kept for the next start.
 fn learned(t: &Tunnel, now: f64) -> Option<Learned> {
+    let t = t.usual();
     Some(Learned {
         rate: t.learned()?,
         firm: t.firm(),
@@ -1396,6 +1421,7 @@ mod tests {
             setting: Shape::Auto,
             missing: None,
             lifted: false,
+            lanes: Lanes::default(),
         };
         let mut live = Live::new(fed, limit);
         let counts = |n: u32| {
@@ -1439,6 +1465,7 @@ mod tests {
             setting: Shape::Auto,
             missing: None,
             lifted: false,
+            lanes: Lanes::default(),
         };
         Live::new(fed, limit)
     }

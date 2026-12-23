@@ -288,6 +288,13 @@ const GENTLE_FOR: f64 = 2.0;
 const GENTLE_END: f64 = 4.0;
 /// How long a dead path is asked whether it is back (s).
 const ASKED_FOR: f64 = 60.0;
+/// Where the lanes that were compared carried this many times what the usual
+/// ones do, so much of a queue (s) is let go when it is back on those.
+const MORE_LANES: f64 = 1.1;
+const LEFT_OVER: f64 = 0.1;
+/// A first limit is on its way to what the path carries at most this long (s)
+/// at that limit ([`Tunnel::learns`]).
+const LEARNS_FOR: f64 = 60.0;
 
 /// An outage of the path: the last good rate, since when it is, and since
 /// when the path is back.
@@ -496,6 +503,40 @@ pub struct Learned {
     pub t: f64,
 }
 
+/// The numbers of WireGuard lanes a limit goes by where `lanes = auto` finds
+/// how many there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lanes {
+    /// The number that holds, and the one the tunnel sends on now.
+    pub usual: u8,
+    pub now: u8,
+    /// The number that is compared with it, as long as that may go on.
+    pub other: Option<u8>,
+    /// They are compared right now, or in a moment: no try with the number
+    /// that holds.
+    pub still: bool,
+}
+
+impl Lanes {
+    /// It sends on the other number.
+    const fn on_other(&self) -> bool {
+        self.now != self.usual
+    }
+
+    /// What is known of the number `n` is still needed.
+    fn keeps(&self, n: u8) -> bool {
+        n == self.usual || self.other == Some(n)
+    }
+}
+
+/// What a tunnel knows of the path on the number of lanes it does not send
+/// on now, and what limit the number that holds had when it sent on that last.
+#[derive(Debug, Clone)]
+struct Parked {
+    tunnel: Tunnel,
+    beside: Option<f64>,
+}
+
 /// Something the log tells.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Said {
@@ -619,6 +660,12 @@ pub struct Tunnel {
     /// When the limit was last seen to hold.
     seen: f64,
     said: Vec<Said>,
+    /// Since when it is at the limit there is, the first time.
+    held: Option<f64>,
+    /// The number of lanes this goes by, and what is known of the other one of
+    /// two that are compared.
+    lanes: Lanes,
+    parked: Option<Box<Parked>>,
 }
 
 impl Tunnel {
@@ -685,7 +732,129 @@ impl Tunnel {
             fell: None,
             seen: now,
             said: Vec::new(),
+            held: None,
+            lanes: Lanes::default(),
+            parked: None,
         }
+    }
+
+    /// The tunnel sends on `lanes` from now on. Two numbers that are compared
+    /// have a limit each: one with a limit per lane carries less on fewer of
+    /// them and more on more, and neither is to lose for what the other can.
+    /// The number that is new begins with the limit of the one that holds. On
+    /// fewer lanes a loss cuts it as ever, on more the tries begin at once,
+    /// with larger steps. What was found is kept until the comparison is over,
+    /// and goes with the limit of the number that holds. True where it is
+    /// another number now: what was asked before says nothing.
+    pub fn set_lanes(&mut self, lanes: Lanes, now: f64) -> bool {
+        let before = std::mem::replace(&mut self.lanes, lanes);
+        let parked = self.parked.take();
+        if before.now == lanes.now {
+            self.parked = parked.filter(|p| lanes.keeps(p.tunnel.lanes.now));
+            return false;
+        }
+        let known = parked.filter(|p| {
+            if lanes.on_other() {
+                // (Where the number that holds has a limit by now and had none,
+                // or the other way round, this is too old.)
+                let same = p.beside.is_some() == self.learned().is_some();
+                p.tunnel.lanes.now == lanes.now && same
+            } else {
+                // (Also where nothing finds the number any more.)
+                p.tunnel.lanes.now == lanes.now || before.on_other()
+            }
+        });
+        let begins = known.is_none() && lanes.on_other();
+        if known.is_none() && !begins {
+            // (Another number by the settings.)
+            return false;
+        }
+        let mut old = self.clone();
+        old.lanes = before;
+        if let Some(known) = known {
+            let Parked { tunnel, beside } = *known;
+            self.goes_on_as(tunnel);
+            self.lanes = lanes;
+            if lanes.on_other()
+                && let (Some(then), Some(limit)) = (beside, old.learned())
+            {
+                self.limit = self.limit.map(|l| (l * limit / then).max(LEAST));
+            }
+        }
+        self.restart(now);
+        if begins && lanes.now > lanes.usual {
+            // (Nothing says yet where its edge is, and it may be far above.)
+            (self.edge, self.edges, self.firm) = (0.0, 0, 0.0);
+            self.rose = true;
+            self.next = now;
+        }
+        let less = |more: f64| self.limit.is_some_and(|l| l * MORE_LANES < more);
+        if !lanes.on_other() && old.limit.is_some_and(less) {
+            // (On a line with a limit per lane what more of them carried still
+            // stands in front of those that go on: that says nothing of them.)
+            self.drains(LEFT_OVER, now);
+        }
+        old.restart(now);
+        if lanes.keeps(before.now) {
+            let beside = self.learned();
+            let tunnel = old;
+            self.parked = Some(Box::new(Parked { tunnel, beside }));
+        }
+        true
+    }
+
+    /// Goes on with what `known` learned: what does not come of the number of
+    /// lanes stays.
+    fn goes_on_as(&mut self, known: Self) {
+        let old = std::mem::replace(self, known);
+        self.open = old.open;
+        self.asks = old.asks;
+        self.trip = old.trip;
+        self.came = old.came;
+        self.heard = old.heard;
+        self.outage = old.outage;
+        self.fell = old.fell;
+        self.waits = old.waits;
+        self.said = old.said;
+        self.late = old.late;
+        self.along = old.along;
+        self.free = old.free;
+        self.used = old.used;
+        self.most = old.most;
+    }
+
+    /// What was found for the number of lanes that holds.
+    pub fn usual(&self) -> &Self {
+        match &self.parked {
+            Some(p) if self.lanes.on_other() => &p.tunnel,
+            _ => self,
+        }
+    }
+
+    /// It sends on another number of lanes than the one that holds.
+    pub const fn on_other(&self) -> bool {
+        self.lanes.on_other()
+    }
+
+    /// It may begin a try: not while two numbers of lanes are compared, but
+    /// with more lanes than usual, or where fewer have less than usual (a cut
+    /// that was too deep ends by a try only).
+    fn may_try(&self) -> bool {
+        let below = |l: f64| {
+            let usual = self.usual().limit;
+            usual.is_none_or(|usual| l < usual * TELLS)
+        };
+        !self.lanes.still
+            || self.lanes.now > self.lanes.usual
+            || self.on_other() && self.limit.is_some_and(below)
+    }
+
+    /// The limit is still on its way to what the path carries: what the tunnel
+    /// carries now says little about that.
+    pub fn learns(&self, now: f64) -> bool {
+        let young = self.held.is_some_and(|since| now - since < LEARNS_FOR);
+        self.outage.is_some()
+            || self.at_limit(now) && (self.rose || (self.new || self.told) && young)
     }
 
     /// The limit that holds now.
@@ -2070,6 +2239,9 @@ impl<K: Ord + Clone> Law<K> {
         let keys: Vec<K> = self.tunnels.keys().cloned().collect();
         for t in self.tunnels.values_mut() {
             t.follow(now);
+            t.held = t
+                .limit
+                .and(t.held.or_else(|| t.at_limit(now).then_some(now)));
             t.mistaken(now);
             t.note_shown();
             t.note_sway(now);
@@ -2524,7 +2696,12 @@ impl<K: Ord + Clone> Law<K> {
             let Some(limit) = t.limit else {
                 continue;
             };
-            if t.trying() || t.outage.is_some() || now < t.since + 0.5 || !t.at_limit(now) {
+            if t.trying()
+                || t.outage.is_some()
+                || now < t.since + 0.5
+                || !t.at_limit(now)
+                || !t.may_try()
+            {
                 continue;
             }
             // (Nor is there more where a queue stands.)

@@ -23,9 +23,11 @@
 //! * **A change** needs two trials in a row that say the same
 //!   ([`AGAIN`]). After it the next step the same way is tested at once,
 //!   the way back after a while.
-//! * **Between the tests** it waits 5 minutes, twice as long after each one
-//!   that changes nothing, up to an hour ([`HOLD`], [`HOLD_MAX`]), each way by
-//!   itself; or as long as is set ([`LaneRetest`]).
+//! * **Between the tests** it waits half an hour after a clear result, twice
+//!   as long after each one that changes nothing, up to 8 hours ([`HOLD`]);
+//!   5 minutes to an hour after one that was open ([`HOLD_OPEN`]). Each way by
+//!   itself; or as long as is set ([`LaneRetest`]). At once where the line
+//!   became another one ([`Law::line`]).
 //! * **Below [`LANES_REST`] lanes** the bounds are stricter and the trials
 //!   longer: what a few percent are worth there is the speed of every
 //!   transfer, and the two lanes saved cost next to nothing.
@@ -45,6 +47,11 @@
 //! [`PAIRS_ROW`] pairs they have the line for [`TURN`]. What they do for the
 //! ping they do whoever's turn it is: then the pair is dropped.
 //!
+//! The send limit holds during a comparison, for each of the two numbers one
+//! of its own ([`Law::for_limit`]). (Without it 12 % of the pings were lost on
+//! a line whose buffer is small, 1 % with it. That fewer lanes carry as much
+//! shows below the limit too, and on more it rises by its own tries.)
+//!
 //! Nothing here knows the clock, the lanes or the relay: the daemon calls
 //! [`Law::tick`] once a second and puts [`Law::lanes`] into force, the tests
 //! run it against lines they make up. Times are seconds, rates bytes per
@@ -55,6 +62,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use wanderlan_core::config::{LaneAuto, LaneRetest, LaneStart};
 use wanderlan_core::lanes::{LANES_LOW, LANES_MAX, LANES_REST};
+
+use crate::sendlimit::Lanes;
 
 /// The numbers of lanes it goes by. The least and the most that are set
 /// take the place of a step where they lie between two.
@@ -92,9 +101,10 @@ const TURN: f64 = 10.0;
 /// has to confirm it. The same after a change, until the next step.
 const AGAIN: f64 = 20.0;
 /// The time (s) to the next test after one that changed nothing: the first,
-/// twice as long each time, and the longest.
-const HOLD: f64 = 5.0 * 60.0;
-const HOLD_MAX: f64 = 60.0 * 60.0;
+/// twice as long each time, and the longest. After a clear result, and after
+/// one that was open.
+const HOLD: (f64, f64) = (30.0 * 60.0, 8.0 * 60.0 * 60.0);
+const HOLD_OPEN: (f64, f64) = (5.0 * 60.0, 60.0 * 60.0);
 /// A core that becomes full brings the test of fewer lanes forward at most
 /// this often (s).
 const FULL_EVERY: f64 = 5.0 * 60.0;
@@ -112,12 +122,16 @@ const SPAN: std::ops::RangeInclusive<f64> = 0.5..=2.5;
 /// is this many times the usual one, or that fraction of it, twice in a
 /// row (a cell does it once now and then). It is looked at from so many such
 /// times on, the usual one is the mean of the last of them, and this is the
-/// least time between two (s).
+/// least time between two (s), twice as long after each, and the longest: a
+/// cell becomes another line all the time.
 const LINE_SPAN: f64 = 30.0;
 const LINE_TIMES: f64 = 2.0;
 const LINE_FIRST: u32 = 3;
 const LINE_MEAN: u32 = 20;
-const LINE_EVERY: f64 = 5.0 * 60.0;
+const LINE_EVERY: (f64, f64) = (5.0 * 60.0, 60.0 * 60.0);
+/// ... and where the send limit was found several times at a place this many
+/// times the one before, or that fraction: that varies far less than a rate.
+const LIMIT_TIMES: f64 = 1.25;
 /// The pairs of a trial: from the least on it ends as soon as it is clear, at
 /// the most it ends as open. Below [`LANES_REST`] lanes: the second two.
 const PAIRS: (usize, usize) = (4, 12);
@@ -236,6 +250,10 @@ pub struct Second {
     /// The caps of the relay's connections or the send limit try something
     /// on it: they hold still soon after they were asked ([`Law::needs`]).
     pub tries: bool,
+    /// The send limit is still on its way to what the line carries, and where
+    /// it was found several times last (bytes per second, 0: nowhere yet).
+    pub learns: bool,
+    pub firm: f64,
 }
 
 impl Second {
@@ -606,8 +624,8 @@ impl Trial {
 struct Due {
     /// Not before.
     at: f64,
-    /// How long after the next test that changes nothing.
-    hold: f64,
+    /// The tests in a row that changed nothing.
+    kept: i32,
     /// One trial asked for the change; the next one has to confirm it.
     once: bool,
 }
@@ -616,7 +634,7 @@ impl Due {
     const fn from(at: f64) -> Self {
         Self {
             at,
-            hold: HOLD,
+            kept: 0,
             once: false,
         }
     }
@@ -628,9 +646,10 @@ impl Due {
             LaneRetest::Every(every) => now + every.as_secs_f64(),
             LaneRetest::Never if clear => f64::INFINITY,
             LaneRetest::Auto | LaneRetest::Never => {
-                let at = now + self.hold;
-                self.hold = (self.hold * 2.0).min(HOLD_MAX);
-                at
+                let (first, most) = if clear { HOLD } else { HOLD_OPEN };
+                let hold = (first * 2_f64.powi(self.kept)).min(most);
+                self.kept = (self.kept + 1).min(8);
+                now + hold
             }
         };
     }
@@ -842,8 +861,12 @@ pub struct Law {
     full: bool,
     full_at: f64,
     usual: Usual,
-    /// From when on another line is looked for again.
+    /// Where the send limit was found several times first since the last test.
+    firm: f64,
+    /// From when on another line is looked for again, and how long after the
+    /// next one that is found.
     line_at: f64,
+    line_every: f64,
     /// The last second.
     seen: Option<Second>,
     /// For the order of the first pairs.
@@ -899,7 +922,9 @@ impl Law {
             full: false,
             full_at: now,
             usual: Usual::default(),
+            firm: 0.0,
             line_at: now,
+            line_every: LINE_EVERY.0,
             seen: None,
             chance,
             told: Vec::new(),
@@ -972,6 +997,23 @@ impl Law {
             Some(trial) if trial.way == Way::Down => Some(Needs::Fewer),
             Some(_) => Some(Needs::More),
             None => self.asked.map(|_| Needs::Quiet),
+        }
+    }
+
+    /// The numbers the send limit goes by now: that of the one that is
+    /// compared is kept until its trial, and the one that has to confirm it,
+    /// are over.
+    pub fn for_limit(&self) -> Lanes {
+        let once = |way: Way, due: &Due| self.numbers(way).filter(|_| due.once);
+        let pair = match &self.trial {
+            Some(trial) => Some((trial.low, trial.high)),
+            None => once(Way::Down, &self.down).or_else(|| once(Way::Up, &self.up)),
+        };
+        Lanes {
+            usual: self.active,
+            now: self.lanes(),
+            other: pair.map(|(low, high)| if low == self.active { high } else { low }),
+            still: self.needs().is_some(),
         }
     }
 
@@ -1094,6 +1136,7 @@ impl Law {
         self.kept = 0;
         self.load = 0.0;
         self.usual = Usual::default();
+        self.firm = 0.0;
         if !matches!(self.limits.retest, LaneRetest::Every(_)) {
             self.down = Due::from(now);
             self.up = Due::from(now);
@@ -1224,7 +1267,9 @@ impl Law {
             }
             return;
         }
+        // (What the limit is on its way through is what both numbers carry.)
         let due = s.free
+            && !s.learns
             && now >= self.turn
             && self.load >= FIRST
             && now - self.loaded < RESUME
@@ -1290,6 +1335,7 @@ impl Law {
     /// The end of the trial.
     fn end(&mut self, now: f64, verdict: Verdict, middle: f64) -> Option<Change> {
         let mut trial = self.trial.take()?;
+        self.firm = 0.0;
         let (low, high) = (trial.low, trial.high);
         let told = trial.told.drain(..).map(|t| format!("{low}/{high} {t}"));
         self.told.extend(told);
@@ -1349,6 +1395,7 @@ impl Law {
         };
         self.active = to;
         self.usual = Usual::default();
+        self.firm = 0.0;
         let on = Due::from(now + AGAIN);
         let mut back = Due::from(now);
         back.rest(now, self.limits.retest, true);
@@ -1391,10 +1438,22 @@ impl Law {
 
     /// Whether the line became another one by itself: what the tunnel
     /// carries under load with the number that holds is twice or half of
-    /// the usual. Then both tests are due.
+    /// the usual, or the send limit was found at another place. Then both
+    /// tests are due.
     fn line(&mut self, now: f64, s: &Second) {
         let tested = self.trial.as_ref().is_some_and(|t| t.pair.is_some());
         if tested || self.row < RESUME || self.limits.retest != LaneRetest::Auto {
+            return;
+        }
+        if self.firm == 0.0 {
+            self.firm = s.firm;
+        }
+        let times = s.firm / self.firm.max(1.0);
+        if s.firm > 0.0
+            && !(1.0 / LIMIT_TIMES..=LIMIT_TIMES).contains(&times)
+            && now >= self.line_at
+        {
+            self.became_another(now);
             return;
         }
         let usual = &mut self.usual;
@@ -1413,14 +1472,8 @@ impl Law {
             return;
         }
         if off {
-            self.usual = Usual {
-                rate,
-                spans: 1,
-                ..Usual::default()
-            };
-            self.line_at = now + LINE_EVERY;
-            self.down = Due::from(now);
-            self.up = Due::from(now);
+            self.became_another(now);
+            (self.usual.rate, self.usual.spans) = (rate, 1);
             return;
         }
         let spans = (usual.spans + 1).min(LINE_MEAN);
@@ -1429,6 +1482,19 @@ impl Law {
             spans,
             ..Usual::default()
         };
+    }
+
+    /// Both tests are due on the line there is now.
+    fn became_another(&mut self, now: f64) {
+        if now - self.line_at > LINE_EVERY.1 {
+            self.line_every = LINE_EVERY.0;
+        }
+        self.line_at = now + self.line_every;
+        self.line_every = (self.line_every * 2.0).min(LINE_EVERY.1);
+        self.usual = Usual::default();
+        self.firm = 0.0;
+        self.down = Due::from(now);
+        self.up = Due::from(now);
     }
 
     /// Heads or tails (splitmix64).

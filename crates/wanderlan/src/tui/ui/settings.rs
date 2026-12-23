@@ -190,7 +190,7 @@ pub const ROWS: [SettingRow; 28] = [
         key: "lanes_retest",
         label: LaneKey::Retest.label(),
         scope: Scope::Local,
-        help: "When auto tests another number of lanes again (a test runs in the traffic that is there, in turns of a few seconds). auto: 5 minutes after the last one, then twice as long each time up to an hour, and at once where the line became another one. A time like 30m: always after it. never: the first result stays until the line is another one.",
+        help: "When auto tests another number of lanes again (a test runs in the traffic that is there, in turns of a few seconds). auto: 30 minutes after the last one, then twice as long each time up to 8 hours, and at once where the line became another one. A time like 30m: always after it. never: the first result stays until the line is another one.",
     },
     SettingRow {
         key: "lanes_gain",

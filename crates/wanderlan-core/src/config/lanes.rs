@@ -96,7 +96,7 @@ impl LaneKey {
                 "on: more lanes than cores only while no core is full; off: whatever the cores do"
             }
             Self::Retest => {
-                "when auto tests again: auto (5 min, then twice as long each time up to an hour), a time like 30m, or never (the first result stays)"
+                "when auto tests again: auto (30 min, then twice as long each time up to 8 hours), a time like 30m, or never (the first result stays)"
             }
             Self::Gain => "more lanes stay from this gain on: 3% to 100%",
         }
@@ -151,8 +151,8 @@ impl FromStr for LaneStart {
 /// How often `lanes = auto` tests again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LaneRetest {
-    /// After 5 minutes, and twice as long after each test that changes
-    /// nothing, up to an hour.
+    /// After 30 minutes, and twice as long after each test that changes
+    /// nothing, up to 8 hours; sooner after one that was open.
     #[default]
     Auto,
     /// Always after this time.
@@ -197,7 +197,7 @@ impl FromStr for LaneRetest {
                 humantime::format_duration(Self::MAX)
             )),
             Err(_) => Err(format!(
-                "\"{text}\" is no time between two tests: a duration like \"30m\", \"auto\" (5 minutes to an hour) or \"never\" (the first result stays)"
+                "\"{text}\" is no time between two tests: a duration like \"30m\", \"auto\" (30 minutes to 8 hours) or \"never\" (the first result stays)"
             )),
         }
     }
@@ -437,7 +437,7 @@ impl LaneAuto {
             (LaneKey::Start, _) if self.start == LaneStart::Cores => {
                 "cores (as many as the box with fewer has)".into()
             }
-            (LaneKey::Retest, _) if self.retest == LaneRetest::Auto => "auto (5m to 1h)".into(),
+            (LaneKey::Retest, _) if self.retest == LaneRetest::Auto => "auto (30m to 8h)".into(),
             (_, Some(value)) => value,
             (_, None) => "as many as both boxes can".into(),
         }
@@ -467,7 +467,7 @@ impl LaneAuto {
             }
             LaneKey::Retest => match self.retest {
                 LaneRetest::Auto => {
-                    "auto tests again after 5 minutes, then twice as long each time, up to an hour"
+                    "auto tests again after 30 minutes, then twice as long each time, up to 8 hours"
                         .into()
                 }
                 LaneRetest::Every(every) => format!(

@@ -24,6 +24,7 @@ use super::lanes::LaneDevices;
 use crate::lanes::auto::{Change, FoundFile, Law, Limits, Needs, Second, Test, Why};
 use crate::perf::CpuTimes;
 use crate::relay::LaneLoad;
+use crate::sendlimit::Lanes;
 
 /// From this rate on (bytes per second, either way) the cores are watched.
 const WATCHED: f64 = 250_000.0;
@@ -109,6 +110,8 @@ fn between(
         room: true,
         free: !now.worked.beside,
         tries: now.worked.tries,
+        learns: false,
+        firm: 0.0,
     })
 }
 
@@ -316,7 +319,7 @@ impl Controller {
             let (tx, _) = Self::wireguard_moved(spec, base, devices, peer);
             self.tick_lane_law(spec, peer, tx, now);
         }
-        self.lift_for_tests();
+        self.tell_limits();
         said != self.lane_says()
     }
 
@@ -456,8 +459,9 @@ impl Controller {
             && other.is_none_or(|p| p == peer)
             && (!says(LaneNote::TRIAL) || (running && first))
             && !self.lane_force.contains_key(&peer);
-        // (Lifted while it runs.)
-        s.tries |= !running && self.limits.tries(&self.network, peer);
+        s.tries |= self.limits.tries(&self.network, peer);
+        s.learns = self.limits.learns(&self.network, peer);
+        s.firm = self.limits.firm(&self.network, peer);
         // RPS and CPU placement affect other tunnels on the same box too.
         let busy = self.lifts.holds(peer)
             || self
@@ -496,40 +500,20 @@ impl Controller {
         );
     }
 
-    /// The send limits as the tests of now need them: whatever began or
-    /// ended one (the law, another setting, a tunnel that is gone).
-    fn lift_for_tests(&mut self) {
-        let lifted: BTreeSet<SiteId> = self
+    /// The send limits go by the lanes of now, whatever changed them (the law,
+    /// another setting, a tunnel that is gone).
+    fn tell_limits(&mut self) {
+        let lanes: BTreeMap<SiteId, Lanes> = self
             .lane_laws
-            .keys()
-            .copied()
-            .filter(|p| match self.lane_needs(*p) {
-                // (Before the test, so that the window of the caps finds the
-                // line without it. Where it just went down for a loss it
-                // looks first whether that is gone.)
-                Some(Needs::Quiet) => {
-                    self.lane_lifted.contains(p) || !self.limits.checks(&self.network, *p)
-                }
-                needs => needs.is_some(),
-            })
+            .iter()
+            .filter(|(peer, _)| !self.lane_force.contains_key(peer))
+            .map(|(peer, law)| (*peer, law.law.for_limit()))
             .collect();
-        let before = std::mem::replace(&mut self.lane_lifted, lifted);
-        for peer in before.symmetric_difference(&self.lane_lifted) {
-            self.lift_for_test(*peer);
-        }
-    }
-
-    /// The send limit of the tunnel to `peer` steps aside for a test, and
-    /// comes back after it: what it learned with one number of lanes would
-    /// hold the other one back too. One with a rate that is set stays.
-    fn lift_for_test(&self, peer: SiteId) {
-        let auto = self
-            .config
-            .as_ref()
-            .is_some_and(|c| c.local.shape_of(peer) == Shape::Auto);
-        if auto {
-            let lifted = self.lane_lifted.contains(&peer) || self.runtime.unshaped.contains(&peer);
-            self.limits.lift(&self.network, peer, lifted);
+        let before = std::mem::replace(&mut self.lane_limits, lanes);
+        for peer in before.keys().chain(self.lane_limits.keys()) {
+            // (Those that did not change are left alone there.)
+            let lanes = self.lane_limits.get(peer).copied().unwrap_or_default();
+            self.limits.set_lanes(&self.network, *peer, lanes);
         }
     }
 

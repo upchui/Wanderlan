@@ -52,7 +52,10 @@ All notable changes to wanderlan are documented in this file.
   throughput and ping before stepping up to 16. Comparisons pause while
   the relay is limited by its memory allowance, and take turns with the
   relay's own caps and `shape = auto`, so that a line under load has a result
-  within minutes (see [`lanes = auto`](docs/how-it-works.md#lanes-auto)).
+  within minutes (see [`lanes = auto`](docs/how-it-works.md#lanes-auto)). The
+  send limit holds meanwhile, so a comparison loses no more packets than the
+  tunnel does otherwise. After a clear result it compares again after 30
+  minutes, then less and less often, or when the line changes.
 - A tunnel has up to 16 lanes instead of 4. The lanes from the fifth on take
   UDP 61004 to 61015 on the box itself (for the default network); nothing
   more is forwarded at the router. One connection of the lane relay goes over
