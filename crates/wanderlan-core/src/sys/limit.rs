@@ -25,10 +25,16 @@
 //!   would only wait for their timers and send the same again.
 //! * **The rest** (VXLAN: UDP, TCP the relay does not split) leaves by a
 //!   clock of its own (`R`), so that it does not wait for what the relay has
-//!   waiting: at the rate, or at half of it while the clock of the tunnel is
-//!   ahead by more than [`AHEAD_NS`]. So the relay does not wait for a flood
-//!   of the rest either, and has half the rate where it wants it. What would wait too long is dropped, as at the end of any
-//!   line (the sender of a device sees it there).
+//!   waiting: at the rate, or at half of it while a packet of the relay waits
+//!   for longer than [`AHEAD_NS`]. So the relay has half the rate where it wants
+//!   it. Nor does what it sends now and then wait for a flood of the rest:
+//!   where that has had packets waiting for [`STANDS_NS`] and the relay sent
+//!   within [`RECENT_NS`], the rest goes at half the rate too while the clock of
+//!   the tunnel is ahead by more than [`AHEAD_NS`]. (Up to 1.5.2 it did
+//!   whenever that was ahead, by the rest itself too: a UDP stream that comes
+//!   in bursts of 15 ms, as Windows sends it, got 60 % of the rate.)
+//!   What would wait too long is dropped, as at the end of any line (the
+//!   sender of a device sees it there).
 //!   A frame that will be cut is asked before ([`admit`]): it goes whole or
 //!   not at all, and its parts, which share their packets with those of
 //!   other frames, are never dropped here.
@@ -123,9 +129,14 @@ pub const OVER_V6: u8 = 40 + 8 + 16 + 16;
 /// How far behind the present a clock falls in a pause: that much may
 /// leave at once after it.
 const BURST_NS: i32 = 1_000_000;
-/// The rest gives way while the clock of the tunnel is ahead of the present
-/// by more than this.
+/// The rest gives way while a packet of the relay waits for longer than this
+/// ([`way`]), ...
 const AHEAD_NS: i32 = 3_000_000;
+/// ... or the tunnel's clock is ahead by more than that, where packets of the
+/// rest have been waiting for so long without a pause (a flood, not a burst)
+const STANDS_NS: i32 = 50_000_000;
+/// ... and the last large packet of the relay left no longer ago than this.
+const RECENT_NS: i32 = 100_000_000;
 /// The least a connection keeps under way (KiB): four packets.
 const FLOW_LEAST_KIB: i32 = 6;
 /// The longest any packet waits, whatever the rate and the flows.
@@ -158,15 +169,18 @@ mod ctl {
 }
 
 /// The clocks of a slot: of the tunnel, of the rest, of the small flows of
-/// the rest and of the relay, the epoch, and its flows for the epochs of
-/// even and odd number.
+/// the rest and of the relay, the epoch, its flows for the epochs of even and
+/// odd number, when the last packet of the relay leaves that took of the
+/// tunnel's clock, and when last none of the rest waited.
 mod clock {
     pub const M: i16 = 0;
     pub const R: i16 = 8;
     pub const X: [i16; 2] = [16, 24];
     pub const EPOCH: i16 = 32;
     pub const COUNT: [i16; 2] = [40, 48];
-    pub const SIZE: u32 = 56;
+    pub const RELAY: i16 = 56;
+    pub const EMPTY: i16 = 64;
+    pub const SIZE: u32 = 72;
 }
 
 /// The counters of a slot ([`Counters`]).
@@ -962,21 +976,14 @@ fn bulk(a: &mut Asm, cuts: bool, passed: Label, drop: Label) {
     let lost = a.label();
     a.ldx(Size::DW, R1, R10, S_PROTO);
     a.jmpi(JEQ, R1, PROTO_TCP, relay);
-    // The rest: by its own, at half the rate while the tunnel's is ahead.
+    // The rest: by its own.
     let goes = a.label();
     if cuts {
         a.jmpi(JEQ, R1, PARTS, goes);
     }
     too_late(a, clock::R, lost);
     a.bind(goes);
-    let full = a.label();
-    a.mov(R4, R9);
-    a.mov(R1, R8);
-    a.alui(ADD, R1, AHEAD_NS);
-    a.ldx(Size::DW, R2, R7, clock::M);
-    a.jmp(JLE, R2, R1, full);
-    a.alui(LSH, R4, 1);
-    a.bind(full);
+    way(a);
     take(a, clock::M, R9);
     take(a, clock::R, R4);
     a.ldx(Size::DW, R4, R10, S_ROW);
@@ -1006,11 +1013,42 @@ fn bulk(a: &mut Asm, cuts: bool, passed: Label, drop: Label) {
     a.bind(few);
     too_late(a, clock::M, held);
     take(a, clock::M, R9);
+    a.stx(Size::DW, R7, clock::RELAY, R1);
     not_before(a);
     depart(a, count::MAX_TCP, passed);
     a.bind(held);
     add1(a, count::HELD);
     a.ja(drop);
+}
+
+/// r4 = the time a packet of the rest takes of its own clock: that at the rate
+/// (r9), or twice as much where it gives way to the relay. r1 to r3 used.
+fn way(a: &mut Asm) {
+    let waits = a.label();
+    let half = a.label();
+    let full = a.label();
+    a.ldx(Size::DW, R1, R7, clock::R);
+    a.jmp(JGT, R1, R8, waits);
+    a.stx(Size::DW, R7, clock::EMPTY, R8);
+    a.bind(waits);
+    a.mov(R4, R9);
+    // A packet of the relay waits.
+    a.mov(R2, R8);
+    a.alui(ADD, R2, AHEAD_NS);
+    a.ldx(Size::DW, R1, R7, clock::RELAY);
+    a.jmp(JGT, R1, R2, half);
+    // Its next one would, for a flood of the rest.
+    a.mov(R3, R8);
+    a.alui(ADD, R3, -RECENT_NS);
+    a.jmp(JLE, R1, R3, full);
+    a.ldx(Size::DW, R1, R7, clock::M);
+    a.jmp(JLE, R1, R2, full);
+    a.ldx(Size::DW, R1, R7, clock::EMPTY);
+    a.alui(ADD, R1, STANDS_NS);
+    a.jmp(JGT, R1, R8, full);
+    a.bind(half);
+    a.alui(LSH, R4, 1);
+    a.bind(full);
 }
 
 /// On to `to` where the clock at `at` is ahead of now by more than the
@@ -1919,9 +1957,7 @@ mod tests {
                         time <= took + wait + 1_000_000 + 2 * packet,
                         "{proto}: {time} ns of packets in {took}"
                     );
-                    // (The rest fills its wait at half the rate from 3 ms on.)
-                    let least = if proto == 6 { wait } else { wait / 2 };
-                    assert!(time >= least - packet, "{proto}: {time} ns of packets");
+                    assert!(time >= wait - packet, "{proto}: {time} ns of packets");
                     let (lost, kept) = (c.dropped - before.dropped, c.held - before.held);
                     let refused = 20_000 - (c.packets - before.packets);
                     assert_eq!(
@@ -2126,6 +2162,67 @@ mod tests {
                     let (begin, change) = (|_| set(from), || set(to));
                     keeps_its_order(&what, prog, maps, kinds, to == 0, begin, change);
                 }
+            });
+        }
+
+        /// Nobody else sends: a UDP stream in bursts (iperf3 on Windows sends
+        /// what is due every 15.6 ms at once) has the whole rate and loses
+        /// nothing below it, and what goes beyond it is all it loses.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_stream_in_bursts_has_the_whole_rate() {
+            both(|prog, maps| {
+                maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                let now = crate::sys::pacer::monotonic_ns;
+                // (At the rate 134 packets leave in the time of a burst.)
+                for (burst, late) in [(74, 0), (107, 0), (120, 0), (178, 25)] {
+                    until(now() + 50_000_000);
+                    let before = maps.counters(SLOT).unwrap();
+                    let (begun, bursts) = (now(), 40);
+                    for n in 0..bursts {
+                        until(begun + n * 15_600_000);
+                        test_run_repeat(prog, &frame(17, 9, 1400), 0, burst).unwrap();
+                    }
+                    let c = maps.counters(SLOT).unwrap();
+                    let lost = (c.dropped - before.dropped) * 100 / (bursts * u64::from(burst));
+                    // (A machine that is late now and then sends two at once.)
+                    let most = late + 4;
+                    assert!(lost <= most, "{burst} a burst: {lost} % lost, {c:?}");
+                    assert!(lost + 4 >= late, "{burst} a burst: {lost} % lost, {c:?}");
+                }
+            });
+        }
+
+        /// A flood of the rest does not keep the relay waiting: what it sends
+        /// now and then waits for some ms only, once the flood stands.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flood_of_the_rest_leaves_the_relay_its_place() {
+            both(|prog, maps| {
+                maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                let now = crate::sys::pacer::monotonic_ns;
+                let (begun, mut order) = (now(), Order::default());
+                let (mut waits, mut next) = (Vec::new(), begun);
+                while now() < begun + 600_000_000 {
+                    test_run_repeat(prog, &frame(17, 9, 1400), 0, 20).unwrap();
+                    if now() >= next {
+                        // (24 packets every 20 ms: a seventh of the rate.)
+                        next += 20_000_000;
+                        for _ in 0..24 {
+                            waits.extend(order.send(prog, (6, 9), 1400));
+                        }
+                    }
+                }
+                let c = maps.counters(SLOT).unwrap();
+                let mut late = waits.split_off(waits.len() / 2);
+                late.sort_unstable();
+                // (Its own 24 take 2.8 ms.)
+                let half = late[late.len() / 2];
+                assert!(half < 7_000_000, "{half} ns of {late:?}, {c:?}");
+                // Both together have the rate.
+                let time = c.bytes * 8 * 1_000_000_000 / RATE;
+                assert!(time > 550_000_000, "{time} ns of packets, {c:?}");
+                std::thread::sleep(std::time::Duration::from_millis(300));
             });
         }
 
