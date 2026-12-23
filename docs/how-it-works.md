@@ -291,7 +291,11 @@ What it does is constants in
   too, and tested, and the block goes where the firewall lets it out now.
   Before no answer counts as a refusal, the daemon asks the server over the
   control port whether it is there, and looks whether anything came from it
-  through the WireGuard device yet. A TCP connection whose first packet here
+  through the WireGuard device yet. And in fast mode only tests count that
+  began after the first one that passed since then, or 10 s later (`PROOF`):
+  a server that did not start anew itself may answer a box that did in the
+  short form of the compression for the run before, for some seconds, and
+  what comes in it is lost. A TCP connection whose first packet here
   is no SYN began in the tunnel: where its test gets no answer, the firewall
   may know it, and only this connection goes into a set of its own (`reset`)
   for a minute, by its addresses and ports; its next packet gets a TCP

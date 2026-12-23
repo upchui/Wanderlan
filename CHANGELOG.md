@@ -37,7 +37,8 @@ All notable changes to wanderlan are documented in this file.
   server site may know that connection and drops the test. Only this
   connection is reset, as strict mode does with it, and the next one is
   tested like any other. And no answer is no refusal, in both modes, while
-  nothing came through the encrypted tunnel from the server yet.
+  nothing came through the encrypted tunnel from the server yet, in fast mode
+  until the first test through it passed (10 s at most).
 - An encrypted tunnel without a fixed number of lanes (`lanes = auto`, the
   default) finds by itself how many bring something on its line, where both
   boxes run the lane relay: 2 to 16, each box for what it sends. It compares
