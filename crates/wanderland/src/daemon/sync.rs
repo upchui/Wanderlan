@@ -82,7 +82,10 @@ impl Refusal {
     /// character (TOML takes none in a comment, the client could not read
     /// its view).
     pub(super) fn header(&self) -> String {
-        let reason = wanderlan_core::text::line(&self.reason);
+        let reason = wanderlan_core::text::cut_bytes(
+            &wanderlan_core::text::line(&self.reason),
+            wanderlan_core::text::REASON_BYTES,
+        );
         let fingerprint = self
             .fingerprint
             .as_ref()
@@ -1251,6 +1254,7 @@ impl Controller {
         fingerprint: Option<String>,
         reason: String,
     ) -> TakeOver {
+        let reason = wanderlan_core::text::cut_bytes(&reason, wanderlan_core::text::REASON_BYTES);
         if let Some(fingerprint) = &fingerprint {
             self.reject(fingerprint.clone());
         }
@@ -1373,7 +1377,7 @@ impl Controller {
         };
         match header(text, REFUSED_FP_MARKER) {
             Some(fp) if Some(fp.trim()) != ours.as_deref() => answered(),
-            _ => Some(reason.to_string()),
+            _ => Some(wanderlan_core::text::said(reason)),
         }
     }
 

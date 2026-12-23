@@ -64,7 +64,7 @@ impl LogState {
     /// Replaces the log with the history; events that arrived before the
     /// history are appended unless they are part of it.
     pub fn set_history(&mut self, history: Vec<Event>) {
-        self.events = history;
+        self.events = history.into_iter().map(cut).collect();
         for event in std::mem::take(&mut self.early) {
             if !self.events.contains(&event) {
                 self.events.push(event);
@@ -76,6 +76,7 @@ impl LogState {
 
     /// Adds a live event.
     pub fn push(&mut self, event: Event) {
+        let event = cut(event);
         if !self.synced {
             self.early.push(event);
             return;
@@ -196,6 +197,15 @@ impl LogState {
     }
 }
 
+/// `event` as the log keeps it: its texts of
+/// [`wanderlan_core::text::EVENT_CHARS`] at most.
+fn cut(mut event: Event) -> Event {
+    use wanderlan_core::text::{EVENT_CHARS, cut};
+    event.message = cut(&event.message, EVENT_CHARS);
+    event.peer = event.peer.map(|p| cut(&p, EVENT_CHARS));
+    event
+}
+
 /// Name of a level as shown in the log.
 pub fn level_name(level: Level) -> &'static str {
     match level {
@@ -232,6 +242,22 @@ mod tests {
         assert_eq!(times, [1, 2, 3]);
         log.push(ev(4, Level::Info, None));
         assert_eq!(log.events.len(), 4);
+    }
+
+    /// The log keeps 2048 characters of an event at most, also from a
+    /// daemon that sends more.
+    #[test]
+    fn a_long_event_is_cut() {
+        let mut log = LogState::default();
+        let mut long = ev(1, Level::Warn, None);
+        long.message = "x".repeat(100_000);
+        log.set_history(vec![long.clone()]);
+        log.push(long);
+        for e in &log.events {
+            assert_eq!(e.message.chars().count(), 2048);
+            assert!(e.message.ends_with('\u{2026}'));
+        }
+        assert_eq!(log.events.len(), 2);
     }
 
     #[test]

@@ -331,6 +331,7 @@ pub fn status() -> Status {
             count: 3,
         }],
         suspect_macs: Vec::new(),
+        mac_table_total: None,
         invites: 1,
         trunks: Vec::new(),
     }
@@ -382,6 +383,7 @@ pub fn unconfigured_status() -> Status {
         blocked: Vec::new(),
         blocked_retry: Vec::new(),
         suspect_macs: Vec::new(),
+        mac_table_total: None,
         invites: 0,
         trunks: Vec::new(),
     }

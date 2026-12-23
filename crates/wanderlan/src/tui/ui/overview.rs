@@ -43,8 +43,20 @@ pub fn health(peer: &PeerStatus) -> Health {
 }
 
 pub fn draw(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
-    let header = header_lines(app, status);
-    // Header lines wrap instead of being cut.
+    let want_peers = u16::try_from(status.peers.len().max(1) + 3).unwrap_or(u16::MAX);
+    let want_sites = u16::try_from(status.sites.len().max(1) + 3).unwrap_or(u16::MAX);
+    // Header lines wrap instead of being cut, in about a third of the view
+    // at most (more where the lists leave room): the peers stay in view
+    // however many problems there are.
+    let room = (area.height / 3).max(
+        area.height
+            .saturating_sub(want_peers.saturating_add(want_sites)),
+    );
+    let header = capped(
+        header_lines(app, status),
+        area.width,
+        usize::from(room.max(1)),
+    );
     let head_height = u16::try_from(wrapped_rows(&header, area.width)).unwrap_or_default();
     // The traffic of all tunnels, where there is room for it besides the
     // lists.
@@ -55,8 +67,6 @@ pub fn draw(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     };
     let rest = area.height.saturating_sub(head_height + graph_height);
     // Both lists get what they need if it fits, otherwise a share of it.
-    let want_peers = u16::try_from(status.peers.len().max(1) + 3).unwrap_or(u16::MAX);
-    let want_sites = u16::try_from(status.sites.len().max(1) + 3).unwrap_or(u16::MAX);
     let peers_height = if want_peers.saturating_add(want_sites) <= rest {
         want_peers
     } else {
@@ -89,6 +99,33 @@ pub fn draw(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     }
     draw_peers(frame, app, status, peers);
     draw_sites(frame, app, status, sites);
+}
+
+/// `lines` in `rows` rows at most, wrapped at `width`: those that fit, then
+/// how many more there are.
+fn capped(lines: Vec<Line<'static>>, width: u16, rows: usize) -> Vec<Line<'static>> {
+    if wrapped_rows(&lines, width) <= rows {
+        return lines;
+    }
+    let total = lines.len();
+    // One row is for the note.
+    let mut used = 0;
+    let mut kept: Vec<Line<'static>> = lines
+        .into_iter()
+        .take_while(|line| {
+            used += wrapped_rows(std::slice::from_ref(line), width);
+            used < rows
+        })
+        .collect();
+    let more = total - kept.len();
+    kept.push(Line::styled(
+        format!(
+            " … {more} more line{}: `wanderlan status` shows all of them",
+            if more == 1 { "" } else { "s" }
+        ),
+        theme::dim(),
+    ));
+    kept
 }
 
 fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {

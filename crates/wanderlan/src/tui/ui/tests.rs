@@ -71,6 +71,29 @@ fn overview() {
     insta::assert_snapshot!(render(&connected()));
 }
 
+/// Many problems at once (here VLANs that another network of the box
+/// has) take about a third of the overview at most, more only where the
+/// lists leave room: the peers stay in view, and the header says that
+/// there is more.
+#[test]
+fn many_problems_leave_the_peers_in_view() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.conflicts = (1..=30)
+        .map(|n| format!("VLANs {n} in bridge br0: network \"iot\" has them there"))
+        .collect();
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    for (name, width, height) in [
+        ("many_problems_80x24", 80, 24),
+        ("many_problems_160x40", 160, 40),
+    ] {
+        let screen = render_size(&app, width, height);
+        assert!(screen.contains("Direct peers"), "{screen}");
+        assert!(screen.contains("more lines"), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+}
+
 #[test]
 fn overview_with_pending_change() {
     let mut app = connected();
@@ -112,6 +135,21 @@ fn mac_table() {
     key(&mut app, KeyCode::Char(View::Macs.key()));
     reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
     insta::assert_snapshot!(render(&app));
+}
+
+/// Where the daemon sent the newest of its MAC addresses only, the view
+/// says how many there are.
+#[test]
+fn the_mac_table_says_how_many_there_are() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.mac_table_total = Some(9812);
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char(View::Macs.key()));
+    reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
+    let screen = render(&app);
+    let shown = format!("{} of 9812", fixtures::macs().len());
+    assert!(screen.contains(&shown), "{screen}");
 }
 
 #[test]
@@ -669,7 +707,8 @@ fn the_overview_shows_the_last_line_of_a_wrapped_problem() {
     let word = "x".repeat(45);
     status.sync_problem = Some(format!("{}last", format!("{word} ").repeat(5)));
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
-    let screen = render(&app);
+    // (Tall enough for all of the header.)
+    let screen = render_size(&app, 80, 40);
     assert!(screen.contains("xxx last"), "{screen}");
 }
 

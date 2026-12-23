@@ -57,22 +57,33 @@ invalid, its `diagnostics`: each with `severity` (`error` or `warning`),
 `file` (`network` or `local`), `path` (where in the file), `line` (or
 `null`) and `message`. A line that is no request (not JSON, an unknown
 method, a missing parameter) gets an error with `id` 0, `invalid request:
-…`; the connection stays open.
+…`; the connection stays open. An error with `closed` (`true`; missing:
+`false`) is the last line of its connection: the daemon closes the
+connection after it.
 
 * The requests of one connection are answered one after the other, in
   their order. A method that takes long (`speedtest`, `tune`, `perf`,
   `join`) holds the connection meanwhile: use another one for the rest.
-* A line may be 4 MiB at most; a longer one is answered with an error and
-  the connection is closed.
-* At most 1024 lines wait for a client. One that does not read gets no
-  more events, and its connection is closed at the next answer that does
-  not fit.
+* The daemon takes 64 connections at most, and 16 of one user; root gets
+  4 more of both, so that it still gets in. One more gets an error with
+  `id` 0 and `closed` at once, and is closed (`wanderlan check` is
+  CRITICAL then).
+* A line may be 4 MiB at most, and once it started it must end within
+  10 s; between two requests a connection may wait as long as it likes.
+  A longer or slower line gets an error with `id` 0 and `closed`, and the
+  connection is closed.
+* At most 1024 lines and 8 MiB (a larger answer only on its own) wait for
+  a client, none of them longer than 30 s: a client that does not keep up
+  is closed, without more events. `wanderlan log -f` and the terminal UI
+  connect again.
 * Newer versions add fields (with defaults, so older clients still read
   the answers): a client should ignore fields it does not know.
 * Many texts hold what other sites sent. In every answer and event a
   control character, and any other that reorders or hides what a terminal
-  shows, is a `?` (a line break a space; a diff keeps its lines). Only the
-  files of `get_config`, `revision_text` and `backup` come as they are.
+  shows (every format character and default ignorable code point of
+  Unicode, except a variation selector or joiner within an emoji), is a
+  `?` (a line break a space; a diff keeps its lines). Only the files of
+  `get_config`, `revision_text` and `backup` come as they are.
 
 ## Events
 
@@ -85,10 +96,15 @@ on that connection as a line of its own, without an `id`:
 ```
 
 `level` is `info`, `warn` or `error`; `peer` names the site the event is
-about, or is `null`. An event line may come right before the answer to
+about, or is `null`. A `message` has 2048 characters at most: a longer
+one is cut, its last character `…`. The reason another site gives for a
+refusal is cut so at 1 KiB, in the events and in `status` (`sync_problem`,
+`refused` of a peer). An event line may come right before the answer to
 `subscribe`; no event is lost between the two. A second `subscribe` on
-the same connection replaces the first. `wanderlan log --json` prints the
-same objects, one per line.
+the same connection replaces the first. The history takes 4 MiB at
+most: where long texts make it more, it holds the newest events that
+fit, after a `warn` event that says how many older ones are left out.
+`wanderlan log --json` prints the same objects, one per line.
 
 ## Methods
 
@@ -106,7 +122,7 @@ Parameters marked `?` are optional. The results are the types of
 | `confirm` | | `Confirmed`: the revision now in effect |
 | `rollback` | | `Done`: the change waiting for confirmation is undone |
 | `interfaces` | | `[Interface]`: the network interfaces of the host |
-| `mac_table` | | `[MacEntry]`: the MAC addresses learned, with VLAN, port, age and the site behind it, and of each device the IP addresses it sent from (`ips`), the name of its DHCP request (`name`) and the vendor of its card (`vendor`, with the package ieee-data) |
+| `mac_table` | | `[MacEntry]`: the MAC addresses learned, with VLAN, port, age and the site behind it, and of each device the IP addresses it sent from (`ips`), the name of its DHCP request (`name`) and the vendor of its card (`vendor`, with the package ieee-data); the newest 16384 at most. Where there are more, the next `status` says how many in `mac_table_total` (a count of entries; missing where the answer held all of them, and from a daemon before 1.4.1) |
 | `vlan_traffic` | `vid?`, `peer?` | `VlanTraffic`: the traffic per VLAN and port (with neither, every VLAN on every port) |
 | `history` | `since_ms?` | `History`: the traffic of the tunnels and trunk ports and the round trips of the last hour |
 | `unblock` | `port` (a trunk port or tunnel interface, or the site of the tunnel) | `Done`: the port shut down by the loop guard is enabled again |

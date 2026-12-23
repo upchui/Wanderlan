@@ -59,8 +59,8 @@ impl Controller {
             }
             Err(diagnostics) => {
                 return Err(ApiError {
-                    message: "the configuration in the backup does not load".into(),
                     diagnostics,
+                    ..ApiError::new("the configuration in the backup does not load")
                 });
             }
         };

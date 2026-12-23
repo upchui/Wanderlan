@@ -681,6 +681,11 @@ pub struct ApiError {
     /// Validation problems, if the error is about an invalid configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    /// The daemon closes the connection after this error, which is for no
+    /// request (id 0): it has no room for the connection, or a request
+    /// line was too long or did not end in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 impl ApiError {
@@ -689,6 +694,7 @@ impl ApiError {
         Self {
             message: message.into(),
             diagnostics: Vec::new(),
+            closed: false,
         }
     }
 }
@@ -3233,6 +3239,9 @@ pub struct SiteSummary {
     pub id: Option<String>,
 }
 
+/// Entries of the answer to [`Request::MacTable`] at most: the newest.
+pub const MAC_TABLE_MAX: usize = 16384;
+
 /// Result of [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
@@ -3283,6 +3292,11 @@ pub struct Status {
     /// for them), a sentence each.
     #[serde(default)]
     pub suspect_macs: Vec<String>,
+    /// The entries of the MAC table at its last answer (`mac_table`) where
+    /// that answer held only the newest [`MAC_TABLE_MAX`] of them; none
+    /// where it held all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_table_total: Option<usize>,
     /// Open invitations of this site.
     #[serde(default)]
     pub invites: usize,

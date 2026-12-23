@@ -155,8 +155,8 @@ fn new_port_clash(confirmed: Option<&Config>, cfg: &Config) -> Option<String> {
 fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     ApiError {
-        message: format!("the configuration is invalid ({errors} errors)"),
         diagnostics,
+        ..ApiError::new(format!("the configuration is invalid ({errors} errors)"))
     }
 }
 

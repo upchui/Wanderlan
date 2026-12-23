@@ -288,6 +288,7 @@ impl Controller {
                 blocked,
                 blocked_retry,
                 suspect_macs,
+                mac_table_total: self.mac_table_total,
                 invites: 0,
                 trunks: Vec::new(),
                 trunk_ports: Vec::new(),
@@ -555,7 +556,12 @@ impl Controller {
                     tx_bps,
                     revision: announce.map(|a| a.revision),
                     in_sync,
-                    refused: self.sync.refused.get(&id).map(|r| r.reason.clone()),
+                    refused: self.sync.refused.get(&id).map(|r| {
+                        wanderlan_core::text::cut_bytes(
+                            &r.reason,
+                            wanderlan_core::text::REASON_BYTES,
+                        )
+                    }),
                     sync_error: self.sync_error(id, announce.map(|a| a.revision)),
                     identity: t.peer.own_id().map(|id| id.fingerprint()),
                     offered_identity: self.sync.offered.get(&id).map(ToString::to_string),
@@ -733,6 +739,7 @@ impl Controller {
             blocked,
             blocked_retry,
             suspect_macs,
+            mac_table_total: self.mac_table_total,
             invites: self.invites.list().len(),
             trunks,
             sync_problem: self.sync.sync_problem.clone(),

@@ -56,10 +56,7 @@ pub fn set(ports: &BTreeSet<u16>) -> Result<(), String> {
     let Some(mut wanted) = parse(&before) else {
         return Err(format!(
             "{SYSCTL} holds what wanderlan does not read ({}); its ports stay as they are",
-            wanderlan_core::text::line(&before)
-                .chars()
-                .take(64)
-                .collect::<String>()
+            wanderlan_core::text::cut(&wanderlan_core::text::line(&before), 64)
         ));
     };
     wanted.extend(ports);

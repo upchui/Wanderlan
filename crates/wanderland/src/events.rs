@@ -33,9 +33,10 @@ impl EventLog {
     }
 
     /// Records an event: one line, with nothing in it that a terminal acts
-    /// on (many quote what another site sent).
+    /// on (many quote what another site sent), of [`text::EVENT_CHARS`] at
+    /// most.
     pub fn emit(&self, level: Level, peer: Option<&str>, message: impl Into<String>) {
-        let message = text::line(&message.into());
+        let message = text::cut(&text::line(&message.into()), text::EVENT_CHARS);
         match level {
             Level::Info => info!("{message}"),
             Level::Warn => warn!("{message}"),
@@ -47,7 +48,7 @@ impl EventLog {
     /// Informational event, cleaned as [`Self::emit`] does: a change to the
     /// box ([`log_change`]).
     pub fn change(&self, message: impl Into<String>) {
-        let message = text::line(&message.into());
+        let message = text::cut(&text::line(&message.into()), text::EVENT_CHARS);
         log_change!("{message}");
         self.keep(Level::Info, None, message);
     }
@@ -60,7 +61,7 @@ impl EventLog {
         let event = Event {
             time_ms,
             level,
-            peer: peer.map(text::line),
+            peer: peer.map(|p| text::cut(&text::line(p), text::EVENT_CHARS)),
             message,
         };
         // Sent while the history is locked: a subscriber gets an event either
@@ -131,6 +132,20 @@ mod tests {
         fn make_writer(&self) -> Self {
             self.clone()
         }
+    }
+
+    /// What another site sent goes into an event of 2048 characters at
+    /// most (the log of the system too): a longer one is cut at a
+    /// character, with "…" at the end.
+    #[test]
+    fn a_long_event_is_cut() {
+        let log = EventLog::new();
+        log.warn(format!("refused: {}", "\u{fc}".repeat(5000)));
+        let (history, _) = log.subscribe();
+        let message = &history[0].message;
+        assert_eq!(message.chars().count(), 2048);
+        assert!(message.starts_with("refused: \u{fc}"), "{message}");
+        assert!(message.ends_with("\u{fc}\u{2026}"), "{message}");
     }
 
     /// The tests of the repository count the lines of the log that end so

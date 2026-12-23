@@ -458,6 +458,7 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
         traffic = client.call(only()).await?;
     }
     let macs: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    say_if_newest_only(&client, &macs).await;
     let ports: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();
     let macs: Vec<&MacEntry> = macs.iter().filter(|m| m.vlan == Some(vid)).collect();
     // No traffic per VLAN, or the VLAN on no port: a failure, in JSON too.
@@ -533,12 +534,31 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
     Ok(ExitCode::SUCCESS)
 }
 
+/// Says on stderr where the MAC table holds the newest entries of the
+/// daemon only ([`api::MAC_TABLE_MAX`]), and how many it has (the status).
+async fn say_if_newest_only(client: &crate::client::Client, entries: &[MacEntry]) {
+    if entries.len() < api::MAC_TABLE_MAX {
+        return;
+    }
+    let total = client
+        .call::<Status>(Request::Status)
+        .await
+        .ok()
+        .and_then(|st| st.mac_table_total);
+    let of = total.map_or_else(|| "more".to_string(), |n| n.to_string());
+    eprintln!(
+        "The daemon lists the newest {} of {of} MAC addresses only.",
+        entries.len()
+    );
+}
+
 /// `wanderlan macs [FILTER]`: the learned MAC addresses with the IP
 /// addresses, names and vendors of the devices, grouped by VLAN, those
 /// that match the search of the MAC table of the terminal UI.
 pub(crate) async fn macs(socket: &Path, filter: &[String], json: bool) -> Result<ExitCode> {
     let client = connect(socket).await?;
     let entries: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    say_if_newest_only(&client, &entries).await;
     let words = tui_macs::words(&filter.join(" "));
     let list = tui_macs::arrange(&entries, &words, Group::Vlan, SortKey::Mac, false);
     if json {
@@ -656,7 +676,8 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
                     ClientError::NotRunning { .. }
                     | ClientError::KernelTooOld { .. }
                     | ClientError::Connect { .. }
-                    | ClientError::Closed,
+                    | ClientError::Closed
+                    | ClientError::Refused(_),
                 ) => Level::Critical,
                 _ => Level::Unknown,
             };
