@@ -3324,6 +3324,16 @@ mod tests {
         fn marked(to: [u8; 6], from: [u8; 6], daddr: [u8; 4], mark: u16) -> Vec<u8> {
             let mut f = v4(to, daddr, 17, &[], 0, &udp(mark, 9));
             f[6..12].copy_from_slice(&from);
+            // (With br_netfilter the bridge drops an untagged frame whose
+            // header checksum is wrong.)
+            let mut sum: u32 = f[14..34]
+                .chunks(2)
+                .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            f[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
             f
         }
 
