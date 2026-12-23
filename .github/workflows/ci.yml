@@ -5,6 +5,10 @@ name: CI
 # arm64 with a smoke test, the integration tests and wanderland under
 # systemd with the hardened unit. Pushes to other branches start nothing:
 # with a pull request open they started a second, equal run.
+# The integration tests run in three parts at the same time
+# (tests/integration/parts.sh). On main they are left out where a full green
+# run of this repository tested exactly the same files before, as a rule
+# that of the pull request (job plan); everything else runs all the same.
 # A green run on main is published to the APT repository by publish.yml:
 # a push is one version (scripts/version.sh), however many commits it brings.
 on:
@@ -77,12 +81,54 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       commit: ${{ needs.version.outputs.commit }}
 
+  # What the parts of the integration tests run: an error where a case is in
+  # none or in two. And whether they have to run: only a push to main asks
+  # whether its files were tested already, and only at its first try: "Re-run
+  # all jobs" tests everything, and so does a run by hand. Without a clear
+  # yes everything runs. (It reads the runs of a public repository, which
+  # takes no right beyond contents: read.)
+  plan:
+    name: plan of the integration tests
+    runs-on: ubuntu-24.04
+    outputs:
+      tested: ${{ steps.tested.outputs.run }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Every case is in exactly one part
+        run: scripts/test-integration-parts.sh
+      - name: What counts as tested already
+        run: scripts/test-tree-tested.sh
+      - id: tested
+        name: Were these files tested already?
+        if: github.event_name == 'push' && github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run=$(scripts/tree-tested.sh find "$GITHUB_RUN_ID"); then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "### The integration tests are left out: [run $run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) tested the same files" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### The integration tests run: no full green run tested the same files" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # The integration and systemd tests install the .deb that build made
   # (dist-amd64, as the build context "artifacts"): the binaries of a run
   # are compiled once per architecture.
   integration:
-    name: integration tests ${{ needs.version.outputs.version }} (${{ needs.version.outputs.commit }})
-    needs: [version, build]
+    name: integration tests, part ${{ matrix.part }} of ${{ strategy.job-total }}
+    needs: [version, build, plan]
+    if: needs.plan.outputs.tested == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    # What each part ran, for the job after them.
+    outputs:
+      ran-1: ${{ steps.run.outputs.ran-1 }}
+      ran-2: ${{ steps.run.outputs.ran-2 }}
+      ran-3: ${{ steps.run.outputs.ran-3 }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -105,7 +151,38 @@ jobs:
           tags: wanderlan-testnode
           provenance: false
       - name: Run integration tests
-        run: tests/integration/run.sh
+        id: run
+        env:
+          PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: |
+          status=0
+          tests/integration/run.sh || status=$?
+          {
+            echo "ran-${PART%/*}<<END-OF-RAN"
+            cat tests/integration/.run/ran || true
+            echo "END-OF-RAN"
+          } >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+  # One result for all parts, under a name that stays the same: green where
+  # every case ran in exactly one part and passed, or where all of them were
+  # left out because plan found the run that tested the same files.
+  integrated:
+    name: integration tests
+    needs: [plan, integration]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Every case ran in exactly one part, and all are green
+        env:
+          PLAN: ${{ needs.plan.result }}
+          TESTED: ${{ needs.plan.outputs.tested }}
+          RESULT: ${{ needs.integration.result }}
+          RAN: ${{ toJSON(needs.integration.outputs) }}
+        run: scripts/integration-result.sh
 
   # The .deb of the previous version for the update and the downgrade of the
   # systemd test: what was published before this run, at the same time as

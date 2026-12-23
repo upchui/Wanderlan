@@ -17,8 +17,35 @@ permissions:
   contents: read
 
 jobs:
+  # On main CI leaves out the integration tests where a run before it tested
+  # the same files (docs/releases.md). So this looks once more, apart from
+  # what CI said: every job of its run was green, or only those tests were
+  # left out and such a run is there. Without it nothing is published. It
+  # has neither the signing key nor a right to write.
+  tested:
+    name: everything was tested
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: The jobs of the CI run, and what it left out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/tree-tested.sh check "$RUN_ID"
+
   publish:
     name: APT repository
+    needs: tested
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
