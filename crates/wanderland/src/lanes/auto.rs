@@ -25,9 +25,9 @@
 //!   the way back after a while.
 //! * **Between the tests** it waits half an hour after a clear result, twice
 //!   as long after each one that changes nothing, up to 8 hours ([`HOLD`]);
-//!   5 minutes to an hour after one that was open ([`HOLD_OPEN`]). Each way by
-//!   itself; or as long as is set ([`LaneRetest`]). At once where the line
-//!   became another one ([`Law::line`]).
+//!   5 minutes to an hour after one that was open ([`HOLD_OPEN`]). Each way
+//!   and each kind of result by itself; or as long as is set ([`LaneRetest`]).
+//!   At once where the line became another one ([`Law::line`]).
 //! * **Below [`LANES_REST`] lanes** the bounds are stricter and the trials
 //!   longer: what a few percent are worth there is the speed of every
 //!   transfer, and the two lanes saved cost next to nothing.
@@ -101,8 +101,8 @@ const TURN: f64 = 10.0;
 /// has to confirm it. The same after a change, until the next step.
 const AGAIN: f64 = 20.0;
 /// The time (s) to the next test after one that changed nothing: the first,
-/// twice as long each time, and the longest. After a clear result, and after
-/// one that was open.
+/// twice as long after each more of its kind, and the longest. After a clear
+/// result, and after one that was open.
 const HOLD: (f64, f64) = (30.0 * 60.0, 8.0 * 60.0 * 60.0);
 const HOLD_OPEN: (f64, f64) = (5.0 * 60.0, 60.0 * 60.0);
 /// A core that becomes full brings the test of fewer lanes forward at most
@@ -624,8 +624,10 @@ impl Trial {
 struct Due {
     /// Not before.
     at: f64,
-    /// The tests in a row that changed nothing.
-    kept: i32,
+    /// The tests that changed nothing: those that were open, and those with a
+    /// clear result. (With one count for both the first clear result after
+    /// four open ones held for 8 hours.)
+    kept: [i32; 2],
     /// One trial asked for the change; the next one has to confirm it.
     once: bool,
 }
@@ -634,7 +636,7 @@ impl Due {
     const fn from(at: f64) -> Self {
         Self {
             at,
-            kept: 0,
+            kept: [0; 2],
             once: false,
         }
     }
@@ -647,8 +649,9 @@ impl Due {
             LaneRetest::Never if clear => f64::INFINITY,
             LaneRetest::Auto | LaneRetest::Never => {
                 let (first, most) = if clear { HOLD } else { HOLD_OPEN };
-                let hold = (first * 2_f64.powi(self.kept)).min(most);
-                self.kept = (self.kept + 1).min(8);
+                let kept = &mut self.kept[usize::from(clear)];
+                let hold = (first * 2_f64.powi(*kept)).min(most);
+                *kept = (*kept + 1).min(8);
                 now + hold
             }
         };

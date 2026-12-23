@@ -745,6 +745,29 @@ fn an_open_result_is_looked_at_again_sooner_than_a_clear_one() {
 }
 
 #[test]
+fn an_open_result_does_not_put_off_the_test_after_a_clear_one() {
+    // How long each of these holds (minutes).
+    let holds = |results: &[bool]| {
+        let mut due = Due::from(0.0);
+        let hold = |clear: &bool| {
+            due.rest(0.0, LaneRetest::Auto, *clear);
+            due.at / 60.0
+        };
+        results.iter().map(hold).collect::<Vec<f64>>()
+    };
+    let (open, clear) = (false, true);
+    // Four open ones, then the first clear one: not 8 hours.
+    assert_eq!(
+        holds(&[open, open, open, open, clear, clear, open]),
+        [5.0, 10.0, 20.0, 40.0, 30.0, 60.0, 60.0]
+    );
+    assert_eq!(
+        holds(&[clear, clear, clear, open, open, clear]),
+        [30.0, 60.0, 120.0, 5.0, 10.0, 240.0]
+    );
+}
+
+#[test]
 fn a_test_waits_until_the_send_limit_found_the_line() {
     let mut t = Tunnel::new(limits(), Line::new(102));
     t.with = |s| s.learns = true;
