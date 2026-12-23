@@ -81,7 +81,14 @@
   open ones); the exchange runs over the whole code, and the 40 bits beyond
   those two are plenty with one guess per attempt and 5 attempts per
   minute and address (an IPv6 /64; 20 per IPv6 /48) that do not prove the
-  code, each counted from its start.
+  code, each counted from its start. A longer code would not make a
+  recorded join safer: the key hangs on a secret of each box that never
+  leaves it, so with the recording even the right code looks like any
+  other, and nothing can be tried out later. What a code needs is a short
+  life, not more characters. It works once, for a day unless the invitation
+  says otherwise; until then whoever has it can join in place of the box it
+  is meant for, so send it as you would send a password, and delete an
+  invitation you no longer need (`wanderlan invite delete <code>`).
 * <a id="one-family-per-network"></a>**One address family per network.** A site has one
   address in the transport network, IPv4 or IPv6, and both ends of every
   tunnel must have the same family: the servers share one, and the

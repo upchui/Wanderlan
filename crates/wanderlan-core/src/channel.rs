@@ -597,4 +597,42 @@ mod tests {
         assert_eq!(selector("k7-f3q"), Some(*b"K7"));
         assert_eq!(selector("k"), None);
     }
+
+    /// Whoever recorded a whole join cannot tell the right code from a
+    /// wrong one with it: the key hangs on a secret of each side that never
+    /// left it, not only on the code and the messages. With the right code
+    /// and either side's part played again against the recorded messages
+    /// the recorded handshake opens as little as with any other.
+    #[test]
+    fn a_recorded_join_is_nothing_to_try_codes_on() {
+        const CODE: &str = "K7F3Q-9QX2M";
+        let joiner = Identity::from_secret([4; 32]);
+        let inviter = Identity::from_secret([5; 32]);
+        let (a, msg_a) = JoinPake::joiner(CODE);
+        let (b, msg_b) = JoinPake::inviter(CODE);
+        let (key_a, key_b) = (a.finish(&msg_b).unwrap(), b.finish(&msg_a).unwrap());
+        let mut i = Handshake::join_initiator(&joiner, &key_a).unwrap();
+        let mut r = Handshake::join_responder(&inviter, &key_b).unwrap();
+        let first = i.write_message().unwrap();
+        r.read_message(&first).unwrap();
+
+        let opens = |key: &JoinKey| {
+            Handshake::join_responder(&inviter, key)
+                .unwrap()
+                .read_message(&first)
+                .is_ok()
+        };
+        assert!(opens(&key_b), "the inviting site's own key does");
+        for code in [CODE, "K7F3Q-9QX2N"] {
+            let (joins, _) = JoinPake::joiner(code);
+            let (invites, _) = JoinPake::inviter(code);
+            for (played, recorded) in [(joins, &msg_b), (invites, &msg_a)] {
+                let mut key = played.finish(recorded).unwrap();
+                // (With the recorded messages in the prologue, as there.)
+                key.prologue.clone_from(&key_b.prologue);
+                assert!(!opens(&key), "{code}");
+                assert_ne!(key.psk, key_b.psk, "{code}");
+            }
+        }
+    }
 }
