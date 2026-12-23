@@ -302,6 +302,10 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             let queue = new.local.relay_queue(site.id).label();
             out.push(format!("the relay queue of the tunnel to {name} {queue}"));
         }
+        if old.local.split_size(site.id) != new.local.split_size(site.id) {
+            let size = new.local.split_size(site.id).label();
+            out.push(format!("the split size of the tunnel to {name} {size}"));
+        }
         if old.local.shapes.get(&site.id) != new.local.shapes.get(&site.id) {
             out.push(match new.local.shapes.get(&site.id) {
                 Some(shape) => format!("the shape of the tunnel to {name} {shape}"),
@@ -530,7 +534,7 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 ""
             };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, shape, loss budget, lanes): {overview}, Enter on {name}, s.",
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, shape, loss budget, split size, lanes): {overview}, Enter on {name}, s.",
                 overview = View::Overview.key()
             )
         }

@@ -1007,6 +1007,34 @@ fits. Not split, fragmented outside as before: IPv4 with options. A kernel
 without BPF (`wanderlan kernel`) fragments outside only; the status says
 so.
 
+**Packets that arrive out of order.** Some paths take full packets and
+still cut them on the way, out of sight: a provider that carries IPv4
+inside IPv6 has room for 1460 bytes in a frame of 1500. Every probe
+arrives there, but on such a line one packet in ten above that size came
+behind the one sent after it, whatever the rate, and none below. After the
+path MTU the daemon therefore measures the order towards every peer that
+takes [bundles](#the-rest-in-the-next-packet): 24 times four probes of one
+size leave at once, and the answers tell in which order they arrived.
+Where those of the path MTU come mixed, it looks for the largest size that
+keeps its order, down to 96 bytes less (at most five sizes, one every few
+seconds, about 140 kB each); where that size is mixed too, the size is not
+the cause and nothing follows. It measures again when the path MTU or the
+address of the neighbour changes, with `wanderlan probe`, and every 6
+hours. The status names the size (`packets of more than 1452 bytes arrive
+out of order`).
+
+The frames that do not fit the path whole go in packets of that size then,
+so a stream of full UDP packets arrives in order. All else stays as it is:
+what fits the path goes whole, and TCP keeps its MSS and the [lane
+relay](#the-lane-relay) its packets, as TCP puts them in order itself and
+smaller ones carry less per byte. Each box measures the way it sends on:
+where nothing comes mixed nothing changes. The smaller packets take 0.2 %
+more of the line for full frames (1452 instead of 1500 bytes). `split_size`
+of the tunnel in `local.toml` sets it by hand (`wanderlan settings
+split-size <site> auto|off|<bytes>`, "Split size" in the tunnel settings of
+the terminal UI): `auto` (the default) as described, `off` as large as the
+path takes, without a measurement, or 1280 to 1500 bytes.
+
 A VM or container on the box itself (a tap or veth port of the bridge)
 sends nearly every packet with its checksum still to be computed: the
 kernel leaves that to the device the packet leaves through

@@ -1168,6 +1168,62 @@ fn a_tunnel_has_a_relay_queue_of_its_own() {
 }
 
 #[test]
+fn a_tunnel_has_a_split_size_of_its_own() {
+    use crate::config::SplitSize;
+    // As a text or a number, as other sizes and counts are.
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nsplit_size = 1452\n\n[tunnels.buero]\nrelay_queue = \"off\"\nsplit_size = \"off\"\n\n[tunnels.haus3]\nsplit_size = \"auto\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    let size = |cfg: &crate::config::Config, site: &str| cfg.local.split_size(site.into());
+    assert_eq!(size(&cfg, "heim"), SplitSize::Bytes(1452));
+    assert_eq!(size(&cfg, "buero"), SplitSize::Off);
+    assert_eq!(size(&cfg, "haus3"), SplitSize::Auto);
+    // The canonical form: the default is never written.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let heim = crate::identity::SiteId::provisional("heim");
+    assert!(
+        rendered.contains(&format!(
+            "# How large the packets are for what does not fit the path to \"heim\" whole.\n[tunnels.\"{heim}\"]\nsplit_size = \"1452\"\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("relay_queue = \"off\"\nsplit_size = \"off\"\n")
+            && !rendered.contains("auto"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // Out of range: an error at its line that says the range.
+    let wrong = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nsplit_size = 900\n";
+    let err = single_error(EXAMPLE_NETWORK, wrong);
+    assert_eq!((err.file, err.line), (ConfigFile::Local, Some(5)));
+    assert!(
+        err.message
+            .starts_with("the split size of the tunnel to \"heim\": ")
+            && err.message.contains("1280 to 1500 bytes"),
+        "{err}"
+    );
+    // A site that is no peer: a warning.
+    let nowhere =
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nsplit_size = \"off\"\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this split size is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_tunnel_has_a_shape_of_its_own() {
     use crate::config::Shape;
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\nshape = \"auto\"\n\n[tunnels.heim]\nshape = \"90mbit\"\n\n[tunnels.buero]\nshape = \"off\"\n";

@@ -119,6 +119,10 @@ use wanderlan_core::lanes::LaneOffer;
 use wanderlan_core::mtu::{self, wire};
 use wanderlan_core::nat;
 
+mod order;
+
+pub use order::Kept;
+
 use crate::former::Formers;
 use crate::net::Prefix;
 use crate::rate::{Buckets, Rate, SourceLimits};
@@ -324,6 +328,9 @@ pub struct ProbeConfig {
     /// The peers whose tunnels run inside WireGuard: their path MTU is
     /// searched up to where a full frame passes through it.
     pub encrypted: BTreeSet<SiteId>,
+    /// The peers to which this box wants to know up to which size packets
+    /// arrive in order (see [`order`]).
+    pub order: BTreeSet<SiteId>,
     /// This box has no WireGuard (its kernel lacks it): every request says
     /// so ([`wire::FLAG_NO_WIREGUARD`]).
     pub no_wireguard: bool,
@@ -490,6 +497,10 @@ pub struct PeerProbe {
     /// Fragmented packets do not reach the peer (`None`: not tested, or a
     /// full frame fits the path).
     pub fragments_lost: Option<bool>,
+    /// Up to which size the packets to it keep their order (`None`: not
+    /// measured yet).
+    #[serde(skip)]
+    pub kept: Option<Kept>,
     /// What the peer announced last.
     #[serde(skip)]
     pub announce: Option<wire::Announce>,
@@ -624,6 +635,8 @@ pub enum ProbeEvent {
     /// Whether fragmented packets reach a peer changed (`None`: not tested,
     /// or a full frame fits the path).
     Fragments { peer: SiteId, lost: Option<bool> },
+    /// Up to which size the packets to a peer keep their order.
+    Order { peer: SiteId, kept: Kept },
     /// A peer announced a network revision.
     Announce {
         peer: SiteId,
@@ -726,6 +739,8 @@ struct Answer {
     received: u16,
     flags: u8,
     more: u8,
+    /// The number of this answer among all this socket took ([`Shared::answered`]).
+    nth: u64,
 }
 
 /// The run of a peer's daemon whose requests count.
@@ -949,6 +964,8 @@ struct Shared {
     /// The sequence numbers of this run's requests, over every socket of
     /// the control port (see [`run`]).
     seq: Arc<AtomicU32>,
+    /// The valid answers so far (the order they came in, see [`order`]).
+    answered: AtomicU64,
     config: watch::Receiver<ProbeConfig>,
     /// The hellos waiting for their answer: apart from `pending`, so that
     /// an answer to a hello never answers an authenticated probe.
@@ -1420,6 +1437,7 @@ async fn run(
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq,
+            answered: AtomicU64::new(0),
             config: config.clone(),
             hellos: Mutex::new(HashMap::new()),
             nonce,
@@ -2498,6 +2516,7 @@ fn answer(
             received: reply.received,
             flags: reply.flags,
             more: reply.more,
+            nth: shared.answered.fetch_add(1, Ordering::Relaxed),
         });
     }
     let peer = waiter.peer;
@@ -2822,6 +2841,23 @@ async fn probe_seq(
     seq: u32,
     fragmented: bool,
 ) -> Outcome {
+    probe_nth(shared, name, peer, size, timeout, flags, seq, fragmented)
+        .await
+        .0
+}
+
+/// [`probe_seq`], and the number of the answer it got ([`Answer::nth`]).
+#[allow(clippy::too_many_arguments)]
+async fn probe_nth(
+    shared: &Shared,
+    name: SiteId,
+    peer: SocketAddr,
+    size: u16,
+    timeout: Duration,
+    flags: u8,
+    seq: u32,
+    fragmented: bool,
+) -> (Outcome, Option<u64>) {
     let (announce, me, keys, ports, own_flags) = {
         let cfg = shared.config.borrow();
         (
@@ -2833,13 +2869,13 @@ async fn probe_seq(
         )
     };
     let (Some(me), Some(PeerKeys { id, keys })) = (me, keys) else {
-        return Outcome::Lost;
+        return (Outcome::Lost, None);
     };
     // Encoded by the size of the packet over IPv4 (the payload is the same).
     let wire_size = mtu::Family::of(peer.ip()).as_v4_size(size);
     let request = own_request(seq, flags | own_flags, announce, &me.0, shared.nonce, ports);
     let Some(packet) = request_packet(&request, wire_size, &keys) else {
-        return Outcome::Lost;
+        return (Outcome::Lost, None);
     };
     let (tx, rx) = oneshot::channel();
     let key = (peer, seq);
@@ -2868,16 +2904,18 @@ async fn probe_seq(
     } else {
         shared.socket.send_to(&packet, peer).await
     };
+    let nothing = |outcome| (outcome, None);
     match sent {
         // Larger than the local interface MTU.
-        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => Outcome::Refused,
-        Err(_) => Outcome::Lost,
+        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => nothing(Outcome::Refused),
+        Err(_) => nothing(Outcome::Lost),
         Ok(_) => match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(answer)) if usize::from(answer.received) == packet.len() => {
-                Outcome::Answered(start.elapsed(), answer.flags, answer.more)
-            }
-            _ if wrong.load(Ordering::Relaxed) => Outcome::WrongKey,
-            _ => Outcome::Lost,
+            Ok(Ok(answer)) if usize::from(answer.received) == packet.len() => (
+                Outcome::Answered(start.elapsed(), answer.flags, answer.more),
+                Some(answer.nth),
+            ),
+            _ if wrong.load(Ordering::Relaxed) => nothing(Outcome::WrongKey),
+            _ => nothing(Outcome::Lost),
         },
     }
 }
@@ -3031,6 +3069,8 @@ async fn probe_peer(
     let mut from_scratch = false;
     // Whether fragmented packets reach the peer, as last reported.
     let mut last_lost: Option<bool> = None;
+    // Up to which size the packets keep their order.
+    let mut order = order::Order::default();
     // The last good measurement, and the interval it was made for.
     let mut measured_at: Option<Instant> = None;
     // The pause before the next measurement of a path that takes less
@@ -3068,6 +3108,7 @@ async fn probe_peer(
             generation = current;
             next_mtu = Some(Instant::now());
             from_scratch = true;
+            order.again();
         }
         // The peer's daemon started again: measured again at once (what
         // was measured while it restarted may be too little), from the last
@@ -3564,7 +3605,53 @@ async fn probe_peer(
                 }
             }
         }
+        // Up to which size the packets keep their order, one size a turn
+        // (once this run counts at the peer: before, it answers only some).
+        if let (Some(_), Some(rtt), Some(pmtu)) = (mtu_interval, rtt, last_pmtu)
+            && shared.config.borrow().order.contains(&name)
+            && shared.began.elapsed() >= NONCE_SWITCH
+        {
+            let encap = encap_to(&shared, name, target);
+            let now = Instant::now();
+            order.path(target.ip(), pmtu, encap, now);
+            if let Some(size) = order.next(now) {
+                let sizer = Sizer {
+                    shared: &shared,
+                    name,
+                    target,
+                    timeout: mtu_timeout(rtt),
+                    flags,
+                };
+                let said = sizer.order(size).await;
+                debug!(
+                    "Packets of {size} bytes to \"{}\": {said:?}",
+                    label(&shared, name)
+                );
+                if let Some(kept) = order.tell(size, said, Instant::now()) {
+                    note_kept(&shared, name, pmtu, kept);
+                    if let Ok(mut t) = table.write() {
+                        t.entry(name).or_default().kept = Some(kept);
+                    }
+                    let _ = events.send(ProbeEvent::Order { peer: name, kept }).await;
+                }
+            }
+        }
         pause(&shared, wake).await;
+    }
+}
+
+/// Logs up to which size the packets to `name` keep their order (nothing
+/// where all of a path of `pmtu` bytes do).
+fn note_kept(shared: &Shared, name: SiteId, pmtu: u16, kept: Kept) {
+    let who = label(shared, name);
+    match kept {
+        Kept::All => debug!("Packets to \"{who}\" keep their order up to {pmtu} bytes"),
+        Kept::UpTo(size) => info!(
+            "Packets of more than {size} bytes to \"{who}\" arrive out of order (the path takes {pmtu}): something on the way cuts them"
+        ),
+        Kept::None => {
+            info!("Packets to \"{who}\" arrive out of order, whatever their size");
+        }
     }
 }
 
@@ -4195,6 +4282,7 @@ mod tests {
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq: Arc::new(AtomicU32::new(1)),
+            answered: AtomicU64::new(0),
             config: rx,
             hellos: Mutex::new(HashMap::new()),
             nonce: crate::random::bytes().unwrap(),
@@ -5850,6 +5938,92 @@ mod tests {
             }
         });
         at
+    }
+
+    /// A way to `to` that takes packets of 1500 bytes and hands on every
+    /// fifth one larger than `limit` only after the next one.
+    async fn mixing(to: SocketAddr, limit: usize) -> SocketAddr {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let (mut prober, mut large) = (None, 0u32);
+            let mut held: Option<Vec<u8>> = None;
+            loop {
+                let wait = Duration::from_millis(5);
+                let got = tokio::time::timeout(wait, relay.recv_from(&mut buf)).await;
+                let Ok(got) = got else {
+                    // (Nothing came after it.)
+                    if let Some(late) = held.take() {
+                        let _ = relay.send_to(&late, to).await;
+                    }
+                    continue;
+                };
+                let Ok((n, from)) = got else { break };
+                if from == to {
+                    if let Some(prober) = prober {
+                        let _ = relay.send_to(&buf[..n], prober).await;
+                    }
+                    continue;
+                }
+                prober = Some(from);
+                let size = n + wire::IP_UDP;
+                if size > 1500 {
+                    continue;
+                }
+                large += u32::from(size > limit);
+                if size > limit && large.is_multiple_of(5) && held.is_none() {
+                    held = Some(buf[..n].to_vec());
+                    continue;
+                }
+                let _ = relay.send_to(&buf[..n], to).await;
+                if let Some(late) = held.take() {
+                    let _ = relay.send_to(&late, to).await;
+                }
+            }
+        });
+        at
+    }
+
+    /// Where the larger packets arrive out of order, the prober finds the
+    /// largest that do not, and says so; where all keep it, or none do, it
+    /// names no size.
+    #[tokio::test]
+    async fn the_prober_finds_the_size_that_keeps_its_order() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let one = async |limit: usize| {
+            let (sb, _) = service(&b, Some(a.id())).await;
+            let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+                c.mtu_interval = Some(Duration::from_secs(300));
+                c.encrypted.insert(OTHER);
+                c.order.insert(OTHER);
+            })
+            .await
+            .unwrap();
+            let way = mixing(port(&sb), limit).await;
+            let (events, mut told) = mpsc::channel(16);
+            let prober = tokio::spawn(probe_peer(sa, OTHER, way, table.clone(), events));
+            let heard = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match told.recv().await {
+                        Some(ProbeEvent::Order { peer, kept }) => {
+                            assert_eq!(peer, OTHER);
+                            break kept;
+                        }
+                        Some(_) => {}
+                        None => panic!("the prober ended"),
+                    }
+                }
+            })
+            .await
+            .expect("no order found");
+            prober.abort();
+            assert_eq!(table.read().unwrap()[&OTHER].kept, Some(heard));
+            heard
+        };
+        let found = tokio::join!(one(1500), one(1460), one(0));
+        assert_eq!(found, (Kept::All, Kept::UpTo(1452), Kept::None));
     }
 
     /// The tunnel is built once the controller hears that the peer proved

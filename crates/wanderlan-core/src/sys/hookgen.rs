@@ -1747,6 +1747,9 @@ mod tests {
                     .map(|k| crate::sys::hook::BundlePeer {
                         inner: [10, 99, 0, 2 + k].into(),
                         port: 51823,
+                        // (Of three, one with smaller packets for the
+                        // pieces.)
+                        whole: 1440 - 16 * u16::from(k / 2),
                         room: 1440 - 16 * u16::from(k),
                     })
                     .collect(),
@@ -1871,7 +1874,8 @@ mod tests {
                     .map(|i| crate::sys::hook::BundlePeer {
                         inner: inner(i),
                         port: 51823,
-                        room: 1440 - 16 * u16::from(i % 22),
+                        whole: 1440 - 16 * u16::from(i % 22),
+                        room: 1440 - 16 * u16::from(i % 22) - 48 * u16::from(i % 3),
                     })
                     .collect(),
                 hold: Some(crate::sys::hook::BundleHold {
@@ -1938,7 +1942,8 @@ mod tests {
                     .map(|i| BundlePeer {
                         inner: inner(i),
                         port: 51823,
-                        room: 1440,
+                        whole: 1440,
+                        room: 1392,
                     })
                     .collect(),
                 hold: Some(BundleHold {

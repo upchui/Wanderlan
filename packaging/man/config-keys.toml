@@ -441,7 +441,7 @@ network of a box has this bridge; further networks bridge their trunks in \
 [[table.key]]
 key = "tunnels"
 type = "table"
-meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, shape, lanes or address of their own; below."
+meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, split size, shape, lanes or address of their own; below."
 
 [[table.key]]
 key = "commit_timeout"
@@ -793,6 +793,21 @@ it at both ends for both ways. A change holds at once. \
 `wanderlan settings relay-queue <site> <ms>|off|auto`; `"auto"` is never \
 written. Older versions refuse a local.toml with it: set it back to auto \
 before a downgrade."""
+
+[[table.key]]
+key = "split_size"
+type = "\"auto\", \"off\" or a number of bytes"
+default = "auto"
+meaning = """
+How large the packets are into which this box cuts what does not fit the \
+path to that site whole (full UDP packets, not TCP), as IP packets on the \
+path: `"auto"` as large as arrives in order there (this box measures it: \
+some providers cut full packets out of sight, and their parts arrive out \
+of order), `"off"` as large as the path takes, `1280` to `1500` that many \
+bytes at most. \
+`wanderlan settings split-size <site> auto|off|<bytes>`; `"auto"` is \
+never written. Older versions refuse a local.toml with it: set it back to \
+auto before a downgrade."""
 
 [[table.key]]
 key = "shape"

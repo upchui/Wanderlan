@@ -400,6 +400,11 @@ a tunnel](#the-steering-of-a-tunnel)).
   than expected*).
 * **Many `D-SACKs`**: the senders sent again what had arrived: round trips
   that jump, or reordering on the way. No loss.
+* **`packets of more than 1452 bytes arrive out of order`** (the status and
+  the peer details): something on the way cuts full packets, out of sight.
+  What does not fit the path whole goes in packets that arrive in order
+  (`split_size`, see [MTU and MSS](how-it-works.md#mtu-and-mss)); the other
+  packets of more than that size may still come mixed.
 * **Many `first sightings`**: segments the box saw for the first time
   only after a gap in their connection: lost or reordered before the box,
   in the LAN or a WiFi of this site, or in a device itself. They never

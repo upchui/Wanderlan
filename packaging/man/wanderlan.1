@@ -702,7 +702,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings shape hq 90mbit\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings lanes\-max hq 8\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings split\-size hq off\fR, \fBwanderlan settings shape hq 90mbit\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings lanes\-max hq 8\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -795,6 +795,9 @@ The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\
 \fBrelay\-queue\fR
 The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms; latency first: a ping beside a transfer waits less, at a small cost in rate), \fB<site> off\fR (no cap, the most rate, and that ping waits: throughput first), \fB<site> 25ms\fR (1 to 1000 ms: as auto, with a queue of your own). It caps what this box sends; set it at both ends for both ways.
 .TP
+\fBsplit\-size\fR
+How large the packets are into which this box cuts what does not fit the path to a site (UDP, not TCP), as IP packets on the path: \fB<site> auto\fR (the default: as large as arrives in order there, measured: some providers cut full packets out of sight, and their parts come out of order), \fB<site> off\fR (as large as the path takes), \fB<site> 1452\fR (1280 to 1500 bytes). It is about what this box sends.
+.TP
 \fBlanes\fR
 The WireGuard lane count for this box or one tunnel. Use \fBauto\fR (the default) or a fixed number from \fB1\fR to \fB16\fR. Use \fB<site> auto\fR to override a fixed box and \fB<site> default\fR to inherit the box. A fixed choice at either end applies in both directions. Two fixed choices use the lower number. With 1.5.0 or older at most four lanes are available.
 .TP
@@ -818,10 +821,10 @@ The gain from which on auto keeps more lanes (3% to 100%; 10% where nothing is s
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes (and shape and lanes\-..., for one tunnel): the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue, split\-size and lanes (and shape and lanes\-..., for one tunnel): the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for shape of one tunnel: auto, off, a rate such as 90mbit, or default (as the box); for lanes: 1 to 16 or auto; for lanes\-... of one tunnel: its value or default (as the box); for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for split\-size: auto, off, or bytes such as 1452; for shape of one tunnel: auto, off, a rate such as 90mbit, or default (as the box); for lanes: 1 to 16 or auto; for lanes\-... of one tunnel: its value or default (as the box); for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.
@@ -1456,7 +1459,7 @@ The interface carrying the VLANs, or several (\fB["ens19", "ens22"]\fR, bridged 
 The name of the bridge of the trunk and the tunnels, for a box that has a \fBbr0\fR of its own: at most 15 characters, not \fBwl\-\[u2026]\fR, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it before the setup on such a box, or later with \fBwanderlan settings bridge <name>\fR: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in \fBwl\-<trunk>\fR. Default: \fBbr0\fR.
 .TP
 \fBtunnels\fR = \fItable\fR
-The tunnels of this box with a trunk, mode, loss budget, relay queue, shape, lanes or address of their own; below.
+The tunnels of this box with a trunk, mode, loss budget, relay queue, split size, shape, lanes or address of their own; below.
 .TP
 \fBcommit_timeout\fR = \fIduration\fR
 The time to confirm a change on this site (10 s to 1 h). Default: \fBnetwork.commit_timeout\fR.
@@ -1558,6 +1561,9 @@ The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"1
 .TP
 \fBrelay_queue\fR = \fI"auto", "off" or milliseconds such as "10ms"\fR
 The queue the lane relay's connections from this box to that site may keep at the narrowest point of the path, rate against round trip: \fB"10ms"\fR (\fB"1ms"\fR to \fB"1000ms"\fR, also \fB"10"\fR) about that much queue, a shorter round trip beside a transfer at a small cost in rate (latency first; more queue where the path needs it); \fB"off"\fR (also \fB"0"\fR) no cap, the most rate for one connection (throughput first); \fB"auto"\fR the box's \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR (see ENVIRONMENT), else 10 ms. It caps what this box sends, its upload on the tunnel: set it at both ends for both ways. A change holds at once. \fBwanderlan settings relay\-queue <site> <ms>|off|auto\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms)\fR.
+.TP
+\fBsplit_size\fR = \fI"auto", "off" or a number of bytes\fR
+How large the packets are into which this box cuts what does not fit the path to that site whole (full UDP packets, not TCP), as IP packets on the path: \fB"auto"\fR as large as arrives in order there (this box measures it: some providers cut full packets out of sight, and their parts arrive out of order), \fB"off"\fR as large as the path takes, \fB1280\fR to \fB1500\fR that many bytes at most. \fBwanderlan settings split\-size <site> auto|off|<bytes>\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto\fR.
 .TP
 \fBshape\fR = \fI"off", "auto" or a rate\fR
 The most this box sends into its tunnel to that site, instead of the \fBshape\fR of the box: \fB"off"\fR, \fB"auto"\fR or a rate such as \fB"90mbit"\fR. It limits what this box sends, its upload on the tunnel: set it at both ends for both ways. Tunnels with rates of their own on one upload: the sum has to stay below what the upload carries. \fBwanderlan settings shape <site> <rate>|off|auto|default\fR. Older versions refuse a local.toml with it: set it back to default before a downgrade. Default: \fBas `shape` of the box\fR.

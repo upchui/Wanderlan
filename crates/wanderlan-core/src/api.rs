@@ -1236,6 +1236,16 @@ pub struct PeerStatus {
     /// peer (`None`: not tested, or a full frame fits the path).
     #[serde(default)]
     pub fragments_lost: Option<bool>,
+    /// The largest packets that arrive in order at the peer, where those of
+    /// the path MTU do not (IP packets on the path; `None`: all do, no size
+    /// does, or not measured yet, and from a daemon before 1.5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_order: Option<u16>,
+    /// How large the packets are into which this box cuts what does not fit
+    /// the path, where that is less than the path MTU (`split_size`; `None`
+    /// from a daemon before 1.5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_size: Option<u16>,
     /// IPv4 packets larger than this (bytes) are split by this box before
     /// the tunnel, instead of the tunnel packets outside (see
     /// [`crate::sys::frag`]).
@@ -3117,6 +3127,21 @@ impl PeerStatus {
         }
     }
 
+    /// The order of the packets by their size, and how large those are that
+    /// carry parts of frames, where it is not simply the path MTU.
+    pub fn size_note(&self) -> Option<String> {
+        let mixed = self
+            .in_order
+            .map(|n| format!("packets of more than {n} bytes arrive out of order"));
+        let cut = self
+            .split_size
+            .map(|n| format!("what does not fit the path goes in packets of {n} bytes at most"));
+        match (mixed, cut) {
+            (Some(mixed), Some(cut)) => Some(format!("{mixed}: {cut}")),
+            (mixed, cut) => mixed.or(cut),
+        }
+    }
+
     /// How often this box split a frame and told an IPv6 sender the size
     /// (with [`PeerStatus::fragments_note`]), where it splits: "frames split
     /// 12, Packet Too Big sent 3" (`-`: not known), and where frames went
@@ -4893,6 +4918,23 @@ mod tests {
             .unwrap()
         };
         assert_eq!(peer("").split_counts(), None);
+        // The size of the packets, only where there is something to say.
+        let size = |more: &str| peer(more).size_note();
+        assert_eq!(size(r#","pmtu":1500"#), None);
+        assert_eq!(
+            size(r#","pmtu":1500,"in_order":1452,"split_size":1452"#).as_deref(),
+            Some(
+                "packets of more than 1452 bytes arrive out of order: what does not fit the path goes in packets of 1452 bytes at most"
+            )
+        );
+        assert_eq!(
+            size(r#","pmtu":1500,"in_order":1452"#).as_deref(),
+            Some("packets of more than 1452 bytes arrive out of order")
+        );
+        assert_eq!(
+            size(r#","pmtu":1500,"split_size":1400"#).as_deref(),
+            Some("what does not fit the path goes in packets of 1400 bytes at most")
+        );
         let counted = peer(r#","split_above":1446,"split_frames":12,"ptb_sent":3"#);
         assert_eq!(
             counted.split_counts().as_deref(),

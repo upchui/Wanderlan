@@ -388,6 +388,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         if let Some(why) = &p.down_reason {
             println!("  down: {why}");
         }
+        if let Some(note) = p.size_note() {
+            println!("  {note}");
+        }
         if let Some(note) = p.fragments_note() {
             println!("  {note}");
         }

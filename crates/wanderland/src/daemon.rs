@@ -3070,6 +3070,9 @@ impl Controller {
             .mtu_held
             .retain(|peer| new_peers.contains_key(peer));
         self.runtime
+            .in_order
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
             .df_pmtu
             .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
@@ -3777,6 +3780,21 @@ impl Controller {
                     ));
                 }
                 if changed {
+                    self.reconcile().await;
+                }
+            }
+            Input::Probe(ProbeEvent::Order { peer, kept }) => {
+                let before = self.runtime.in_order.get(&peer).copied();
+                let size = kept.size();
+                match size {
+                    Some(size) => self.runtime.in_order.insert(peer, size),
+                    None => self.runtime.in_order.remove(&peer),
+                };
+                let auto = self
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.local.split_size(peer) == config::SplitSize::Auto);
+                if auto && size != before {
                     self.reconcile().await;
                 }
             }

@@ -29,6 +29,13 @@
 //! a round, [`super::inner`]); the first piece; the rest, which belongs to the
 //! frame whose first piece came with the sequence number before.
 //!
+//! **Smaller packets.** The packets with pieces may be smaller than what
+//! goes whole ([`BundlePeer::room`] and [`BundlePeer::whole`]): some paths
+//! take full packets and hand them on out of order, and smaller ones in
+//! theirs (the prober of the daemon finds the size). With 1392 bytes inside
+//! instead of 1440 nine full frames in a row leave in ten packets, for 0.2 %
+//! more of the line.
+//!
 //! **No waiting where little goes through.** A rest waits only where the
 //! next frame is about to come: where [`RUN`] large frames of UDP (what the
 //! compression took) more came than one per [`GAP_MAX_NS`], and where the
@@ -85,7 +92,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::bpf::*;
 use super::frag::{fold16, probe};
-use super::hook::{Bundle, BundleHold, Count};
+use super::hook::{Bundle, BundleHold, BundlePeer, Count};
 use super::netlink::Netlink;
 use super::shape::{Owner, ShapeOps as _};
 use super::tc::Direction;
@@ -293,6 +300,8 @@ const S_KEY: i16 = -48;
 const S_IDX: i16 = -56;
 const S_LEN: i16 = -64;
 const S_ROOM: i16 = -72;
+/// (In the slot of the time, which is not read yet.)
+const S_WHOLE: i16 = -80;
 const S_NOW: i16 = -80;
 const S_R: i16 = -88;
 const S_H: i16 = -96;
@@ -573,6 +582,17 @@ fn room(a: &mut Asm, bad: Label) {
     a.jmpi(JNE, R0, 0, bad);
 }
 
+/// The room for pieces in a packet to `p`, and the largest packet that is not
+/// cut.
+fn room_to(p: &BundlePeer) -> i32 {
+    i32::from(p.room.clamp(ROOM_MIN, ROOM_MAX))
+}
+
+/// See [`room_to`].
+pub(super) fn whole(p: &BundlePeer) -> i32 {
+    i32::from(p.whole.clamp(ROOM_MIN, ROOM_MAX)).max(room_to(p))
+}
+
 /// Where the IP header is: at the start on a WireGuard device, after the
 /// Ethernet header in the tests.
 fn offset(b: &Bundle) -> i32 {
@@ -625,7 +645,9 @@ pub(super) fn emit_out(
     a.jmpi(JEQ, R2, VERSION, next);
     a.bind(have);
     // To a peer that takes bundles (UDP at the port of its tunnels): r7
-    // what the path to it carries.
+    // the room for pieces in a packet to it, r9 what goes whole where that
+    // is more (without such a peer the program is the one without r9).
+    let apart = b.peers.iter().any(|p| whole(p) > room_to(p));
     h.ldx(a, Size::H, R3, 22);
     h.ldx(a, Size::W, R2, 16);
     for p in &b.peers {
@@ -635,7 +657,10 @@ pub(super) fn emit_out(
         a.jmpi(JNE, R8, PLAIN, ok);
         a.jmpi(JNE, R3, be16(p.port), next);
         a.bind(ok);
-        a.movi(R7, i32::from(p.room.clamp(ROOM_MIN, ROOM_MAX)));
+        a.movi(R7, room_to(p));
+        if apart {
+            a.movi(R9, whole(p));
+        }
         a.ja(peer);
         a.bind(other);
     }
@@ -648,6 +673,11 @@ pub(super) fn emit_out(
     a.ldx(Size::W, R4, R6, SKB_LEN);
     a.alu(XOR, R7, R4);
     a.alu(XOR, R7, R4);
+    if apart {
+        a.alu(XOR, R9, R4);
+        a.alu(XOR, R9, R4);
+        a.stx(Size::DW, R10, S_WHOLE, R9);
+    }
     // Its length, that of the skb.
     h.ldx(a, Size::H, R3, 2);
     a.swap16(R3);
@@ -666,7 +696,7 @@ pub(super) fn emit_out(
     a.mov(R9, R0);
     a.ldx(Size::DW, R7, R10, S_LEN);
     within(a, R7, IP + 16, LEN_MAX, next);
-    a.ldx(Size::DW, R2, R10, S_ROOM);
+    a.ldx(Size::DW, R2, R10, if apart { S_WHOLE } else { S_ROOM });
     let large = a.label();
     let take = a.label();
     a.jmp(JGT, R7, R2, large);
@@ -2521,6 +2551,9 @@ pub(super) mod tests {
             links: Vec<u32>,
             /// See [`Lab::spare`].
             stalls: std::cell::Cell<usize>,
+            /// The room for pieces that the sender's program gets
+            /// ([`Lab::limited`]).
+            room: std::cell::Cell<u16>,
         }
 
         /// A pause between two frames of 60 µs after which the rest of the
@@ -2584,6 +2617,7 @@ pub(super) mod tests {
                     d,
                     links: vec![a, index("wlbuc"), index("wlbue"), bridge],
                     stalls: std::cell::Cell::default(),
+                    room: std::cell::Cell::new(1440),
                     net,
                 };
                 lab.sender(access, hold).await;
@@ -2621,7 +2655,8 @@ pub(super) mod tests {
                         peers: vec![BundlePeer {
                             inner: DST.into(),
                             port: PORT,
-                            room: 1440,
+                            whole: 1440,
+                            room: self.room.get(),
                         }],
                         hold,
                     }),
@@ -2648,6 +2683,7 @@ pub(super) mod tests {
                         peers: vec![BundlePeer {
                             inner: SRC.into(),
                             port: 0,
+                            whole: 0,
                             room: 0,
                         }],
                         hold: None,
@@ -2806,6 +2842,72 @@ pub(super) mod tests {
             }
         }
 
+        /// The packets with pieces may be smaller than what goes whole
+        /// ([`BundlePeer::room`]): what fits the path leaves as it is, larger
+        /// frames in packets of the smaller size, and all come back as they
+        /// were, in their order.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn the_pieces_may_go_in_smaller_packets() {
+            for access in [Access::Helper, Access::Direct] {
+                restricted_async(move || async move {
+                    let gap = std::time::Duration::from_micros(60);
+                    let lab = Lab::new(access, Some(HOLD_NS)).await;
+                    lab.room.set(1392);
+                    let hold = BundleHold {
+                        to: ensure(&lab.net).await.unwrap().0,
+                        ns: HOLD_NS,
+                    };
+                    lab.sender(access, Some(hold)).await;
+                    let fits: Vec<Vec<u8>> =
+                        (1390..=1440).map(|n| packet(n as usize, 254, n)).collect();
+                    assert_eq!(lab.cut(&fits, gap), fits);
+                    let one = [packet(1522, 254, 3)];
+                    let two = lab.cut(&one, gap);
+                    assert_eq!(
+                        two.iter().map(Vec::len).collect::<Vec<_>>(),
+                        [14 + 1392, 14 + 24 + 134]
+                    );
+                    assert_eq!(lab.join(&two), [plain(&one[0])]);
+                    // In a run nine of them go in ten packets.
+                    let s = lab.stats();
+                    let many: Vec<Vec<u8>> = (0..256).map(|n| packet(1522, 254, n)).collect();
+                    let out = lab.cut(&many, gap);
+                    let joined = lab.stats().joined - s.joined;
+                    assert!(out.iter().all(|f| is_bundle(f) && f.len() <= 14 + 1392));
+                    let want: Vec<Vec<u8>> = many.iter().map(|f| plain(f)).collect();
+                    same(&reference(&out), &want, "the reference");
+                    same(&lab.join(&out), &want, "the program");
+                    let spare = lab.spare();
+                    say!(
+                        "{access:?}: 256 full frames in {} smaller packets, {joined} joined",
+                        out.len()
+                    );
+                    assert!(out.len() < 256 + 64 + spare, "{} packets", out.len());
+                    assert!(joined + spare as u64 > 180, "{joined}");
+                    // Sizes mixed, one flow: also those between the two sizes,
+                    // whole or behind a rest of their flow.
+                    let sizes = [1522, 80, 1400, 1554, 1441, 300, 1500, 1440, 46, 1393];
+                    let mixed: Vec<Vec<u8>> = (0..400u32)
+                        .map(|n| packet(sizes[n as usize % sizes.len()], 254, n))
+                        .collect();
+                    let out = lab.cut(&mixed, std::time::Duration::from_micros(20));
+                    let most = |f: &Vec<u8>| if is_bundle(f) { 1392 } else { 1440 };
+                    assert!(out.iter().all(|f| f.len() <= 14 + most(f)));
+                    let want: Vec<Vec<u8>> = mixed.iter().map(|f| plain(f)).collect();
+                    same(&reference(&out), &want, "mixed, the reference");
+                    same(&lab.join(&out), &want, "mixed, the program");
+                    // A plain one that fits (TCP) goes whole.
+                    let tcp = [packet(1440, 17, 9)];
+                    assert_eq!(lab.cut(&tcp, gap), tcp);
+                    for what in [Count::BundleFailed, Count::BundleLost, Count::Undecodable] {
+                        assert_eq!(lab.count(what).await, 0, "{access:?}: {what:?}");
+                    }
+                    lab.end().await;
+                });
+            }
+        }
+
         /// With a send limit behind it ([`limit`]): every packet that leaves
         /// is counted once, with its size on the line, whoever sent it (the
         /// frame itself, a copy, the timer); and where frames come faster
@@ -2833,10 +2935,16 @@ pub(super) mod tests {
                 let of = |f: &Vec<u8>| (f.len() - 14).next_multiple_of(16) + usize::from(OVER_V4);
                 frames.iter().map(|f| of(f) as u64).sum()
             }
-            for access in [Access::Helper, Access::Direct] {
+            let ways = [
+                (Access::Helper, 1440),
+                (Access::Direct, 1440),
+                (Access::Direct, 1392),
+            ];
+            for (access, room) in ways {
                 restricted_async(move || async move {
                     let gap = std::time::Duration::from_micros(60);
                     let lab = Lab::new(access, Some(HOLD_NS)).await;
+                    lab.room.set(room);
                     lab.limited(
                         access,
                         Some(BundleHold {

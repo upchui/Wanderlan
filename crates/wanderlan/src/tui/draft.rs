@@ -303,6 +303,7 @@ impl Draft {
                 tunnel_modes: local_setting!(tunnel_modes),
                 loss_budgets: local_setting!(loss_budgets),
                 relay_queues: local_setting!(relay_queues),
+                split_sizes: local_setting!(split_sizes),
                 shapes: local_setting!(shapes),
                 box_lanes: local_setting!(box_lanes),
                 lanes: local_setting!(lanes),
@@ -548,6 +549,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.relay_queue(**k) != self.local.relay_queue(**k))
                     .count()
+                + l.split_sizes
+                    .keys()
+                    .chain(self.local.split_sizes.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.split_size(**k) != self.local.split_size(**k))
+                    .count()
                 + l.shapes
                     .keys()
                     .chain(self.local.shapes.keys())
@@ -712,6 +720,18 @@ impl Draft {
                     ),
                 }
             });
+        let sizes = before
+            .split_sizes
+            .keys()
+            .chain(self.local.split_sizes.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.split_size(**id) != self.local.split_size(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                let size = self.local.split_size(*id).label();
+                format!("Split size of the tunnel to {name}: {size} (this box)")
+            });
         let shapes = before
             .shapes
             .keys()
@@ -779,6 +799,7 @@ impl Draft {
         let mut changes: Vec<String> = modes
             .chain(budgets)
             .chain(queues)
+            .chain(sizes)
             .chain(shapes)
             .chain(lanes)
             .chain(lane_settings)
@@ -1033,6 +1054,17 @@ mod tests {
         assert!(draft.tunnel_changes(Some(&running)).contains(
             &"Relay queue of the tunnel to lab: 10 ms, latency first (this box)".to_string()
         ));
+        // Its split size.
+        let before = draft.changes(Some(&running));
+        draft
+            .local
+            .set_split_size(id("lab"), wanderlan_core::config::SplitSize::Bytes(1452));
+        assert!(
+            draft
+                .tunnel_changes(Some(&running))
+                .contains(&"Split size of the tunnel to lab: 1452 bytes (this box)".to_string())
+        );
+        assert_eq!(draft.changes(Some(&running)), before + 1);
     }
 
     #[test]

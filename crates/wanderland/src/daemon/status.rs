@@ -542,6 +542,8 @@ impl Controller {
                     pmtu: probe.and_then(|p| p.pmtu),
                     mss,
                     fragments_lost: probe.and_then(|p| p.fragments_lost),
+                    in_order: probe.and_then(|p| p.kept).and_then(probe::Kept::size),
+                    split_size: desired::split_size(cfg, &self.runtime, id).filter(|_| bundled),
                     split_between,
                     bundled,
                     split_above,

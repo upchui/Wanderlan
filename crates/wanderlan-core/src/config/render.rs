@@ -17,7 +17,7 @@ use super::box_interface::BoxInterfaces;
 use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
-    RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
+    RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
 use super::strict::OwnPace;
 use crate::identity::SiteId;
@@ -556,6 +556,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .filter(|(_, q)| **q != RelayQueue::Auto)
                 .map(|(s, _)| s),
         )
+        .chain(
+            local
+                .split_sizes
+                .iter()
+                .filter(|(_, p)| **p != SplitSize::default())
+                .map(|(s, _)| s),
+        )
         .chain(local.shapes.keys())
         .chain(local.lanes.keys())
         .chain(local.tunnel_interfaces.keys())
@@ -577,6 +584,7 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         let mode = local.tunnel_pin(site);
         let budget = local.loss_budget(site);
         let queue = local.relay_queue(site);
+        let size = local.split_size(site);
         let shape = local.shapes.get(&site).copied();
         let lanes = local.lanes.get(&site).copied();
         let lane_settings = local.tunnel_lane_settings.get(&site);
@@ -629,6 +637,12 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 );
             }
         }
+        if size != SplitSize::default() {
+            let _ = writeln!(
+                out,
+                "# How large the packets are for what does not fit the path to \"{label}\" whole."
+            );
+        }
         match shape {
             None => {}
             Some(Shape::Off) => {
@@ -678,6 +692,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         }
         if queue != RelayQueue::Auto {
             let _ = writeln!(out, "relay_queue = \"{queue}\"");
+        }
+        if size != SplitSize::default() {
+            let _ = writeln!(out, "split_size = \"{size}\"");
         }
         if let Some(shape) = shape {
             let _ = writeln!(out, "shape = \"{shape}\"");

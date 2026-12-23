@@ -434,6 +434,15 @@ impl Controller {
                 .collect(),
             uplink,
             nat,
+            // (Only what is bundled goes by it.)
+            order: self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+                encrypted_peers
+                    .iter()
+                    .filter(|peer| self.runtime.unbundlers.contains(*peer))
+                    .filter(|peer| cfg.local.split_size(**peer) == config::SplitSize::Auto)
+                    .copied()
+                    .collect()
+            }),
             encrypted: encrypted_peers.clone(),
             no_wireguard: self.runtime.wg_unavailable.is_some(),
             lanes: self.runtime.lane_offers.clone(),

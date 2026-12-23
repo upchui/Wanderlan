@@ -1064,11 +1064,10 @@ pub(super) fn admit(
         .iter()
         .filter_map(|p| {
             let to = cut.peers.iter().find(|b| b.inner == p.inner)?;
-            let room = to.room.clamp(bundle::ROOM_MIN, bundle::ROOM_MAX);
-            Some((p, i32::from(room)))
+            Some((p, bundle::whole(to)))
         })
         .collect();
-    let Some(least) = peers.iter().map(|(_, room)| *room).min() else {
+    let Some(least) = peers.iter().map(|(_, whole)| *whole).min() else {
         return;
     };
     // (What was cut fits, and goes on here.)
@@ -1084,10 +1083,10 @@ pub(super) fn admit(
     a.jmpi(JEQ, R3, PROTO_TCP, next);
     h.ldx(a, Size::W, R2, 16);
     let peer = a.label();
-    for (p, room) in peers {
+    for (p, whole) in peers {
         let other = a.label();
         a.jmp32i(JNE, R2, u32::from_ne_bytes(p.inner.octets()), other);
-        a.jmpi(JLE, R7, room, next);
+        a.jmpi(JLE, R7, whole, next);
         a.movi(R8, i32::from(p.slot));
         a.alui(ADD, R7, i32::from(p.over));
         a.ja(peer);

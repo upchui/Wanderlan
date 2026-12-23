@@ -15,8 +15,8 @@ use super::{
     ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
     LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, PathGuard,
     Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts,
-    Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error, family_name,
-    format_rate,
+    SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error,
+    family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -881,6 +881,65 @@ pub fn show_relay_queues(network: &Network, local: &Local) -> String {
         format!("{auto} for every tunnel  (default)")
     } else {
         format!("{} (set here); the others {auto}", set.join(", "))
+    }
+}
+
+/// Sets how large the packets are into which this site `me` cuts what does not
+/// fit the path to `site` (a name or an identity): `value` is `auto` or
+/// `default` (as large as arrives in order there), `off` (as large as the
+/// path takes) or a number of bytes. Returns what changed, in a sentence.
+pub fn apply_split_size(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let size = match value.trim() {
+        "default" | "" => SplitSize::default(),
+        other => other.parse::<SplitSize>()?,
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    // The default still removes the entry of a tunnel that is gone.
+    let gone = size == SplitSize::default() && local.split_sizes.contains_key(&peer);
+    if !tunnel && !gone {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; a split size is only for the tunnel to a peer"
+        ));
+    }
+    local.set_split_size(peer, size);
+    Ok(match size {
+        _ if !tunnel => format!("The split size of the tunnel to {label} is removed"),
+        SplitSize::Auto => format!(
+            "What does not fit the path to {label} goes in packets as large as arrive in order there, measured by this box"
+        ),
+        SplitSize::Off => format!(
+            "What does not fit the path to {label} goes in packets as large as the path takes"
+        ),
+        SplitSize::Bytes(n) => format!(
+            "What does not fit the path to {label} goes in packets of {n} bytes at most (IP packets on the path)"
+        ),
+    })
+}
+
+/// The split sizes of the tunnels, as shown: those set here by name, the
+/// others as by default.
+pub fn show_split_sizes(network: &Network, local: &Local) -> String {
+    let mut set: Vec<String> = local
+        .split_sizes
+        .iter()
+        .map(|(id, p)| format!("{} {p}", network.label(*id)))
+        .collect();
+    set.sort();
+    let default = SplitSize::default().label();
+    if set.is_empty() {
+        format!("{default} for every tunnel  (default)")
+    } else {
+        format!("{} (set here); the others {default}", set.join(", "))
     }
 }
 
@@ -1802,6 +1861,67 @@ mod tests {
             show_relay_queues(&network, &local),
             "auto (box default, else 10 ms) for every tunnel  (default)"
         );
+    }
+
+    #[test]
+    fn a_tunnel_gets_a_split_size_and_back() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        for (text, want) in [
+            ("off", SplitSize::Off),
+            (" auto ", SplitSize::Auto),
+            ("1280", SplitSize::Bytes(1280)),
+            ("1500", SplitSize::Bytes(1500)),
+        ] {
+            assert_eq!(text.parse::<SplitSize>(), Ok(want), "{text}");
+            assert_eq!(want.to_string(), text.trim());
+        }
+        for text in ["1279", "1501", "0", "path", "1452 bytes", ""] {
+            let e = text.parse::<SplitSize>().unwrap_err();
+            assert!(e.contains("1280 to 1500 bytes"), "{text}: {e}");
+        }
+        assert_eq!(local.split_size(lab), SplitSize::Auto);
+        let mut set =
+            |site: &str, value: &str| apply_split_size(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "off").unwrap(),
+            "What does not fit the path to lab goes in packets as large as the path takes"
+        );
+        assert!(
+            set("lab", "1452")
+                .unwrap()
+                .contains("in packets of 1452 bytes at most")
+        );
+        assert!(set("heim", "off").unwrap_err().contains("no tunnel to"));
+        assert!(set("lab", "1600").unwrap_err().contains("no split size"));
+        assert_eq!(local.split_size(lab), SplitSize::Bytes(1452));
+        assert_eq!(
+            show_split_sizes(&network, &local),
+            "lab 1452 (set here); the others auto (as large as arrives in order)"
+        );
+        assert_eq!(
+            apply_split_size(&network, &mut local, me, "lab", "default").unwrap(),
+            "What does not fit the path to lab goes in packets as large as arrive in order there, measured by this box"
+        );
+        assert!(local.split_sizes.is_empty(), "the default is no entry");
+        // The entry of a tunnel that is gone goes with the default.
+        network.sites.push(Site {
+            uplink: Some(lab),
+            ..Site::new("shop", Ipv4Addr::new(10, 8, 0, 3))
+        });
+        let shop = network.sites[2].id;
+        local.set_split_size(shop, SplitSize::Off);
+        let mut set = |value: &str| apply_split_size(&network, &mut local, me, "shop", value);
+        assert!(set("off").unwrap_err().contains("no tunnel to"));
+        assert_eq!(
+            set("default").unwrap(),
+            "The split size of the tunnel to shop is removed"
+        );
+        assert!(local.split_sizes.is_empty());
     }
 
     /// `off` of a tunnel is kept, as it is not the same as following the

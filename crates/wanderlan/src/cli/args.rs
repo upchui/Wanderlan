@@ -467,6 +467,7 @@ pub enum Command {
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
     /// `wanderlan settings loss-budget hq 1%`,
     /// `wanderlan settings relay-queue hq 10ms`,
+    /// `wanderlan settings split-size hq off`,
     /// `wanderlan settings shape hq 90mbit`,
     /// `wanderlan settings lanes hq 3`,
     /// `wanderlan settings lanes-max hq 8`,
@@ -476,13 +477,14 @@ pub enum Command {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address, loss-budget, relay-queue and lanes (and shape and
-        /// lanes-..., for one tunnel): the site at the other end of the
-        /// tunnel; for storm-vlan and priority: the VLAN.
+        /// tunnel-address, loss-budget, relay-queue, split-size and lanes
+        /// (and shape and lanes-..., for one tunnel): the site at the other
+        /// end of the tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
         /// for relay-queue: auto, off, or milliseconds such as 25ms;
+        /// for split-size: auto, off, or bytes such as 1452;
         /// for shape of one tunnel: auto, off, a rate such as 90mbit, or
         /// default (as the box); for lanes: 1 to 16 or auto; for lanes-...
         /// of one tunnel: its value or default (as the box);
@@ -1423,6 +1425,13 @@ pub enum SettingName {
     /// with a queue of your own). It caps what this box sends; set it at
     /// both ends for both ways.
     RelayQueue,
+    /// How large the packets are into which this box cuts what does not fit
+    /// the path to a site (UDP, not TCP), as IP packets on the path: `<site>
+    /// auto` (the default: as large as arrives in order there, measured: some
+    /// providers cut full packets out of sight, and their parts come out of
+    /// order), `<site> off` (as large as the path takes), `<site> 1452` (1280
+    /// to 1500 bytes). It is about what this box sends.
+    SplitSize,
     /// The WireGuard lane count for this box or one tunnel. Use `auto`
     /// (the default) or a fixed number from `1` to `16`. Use `<site> auto`
     /// to override a fixed box and `<site> default` to inherit the box.

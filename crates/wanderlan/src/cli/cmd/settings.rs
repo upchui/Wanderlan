@@ -88,6 +88,9 @@ pub(crate) async fn settings(
                 None if *name == SettingName::RelayQueue => {
                     settings::show_relay_queues(&network, &local)
                 }
+                None if *name == SettingName::SplitSize => {
+                    settings::show_split_sizes(&network, &local)
+                }
                 None => settings::show_tunnel_modes(&network, &local),
             };
             if json {
@@ -111,8 +114,8 @@ pub(crate) async fn settings(
     let Some(setting) = setting_of(name) else {
         // tunnel-mode <site> <nat|auto>, tunnel-address <site>
         // <address|default>, loss-budget <site> <percent|auto|off>,
-        // relay-queue <site> <ms|off|auto>: a
-        // setting of one tunnel.
+        // relay-queue <site> <ms|off|auto>, split-size <site>
+        // <bytes|auto|off>: a setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
         let Some(mode) = mode else {
             // The mode, the budget, or the address in use and where it
@@ -127,6 +130,9 @@ pub(crate) async fn settings(
                 SettingName::RelayQueue => network
                     .find(site)
                     .map(|peer| local.relay_queue(peer.id).label()),
+                SettingName::SplitSize => network
+                    .find(site)
+                    .map(|peer| local.split_size(peer.id).label()),
                 _ => network
                     .find(site)
                     .map(|peer| local.tunnel_pin(peer.id).to_string()),
@@ -144,6 +150,9 @@ pub(crate) async fn settings(
             }
             SettingName::RelayQueue => {
                 settings::apply_relay_queue(&network, &mut local, me, site, mode)
+            }
+            SettingName::SplitSize => {
+                settings::apply_split_size(&network, &mut local, me, site, mode)
             }
             _ => settings::apply_tunnel_mode(&network, &mut local, me, site, mode),
         }
@@ -289,7 +298,8 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::TunnelMode
         | SettingName::TunnelAddress
         | SettingName::LossBudget
-        | SettingName::RelayQueue => {
+        | SettingName::RelayQueue
+        | SettingName::SplitSize => {
             return None;
         }
     })

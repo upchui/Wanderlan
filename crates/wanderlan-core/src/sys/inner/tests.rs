@@ -280,6 +280,7 @@ mod in_kernel {
                         peers: vec![BundlePeer {
                             inner: peer,
                             port: if out { PORT } else { 0 },
+                            whole: if out { 1440 } else { 0 },
                             room: if out { 1440 } else { 0 },
                         }],
                         hold: hold.filter(|_| out),
