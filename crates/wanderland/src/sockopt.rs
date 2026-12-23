@@ -203,13 +203,16 @@ pub(crate) fn set<T>(
 /// A socket on port `port` of every address, that only sees what comes in
 /// at interface `dev` and sends out of it (`SO_BINDTODEVICE`), with mark
 /// `mark` (its answers take the routes of that mark); several of them may
-/// share the port on other interfaces. TCP: listening.
+/// share the port on other interfaces. Where `share`, other sockets that
+/// ask for it may bind the port too (`SO_REUSEADDR`; for TCP, it binds
+/// while connections of a run before wait out their time). TCP: listening.
 #[allow(unsafe_code)]
 pub fn bound_socket(
     tcp: bool,
     port: u16,
     dev: &str,
     mark: Option<u32>,
+    share: bool,
 ) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd as _;
     let kind = if tcp {
@@ -230,8 +233,10 @@ pub fn bound_socket(
     }
     // SAFETY: `fd` was just created and is owned by nobody else.
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    let one: libc::c_int = 1;
-    set(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
+    if share {
+        let one: libc::c_int = 1;
+        set(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
+    }
     let mut name = dev.as_bytes().to_vec();
     name.push(0);
     let len = libc::socklen_t::try_from(name.len())
@@ -335,5 +340,18 @@ mod tests {
         let cookie = netns_cookie().unwrap();
         assert_ne!(cookie, 0);
         assert_eq!(netns_cookie().unwrap(), cookie);
+    }
+
+    /// A socket that does not share its port keeps it: no other socket
+    /// binds it, also not one that asks to share it.
+    #[test]
+    fn only_a_socket_that_shares_its_port_has_others_there() {
+        for share in [true, false] {
+            let first =
+                std::net::UdpSocket::from(bound_socket(false, 0, "lo", None, share).unwrap());
+            let port = first.local_addr().unwrap().port();
+            let other = bound_socket(false, port, "lo", None, true);
+            assert_eq!(other.is_ok(), share, "port {port}");
+        }
     }
 }

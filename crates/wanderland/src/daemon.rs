@@ -6865,7 +6865,14 @@ impl Controller {
             .collect();
         if self.names.update(&present, now_secs()) {
             let path = self.paths.names();
-            if let Err(e) = crate::devices::save(&path, &self.names) {
+            let (to, names) = (path.clone(), self.names.clone());
+            // (Up to `MAX_NAMES` of them, written and synced: not on the
+            // threads of the runtime.)
+            let saved = tokio::task::spawn_blocking(move || crate::devices::save(&to, &names))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity);
+            if let Err(e) = saved {
                 self.error_once(format!(
                     "Cannot keep the names of the devices for the next start in {}: {e:#}",
                     path.display()

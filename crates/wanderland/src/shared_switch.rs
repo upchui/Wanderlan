@@ -81,8 +81,14 @@ const MAX_CLIENTS: usize = 4096;
 /// How often the map of the DHCP watch is read.
 pub const POLL: Duration = Duration::from_secs(1);
 /// The most requests of one client a read of the map hands on (a client
-/// that asks more often than that in a second is reported all the same).
+/// that asks more often than that in a second is reported all the same),
+/// and the most of its requests that wait for a reply.
 const MAX_REQUESTS: u64 = 16;
+/// The most frames the watch with taps reads of one tap before it looks
+/// at the time, its clients and its stop again: the requests of a client
+/// of one read of the map, and the replies and the other clients of a
+/// busy LAN beside them.
+const FRAMES_PER_PASS: u64 = MAX_REQUESTS + 1024;
 
 /// One mapped VLAN of a trunk to check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +267,10 @@ impl DhcpWatch {
                     last: now,
                     reported: false,
                 });
-                client.pending.push((now, self.broadcast));
+                // (One that floods keeps the first of them waiting.)
+                if client.pending.len() < MAX_REQUESTS as usize {
+                    client.pending.push((now, self.broadcast));
+                }
                 client.last = now;
             }
             return Vec::new();
@@ -782,17 +791,16 @@ fn watch_taps(
         watch.set_broadcast(broadcast.load(Ordering::Relaxed));
         let mut events = Vec::new();
         if Tap::poll(&all, POLL) {
-            while let Some(n) = trunk.try_recv(&mut buf) {
-                events.extend(watch.frame(Instant::now(), true, buf.get(..n).unwrap_or_default()));
-            }
-            for tap in tunnels {
-                while let Some(n) = tap.try_recv(&mut buf) {
-                    events.extend(watch.frame(
-                        Instant::now(),
-                        false,
-                        buf.get(..n).unwrap_or_default(),
-                    ));
-                }
+            // (The trunk is the first: only its requests count.)
+            for (i, tap) in all.iter().enumerate() {
+                each_frame(
+                    |b| tap.try_recv(b),
+                    &mut buf,
+                    FRAMES_PER_PASS,
+                    |frame| {
+                        events.extend(watch.frame(Instant::now(), i == 0, frame));
+                    },
+                );
             }
         }
         events.extend(watch.tick(Instant::now()));
@@ -803,6 +811,22 @@ fn watch_taps(
         }
     }
     false
+}
+
+/// Hands each frame that `recv` has ready (read into `buf`) to `take`,
+/// `most` at most ([`FRAMES_PER_PASS`]).
+fn each_frame(
+    mut recv: impl FnMut(&mut [u8]) -> Option<usize>,
+    buf: &mut [u8],
+    most: u64,
+    mut take: impl FnMut(&[u8]),
+) {
+    for _ in 0..most {
+        let Some(n) = recv(buf) else {
+            break;
+        };
+        take(buf.get(..n).unwrap_or_default());
+    }
 }
 
 /// Until the sender of `rx` is gone.
@@ -1314,5 +1338,45 @@ mod tests {
         assert_eq!(w.clients.len(), 1);
         w.bootp(at(FORGET.as_secs() + 2), true, true, mac(MAX_CLIENTS + 1));
         assert_eq!(w.clients.len(), 2);
+    }
+
+    /// A client that floods requests has [`MAX_REQUESTS`] of them waiting
+    /// at most, and is reported as one without replies all the same.
+    #[test]
+    fn a_client_that_floods_requests_keeps_few_waiting() {
+        let start = Instant::now();
+        let mut w = DhcpWatch::default();
+        let a = [2, 0, 0, 0, 0, 1];
+        for _ in 0..100_000 {
+            w.bootp(start, true, true, a);
+        }
+        assert_eq!(w.clients[&a].pending.len(), MAX_REQUESTS as usize);
+        assert_eq!(
+            w.tick(start + REPLY_WAIT),
+            [(a, DhcpEvent::Unanswered { broadcast: false })]
+        );
+    }
+
+    /// A tap that never runs dry is read [`FRAMES_PER_PASS`] frames at a
+    /// time: the watch goes on with the rest.
+    #[test]
+    fn a_tap_that_floods_is_read_a_pass_at_a_time() {
+        let mut buf = [0u8; 512];
+        let flood = |b: &mut [u8]| {
+            b[0] = 7;
+            Some(1)
+        };
+        let mut taken = Vec::new();
+        each_frame(flood, &mut buf, FRAMES_PER_PASS, |f| taken.push(f.to_vec()));
+        assert_eq!(taken.len(), FRAMES_PER_PASS as usize);
+        assert_eq!(taken[0], [7]);
+        let mut left = 3;
+        let some = |_: &mut [u8]| {
+            left -= 1;
+            (left >= 0).then_some(4)
+        };
+        let mut n = 0;
+        each_frame(some, &mut buf, FRAMES_PER_PASS, |_| n += 1);
+        assert_eq!(n, 3, "what is ready");
     }
 }
