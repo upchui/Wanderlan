@@ -28,6 +28,7 @@
 //! up to 10 s after the first. So no answer counts only from [`SETTLE`]
 //! after the tunnel carried first ([`Carries`]). A test that passed before
 //! proves nothing for another device: its answers may take another lane.
+//! (Strict mode refuses the connection in that time, and remembers nothing.)
 //!
 //! A TCP connection that ran already when it came here (it began in the
 //! tunnel) may get no answer because the firewall knows it

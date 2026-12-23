@@ -308,6 +308,15 @@ signing key.
   and keeps at most 16 waiting requests per client.
 - At most 8192 device names are kept; a known name never gives way to a new
   one, and a new name comes only where there is room.
+- The breakout check in [strict mode](docs/local-breakout.md#strict-mode) no
+  longer refuses an allowed target for 10 s because its test got lost. In the
+  first 15 s after the tunnel carried first (or again, after the server was
+  silent) no answer refuses only the connection that waits, and nothing is
+  remembered: right after a restart of the box answers to some devices are
+  still lost. And a test without an answer goes out four times within the
+  default `check_wait`, not twice: on a full line two in a row get lost now
+  and then. Nothing leaves untested, as before, and a firewall that drops in
+  silence is noticed after the same time.
 
 ### The API
 

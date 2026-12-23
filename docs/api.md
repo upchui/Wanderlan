@@ -222,7 +222,8 @@ closed for new connections (`reason`: `server_away`, `no_gateway` or
 them so long), `held` (`now` and `total`: the connections that wait and
 waited; `wait_mean_ms` and `wait_max_ms`, how long in the last ten minutes;
 missing: none did), `refused_closed` (new connections refused without a
-verdict, by their reason: `server_away`, `no_gateway`, `too_many`,
+verdict, by their reason: `server_away` (also where a test got no answer in
+the first 15 s after the tunnel carried), `no_gateway`, `too_many`,
 `protocol`, `not_syn`) and `silent_firewall` (`true`: the firewall drops in
 silence, every refused connection waits `wait_ms`). `notes` of a breakout
 says what to know of its settings: that the client may switch strict mode

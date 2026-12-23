@@ -3912,7 +3912,8 @@ pub struct CheckHeld {
 /// again counts again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRefused {
-    /// The server was away, or the check did not run.
+    /// The server was away, its tunnel came up a moment ago and a test got no
+    /// answer, or the check did not run.
     pub server_away: u64,
     /// No gateway answered.
     pub no_gateway: u64,
