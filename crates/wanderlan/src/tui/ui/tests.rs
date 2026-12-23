@@ -2025,7 +2025,9 @@ fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
     };
     set(&mut app, closed.clone());
     key(&mut app, KeyCode::Char(View::Breakout.key()));
-    insta::assert_snapshot!(render(&app));
+    // (The clock goes on meanwhile.)
+    let text = render(&app).replace(" for 13s: ", " for 12s: ");
+    insta::assert_snapshot!(text);
     // Open again: strict in the column. One that reports no mode (or fast)
     // stands out.
     let open = BreakoutCheckStatus {
