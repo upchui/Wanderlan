@@ -847,6 +847,25 @@ mod tests {
         }
     }
 
+    /// The order of the packets to a peer is measured from when it says that
+    /// it takes bundles, a while after the start, and no longer than it
+    /// does; nothing else has to change for it.
+    #[tokio::test]
+    async fn the_order_is_measured_once_the_peer_takes_bundles() {
+        let this = TestBox::new("order");
+        let mut cfg = this.config(51821, false);
+        cfg.network.set_tunnel_encrypted(this.a, this.b, true);
+        let mut ctl = this.start(&cfg);
+        let measured = |ctl: &Controller| ctl.probe_config.borrow().order.contains(&this.b);
+        assert!(!measured(&ctl));
+        for unbundles in [true, false, true] {
+            let peer = this.b;
+            ctl.handle(Input::Probe(ProbeEvent::Unbundles { peer, unbundles }))
+                .await;
+            assert_eq!(measured(&ctl), unbundles);
+        }
+    }
+
     /// A client asks its silent server at the other ports where it may be:
     /// those of its entry too, once it said it uses others. No other site
     /// does.

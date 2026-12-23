@@ -3896,6 +3896,9 @@ impl Controller {
                             "in a packet of its own"
                         }
                     );
+                    // (The prober measures the order of the packets to those
+                    // that take them.)
+                    self.publish();
                     self.reconcile().await;
                 }
             }
