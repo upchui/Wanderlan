@@ -397,6 +397,17 @@ impl Pending {
             && index_of(&self.way.tunnel).is_ok_and(|index| index == answer.tunnel)
     }
 
+    /// The same, and with `check_gateway` from one of them only: that one is
+    /// there then ([`gateway::Gateways::spoke`]).
+    fn answered(
+        &self,
+        answer: &ProbeAnswer,
+        gateways: &mut HashMap<String, gateway::Gateways>,
+    ) -> bool {
+        self.answered_by(answer)
+            && (gateways.get_mut(&self.router)).is_none_or(|g| g.spoke(answer.mac))
+    }
+
     /// Its connections pass untested: why no answer to it says nothing.
     fn unchecked(&self, why: &str) {
         with_status(&self.router, |s| {
@@ -1352,10 +1363,8 @@ impl Check {
             let Some(p) = self.pending.get_mut(&vk) else {
                 continue;
             };
-            // With `check_gateway` only they answer.
-            let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
-                Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
+                Ok(Some(answer)) if p.answered(&answer, &mut self.gateways) => {
                     done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
                 }
@@ -1941,10 +1950,8 @@ mod tests {
         }
     }
 
-    /// What the programs caught under the key of a test is its answer only
-    /// with its number and from the tunnel it went into.
-    #[test]
-    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+    /// A test through `lo` that waits, and an answer to it.
+    fn a_test() -> (Pending, ProbeAnswer) {
         let packet = {
             let mut p = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, fwcheck::PROTO_TCP, 0, 0];
             p.extend_from_slice(&[10, 20, 0, 5, 203, 0, 113, 5]);
@@ -1988,6 +1995,14 @@ mod tests {
             mac: [2, 0, 0, 0, 0, 1],
             number: 7,
         };
+        (test, answer)
+    }
+
+    /// What the programs caught under the key of a test is its answer only
+    /// with its number and from the tunnel it went into.
+    #[test]
+    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+        let (test, answer) = a_test();
         assert!(test.answered_by(&answer));
         let another = ProbeAnswer {
             number: 8,
@@ -2014,6 +2029,52 @@ mod tests {
         // Where no answer lets it pass, it passes.
         (new.again, new.silent) = (false, CheckSilent::Allow);
         assert!(!new.says_nothing(&Verdict::Unanswered));
+    }
+
+    /// With `check_gateway` only they answer, and one that does is there: it
+    /// is forgotten after three questions in a row without an answer, but
+    /// not while it answers the tests. What is no answer to the test says
+    /// nothing about it.
+    #[test]
+    fn an_answer_to_a_test_shows_its_gateway_is_there() {
+        let (test, answer) = a_test();
+        let now = Instant::now();
+        let mut known = HashMap::new();
+        assert!(test.answered(&answer, &mut known), "any without it");
+        let setting = CheckGateway::parse("10.20.0.1").unwrap();
+        let mut g = gateway::Gateways::new(setting);
+        let address: IpAddr = "10.20.0.1".parse().unwrap();
+        let heard = BTreeMap::from([(address, BTreeSet::from([answer.mac]))]);
+        g.ask();
+        g.heard(Some(&heard), now);
+        known.insert(test.router.clone(), g);
+        let lost = |known: &mut HashMap<String, gateway::Gateways>| {
+            let g = known.get_mut(&test.router).unwrap();
+            g.ask();
+            g.heard(Some(&BTreeMap::new()), now);
+            g.missing().is_none()
+        };
+        for _ in 0..9 {
+            assert!(lost(&mut known), "it answered a test since");
+            assert!(test.answered(&answer, &mut known));
+        }
+        // It goes. Neither an answer to another test nor one of another
+        // device keeps it.
+        let late = ProbeAnswer {
+            number: 8,
+            ..answer
+        };
+        let device = ProbeAnswer {
+            mac: [2, 0, 0, 0, 0, 9],
+            ..answer
+        };
+        for _ in 0..2 {
+            assert!(lost(&mut known));
+            assert!(!test.answered(&late, &mut known));
+            assert!(!test.answered(&device, &mut known));
+        }
+        assert!(!lost(&mut known), "gone after the third");
+        assert!(!test.answered(&answer, &mut known));
     }
 
     #[test]

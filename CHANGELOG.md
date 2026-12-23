@@ -321,10 +321,11 @@ signing key.
   an outage: fast mode let targets the firewall drops in silence pass for
   15 s after each. A firewall that drops in silence is noticed after the same
   time; it sees more tests of such a connection.
-- Strict mode no longer takes a gateway for gone that still answers the tests.
-  On a line that loses packets three questions for its MAC address in a row
-  got lost now and then, and everything without a verdict was refused until
-  the next one was answered.
+- The breakout check no longer takes a gateway of `check_gateway` for gone that
+  still answers the tests. On a line that loses packets three questions for
+  its MAC address in a row got lost now and then, and until the next one was
+  answered strict mode refused everything without a verdict, and fast mode let
+  new connections pass untested.
 
 ### The API
 

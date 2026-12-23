@@ -292,8 +292,8 @@ uses. With `check_gateway` the network says which one: the tests of every
 device go to the first gateway named there, and only those named answer. An
 address is enough (the client asks for its MAC address through the tunnel,
 every 30 seconds); a MAC address needs no question. A gateway counts as gone
-after three questions in a row without an answer; in [strict mode](#strict-mode)
-its answers to the tests count there too. Two firewalls that share an
+after three questions in a row without an answer, unless it answered a test
+in the meantime. Two firewalls that share an
 address (CARP, VRRP) answer with the addresses of their own: name the shared one
 first, then both, e.g. `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. One address
 serves IPv4 and IPv6. The status shows the MAC address of each; while none

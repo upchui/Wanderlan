@@ -148,8 +148,9 @@ impl Gateways {
     /// A test got an answer from `mac`: that gateway is there, whatever
     /// became of the questions to it, and keeps its MAC address for
     /// [`KEPT`] of them again. (One that was forgotten, or whose address
-    /// two devices have, has to answer a question first.)
-    pub fn spoke(&mut self, mac: [u8; 6]) {
+    /// two devices have, has to answer a question first.) Whether it is one
+    /// of them.
+    pub fn spoke(&mut self, mac: [u8; 6]) -> bool {
         for found in self.found.values_mut() {
             if let Found::Mac(of, missed) = found
                 && *of == mac
@@ -157,6 +158,7 @@ impl Gateways {
                 *missed = 0;
             }
         }
+        self.is_one(mac)
     }
 
     /// The addresses to ask for; [`Self::heard`] follows.
@@ -353,9 +355,8 @@ mod tests {
         g.heard(Some(&both), now);
         for _ in 0..3 * KEPT {
             lost(&mut g);
-            g.spoke(A);
+            assert!(g.spoke(A));
         }
-        assert!(g.is_one(A));
         // It says nothing about the other one.
         assert!(!g.is_one(B));
         // It is still asked for soon, until it answers a question.
@@ -366,14 +367,12 @@ mod tests {
         g.spoke(A);
         for _ in 1..KEPT {
             lost(&mut g);
-            g.spoke(C);
-            assert!(g.is_one(A));
+            assert!(!g.spoke(C) && g.is_one(A));
         }
         lost(&mut g);
         assert!(!g.is_one(A) && g.missing().is_some());
         // Forgotten is forgotten until it answers a question.
-        g.spoke(A);
-        assert!(!g.is_one(A) && g.missing().is_some());
+        assert!(!g.spoke(A) && g.missing().is_some());
 
         // Another device has the address now: at once, whatever the one
         // before it answers.
@@ -382,8 +381,7 @@ mod tests {
         g.spoke(A);
         g.ask();
         g.heard(Some(&said(&[("10.20.0.1", &[C])])), now);
-        g.spoke(A);
-        assert!(g.is_one(C) && !g.is_one(A));
+        assert!(!g.spoke(A) && g.spoke(C));
     }
 
     #[test]
