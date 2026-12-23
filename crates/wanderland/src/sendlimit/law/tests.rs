@@ -2340,6 +2340,61 @@ fn what_is_known_of_other_lanes_follows_the_line() {
     assert!(!t.set_lanes(lanes(8, 8, None), 8.0) && is(&t, 100.0));
 }
 
+/// A limit switched on while the tunnel sends on the other number is that of
+/// the number that holds, with what was learned before: what the block finds
+/// is for the other one.
+#[test]
+fn a_limit_that_begins_within_a_comparison_is_not_for_the_other_number() {
+    let lanes = |other, now| Lanes {
+        usual: 4,
+        now,
+        other: Some(other),
+        still: true,
+    };
+    for kept in [None, Some(100.0)] {
+        let learned = kept.map(|rate| Learned {
+            rate: rate * MBIT,
+            firm: rate * MBIT,
+            loss: 0.0,
+            t: 0.0,
+        });
+        for (other, found) in [(2, 50.0), (8, 190.0)] {
+            let mut t = Tunnel::new(learned, 0.0);
+            let begins = t.limit;
+            assert!(t.set_lanes(lanes(other, other), 0.0) && t.on_other());
+            assert_eq!((t.limit, t.usual().limit), (begins, begins));
+            t.limit = Some(found * MBIT);
+            assert!(t.set_lanes(lanes(other, 4), 5.0) && !t.on_other());
+            assert_eq!(t.limit, begins, "{kept:?} {other}");
+            // The next block goes on with what the first one found, where the
+            // number that holds has the same limit as then.
+            assert!(t.set_lanes(lanes(other, other), 10.0));
+            assert_eq!(t.limit, Some(found * MBIT));
+        }
+    }
+    // On a line with a limit per lane, in the third of five seconds on two of
+    // them: the four after it get what they carry at once.
+    let mut p = Path::new(50.0, 60e3, 0.0).with(1, Wants::Steady(130.0), None);
+    p.law
+        .tunnels
+        .get_mut(&1)
+        .unwrap()
+        .set_lanes(lanes(2, 2), 0.0);
+    p.run(3.0);
+    let two = p.limit(1).unwrap();
+    assert!(two < 55.0, "{two}");
+    p.rate = 100.0 * MBIT;
+    p.law
+        .tunnels
+        .get_mut(&1)
+        .unwrap()
+        .set_lanes(lanes(2, 4), 3.0);
+    p.run(1.0);
+    p.reset();
+    p.run(4.0);
+    assert!(p.rate() > 88.0, "{} with {:?}", p.rate(), p.limit(1));
+}
+
 /// The first limit is on its way for some seconds, and then found.
 #[test]
 fn a_new_limit_says_how_long_it_learns() {

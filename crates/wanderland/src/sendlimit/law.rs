@@ -770,7 +770,12 @@ impl Tunnel {
     /// and goes with the limit of the number that holds. True where it is
     /// another number now: what was asked before says nothing.
     pub fn set_lanes(&mut self, lanes: Lanes, now: f64) -> bool {
-        let before = std::mem::replace(&mut self.lanes, lanes);
+        let mut before = std::mem::replace(&mut self.lanes, lanes);
+        if before.now == 0 {
+            // (A limit that is new is that of the number that holds, also where
+            // it comes in the middle of a block with the other one.)
+            (before.usual, before.now) = (lanes.usual, lanes.usual);
+        }
         let parked = self.parked.take();
         if before.now == lanes.now {
             self.parked = parked.filter(|p| lanes.keeps(p.tunnel.lanes.now));
