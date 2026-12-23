@@ -3433,13 +3433,23 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
 fn an_uplink_the_rules_cannot_name_never_gets_into_them() {
     use crate::sys::breakout::{Egress, nft_script};
     // VLAN 20 out of `dev`, VLAN 30 by the default route; and the box has
-    // an interface with that name.
+    // an interface with that name. (No configuration gets one with other
+    // characters than letters, digits and . - _ @ any more: set here behind
+    // that check, which this does not rely on.)
     let with = |dev: &str| {
-        let network = with_breakout(&format!("{{ 20 = {{ uplink = '{dev}' }}, 30 = {{}} }}"));
+        let network = with_breakout("{ 20 = { uplink = 'eth1' }, 30 = {} }");
+        let mut cfg = config_from(&network, "haus2");
+        let mut uplinks = cfg
+            .network
+            .sites
+            .iter_mut()
+            .filter_map(|s| s.breakout.get_mut(&20));
+        uplinks.next().unwrap().uplink = Some(dev.into());
+        assert!(uplinks.next().is_none());
         let mut runtime = breakout_runtime();
         let line = runtime.uplinks.by_name["eth1"].clone();
         runtime.uplinks.by_name.insert(dev.into(), line);
-        (config_from(&network, "haus2"), runtime)
+        (cfg, runtime)
     };
     let dev = |egress: &Result<Egress, String>| -> Result<String, String> {
         egress
