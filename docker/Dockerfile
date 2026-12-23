@@ -211,7 +211,7 @@ ENTRYPOINT ["modprobe", "-a"]
 # Tools to build and sign the APT repository (apt-ftparchive, gpg).
 FROM ${DEBIAN_IMAGE} AS aptrepo
 RUN apt-get update \
- && apt-get install -y --no-install-recommends apt-utils gnupg gzip ca-certificates \
+ && apt-get install -y --no-install-recommends apt-utils gnupg gpgv gzip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # A fresh Debian/Ubuntu that installs wanderlan from the published APT
@@ -229,7 +229,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && echo 'APT::Get::Assume-Yes "true";' > /etc/apt/apt.conf.d/90assume-yes
 RUN echo "repotest ${CACHE_BUST}" \
- && curl -fsSL ${REPO_URL}/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/wanderlan.gpg \
+ && sudo sh -c 'set -e; dir=$(mktemp -d); trap "rm -rf $dir" EXIT; \
+      curl -fsSL '"${REPO_URL}"'/key.gpg -o $dir/key.asc; \
+      gpg --homedir $dir --batch --quiet --with-colons --show-keys $dir/key.asc | awk -F: " \
+        /^pub:/ {n++; p = 1; next} p && /^fpr:/ {f = \$10; p = 0} \
+        END {exit !(n == 1 && f == \"F6C400CF318BFD47E3A6B8A77BC2D7AE669982D4\")}"; \
+      gpg --dearmor <$dir/key.asc >$dir/key.gpg; \
+      install -m 644 $dir/key.gpg /usr/share/keyrings/wanderlan.gpg' \
  && echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] ${REPO_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list \
  && sudo apt update && sudo apt install wanderlan
 RUN wanderlan --version && wanderland --version \

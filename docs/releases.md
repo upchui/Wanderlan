@@ -25,7 +25,15 @@ tests, systemd test) is published by `publish.yml`:
   compare them); apt fetches the indices by their hash
   (`Acquire-By-Hash`), so a cache that still serves the `InRelease` of the
   publication before never mixes it with newer indices (those of the last
-  hour stay);
+  hour stay). Before it adds anything, `scripts/apt-repo.sh` checks the
+  repository as published against the signing key (`KEY_FPR` there,
+  `key.gpg` in this repository): `InRelease` must carry exactly one good
+  signature of it, the indices must have the hashes it signs, and every
+  file in the pool must be a package they list with its hash; no other
+  index and no symbolic link may be there. Otherwise nothing is published.
+  A new repository starts from an empty branch; to take over packages of
+  a branch without `InRelease`, run it by hand with `APT_BOOTSTRAP=1`
+  after checking them;
 * `verify-apt.yml` then installs it from GitHub Pages with the [commands of the
   README](../README.md#installation)
   on Debian 13 and Ubuntu 24.04, also exactly this version and a
@@ -69,6 +77,17 @@ One-time setup (done for this repository):
 2. Store `private.asc` as the repository secret `APT_GPG_PRIVATE_KEY` and
    keep a backup offline; without it a publication stops and changes nothing.
 3. GitHub Pages: "Deploy from a branch", branch `gh-pages`, folder `/`.
+
+A new signing key changes the fingerprint in every place that names it,
+in one commit: `key.gpg`, `KEY_FPR` in `scripts/apt-repo.sh`, the install
+commands and the text of the README, the stage `repotest` of
+`docker/Dockerfile`, `docs/installation.md` and this page
+(`scripts/test-apt-repo.sh` compares them). The publication refuses a
+repository the new key did not sign: check the published one with the old
+key, remove `apt/dists/stable/InRelease` and `Release.gpg` from `gh-pages`,
+and run the first publication by hand with `APT_BOOTSTRAP=1`. Every box
+then needs the first command of the README again (apt refuses the new
+signature until then); say so in the changelog.
 
 Locally: `scripts/build.sh` (with `WANDERLAN_VERSION=…` for a specific
 version), `scripts/smoke-test.sh dist <package version>`,
