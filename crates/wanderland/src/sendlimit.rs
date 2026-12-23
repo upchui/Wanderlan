@@ -236,8 +236,10 @@ struct Shown {
     note: Option<String>,
     counts: Counters,
     passed: Passed,
-    /// `auto` looks for the rate of the path, or tries a little more.
+    /// `auto` looks for the rate of the path, or tries a little more; it
+    /// `checks` whether a loss went with a lower one.
     tries: bool,
+    checks: bool,
 }
 
 /// Bytes sent by the whole tunnel and the allowance over the same time.
@@ -446,6 +448,14 @@ impl SendLimits {
         let shown = shown.unwrap_or_else(PoisonError::into_inner);
         let key = (network.to_string(), peer);
         shown.get(&key).is_some_and(|s| s.tries)
+    }
+
+    /// Whether it just went down for a loss, and looks whether that is gone.
+    pub fn checks(&self, network: &str, peer: SiteId) -> bool {
+        let shown = self.inner.shown.read();
+        let shown = shown.unwrap_or_else(PoisonError::into_inner);
+        let key = (network.to_string(), peer);
+        shown.get(&key).is_some_and(|s| s.checks)
     }
 
     /// Ends every limit and the task, which writes what it learned.
@@ -1103,6 +1113,8 @@ impl Core {
                         },
                         tries: live.limit.setting == Shape::Auto
                             && law.is_some_and(|t| t.checking() || t.trying()),
+                        checks: live.limit.setting == Shape::Auto
+                            && law.is_some_and(Tunnel::checking),
                     },
                 )
             })

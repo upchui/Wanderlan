@@ -905,8 +905,8 @@ struct Controller {
     /// Total WireGuard traffic at the last CPU sample, including fixed lanes.
     lane_moved: Option<(Instant, u64)>,
     /// The tunnels whose send limit stepped aside for a comparison of two
-    /// numbers.
-    lane_trials: BTreeSet<SiteId>,
+    /// numbers, or for one that is about to begin.
+    lane_lifted: BTreeSet<SiteId>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1544,7 +1544,7 @@ impl Controller {
             lane_laws: BTreeMap::new(),
             lane_cores: crate::lanes::cores::Cores::default(),
             lane_moved: None,
-            lane_trials: BTreeSet::new(),
+            lane_lifted: BTreeSet::new(),
         };
         (ctl, inputs, probe_events, services)
     }
@@ -5115,11 +5115,11 @@ impl Controller {
                             slot: *slot,
                             setting: cfg.local.shape_of(p.peer),
                             missing: applied.limit_missing.clone(),
-                            // (A trial of the lanes: a limit that was
+                            // (A test of the lanes: a limit that was
                             // learned with one number would hold the other
                             // back too. One that is set stays.)
                             lifted: self.runtime.unshaped.contains(&p.peer)
-                                || (self.lane_trial(p.peer)
+                                || (self.lane_lifted.contains(&p.peer)
                                     && cfg.local.shape_of(p.peer) == config::Shape::Auto),
                         });
                     crate::sendlimit::Fed {

@@ -242,6 +242,7 @@ use wanderlan_core::relay;
 
 use super::splice::Counts;
 use super::subflows::Rtts;
+use crate::lanes::auto::Needs;
 use crate::sendlimit::Passed;
 
 /// How long what a peer's legs found holds without a busy tick.
@@ -680,9 +681,36 @@ fn median(values: impl Iterator<Item = f64>) -> f64 {
         .unwrap_or(f64::INFINITY)
 }
 
-/// While the number of lanes is tried ([`crate::lanes::auto`]) the window
-/// is so many times what it was: what more lanes carry more has to fit in.
+/// On more lanes than there were the window follows the aim while they are
+/// tried ([`crate::lanes::auto`]), between so many times what it was: what they
+/// carry more has to fit in, and the queue is to be the one of a line that is
+/// full. On the lanes there were, and where fewer are tried, it stays: it was
+/// found with those. (Twice as large on both numbers it only waited on a line
+/// without a limit per lane, and on one with a limit the round trip of the
+/// lanes there were went from 71 to 110 ms. As large as it was on both, eight
+/// lanes that carried twice as much as four took 7 ms over the aim, and four
+/// stayed.)
+const LANE_LEAST: f64 = 0.5;
 const LANE_TRIAL: f64 = 2.0;
+/// So many times what it was a leg has to have room for there, where its
+/// window grew as much, else memory is the limit: a gain of 40 % still shows,
+/// and from 10 % on more lanes stay.
+const LANE_ROOM: f64 = 1.5;
+/// Memory is the limit of a peer's legs where those it holds back carry at
+/// least one part in so many. (Less makes no difference to what the lanes
+/// carry: a sleeping console beside an upload sent 128 bytes in a second
+/// from a buffer of 64 KiB, and no test of the lanes began.)
+const SHORT_PART: u64 = 10;
+/// A test of the lanes gives way where the round trip was too long in so many
+/// ticks in a row, far too long in half as many ([`Peer::lateness`]).
+const LATE_TICKS: u8 = 4;
+/// Too long is so many times what the last [`TOOK`] ticks before the test took
+/// (all but the longest tenth of them), on the number of lanes they had.
+/// (By a round trip without load and what a busy line takes longer, no test
+/// on a busy cell came to its end: one of 60 ms at rest took 146 in the
+/// median of an upload.)
+const LATE: f64 = 1.25;
+const TOOK: usize = 30;
 /// The caps try nothing once the last start, push, dip or drain is this long
 /// ago.
 const QUIET: Duration = Duration::from_secs(3);
@@ -694,11 +722,15 @@ pub struct Worked {
     pub backlog_ns: u64,
     /// Only legs had a backlog whose devices take nothing.
     pub held: bool,
-    /// A sending leg ran into a memory grant or the other end's window.
+    /// Legs that carry much of it ([`SHORT_PART`]) ran into a memory grant or
+    /// the other end's window.
     pub memory_bound: bool,
     /// Last raw reply, separate from the smoothed RTT used for sizing.
     pub ping: Option<(Instant, Duration)>,
-    /// The caps try another window, or did just now.
+    /// The round trip the caps aim at (µs; `None`: there are none).
+    pub aim_us: Option<u32>,
+    /// The caps try another window, or did just now, or have to end a test
+    /// of the lanes for the round trip.
     pub tries: bool,
     /// Another's upload fills the line beside them: more lanes would only
     /// take more of what is its own.
@@ -717,6 +749,49 @@ pub struct View {
     pub rtt_us: u32,
     /// The round trip aimed at (µs).
     pub aim_us: u32,
+}
+
+/// The cap of a leg into its counts, and how much of it the leg has to have
+/// room for: all of it, but where that `grown` times larger for a test of
+/// more lanes ([`LANE_ROOM`]).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn give(counts: &Counts, cap: u32, grown: f64) {
+    let needs = (f64::from(cap) * (LANE_ROOM / grown).min(1.0)) as u32;
+    counts.needs.store(needs, Ordering::Relaxed);
+    counts.cap.store(cap, Ordering::Relaxed);
+}
+
+/// What the legs of a peer sent in a tick: those with a backlog that memory
+/// held back (a grant, or the other end's window), and the others.
+#[derive(Debug, Default)]
+struct Short {
+    held: u64,
+    rest: u64,
+    /// One of either had a backlog.
+    waits: [bool; 2],
+}
+
+impl Short {
+    /// One more leg, `marked` where it had less room than its cap. (One
+    /// without a backlog had enough.)
+    fn add(&mut self, marked: bool, d: &Moved) {
+        let busy = d.ns >= ns(BUSY_MIN);
+        let sum = if marked && busy {
+            &mut self.held
+        } else {
+            &mut self.rest
+        };
+        *sum = sum.saturating_add(d.out);
+        self.waits[usize::from(marked)] |= busy;
+    }
+
+    /// Memory is what limits them together: those it holds back carry much
+    /// of it, or only they had a backlog.
+    fn limits(&self) -> bool {
+        let [rest, held] = self.waits;
+        held && (!rest
+            || self.held.saturating_mul(SHORT_PART) >= self.held.saturating_add(self.rest))
+    }
 }
 
 /// The caps of a run.
@@ -1115,8 +1190,21 @@ struct Peer {
     only_held: bool,
     memory_bound: bool,
     varied: Option<Instant>,
-    /// Its number of lanes is tried ([`Caps::set_trials`]).
-    lane_trial: bool,
+    /// What a test of its lanes needs, the number of lanes it had without one
+    /// last ([`Caps::set_lanes`]), whether a dip or a push came since it
+    /// asked, and for how long its round trip was too long ([`LATE_TICKS`]).
+    test: Option<Needs>,
+    lanes: u8,
+    had_turn: bool,
+    too_late: u8,
+    /// Whether they are on that number now, that they just went to a larger
+    /// one, and how many times the window it was they have there
+    /// ([`LANE_TRIAL`]).
+    usual: bool,
+    turned: bool,
+    grown: f64,
+    /// The round trips (µs) of the last [`TOOK`] ticks under load before it.
+    took: VecDeque<f64>,
 }
 
 /// The round trips of the daemon's probes of a peer while the relay moved
@@ -1596,6 +1684,12 @@ impl Peer {
             let best = &mut self.known[usize::from(self.legs > 1)].best;
             *best = Some(best.unwrap_or(0.0).max(tick.wire * CARRIES));
         }
+        // (A test of the lanes waits for a quiet line: what can wait does,
+        // but one dip where the round trip asks for it, or one push for a
+        // lane that is stuck, and all of them where the round trip is long.
+        // On a line with a limit per lane, whose queue no probe sees, all
+        // lanes look stuck: a push in every five seconds.)
+        let still = self.test.is_some() && self.lateness(tick.rtt, aim) == Some(0);
         match self.phase {
             // (Grown by the probes. A start that the LAN holds back goes on;
             // one that gets no longer round trip ends too: no probe is
@@ -1683,11 +1777,13 @@ impl Peer {
                     && self.doubt.is_some()
                     && self.ticks.len() < SURE
                     && tick.rtt > aim + (aim - self.base(aim)) * DIP_OVER;
-                self.steady(now, tick, (aim, over), full, peer);
+                self.steady(now, tick, (aim, over), full, still, peer);
                 if self.phase == Phase::Steady
                     && (self.wants_dip(now, over, first, full, window)
                         || (far || soon) && full && self.push.is_none())
+                    && !(still && self.had_turn)
                 {
+                    self.had_turn = true;
                     self.dip = before;
                     self.prior = before.map(|b| (b, self.loaded));
                     self.dip_last = tick.wire;
@@ -1696,7 +1792,7 @@ impl Peer {
                     self.above = None;
                     self.retry = std::mem::take(&mut self.again);
                     self.phase = Phase::Dip;
-                } else if full {
+                } else if full && !still {
                     self.tries(now, aim);
                 }
             }
@@ -1715,13 +1811,15 @@ impl Peer {
 
     /// A steady tick that is no dip: the window's step, the outcome of a
     /// push, the best rate, the next push.
-    /// (`over`: [`Self::over`] with this tick.)
+    /// (`over`: [`Self::over`] with this tick; `still`: a push waits, but
+    /// the first for a lane that is stuck.)
     fn steady(
         &mut self,
         now: Instant,
         tick: Tick,
         (aim, over): (f64, Option<bool>),
         full: bool,
+        still: bool,
         peer: Ipv4Addr,
     ) {
         let bucket = usize::from(self.legs > 1);
@@ -1761,8 +1859,10 @@ impl Peer {
             && self.ticks.len() >= STEADY
             && let Some(before) = mean_of(self.ticks.make_contiguous())
             && (low || unknown || self.check || held || self.stuck(before.share))
+            && (!still || !self.had_turn && !held && self.stuck(before.share))
         {
             self.check = false;
+            self.had_turn = true;
             self.push = Some(Push {
                 aim,
                 before,
@@ -2369,8 +2469,7 @@ impl Peer {
             Phase::Push => window * PUSH,
             Phase::Dip => window * self.dip_part,
             Phase::Drain => window * DRAINS * self.least().map_or(1.0, |l| l / aim),
-            _ if self.lane_trial => window * LANE_TRIAL,
-            _ => window,
+            _ => window * self.grown(),
         })
     }
 
@@ -2385,6 +2484,60 @@ impl Peer {
         }
         let keeps = LIMIT_KEEPS[self.legs.clamp(1, 4) - 1];
         self.lets_out * aim / 1e6 / self.share(self.legs).min(keeps) * ROOM
+    }
+
+    /// More lanes are tried: the window may grow for them.
+    fn tries_more(&self) -> bool {
+        self.test == Some(Needs::More)
+    }
+
+    /// How many times the window the legs have for that (1: on the lanes
+    /// there were, or no such test).
+    fn grown(&self) -> f64 {
+        if self.tries_more() && !self.usual {
+            self.grown.clamp(LANE_LEAST, LANE_TRIAL)
+        } else {
+            1.0
+        }
+    }
+
+    /// A tick with the round trip `rtt` while more lanes are tried, at the
+    /// aim `aim` (µs): the window for them follows it. (Half way each time:
+    /// one tick tells it to a sixth or so. A line that took longer than the
+    /// aim before the test does so with any window.)
+    fn follow_more(&mut self, rtt: f64, aim: f64) {
+        if self.usual || !self.tries_more() || std::mem::take(&mut self.turned) {
+            return;
+        }
+        let took = self.took.iter().copied();
+        let aim = if self.took.is_empty() {
+            aim
+        } else {
+            aim.max(median(took))
+        };
+        self.grown = (self.grown * (aim / rtt).sqrt()).clamp(LANE_LEAST, LANE_TRIAL);
+    }
+
+    /// Two numbers of its lanes are compared right now.
+    fn compared(&self) -> bool {
+        matches!(self.test, Some(Needs::Fewer | Needs::More))
+    }
+
+    /// How much too long the round trip `rtt` of a tick is for a test of the
+    /// lanes, at the aim `aim` (µs): 2 over twice what the line took before
+    /// it, and what a busy line takes longer by itself; 1 over that
+    /// ([`LATE`]) on the lanes it had then. `None`: on fewer, which take up
+    /// to twice as long with the same window where they carry half, and on
+    /// more, whose window grows, that says nothing.
+    fn lateness(&self, rtt: f64, aim: f64) -> Option<u8> {
+        let mut took: Vec<f64> = self.took.iter().copied().collect();
+        took.sort_by(f64::total_cmp);
+        let took = took.get(took.len() * 9 / 10).copied().unwrap_or(0.0);
+        let took = took.max(aim);
+        if rtt > took * LANE_TRIAL + OVER_BUSY {
+            return Some(2);
+        }
+        self.usual.then(|| u8::from(rtt > took * LATE))
     }
 
     /// A push compares the same set of rates before, during and after it.
@@ -2433,6 +2586,7 @@ impl Peer {
         self.beside = None;
         self.freed = None;
         self.used = None;
+        self.took.clear();
     }
 
     /// The log's line of a busy tick (at trace), and of the caps now and
@@ -2697,26 +2851,46 @@ impl Caps {
         Some((each as u32).clamp(least.min(self.max), self.max))
     }
 
-    /// The peers whose number of lanes is tried now: their window is larger
-    /// ([`LANE_TRIAL`]) and stays as it is, and nothing is learned from what
-    /// their legs do, which two numbers of lanes share. After it the next
-    /// ticks settle first, and a push may come at once (the window may not
-    /// fit the number that was found).
-    pub fn set_trials(&mut self, peers: &BTreeSet<Ipv4Addr>) {
+    /// The lanes each peer's legs are sent on now, and what a test of their
+    /// number needs. While two numbers are compared the window stays as it
+    /// is (but follows the aim on more lanes: [`LANE_TRIAL`]), and nothing is
+    /// learned from what the legs do, which both share. After it the next
+    /// ticks settle first, and where it found another number a push may come
+    /// at once: the window may not fit that. (After every test it came, and
+    /// the next one waited for its outcome.)
+    pub fn set_lanes(&mut self, lanes: &BTreeMap<Ipv4Addr, (u8, Option<Needs>)>) {
         for (peer, p) in &mut self.peers {
-            let trial = peers.contains(peer);
-            if p.lane_trial == trial {
-                continue;
+            let (lanes, test) = lanes.get(peer).copied().unwrap_or((p.lanes, None));
+            let (compared, grown) = (p.compared(), p.tries_more().then_some(p.grown));
+            if p.test.is_none() {
+                p.had_turn = false;
             }
-            p.lane_trial = trial;
-            p.unsettle();
-            p.next_push = 0;
+            p.test = test;
+            if p.compared() != compared {
+                p.unsettle();
+                p.too_late = 0;
+                p.grown = 1.0;
+            }
+            if !p.compared() {
+                if compared && p.lanes != lanes {
+                    p.next_push = 0;
+                    // (More hold from now on, and theirs is known.)
+                    let grown = grown.unwrap_or(1.0);
+                    p.window = p.window.map(|w| w * grown);
+                }
+                p.lanes = lanes;
+            }
+            let usual = p.lanes == lanes;
+            p.turned |= p.usual && !usual;
+            p.usual = usual;
         }
     }
 
     /// What the legs of `peer` did up to the last tick, for the law of its
     /// lanes.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn worked(&self, now: Instant, peer: Ipv4Addr) -> Worked {
+        let queue_ms = self.queue(peer).0;
         self.peers
             .get(&peer)
             .map_or_else(Worked::default, |p| Worked {
@@ -2724,6 +2898,10 @@ impl Caps {
                 held: p.only_held,
                 memory_bound: p.memory_bound,
                 ping: None,
+                aim_us: p
+                    .aim(p.legs, queue_ms)
+                    .filter(|_| queue_ms > 0)
+                    .map(|aim| aim as u32),
                 tries: p
                     .varied
                     .is_some_and(|at| now.saturating_duration_since(at) < QUIET),
@@ -2860,7 +3038,7 @@ impl Caps {
             return;
         };
         if load.ns == 0
-            || p.lane_trial
+            || p.compared()
             || p.beside.is_some()
             || matches!(p.phase, Phase::Push | Phase::Drain | Phase::Dip)
         {
@@ -3059,7 +3237,8 @@ impl Caps {
                 counts.anew.store(p.anew, Ordering::Relaxed);
             }
             let bound = self.bound(*peer, self.sending.contains(id));
-            counts.cap.store(least(cap, bound), Ordering::Relaxed);
+            let grown = self.peers.get(peer).map_or(1.0, Peer::grown);
+            give(counts, least(cap, bound), grown);
         }
     }
 
@@ -3089,14 +3268,18 @@ impl Caps {
         Self::hold(&mut self.held, &moved);
         // Only this tick consumes the marker. Faster cap samples must not
         // clear it, and an idle leg must not veto an unrelated transfer.
-        let mut constrained = BTreeSet::new();
-        for ((_, peer, counts), (_, _, d)) in legs.iter().zip(&moved) {
-            if counts.memory_bound.load(Ordering::Relaxed)
-                && counts.memory_bound.swap(false, Ordering::Relaxed)
-                && (d.ns != 0 || d.out != 0)
-            {
-                constrained.insert(*peer);
+        let mut short: BTreeMap<Ipv4Addr, Short> = BTreeMap::new();
+        for ((id, peer, counts), (_, _, d)) in legs.iter().zip(&moved) {
+            let marked = counts.memory_bound.load(Ordering::Relaxed)
+                && counts.memory_bound.swap(false, Ordering::Relaxed);
+            if marked && (d.ns != 0 || d.out != 0) {
+                trace!(
+                    "Lane relay: split {id} to {peer} had less room than its cap: {} bytes, data waited {} ms",
+                    d.out,
+                    d.ns / 1_000_000
+                );
             }
+            short.entry(*peer).or_default().add(marked, d);
         }
         let run: BTreeSet<u64> = moved.iter().map(|(id, ..)| *id).collect();
         self.seen.retain(|id, _| run.contains(id));
@@ -3138,7 +3321,7 @@ impl Caps {
         // (The legs to all peers check at once: those to one would find the
         // queue of those to another. Those whose number of lanes is tried do
         // not check, and the others do not wait for them.)
-        let due = |p: &Peer| p.busy > 0 && !p.lane_trial && p.beside.is_some_and(|b| b.next <= 1);
+        let due = |p: &Peer| p.busy > 0 && !p.compared() && p.beside.is_some_and(|b| b.next <= 1);
         let check = self.peers.values().any(due);
         let mut ended = false;
         self.peers.retain(|peer, p| {
@@ -3152,7 +3335,7 @@ impl Caps {
             p.idle.moved(now, carried, load.busy > 0);
             p.waited = p.waited.saturating_add(load.ns);
             p.only_held = load.held > 0 && load.busy == 0;
-            p.memory_bound = constrained.contains(peer);
+            p.memory_bound = short.get(peer).is_some_and(Short::limits);
             if queue_ms == 0 {
                 // (Not capped: nothing of its transfers.)
                 if p.window.is_some() {
@@ -3245,8 +3428,22 @@ impl Caps {
                         share,
                         wire,
                     };
-                    if !p.lane_trial {
+                    if p.test.is_none() {
+                        p.took.truncate(TOOK - 1);
+                        p.took.push_front(rtt);
+                    }
+                    if !p.compared() {
                         p.steer(now, tick, full, queue_ms, *peer);
+                    } else {
+                        // (Longer than two numbers of lanes make it: the
+                        // line got slower, or another's upload is there.
+                        // The test gives way, and the caps see to it.)
+                        let aim = p.aim(p.legs, queue_ms).unwrap_or(f64::INFINITY);
+                        p.too_late = match p.lateness(rtt, aim) {
+                            Some(0) => 0,
+                            by => p.too_late.saturating_add(by.unwrap_or(0)),
+                        };
+                        p.follow_more(rtt, aim);
                     }
                 } else if p.phase == Phase::Dip {
                     // (No probe told what it took.)
@@ -3259,11 +3456,11 @@ impl Caps {
                 // the same window, whichever of them reaches the limit.)
                 let top = p
                     .aim(p.legs, queue_ms)
-                    .filter(|_| !p.lane_trial)
+                    .filter(|_| !p.compared())
                     .map_or(f64::INFINITY, |aim| p.top(aim));
                 p.window = p.window.map(|w| w.min(top).clamp(least, most));
                 if p.phase == Phase::Steady
-                    && !p.lane_trial
+                    && p.test.is_none()
                     && p.beside.is_none()
                     && p.floor.wants_drain(now)
                 {
@@ -3285,7 +3482,9 @@ impl Caps {
             }
             if p.busy > 0
                 && p.window.is_some()
-                && (p.push.is_some() || !matches!(p.phase, Phase::Steady | Phase::Settle))
+                && (p.push.is_some()
+                    || !matches!(p.phase, Phase::Steady | Phase::Settle)
+                    || p.too_late >= LATE_TICKS)
             {
                 p.varied = Some(now);
             }
@@ -3335,8 +3534,10 @@ impl Caps {
             .then(|| p.cap(p.busy + p.fresh.len(), queue_ms, max))
             .flatten();
         let cap = least(cap, self.bound(peer, true));
-        for c in self.peers.get(&peer).iter().flat_map(|p| &p.fresh) {
-            c.cap.store(cap, Ordering::Relaxed);
+        if let Some(p) = self.peers.get(&peer) {
+            for c in &p.fresh {
+                give(c, cap, p.grown());
+            }
         }
     }
 
@@ -3357,7 +3558,10 @@ impl Caps {
 
 #[cfg(test)]
 mod tests {
+    use wanderlan_core::config::LaneAuto;
+
     use super::*;
+    use crate::lanes::auto::{self, Law, Limits};
 
     const PEER: Ipv4Addr = Ipv4Addr::new(240, 0, 0, 2);
 
@@ -5909,6 +6113,351 @@ mod tests {
         backlog(&legs[1], 900, 1_000_000);
         caps.tick(at + S * 2, &floors(30_000), &Rtts::new(), &legs);
         assert!(!caps.worked(at + S * 2, PEER).memory_bound);
+    }
+
+    #[test]
+    fn memory_limits_a_transfer_only_where_it_holds_back_much_of_it() {
+        // As on a real line: four uploads, and a console beside them that
+        // slept and sent some bytes from a buffer of 64 KiB. Its mark let no
+        // comparison of two numbers of lanes begin.
+        let mut caps = Caps::new(0, relay::LEG_SNDBUF);
+        let mut at = Instant::now();
+        let legs: Vec<Leg> = (1..=5).map(leg).collect();
+        let mut second = |marked: &[(usize, u64, u64)], uploads: u64| {
+            at += S;
+            for l in &legs[..4] {
+                backlog(l, if uploads > 0 { 950 } else { 0 }, uploads);
+            }
+            for (i, ms, bytes) in marked {
+                backlog(&legs[*i], *ms, *bytes);
+                legs[*i].2.memory_bound.store(true, Ordering::Relaxed);
+            }
+            caps.tick(at, &floors(30_000), &Rtts::new(), &legs);
+            caps.worked(at, PEER).memory_bound
+        };
+        assert!(!second(&[(4, 0, 128)], 1_300_000));
+        assert!(!second(&[(4, 0, 496)], 1_300_000));
+        // One that waits for its buffer and carries next to nothing beside
+        // the others, and one of the uploads.
+        assert!(!second(&[(4, 900, 60_000)], 1_300_000));
+        assert!(second(&[(0, 0, 0)], 1_300_000));
+        assert!(second(&[(4, 900, 600_000)], 1_300_000));
+        // Alone it is the transfer.
+        assert!(second(&[(4, 900, 60_000)], 0));
+        assert!(!second(&[(4, 0, 60_000)], 0));
+    }
+
+    /// What the caps need to know of the lanes of [`PEER`].
+    fn on_lanes(n: u8, needs: Option<Needs>) -> BTreeMap<Ipv4Addr, (u8, Option<Needs>)> {
+        [(PEER, (n, needs))].into()
+    }
+
+    fn try_something(lab: &Lab) -> bool {
+        lab.caps.worked(lab.at, PEER).tries
+    }
+
+    #[test]
+    fn where_a_test_of_the_lanes_is_due_the_caps_hold_still() {
+        let mut like = 0;
+        for seed in 1..=8 {
+            let mut lab = busy_cell(seed);
+            lab.over = 0.6;
+            lab.idle(120);
+            // As they like, then asked: what runs ends, one dip at most.
+            lab.run(4, 60);
+            for _ in 0..60 {
+                lab.more(1, 42.0);
+                like += u32::from(try_something(&lab));
+            }
+            let (mut tried, mut late) = (0, 0);
+            for t in 1..=70 {
+                lab.caps.set_lanes(&on_lanes(4, Some(Needs::Quiet)));
+                let ran = lab.more(1, 42.0)[0];
+                // (They have to see to a round trip that is too long.)
+                let p = &lab.caps.peers[&PEER];
+                if p.lateness(ran.rtt * 1e3, p.aim(4, 10).unwrap()) != Some(0) {
+                    late = t + 8;
+                }
+                tried += u32::from(try_something(&lab) && t > 15.max(late));
+            }
+            assert!(tried <= 8, "seed {seed}: still at it for {tried} s");
+        }
+        assert!(like >= 3, "{like} s of 480 without a test");
+    }
+
+    #[test]
+    fn only_a_test_of_more_lanes_gets_a_larger_window() {
+        let mut lab = with_bbr(90.0, 40.0, 4);
+        lab.run(4, 40);
+        let window = lab.caps.peers[&PEER].window;
+        let caps = |lab: &Lab| lab.legs.iter().map(cap).sum::<u32>();
+        let needs = |lab: &Lab| {
+            let each = lab.legs.iter().map(|l| l.2.needs.load(Ordering::Relaxed));
+            each.sum::<u32>()
+        };
+        lab.caps.set_lanes(&on_lanes(4, None));
+        while lab.caps.peers[&PEER].phase != Phase::Steady || try_something(&lab) {
+            lab.caps.set_lanes(&on_lanes(4, Some(Needs::Quiet)));
+            lab.more(1, 40.0);
+        }
+        let before = caps(&lab);
+        for (test, n, gain) in [
+            (Needs::Fewer, 2, 1.0),
+            (Needs::More, 8, 1.0),
+            (Needs::More, 8, 1.6),
+        ] {
+            let rate = lab.line.rate;
+            for (t, lanes) in [4, 4, 4, 4, 4, n, n, n, n, n].into_iter().enumerate() {
+                lab.caps.set_lanes(&on_lanes(lanes, Some(test)));
+                lab.line.rate = if lanes == n { rate * gain } else { rate };
+                let ran = lab.more(1, 40.0)[0];
+                assert!(!try_something(&lab), "{test:?}");
+                let p = &lab.caps.peers[&PEER];
+                let (aim, grown) = (p.aim(4, 10).unwrap() / 1e3, p.grown());
+                let now = f64::from(caps(&lab)) / f64::from(before);
+                let what = format!(
+                    "{test:?}, {gain}, {t}: {:.2}, {:.0} ms, aim {aim:.0}, {now:.2}",
+                    ran.used, ran.rtt
+                );
+                // (What more lanes carry more fits in, and the queue is no
+                // longer than the caps aim at.)
+                assert!((now / grown - 1.0).abs() < 0.05, "{what}");
+                let more = test == Needs::More && lanes == 8;
+                assert!(more || (grown - 1.0).abs() < 1e-9, "{what}");
+                assert!(gain > 1.1 || (0.8..=1.2).contains(&grown), "{what}");
+                assert!(t < 9 || gain < 1.1 || grown >= 1.3, "{what}");
+                assert!(
+                    t % 5 < 3 || ran.used >= 0.9 && ran.rtt <= aim + 5.0,
+                    "{what}"
+                );
+                // (Memory: half more than it was is enough for a test.)
+                let needs = f64::from(needs(&lab)) / f64::from(caps(&lab));
+                assert!((needs - (1.5 / grown).min(1.0)).abs() < 0.01, "{needs:.2}");
+            }
+            lab.line.rate = rate;
+            // The same number after it: the window is the one it was, and no
+            // push comes at once.
+            lab.caps.peers.get_mut(&PEER).unwrap().next_push = 7;
+            lab.caps.set_lanes(&on_lanes(4, None));
+            assert_eq!(lab.caps.peers[&PEER].next_push, 7, "{test:?}");
+            lab.more(1, 40.0);
+            let now = f64::from(caps(&lab)) / f64::from(before);
+            assert!((now - 1.0).abs() < 0.05, "after {test:?}: {now:.2}");
+        }
+        assert!(window.is_some());
+        // Another number: the window may not fit.
+        lab.caps.set_lanes(&on_lanes(8, Some(Needs::More)));
+        lab.caps.set_lanes(&on_lanes(8, None));
+        assert_eq!(lab.caps.peers[&PEER].next_push, 0);
+    }
+
+    #[test]
+    fn more_lanes_get_a_smaller_window_where_theirs_makes_the_queue() {
+        // Each lane has a limit, and what waits there the probe does not see:
+        // the window on four lanes is twice what the line holds, and on eight
+        // the queue is in the line.
+        let mut lab = with_bbr(90.0, 40.0, 4);
+        lab.run(4, 40);
+        lab.caps.set_lanes(&on_lanes(4, None));
+        while lab.caps.peers[&PEER].phase != Phase::Steady || try_something(&lab) {
+            lab.caps.set_lanes(&on_lanes(4, Some(Needs::Quiet)));
+            lab.more(1, 40.0);
+        }
+        let fits = lab.caps.peers[&PEER].window.unwrap();
+        lab.caps.set_lanes(&on_lanes(4, Some(Needs::More)));
+        lab.caps.peers.get_mut(&PEER).unwrap().window = Some(fits * 2.0);
+        for t in 0..9 {
+            lab.caps.set_lanes(&on_lanes(8, Some(Needs::More)));
+            let ran = lab.more(1, 40.0)[0];
+            let p = &lab.caps.peers[&PEER];
+            let aim = p.aim(4, 10).unwrap() / 1e3;
+            let what = format!("{t}: {:.2}, {:.0} ms, {:.2}", ran.used, ran.rtt, p.grown);
+            assert!((0.5..=1.0).contains(&p.grown), "{what}");
+            assert!(ran.used >= 0.9, "{what}");
+            assert!(t < 5 || ran.rtt <= aim + 5.0, "{what}, aim {aim:.0}");
+        }
+        // On the lanes there were it is the one they had, and where eight
+        // stay it is theirs.
+        lab.caps.set_lanes(&on_lanes(4, Some(Needs::More)));
+        assert!((lab.caps.peers[&PEER].grown() - 1.0).abs() < 1e-9);
+        lab.caps.set_lanes(&on_lanes(8, None));
+        let stays = lab.caps.peers[&PEER].window.unwrap();
+        assert!((0.9..=1.3).contains(&(stays / fits)), "{stays} {fits}");
+    }
+
+    #[test]
+    fn a_test_of_the_lanes_ends_where_the_round_trip_gets_long() {
+        // The line falls to a sixth, or by half, in the middle of a
+        // comparison: the caps get it back as without one.
+        let fall = |test: Option<Needs>, part: f64| {
+            // (Legs whose congestion control lets the whole window on the way.)
+            let mut lab = Lab::new(Line::new(90.0, 40.0, 0.0));
+            lab.idle(60);
+            lab.run(4, 40);
+            // (In turns on the lanes there were, and on the other number.)
+            let other = if test == Some(Needs::More) { 8 } else { 2 };
+            let on = |t: usize| if (t / 5).is_multiple_of(2) { 4 } else { other };
+            lab.caps.set_lanes(&on_lanes(4, None));
+            for t in 0..30 {
+                lab.caps.set_lanes(&on_lanes(on(t), test));
+                lab.more(1, 40.0);
+                assert!(
+                    t < 5 || test.is_none() || !try_something(&lab),
+                    "{test:?}: {t}"
+                );
+            }
+            lab.line.rate /= part;
+            let mut ended = None;
+            let mut got = Vec::new();
+            for t in 1..=40 {
+                let test = test.filter(|_| ended.is_none());
+                let lanes = if test.is_some() { on(t) } else { 4 };
+                lab.caps.set_lanes(&on_lanes(lanes, test));
+                got.extend(lab.more(1, 40.0));
+                if test.is_some() && try_something(&lab) {
+                    ended = Some(t);
+                }
+            }
+            let (used, rtt) = sums(&got[12..]);
+            (ended, used, rtt)
+        };
+        for (test, part, least) in [
+            (Needs::Fewer, 6.0, 4),
+            (Needs::More, 6.0, 4),
+            (Needs::Fewer, 2.0, 10),
+        ] {
+            let (_, alone, took) = fall(None, part);
+            let (ended, used, rtt) = fall(Some(test), part);
+            let what = format!("{test:?} / {part}: {ended:?}, {used:.2}, {rtt:.0} ms");
+            assert!(ended.is_some_and(|t| t <= least), "{what}");
+            assert!(
+                used >= alone - 0.05 && rtt <= took + 10.0,
+                "{what}, alone {alone:.2}, {took:.0} ms"
+            );
+        }
+    }
+
+    /// What [`with_the_law`] told: what the legs used of what the lanes that
+    /// hold carry, the round trip, the law, its changes, and when its trials
+    /// ended.
+    struct Ran {
+        used: f64,
+        rtt: f64,
+        law: Law,
+        changes: Vec<(usize, u8)>,
+        ends: Vec<usize>,
+    }
+
+    /// `secs` of four legs on `lab`, whose line carries `rate` (Mbit/s) with
+    /// so many lanes, under the caps and the law of the lanes.
+    fn with_the_law(
+        lab: &mut Lab,
+        seed: u64,
+        secs: usize,
+        floor: f64,
+        rate: impl Fn(u8) -> f64,
+    ) -> Ran {
+        let limits = Limits::new(&LaneAuto::default(), 8, 4);
+        let mut law = Law::new(limits, None, 0.0, seed);
+        lab.line.rate = rate(4) * 125_000.0;
+        lab.begin(4);
+        let (mut waited, mut used, mut rtts) = (0, 0.0, Vec::new());
+        let (mut changes, mut ends, mut before) = (Vec::new(), Vec::new(), false);
+        for t in 1..=secs {
+            let lanes = law.lanes();
+            lab.line.rate = rate(lanes) * 125_000.0;
+            let ran = lab.more(1, floor)[0];
+            used += ran.used * rate(lanes) / rate(law.active());
+            rtts.push(ran.rtt);
+            let worked = lab.caps.worked(lab.at, PEER);
+            let backlog = worked.backlog_ns - std::mem::replace(&mut waited, worked.backlog_ns);
+            let s = auto::Second {
+                span: 1.0,
+                bytes: (ran.used * lab.line.rate) as u64,
+                backlog: (backlog as f64 / 1e9).min(1.0),
+                relayed: 1.0,
+                receiver: worked.held,
+                memory_bound: worked.memory_bound,
+                ping_us: Some((ran.rtt * 1e3) as u32),
+                aim_us: worked.aim_us,
+                shaped: false,
+                spread: 8,
+                there: 8,
+                full: false,
+                room: true,
+                free: !worked.beside,
+                tries: worked.tries,
+            };
+            if let Some(change) = law.tick(t as f64, &s) {
+                changes.push((t, change.to));
+            }
+            if std::mem::replace(&mut before, law.trying()) && !law.trying() {
+                ends.push(t);
+            }
+            lab.caps.set_lanes(&on_lanes(law.lanes(), law.needs()));
+        }
+        rtts.sort_by(f64::total_cmp);
+        Ran {
+            used: used / secs as f64,
+            rtt: rtts[rtts.len() / 2],
+            law,
+            changes,
+            ends,
+        }
+    }
+
+    #[test]
+    fn under_the_caps_a_test_of_the_lanes_gets_its_result_within_minutes() {
+        // A line whose wait varies as that of the real one does, and a busy
+        // cell. Without a limit per lane two carry as much as four, with one
+        // eight carry more.
+        // The test costs the transfers nothing.
+        let steady = |seed: u64| {
+            let mut lab = Lab::new(Line::new(90.0, 40.0, 20.0));
+            lab.line.random = seed * 0x1234_5678_9abc_def1;
+            lab.keeps = 2.9;
+            lab
+        };
+        for (name, floor, all) in [("steady", 40.0, 90.0), ("cell", 42.0, 40.0)] {
+            let line: fn(u64) -> Lab = if name == "steady" { steady } else { busy_cell };
+            let (mut with, mut without) = (0.0, 0.0);
+            for seed in 1..=8 {
+                let lab = || {
+                    let mut lab = line(seed);
+                    lab.over = 0.6;
+                    lab.idle(120);
+                    lab
+                };
+                let what = |ran: &Ran| {
+                    format!(
+                        "{name} {seed}: {:.3}, {:.0} ms, {:?}, {:?}, {:?}, {:?}",
+                        ran.used,
+                        ran.rtt,
+                        ran.changes,
+                        ran.ends,
+                        ran.law.test(600.0),
+                        ran.law.pairs()
+                    )
+                };
+                let mut alone = lab();
+                alone.begin(4);
+                let alone = sums(&alone.more(600, floor));
+                let free = with_the_law(&mut lab(), seed, 600, floor, |_| all);
+                let told = format!("{}, alone {alone:.3?}", what(&free));
+                assert!([2, 4].contains(&free.law.active()), "{told}");
+                assert!(free.ends.first().is_some_and(|t| *t <= 360), "{told}");
+                assert!(free.used >= alone.0 - 0.06, "{told}");
+                assert!(free.rtt <= alone.1 + 10.0, "{told}");
+                (with, without) = (with + free.used / 8.0, without + alone.0 / 8.0);
+                let each = |lanes: u8| (f64::from(lanes) * all / 7.0).min(all);
+                let limited = with_the_law(&mut lab(), seed, 600, floor, each);
+                assert_eq!(limited.law.active(), 8, "{}", what(&limited));
+            }
+            assert!(
+                with >= without - 0.02,
+                "{name}: {with:.3}, alone {without:.3}"
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use tracing::debug;
+use tracing::{debug, trace};
 use wanderlan_core::api::{self, Level};
 use wanderlan_core::config::{LaneKey, Shape};
 use wanderlan_core::desired::WgSpec;
@@ -21,7 +21,7 @@ use wanderlan_core::sys::WgDevice;
 
 use super::Controller;
 use super::lanes::LaneDevices;
-use crate::lanes::auto::{Change, FoundFile, Law, Limits, Second, Test, Why};
+use crate::lanes::auto::{Change, FoundFile, Law, Limits, Needs, Second, Test, Why};
 use crate::perf::CpuTimes;
 use crate::relay::LaneLoad;
 
@@ -78,13 +78,16 @@ fn between(
 ) -> Option<Second> {
     let span = now.at.checked_duration_since(before.at)?.as_secs_f64();
     let bytes = now.bytes.checked_sub(before.bytes)?;
+    // (What it sent once more is its own too: on a line that drops much, the
+    // tunnel sent half more than was acknowledged.)
+    let moved = bytes.saturating_add(now.again.checked_sub(before.again)?);
     let waited = now
         .worked
         .backlog_ns
         .checked_sub(before.worked.backlog_ns)?;
     let sent = sent.checked_sub(*sent_before)?;
     #[allow(clippy::cast_precision_loss)]
-    let (relayed, waited) = (bytes as f64 / sent.max(1) as f64, waited as f64 / 1e9);
+    let (relayed, waited) = (moved as f64 / sent.max(1) as f64, waited as f64 / 1e9);
     (span > 0.0).then(|| Second {
         span,
         bytes,
@@ -98,12 +101,14 @@ fn between(
             (at <= now.at && elapsed >= rtt && !rtt.is_zero())
                 .then(|| u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX))
         }),
+        aim_us: now.worked.aim_us,
         shaped: false,
         spread: now.spread,
         there: 1,
         full: false,
         room: true,
-        free: !now.worked.tries && !now.worked.beside,
+        free: !now.worked.beside,
+        tries: now.worked.tries,
     })
 }
 
@@ -133,6 +138,15 @@ impl Controller {
         self.lane_laws
             .get(&peer)
             .is_some_and(|l| l.law.running() && !self.lane_force.contains_key(&peer))
+    }
+
+    /// What a test of the number of lanes to `peer` needs of the caps of the
+    /// relay's connections and of the send limit now.
+    pub(super) fn lane_needs(&self, peer: SiteId) -> Option<Needs> {
+        let law = self.lane_laws.get(&peer);
+        law.filter(|_| !self.lane_force.contains_key(&peer))?
+            .law
+            .needs()
     }
 
     /// The flags of this box's note to `peer`.
@@ -230,7 +244,7 @@ impl Controller {
             core_full,
             core_busy,
             why: last.why.as_str().to_string(),
-            why_text: last.text(),
+            why_text: law.law.why_text(),
             since_secs: secs(now - last.at),
             test: test.as_str().to_string(),
             test_of: match test {
@@ -241,6 +255,7 @@ impl Controller {
                 Test::Waiting(left) => Some(secs(left)),
                 _ => None,
             },
+            test_pairs: law.law.pairs().and_then(|n| u32::try_from(n).ok()),
             settings,
         }
     }
@@ -301,7 +316,7 @@ impl Controller {
             let (tx, _) = Self::wireguard_moved(spec, base, devices, peer);
             self.tick_lane_law(spec, peer, tx, now);
         }
-        self.lift_for_trials();
+        self.lift_for_tests();
         said != self.lane_says()
     }
 
@@ -402,12 +417,12 @@ impl Controller {
         };
         let Some(counted) = counted else {
             law.last = None;
-            law.law.interrupt();
+            law.law.interrupt("the relay counted nothing");
             return;
         };
         if law.last.as_ref().is_some_and(|(l, _)| l.at == counted.0.at) {
             if counted.0.at.elapsed() > Duration::from_secs(2) {
-                law.law.interrupt();
+                law.law.interrupt("the counts of the relay are old");
             }
             return;
         }
@@ -416,7 +431,7 @@ impl Controller {
             .replace(counted)
             .and_then(|l| between(&l, &counted))
         else {
-            law.law.interrupt();
+            law.law.interrupt("the counts of the relay began anew");
             return;
         };
         // (Lanes count from lane 0 on: one that does not run takes those
@@ -441,9 +456,10 @@ impl Controller {
             && other.is_none_or(|p| p == peer)
             && (!says(LaneNote::TRIAL) || (running && first))
             && !self.lane_force.contains_key(&peer);
+        // (Lifted while it runs.)
+        s.tries |= !running && self.limits.tries(&self.network, peer);
         // RPS and CPU placement affect other tunnels on the same box too.
-        let busy = (!running && self.limits.tries(&self.network, peer))
-            || self.lifts.holds(peer)
+        let busy = self.lifts.holds(peer)
             || self
                 .tuning
                 .values()
@@ -455,6 +471,12 @@ impl Controller {
         let change = law.law.tick(at, &s);
         let wants = law.law.wants();
         law.wants = law.wants.max(wants);
+        let (told, lanes, test) = (law.law.told(), law.law.lanes(), law.law.test(at));
+        let name = self.peer_label(peer);
+        trace!("WireGuard lanes to \"{name}\": {lanes} now, test {test:?}, {s:?}");
+        for what in told {
+            debug!("WireGuard lanes to \"{name}\": the comparison {what}");
+        }
         if let Some(change) = change {
             self.tell_lane_change(peer, &change);
         }
@@ -474,31 +496,39 @@ impl Controller {
         );
     }
 
-    /// The send limits as the trials of now need them: whatever began or
+    /// The send limits as the tests of now need them: whatever began or
     /// ended one (the law, another setting, a tunnel that is gone).
-    fn lift_for_trials(&mut self) {
-        let running: BTreeSet<SiteId> = self
+    fn lift_for_tests(&mut self) {
+        let lifted: BTreeSet<SiteId> = self
             .lane_laws
             .keys()
             .copied()
-            .filter(|p| self.lane_trial(*p))
+            .filter(|p| match self.lane_needs(*p) {
+                // (Before the test, so that the window of the caps finds the
+                // line without it. Where it just went down for a loss it
+                // looks first whether that is gone.)
+                Some(Needs::Quiet) => {
+                    self.lane_lifted.contains(p) || !self.limits.checks(&self.network, *p)
+                }
+                needs => needs.is_some(),
+            })
             .collect();
-        let before = std::mem::replace(&mut self.lane_trials, running);
-        for peer in before.symmetric_difference(&self.lane_trials) {
-            self.lift_for_trial(*peer);
+        let before = std::mem::replace(&mut self.lane_lifted, lifted);
+        for peer in before.symmetric_difference(&self.lane_lifted) {
+            self.lift_for_test(*peer);
         }
     }
 
-    /// The send limit of the tunnel to `peer` steps aside for a trial, and
+    /// The send limit of the tunnel to `peer` steps aside for a test, and
     /// comes back after it: what it learned with one number of lanes would
     /// hold the other one back too. One with a rate that is set stays.
-    fn lift_for_trial(&self, peer: SiteId) {
+    fn lift_for_test(&self, peer: SiteId) {
         let auto = self
             .config
             .as_ref()
             .is_some_and(|c| c.local.shape_of(peer) == Shape::Auto);
         if auto {
-            let lifted = self.lane_trial(peer) || self.runtime.unshaped.contains(&peer);
+            let lifted = self.lane_lifted.contains(&peer) || self.runtime.unshaped.contains(&peer);
             self.limits.lift(&self.network, peer, lifted);
         }
     }
@@ -560,6 +590,7 @@ mod tests {
         let load = |ms: u64, bytes, waited_ms: u64| LaneLoad {
             at: start + Duration::from_millis(ms),
             bytes,
+            again: 0,
             spread: 8,
             worked: crate::relay::Worked {
                 backlog_ns: waited_ms * 1_000_000,
@@ -575,6 +606,9 @@ mod tests {
         assert!((s.span - 1.25).abs() < 1e-9 && (s.backlog - 0.8).abs() < 1e-9);
         assert!((s.relayed - 0.8).abs() < 1e-9);
         let mut now = load(1250, 9000, 1050);
+        now.again = 1500;
+        let s = between(&(load(0, 1000, 50), 2000), &(now, 12_000)).unwrap();
+        assert!(s.bytes == 8000 && (s.relayed - 0.95).abs() < 1e-9);
         now.worked.memory_bound = true;
         let before = (load(0, 1000, 50), 2000);
         let sample = |ms| (start + Duration::from_millis(ms), Duration::from_millis(32));
@@ -590,7 +624,7 @@ mod tests {
             let mut now = load(1250, 9000, 1050);
             (now.worked.tries, now.worked.beside) = (tries, beside);
             let s = between(&(load(0, 1000, 50), 2000), &(now, 12_000)).unwrap();
-            assert!(!s.free, "{tries} {beside}");
+            assert_eq!((s.tries, s.free), (tries, !beside));
         }
         // (The legs are new: their counts began again.)
         assert!(between(&(load(0, 1000, 50), 2000), &(load(1000, 10, 50), 3000)).is_none());

@@ -463,6 +463,7 @@ mod tests {
             unacked: 1,
             flight: 1000,
             retrans: 0,
+            again: 0,
             token: 0,
         }
     }

@@ -112,8 +112,9 @@ pub struct Subflow {
     pub unacked: u32,
     /// The bytes of them (the most there are where the kernel does not tell).
     pub flight: u64,
-    /// The segments it sent again since it began.
+    /// The segments it sent again since it began, and their bytes.
     pub retrans: u32,
+    pub again: u64,
     /// The token of its connection on this box, the same for all of its
     /// subflows (0: not told, which needs `CAP_NET_ADMIN`).
     pub token: u32,
@@ -364,6 +365,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         unacked: 0,
         flight: 0,
         retrans: 0,
+        again: 0,
         token: 0,
     };
     for (kind, info) in attrs(&msg[DIAG_MSG..]) {
@@ -381,6 +383,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             s.unacked = u32_at(info, UNACKED_AT).unwrap_or(0);
             s.retrans = u32_at(info, RETRANS_AT).unwrap_or(0);
             let sent = u64_at(info, BYTES_SENT_AT).zip(u64_at(info, BYTES_AGAIN_AT));
+            s.again = u64_at(info, BYTES_AGAIN_AT).unwrap_or(0);
             // (Its SYN can be among what is acknowledged, never in the other.)
             s.flight = sent.map_or(u64::MAX, |(sent, again)| {
                 (sent.saturating_sub(again) + 1).saturating_sub(s.acked)
@@ -610,6 +613,8 @@ const MUCH: u64 = 4;
 pub struct Moved {
     /// The bytes they sent (acknowledged) and received.
     pub bytes: [u64; 2],
+    /// Those they sent once more.
+    pub again: u64,
     /// The fewest subflows of a connection that sent much of it
     /// ([`MUCH`]): it can use no more lanes than that (0: none sent).
     pub spread: u8,
@@ -619,8 +624,8 @@ pub struct Moved {
 #[derive(Debug, Default)]
 pub struct Carried {
     /// By subflow (peer, ports): the bytes it sent that were acknowledged,
-    /// and those it received, at the last sample.
-    last: HashMap<(Ipv4Addr, (u16, u16)), (u64, u64)>,
+    /// those it received, and those it sent again, at the last sample.
+    last: HashMap<(Ipv4Addr, (u16, u16)), [u64; 3]>,
 }
 
 impl Carried {
@@ -637,13 +642,14 @@ impl Carried {
             let moved = out.entry(s.peer).or_default();
             let conn = conns.entry((s.peer, s.token)).or_default();
             conn.1 = conn.1.saturating_add(1);
-            if let Some((acked, received)) = self.last.get(&key) {
+            if let Some([acked, received, again]) = self.last.get(&key) {
                 let sent = s.acked.saturating_sub(*acked);
                 moved.bytes[0] += sent;
                 moved.bytes[1] += s.received.saturating_sub(*received);
+                moved.again += s.again.saturating_sub(*again);
                 conn.0 += sent;
             }
-            now.insert(key, (s.acked, s.received));
+            now.insert(key, [s.acked, s.received, s.again]);
         }
         self.last = now;
         for (peer, moved) in &mut out {
@@ -844,6 +850,7 @@ mod tests {
                     unacked: 5,
                     flight: 2001,
                     retrans: 6,
+                    again: 6000,
                     token: 9,
                 },
                 Subflow {
@@ -860,6 +867,7 @@ mod tests {
                     unacked: 5,
                     flight: 2001,
                     retrans: 6,
+                    again: 6000,
                     token: 9,
                 },
             ]
@@ -1079,6 +1087,7 @@ mod tests {
             unacked: 0,
             flight: 0,
             retrans: 0,
+            again: 0,
             token: 0,
         };
         let mut t = Tally::default();
@@ -1112,17 +1121,32 @@ mod tests {
             unacked: 0,
             flight: 0,
             retrans: 0,
+            again: 0,
             token: 0,
         };
-        let moved = |bytes| BTreeMap::from([(peer, Moved { bytes, spread: 0 })]);
+        let moved = |bytes, again| {
+            let spread = 0;
+            BTreeMap::from([(
+                peer,
+                Moved {
+                    bytes,
+                    again,
+                    spread,
+                },
+            )])
+        };
         let mut c = Carried::default();
         // (A start: what they carried before counts for nothing.)
-        assert_eq!(c.since(&[s(1, 9 << 30, 5 << 30)]), moved([0, 0]));
+        assert_eq!(c.since(&[s(1, 9 << 30, 5 << 30)]), moved([0, 0], 0));
         // One went on, one is new, none went away.
-        let got = c.since(&[s(1, (9 << 30) + 700, (5 << 30) + 30), s(2, 4000, 10)]);
-        assert_eq!(got, moved([700, 30]));
+        let mut one = s(1, (9 << 30) + 700, (5 << 30) + 30);
+        one.again = 90;
+        let mut two = s(2, 4000, 10);
+        two.again = 50;
+        assert_eq!(c.since(&[one, two]), moved([700, 30], 90));
         // The first is gone (its bytes do not count against the others).
-        assert_eq!(c.since(&[s(2, 5000, 10)]), moved([1000, 0]));
+        two.acked = 5000;
+        assert_eq!(c.since(&[two]), moved([1000, 0], 0));
         assert_eq!(c.since(&[]), BTreeMap::new());
     }
 
@@ -1146,6 +1170,7 @@ mod tests {
                 unacked: 0,
                 flight: 0,
                 retrans: 0,
+                again: 0,
                 token,
             })
         };

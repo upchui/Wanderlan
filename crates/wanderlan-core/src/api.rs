@@ -1802,6 +1802,10 @@ pub struct LanesAutoStatus {
     pub test_of: Option<(u8, u8)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_secs: Option<u64>,
+    /// How often the two were compared so far, where the test has begun: it
+    /// goes on with them after a break (missing from a daemon before 1.5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_pairs: Option<u32>,
     /// Its settings by their key in `local.toml`.
     #[serde(default)]
     pub settings: BTreeMap<String, LaneSettingStatus>,
@@ -1859,6 +1863,11 @@ impl LanesAutoStatus {
             }
             _ => "; tests no other number".to_string(),
         });
+        match self.test_pairs {
+            None | Some(0) => {}
+            Some(1) => out.push_str(" (compared once so far)"),
+            Some(n) => out.push_str(&format!(" (compared {n} times so far)")),
+        }
         if self.cores > 0 {
             out.push_str(&format!(
                 "; {} core{} at the end with fewer",
@@ -4465,6 +4474,36 @@ mod tests {
         assert_eq!(
             auto.text(),
             "8 instead of 4 (they carry 23 % more, by 6 comparisons), 12 min ago; tests again in 45 s at the earliest; 4 cores at the end with fewer, the busiest here at 63 %; lanes_max = 8 (set for the box)"
+        );
+        let test = |test: &str, secs, pairs| {
+            let auto = LanesAutoStatus {
+                on: true,
+                why_text: "4 (to start with, nothing is measured yet)".into(),
+                since_secs: 80,
+                test: test.into(),
+                test_of: (test == "running").then_some((2, 4)),
+                test_secs: secs,
+                test_pairs: pairs,
+                ..LanesAutoStatus::default()
+            };
+            auto.text()
+        };
+        let start = "4 (to start with, nothing is measured yet), 80 s ago";
+        assert_eq!(
+            [
+                test("running", None, Some(0)),
+                test("running", None, Some(5)),
+                test("waiting", Some(8), Some(6)),
+                test("no-load", None, Some(1)),
+            ],
+            [
+                format!("{start}; compares 2 and 4 lanes right now"),
+                format!("{start}; compares 2 and 4 lanes right now (compared 5 times so far)"),
+                format!("{start}; tests again in 8 s at the earliest (compared 6 times so far)"),
+                format!(
+                    "{start}; the next test waits for a transfer that fills the line for 20 s (compared once so far)"
+                ),
+            ]
         );
         let none = LanesAutoStatus {
             why_not: Some("4 is set at the other end".into()),

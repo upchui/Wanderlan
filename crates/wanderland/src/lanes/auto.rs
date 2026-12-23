@@ -37,6 +37,14 @@
 //! be interrupted: pairs add up over [`KEEP`]. Between its blocks, and
 //! while it waits for the next transfer, the number found last holds.
 //!
+//! The caps of the relay's connections and the send limit try something on
+//! the line too, most of the time: on a line of 93 Mbit/s one of them did in
+//! two of three seconds, and in eight minutes three pairs began, none of
+//! which was finished. So they take turns. Where a test is due it asks them
+//! to hold still ([`Law::needs`], for [`ASKED`] at most), and after
+//! [`PAIRS_ROW`] pairs they have the line for [`TURN`]. What they do for the
+//! ping they do whoever's turn it is: then the pair is dropped.
+//!
 //! Nothing here knows the clock, the lanes or the relay: the daemon calls
 //! [`Law::tick`] once a second and puts [`Law::lanes`] into force, the tests
 //! run it against lines they make up. Times are seconds, rates bytes per
@@ -67,6 +75,19 @@ const KEEP: f64 = 30.0 * 60.0;
 /// transfer has to fill the line before a pair begins (s).
 const FIRST: f64 = 20.0;
 const RESUME: f64 = 3.0;
+/// The others are asked to hold still at least this long before a pair begins
+/// (s): without the send limit the window of the caps has to find the line
+/// first, and what they try just then ends by itself. At most this long for
+/// nothing, then they are left alone for a while: the first time, twice as
+/// long each time, and the longest.
+const ASKED: (f64, f64) = (5.0, 20.0);
+const PAUSE: (f64, f64) = (30.0, 300.0);
+/// After so many pairs in a row the others have their turn, this long (s).
+/// (Meanwhile the window of the caps stays as it is, whatever the line does:
+/// on a busy cell six in a row cost some transfers a tenth of its rate, three
+/// none, in ten minutes each.)
+const PAIRS_ROW: usize = 3;
+const TURN: f64 = 10.0;
 /// After a result that asks for a change: so long (s) until the trial that
 /// has to confirm it. The same after a change, until the next step.
 const AGAIN: f64 = 20.0;
@@ -83,6 +104,10 @@ const FULL_EVERY: f64 = 5.0 * 60.0;
 const BACKLOG: f64 = 0.8;
 const RELAYED: f64 = 0.7;
 const LEAST: f64 = 250_000.0;
+/// ... and it is this long (s). (Two ticks where one was missed, a
+/// millisecond or two more: seven such in 48 s of a real line were 2.0002 to
+/// 2.0015 s long, and each ended what was compared.)
+const SPAN: std::ops::RangeInclusive<f64> = 0.5..=2.5;
 /// The line counts as another one where the rate over this time (s) of load
 /// is this many times the usual one, or that fraction of it, twice in a
 /// row (a cell does it once now and then). It is looked at from so many such
@@ -97,6 +122,9 @@ const LINE_EVERY: f64 = 5.0 * 60.0;
 /// the most it ends as open. Below [`LANES_REST`] lanes: the second two.
 const PAIRS: (usize, usize) = (4, 12);
 const PAIRS_LOW: (usize, usize) = (8, 24);
+/// A trial of fewer lanes ends after so many where those clearly carry less
+/// ([`Bounds::loses`]).
+const PAIRS_LOSE: usize = 3;
 /// Pairs are never taken for closer together than this (as logarithm).
 const APART: f64 = 0.01;
 /// One-sided bounds of Student's t distribution by the number of values:
@@ -187,8 +215,10 @@ pub struct Second {
     pub receiver: bool,
     /// The local grant or remote window was the limit.
     pub memory_bound: bool,
-    /// A fresh reply of this second, in microseconds.
+    /// A fresh reply of this second, in microseconds, and what the caps of
+    /// the relay's connections aim at (`None`: they have none).
     pub ping_us: Option<u32>,
+    pub aim_us: Option<u32>,
     /// A send limit with a fixed rate held them back.
     pub shaped: bool,
     /// The fewest subflows of a connection that carried much of it: it
@@ -200,9 +230,12 @@ pub struct Second {
     pub full: bool,
     /// All cores of both boxes have room, for a while.
     pub room: bool,
-    /// No other part of the daemon tries something on this line (the cap of
-    /// the relay's connections, the send limit, another tunnel, the peer).
+    /// The line is this box's and this test's alone: no upload of another
+    /// beside it, no test of another tunnel, of the peer or of the box.
     pub free: bool,
+    /// The caps of the relay's connections or the send limit try something
+    /// on it: they hold still soon after they were asked ([`Law::needs`]).
+    pub tries: bool,
 }
 
 impl Second {
@@ -212,7 +245,7 @@ impl Second {
 
     /// It says something about the line.
     fn counts(&self) -> bool {
-        (0.5..=2.0).contains(&self.span)
+        SPAN.contains(&self.span)
             && self.rate() >= LEAST
             && self.relayed >= RELAYED
             && !self.receiver
@@ -229,6 +262,46 @@ impl Second {
     fn fits(&self, n: u8) -> bool {
         self.spread.min(self.there) >= n
     }
+
+    /// Why a second says nothing about `n` lanes, for the log (`None`: it
+    /// does).
+    fn why_not(&self, n: u8) -> Option<String> {
+        let why = if !SPAN.contains(&self.span) {
+            format!("it was {:.4} s long", self.span)
+        } else if self.memory_bound {
+            "memory was the limit".to_string()
+        } else if self.receiver {
+            "the receiver took nothing".to_string()
+        } else if self.shaped {
+            "the send limit that is set was full".to_string()
+        } else if self.rate() < LEAST {
+            "next to nothing was sent".to_string()
+        } else if self.relayed < RELAYED {
+            format!("the relay sent only {:.0} % of it", self.relayed * 100.0)
+        } else if !self.fits(n) {
+            format!(
+                "{} lanes run, and a connection uses {}",
+                self.there, self.spread
+            )
+        } else {
+            return None;
+        };
+        Some(why)
+    }
+}
+
+/// What a test needs of those that steer the tunnel's traffic too: the caps
+/// of the relay's connections ([`crate::relay`]) and the send limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// One is due: they begin nothing that can wait.
+    Quiet,
+    /// Fewer lanes are compared with the number that holds. What that needs
+    /// on the way is known: the window stays as it is.
+    Fewer,
+    /// More lanes are: what they carry more has to fit into the window, as
+    /// far as the round trip lets it grow.
+    More,
 }
 
 /// Which number is tested against the one that holds.
@@ -295,9 +368,7 @@ impl Bounds {
         if n < self.pairs.0 {
             return (None, middle);
         }
-        let off: Vec<f64> = values.iter().map(|v| (v - middle).abs()).collect();
-        // How far the median may be off, from how far the values lie apart.
-        let error = 1.2533 * (1.4826 * median(&off)).max(APART) / (n as f64).sqrt();
+        let error = error(values, middle);
         let sure = |t: &[f64; 25]| t[n.min(t.len() - 1)] * error;
         let verdict = if middle > self.gain.0 && middle - sure(self.gain.2) > self.gain.1 {
             Some(Verdict::Gain)
@@ -308,6 +379,23 @@ impl Bounds {
         };
         (verdict, middle)
     }
+
+    /// Whether the fewer lanes clearly carry less already, by [`PAIRS_LOSE`]
+    /// pairs. (That changes nothing, and each pair more takes the difference
+    /// from the transfers again: on a line with a limit per flow two lanes
+    /// carry half.)
+    fn loses(&self, values: &[f64]) -> bool {
+        let (n, middle) = (values.len(), median(values));
+        n >= PAIRS_LOSE
+            && middle - T975[n.min(T975.len() - 1)] * error(values, middle) > self.gain.0
+    }
+}
+
+/// How far the median `middle` of `values` may be off, from how far they lie
+/// apart.
+fn error(values: &[f64], middle: f64) -> f64 {
+    let off: Vec<f64> = values.iter().map(|v| (v - middle).abs()).collect();
+    1.2533 * (1.4826 * median(&off)).max(APART) / (values.len() as f64).sqrt()
 }
 
 /// The median (0 of nothing).
@@ -335,6 +423,8 @@ struct Block {
     /// Counted seconds in which too little waited to fill the line.
     short: u32,
     pings: Vec<f64>,
+    /// What the caps aimed at last (µs; 0: nothing).
+    aim: f64,
 }
 
 impl Block {
@@ -347,6 +437,7 @@ impl Block {
             if let Some(us) = s.ping_us {
                 self.pings.push(f64::from(us));
             }
+            self.aim = s.aim_us.map_or(0.0, f64::from);
             self.bytes += s.bytes as f64;
             self.secs += s.span;
             self.short += u32::from(s.backlog < BACKLOG);
@@ -381,14 +472,19 @@ struct Trial {
     low: u8,
     high: u8,
     /// When each pair ended, and ln(rate with `high` / rate with `low`).
-    /// The third value is the difference of the two median pings (high
-    /// minus low, µs). A missing block cannot establish a safe change.
+    /// The third value is how much longer the median ping took with `high`
+    /// than with `low` (µs), or for a step up than what the caps aim at,
+    /// where that is longer. A missing block cannot establish a safe change.
     pairs: Vec<(f64, f64, Option<f64>)>,
     /// The order of the next pair (or of the one that runs): the other way
     /// round after each, the first by chance.
     high_first: bool,
     /// The pair that runs; `None`: it waits for a transfer.
     pair: Option<Pair>,
+    /// The pairs since it began, or went on.
+    row: usize,
+    /// What it did, for the log ([`Law::told`]).
+    told: Vec<String>,
 }
 
 impl Trial {
@@ -407,10 +503,15 @@ impl Trial {
     fn second(&mut self, now: f64, s: &Second, ready: bool) -> bool {
         let Some(mut pair) = self.pair.take() else {
             self.pair = ready.then(Pair::default);
+            if ready {
+                self.tell("goes on".to_string());
+            }
             return false;
         };
         pair.block.add(s, self.high);
         if pair.block.bad > BAD_MOST {
+            let why = s.why_not(self.high).unwrap_or_default();
+            self.tell(format!("drops a pair, two seconds say nothing: {why}"));
             return false;
         }
         if !pair.block.over() {
@@ -433,19 +534,70 @@ impl Trial {
         // that: a source slower than the line with more lanes, and faster
         // than the one with fewer. Where both did, the pair says nothing.
         if !high.loaded() && !low.loaded() {
+            self.tell("drops a pair, too little waited to fill the line".to_string());
             return false;
         }
         if high.secs == 0.0 || low.secs == 0.0 {
             return false;
         }
-        let ping = (!high.pings.is_empty() && !low.pings.is_empty())
-            .then(|| median(&high.pings) - median(&low.pings));
+        // (More lanes fill a line of which fewer left a part. The caps keep
+        // the queue there that they keep on any full line, and it is theirs:
+        // no ping saw the one before a limit per lane.)
+        let usual = match self.way {
+            Way::Up => median(&low.pings).max(high.aim),
+            Way::Down => median(&low.pings),
+        };
+        let ping =
+            (!high.pings.is_empty() && !low.pings.is_empty()).then(|| median(&high.pings) - usual);
         self.pairs.retain(|(at, ..)| now - at <= KEEP);
         self.pairs
             .push((now, (high.rate() / low.rate()).ln(), ping));
+        self.tell(format!(
+            "pair {}: {:.1} and {:.1} Mbit/s, the round trip {}",
+            self.pairs.len(),
+            low.rate() * 8e-6,
+            high.rate() * 8e-6,
+            ping.map_or_else(
+                || "not known".to_string(),
+                |us| {
+                    let (more, less) = (median(&high.pings), median(&low.pings));
+                    let (more, less, us) = (more / 1000.0, less / 1000.0, us / 1000.0);
+                    format!("{less:.1} and {more:.1} ms ({us:+.1})")
+                }
+            )
+        ));
         self.high_first = !self.high_first;
         self.pair = Some(Pair::default());
+        self.row += 1;
         true
+    }
+
+    /// Whether the round trip got too long for the change this tries by the
+    /// pairs so far, or is not known, and whether that is clear: replies a
+    /// second apart differ by more than what is asked. (On a line where both
+    /// numbers took the same, ten pairs were 1.9 to -11.3 ms apart, -5.2 in
+    /// the median, and the next test came five minutes later.)
+    fn too_long(&self) -> (bool, bool) {
+        let sign = if self.way == Way::Up { 1.0 } else { -1.0 };
+        let pings = self.pairs.iter().map(|p| p.2.map(|us| sign * us));
+        let Some(pings) = pings.collect::<Option<Vec<f64>>>() else {
+            return (true, true);
+        };
+        let middle = median(&pings);
+        let sure = T90[pings.len().min(T90.len() - 1)] * error(&pings, middle);
+        (middle > PING_MORE, middle - sure > PING_MORE)
+    }
+
+    /// What it has to end with for another number.
+    fn change(&self) -> Verdict {
+        match self.way {
+            Way::Down => Verdict::Nothing,
+            Way::Up => Verdict::Gain,
+        }
+    }
+
+    fn tell(&mut self, what: String) {
+        self.told.push(what);
     }
 }
 
@@ -672,9 +824,19 @@ pub struct Law {
     clear: bool,
     /// A change was withheld for lack of stable round trips.
     ping_blocked: bool,
-    /// The load since the start (s), and the one without a break (s).
+    /// How many tests kept the number since the start, on this line.
+    kept: usize,
+    /// The load since the start (s), the one without a break (s), and when
+    /// the last second of it was.
     load: f64,
     row: f64,
+    loaded: f64,
+    /// Since when the others are asked to hold still (`None`: they are not),
+    /// from when on they may be, and how long they are left alone where
+    /// nothing comes of it ([`ASKED`], [`TURN`], [`PAUSE`]).
+    asked: Option<f64>,
+    turn: f64,
+    pause: f64,
     /// A core was full in the last second, and since when the next one that
     /// becomes full counts again.
     full: bool,
@@ -686,6 +848,8 @@ pub struct Law {
     seen: Option<Second>,
     /// For the order of the first pairs.
     chance: u64,
+    /// What was compared, for the log ([`Self::told`]).
+    told: Vec<String>,
 }
 
 impl Law {
@@ -725,14 +889,20 @@ impl Law {
             ahead: false,
             clear: false,
             ping_blocked: false,
+            kept: 0,
             load: 0.0,
             row: 0.0,
+            loaded: f64::NEG_INFINITY,
+            asked: None,
+            turn: now,
+            pause: PAUSE.0,
             full: false,
             full_at: now,
             usual: Usual::default(),
             line_at: now,
             seen: None,
             chance,
+            told: Vec::new(),
         }
     }
 
@@ -770,6 +940,21 @@ impl Law {
         &self.last
     }
 
+    /// Why the number is what it is, for the status.
+    pub fn why_text(&self) -> String {
+        let tests = match self.kept {
+            1 => "a test".to_string(),
+            n => format!("{n} tests"),
+        };
+        match self.last.why {
+            Why::Start if self.kept > 0 => format!(
+                "{} (to start with, and {tests} found no better number)",
+                self.active
+            ),
+            _ => self.last.text(),
+        }
+    }
+
     /// A trial is under way, also one that waits for the next transfer.
     pub const fn trying(&self) -> bool {
         self.trial.is_some()
@@ -778,6 +963,21 @@ impl Law {
     /// Two numbers are compared right now: [`Self::lanes`] goes back and forth.
     pub fn running(&self) -> bool {
         self.trial.as_ref().is_some_and(|t| t.pair.is_some())
+    }
+
+    /// What the test needs of the others now (`None`: nothing, they do as
+    /// they like).
+    pub fn needs(&self) -> Option<Needs> {
+        match self.trial.as_ref().filter(|t| t.pair.is_some()) {
+            Some(trial) if trial.way == Way::Down => Some(Needs::Fewer),
+            Some(_) => Some(Needs::More),
+            None => self.asked.map(|_| Needs::Quiet),
+        }
+    }
+
+    /// How many pairs the trial has so far (`None`: there is none).
+    pub fn pairs(&self) -> Option<usize> {
+        self.trial.as_ref().map(|t| t.pairs.len())
     }
 
     /// The number that holds was measured on this line, and not only taken to
@@ -801,7 +1001,7 @@ impl Law {
                     high: trial.high,
                     pairs: trial.pairs.len(),
                 },
-                None => Test::NoLoad,
+                None => self.waits(now),
             };
         }
         let ways: Vec<(Way, f64, u8)> = [(Way::Down, self.down.at), (Way::Up, self.up.at)]
@@ -825,8 +1025,11 @@ impl Law {
             .seen
             .filter(|_| self.load >= FIRST && self.row >= RESUME)
         else {
-            return Test::NoLoad;
+            return self.waits(now);
         };
+        if self.asked.is_some() || now < self.turn {
+            return self.waits(now);
+        }
         let full = |high: u8| !self.limits.cores_let(high, s.room && !s.full);
         if ways
             .iter()
@@ -835,6 +1038,18 @@ impl Law {
             Test::Cores
         } else {
             Test::Lanes
+        }
+    }
+
+    /// ... where one is due, or goes on with the pairs it has: for its turn,
+    /// for the others, or for a transfer.
+    fn waits(&self, now: f64) -> Test {
+        if self.load < FIRST || now - self.loaded >= RESUME {
+            Test::NoLoad
+        } else if now < self.turn {
+            Test::Waiting(self.turn - now)
+        } else {
+            Test::Other
         }
     }
 
@@ -849,6 +1064,7 @@ impl Law {
         self.limits = limits;
         self.trial = None;
         self.ping_blocked = false;
+        self.kept = 0;
         self.clear = false;
         self.ahead = false;
         self.down = Due::from(now);
@@ -875,6 +1091,7 @@ impl Law {
         self.trial = None;
         self.clear = false;
         self.ping_blocked = false;
+        self.kept = 0;
         self.load = 0.0;
         self.usual = Usual::default();
         if !matches!(self.limits.retest, LaneRetest::Every(_)) {
@@ -883,12 +1100,28 @@ impl Law {
         }
     }
 
-    /// Drop the partial comparison if the relay has no current counts.
-    pub fn interrupt(&mut self) {
+    /// Drops the pair that runs, and why (the relay has no current counts,
+    /// another part goes first).
+    pub fn interrupt(&mut self, why: &str) {
         self.row = 0.0;
-        if let Some(trial) = &mut self.trial {
-            trial.pair = None;
+        if let Some(trial) = &mut self.trial
+            && let Some(pair) = trial.pair.take()
+        {
+            let ran = pair.block.time + pair.first.map_or(0.0, |b| b.time);
+            trial.tell(format!("drops a pair after {ran:.0} s: {why}"));
         }
+    }
+
+    /// What the comparison did since the last call, for the log.
+    pub fn told(&mut self) -> Vec<String> {
+        let (low, high, told) = match &mut self.trial {
+            Some(t) => (t.low, t.high, std::mem::take(&mut t.told)),
+            None => return std::mem::take(&mut self.told),
+        };
+        let told = told.into_iter().map(|t| format!("{low}/{high} {t}"));
+        let mut all = std::mem::take(&mut self.told);
+        all.extend(told);
+        all
     }
 
     /// Takes the last second in, and says where the number of lanes that holds
@@ -898,6 +1131,7 @@ impl Law {
         if s.loaded() {
             self.row += s.span;
             self.load += s.span;
+            self.loaded = now;
         } else {
             self.row = 0.0;
         }
@@ -906,17 +1140,27 @@ impl Law {
         self.cores(now, s);
         let next = self.limits.above(self.active).filter(|_| self.proved);
         self.ahead |= next.is_some_and(|next| self.limits.cores_let(next, s.room && !s.full));
+        self.ask(now, s);
         // Another part goes first, and changes what the line does: the pair
         // that runs says nothing. Those before it stay: each compares two
         // blocks next to each other, whatever the line did then (the caps of
         // the relay's connections try something at the start of every
         // transfer, and a trial may take several).
-        if !s.free || s.memory_bound || !(0.5..=2.0).contains(&s.span) {
-            self.interrupt();
+        let stops = if !s.free {
+            Some("another test, or another's upload, is on the line".to_string())
+        } else if s.tries {
+            Some("the caps or the send limit have to do something".to_string())
+        } else if s.memory_bound || !SPAN.contains(&s.span) {
+            s.why_not(0)
+        } else {
+            None
+        };
+        if let Some(why) = stops {
+            self.interrupt(&why);
             return None;
         }
-        let ready = self.row >= RESUME;
-        if self.trial.is_none() && ready && self.load >= FIRST {
+        let ready = self.row >= RESUME && self.asked.is_some_and(|since| now - since >= ASKED.0);
+        if self.trial.is_none() && ready {
             self.trial = self.next(now, s);
         }
         let trial = self.trial.as_mut()?;
@@ -928,9 +1172,69 @@ impl Law {
         if !trial.second(now, s, ready && s.fits(high)) {
             return None;
         }
+        self.pause = PAUSE.0;
         let values: Vec<f64> = trial.pairs.iter().map(|(_, value, _)| *value).collect();
-        let (verdict, middle) = Bounds::of(trial.low, self.limits.gain).judge(&values);
+        let bounds = Bounds::of(trial.low, self.limits.gain);
+        let (verdict, middle) = bounds.judge(&values);
+        let lost = trial.way == Way::Down && bounds.loses(&values);
+        let verdict = verdict.or(lost.then_some(Verdict::Gain));
+        // (Only the round trip is in doubt: more pairs tell.)
+        let verdict = verdict.filter(|v| {
+            let (long, clear) = trial.too_long();
+            *v != trial.change() || !long || clear || values.len() >= bounds.pairs.1
+        });
+        if verdict.is_some() || trial.row >= PAIRS_ROW {
+            trial.pair = None;
+            self.give_way(now, TURN);
+        }
         self.end(now, verdict?, middle)
+    }
+
+    /// The others do as they like for `secs` from now on.
+    fn give_way(&mut self, now: f64, secs: f64) {
+        self.asked = None;
+        self.turn = now + secs;
+        if let Some(trial) = &mut self.trial {
+            trial.row = 0;
+        }
+    }
+
+    /// Asks the others to hold still where a test is due and the line is full
+    /// ([`ASKED`]), and gives them the line where they have to do something
+    /// while a pair runs.
+    fn ask(&mut self, now: f64, s: &Second) {
+        if self.running() {
+            self.asked = Some(now);
+            if s.tries {
+                self.interrupt("the caps or the send limit have to do something");
+                self.give_way(now, TURN);
+            }
+            return;
+        }
+        let due = s.free
+            && now >= self.turn
+            && self.load >= FIRST
+            && now - self.loaded < RESUME
+            && match &self.trial {
+                Some(trial) => s.there >= trial.high,
+                None => self.due(now, s).is_some(),
+            };
+        if !due {
+            self.asked = None;
+            if let Some(trial) = &mut self.trial {
+                trial.row = 0;
+            }
+            return;
+        }
+        let since = *self.asked.get_or_insert(now);
+        if now - since >= ASKED.1 {
+            self.give_way(now, self.pause);
+            self.told.push(format!(
+                "found no quiet line for {:.0} s, again in {:.0} s",
+                ASKED.1, self.pause
+            ));
+            self.pause = (self.pause * 2.0).min(PAUSE.1);
+        }
     }
 
     /// The two numbers a test that way compares.
@@ -941,10 +1245,10 @@ impl Law {
         }
     }
 
-    /// The trial to begin now: the one of fewer lanes first. The one of more
+    /// The test that is due: the one of fewer lanes first. The one of more
     /// waits while that one has to be confirmed.
-    fn next(&mut self, now: f64, s: &Second) -> Option<Trial> {
-        let (way, low, high) = [Way::Down, Way::Up].into_iter().find_map(|way| {
+    fn due(&self, now: f64, s: &Second) -> Option<(Way, u8, u8)> {
+        [Way::Down, Way::Up].into_iter().find_map(|way| {
             let (low, high) = self.numbers(way)?;
             let due = match way {
                 Way::Down => now >= self.down.at,
@@ -955,7 +1259,12 @@ impl Law {
                 }
             };
             (due && s.fits(high)).then_some((way, low, high))
-        })?;
+        })
+    }
+
+    /// The trial to begin now.
+    fn next(&mut self, now: f64, s: &Second) -> Option<Trial> {
+        let (way, low, high) = self.due(now, s)?;
         Some(Trial {
             way,
             low,
@@ -963,32 +1272,44 @@ impl Law {
             pairs: Vec::new(),
             high_first: self.coin(),
             pair: None,
+            row: 0,
+            told: Vec::new(),
         })
     }
 
     /// The end of the trial.
     fn end(&mut self, now: f64, verdict: Verdict, middle: f64) -> Option<Change> {
-        let trial = self.trial.take()?;
-        let (due, change) = match trial.way {
-            Way::Down => (&mut self.down, Verdict::Nothing),
-            Way::Up => (&mut self.up, Verdict::Gain),
+        let mut trial = self.trial.take()?;
+        let (low, high) = (trial.low, trial.high);
+        let told = trial.told.drain(..).map(|t| format!("{low}/{high} {t}"));
+        self.told.extend(told);
+        self.told.push(format!(
+            "{low}/{high} ends after {} pairs: {verdict:?}, {high} carry {:+.1} %",
+            trial.pairs.len(),
+            middle.exp_m1() * 100.0
+        ));
+        let change = trial.change();
+        let due = match trial.way {
+            Way::Down => &mut self.down,
+            Way::Up => &mut self.up,
         };
         self.ping_blocked = false;
-        if verdict == change {
-            // Compare the candidate with the current number in the same
-            // pairs. A missing reply is never a zero millisecond ping.
-            let pings: Option<Vec<_>> = trial.pairs.iter().map(|p| p.2).collect();
-            let sign = if trial.way == Way::Up { 1.0 } else { -1.0 };
-            if pings.is_none_or(|v| sign * median(&v) > PING_MORE) {
-                due.rest(now, self.limits.retest, false);
-                self.ping_blocked = true;
-                self.clear = false;
-                return None;
-            }
+        // Compare the candidate with the current number in the same pairs. A
+        // missing reply is never a zero millisecond ping.
+        if verdict == change && trial.too_long().0 {
+            due.rest(now, self.limits.retest, false);
+            self.kept += 1;
+            self.told.push(format!(
+                "{low}/{high} changes nothing: the round trip got longer, or is not known"
+            ));
+            self.ping_blocked = true;
+            self.clear = false;
+            return None;
         }
         self.clear = verdict != Verdict::Open;
         if verdict != change {
             due.rest(now, self.limits.retest, verdict != Verdict::Open);
+            self.kept += 1;
             self.proved |= trial.way == Way::Down;
             return None;
         }

@@ -31,8 +31,9 @@ All notable changes to wanderlan are documented in this file.
   two numbers in turns in the traffic that runs, without a speed test, starts
   from the smaller usable CPU count up to eight, and checks CPU headroom,
   throughput and ping before stepping up to 16. Comparisons pause while
-  the relay is limited by its memory allowance (see
-  [`lanes = auto`](docs/how-it-works.md#lanes-auto)).
+  the relay is limited by its memory allowance, and take turns with the
+  relay's own caps and `shape = auto`, so that a line under load has a result
+  within minutes (see [`lanes = auto`](docs/how-it-works.md#lanes-auto)).
 - A tunnel has up to 16 lanes instead of 4. The lanes from the fifth on take
   UDP 61004 to 61015 on the box itself (for the default network); nothing
   more is forwarded at the router. One connection of the lane relay goes over
