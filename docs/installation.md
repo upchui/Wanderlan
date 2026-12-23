@@ -236,6 +236,20 @@ To keep access local, set `allow_from` to the VLAN subnet before updating.
 Include any additional sources you want to keep, for both address families.
 Existing `allow` and `allow_from` restrictions still apply.
 
+**Before upgrading to 1.5.2**, note the sites added by hand whose key nobody
+confirmed: they get no tunnel until you run `wanderlan online <site>
+--identity <key>` once (`wanderlan status` names them and shows the key).
+Update the servers first. Monitoring that probes the inner addresses has to
+run as root from then on.
+
+**Back to 1.5.1 or older**. Before downgrading, reset the settings of the
+guards on each box that has them: `wanderlan settings loop-guard default
+--confirm`, `wanderlan settings loop-guard-return default --confirm` and
+`wanderlan settings user-guard default --confirm`. Older versions reject the
+new keys. A daemon that stops cleanly takes its new nftables chains with it;
+after a crash or a kill, run `wanderland --cleanup` before the older version
+starts.
+
 **Back to 1.5.0 or older**. Before downgrading, remove the box-wide
 `lanes` entry with `wanderlan settings lanes default --confirm`. For each
 tunnel with explicit `"auto"` or more than four lanes, use

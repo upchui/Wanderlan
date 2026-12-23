@@ -9,17 +9,33 @@ members of a network and devices in its LANs have fewer ways to disturb
 other sites, and the APT repository and the installation commands check the
 signing key.
 
-- **Update every box, the servers and the sites that invite first.** Several
-  fixes are enforced by the server or the inviting site; an older one keeps
-  the old behaviour.
-- **Confirm the keys of sites added by hand**
-  (`wanderlan online <site> --identity <key>`).
+### Before you upgrade from 1.5.1
+
+- **Update the servers first, then the sites that invite others, then the
+  rest.** Several fixes are enforced by the server or the inviting site; an
+  older one keeps the old behaviour. Boxes of 1.5.1 and 1.5.2 work together
+  meanwhile.
+- **Sites that joined with an invitation need nothing**: their keys are in the
+  network already. A **site added by hand** whose key the network does not hold
+  yet gets no tunnel until a user confirms the key once, with
+  `wanderlan online <site> --identity <key>` or `o` in the terminal UI.
+  `wanderlan status` names such sites and shows the key they offer; compare it
+  with the one `wanderlan status` shows on that box.
+- **A box that was reset or replaced** gets its site back only with an
+  invitation that names it: `wanderlan invite --name <site>`.
+- **Run monitoring that probes the inner addresses (240.0.0.0/4) as root**,
+  ping included. Where that is not possible, `user_guard = "off"` in the local
+  configuration (`wanderlan settings user-guard off`) lets every user of the
+  box reach the tunnels again.
+- **Without cgroup programs in the kernel** nothing keeps other users of the
+  box from the tunnels; `wanderlan status` says so. The rest works as before.
+- Keep monitoring of the API within its connection limits, and **review the
+  members of the group `wanderlan`**: they control the daemon through its API.
 - **Check the APT keyring** of boxes set up with the earlier installation
   commands (see the entry under Installation and releases).
-- **Run monitoring that probes the inner addresses as root**, and keep
-  monitoring of the API within its connection limits.
-- **Review the members of the group `wanderlan`**: they control the daemon
-  through its API.
+- **Before you go back to 1.5.1**, reset `loop_guard`, `loop_guard_return` and
+  `user_guard` where you set them: that version refuses them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
 
 ### Other users of the box
 
