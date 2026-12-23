@@ -10,6 +10,9 @@
 // until the trials are built only the tests use them.
 #![allow(dead_code)]
 
+pub mod auto;
+pub mod cores;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -18,6 +21,27 @@ use serde::{Deserialize, Serialize};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::lanes::Role;
 use wanderlan_core::reconcile::Change;
+
+/// The environment variable of a switch for tests: the name of a file that
+/// says on how many of its lanes this box sends to a peer ([`forced`]), read
+/// every second. Unset: nothing is read.
+pub const FORCE_ENV: &str = "WANDERLAN_LANES_FORCE";
+
+/// The number of lanes `text` ([`FORCE_ENV`]) has for the tunnel to `peer`
+/// (its name): a line each, `<name> <number>`, the name `*` for every tunnel
+/// without a line of its own; the last one that fits holds, a line that is
+/// none of these is passed over.
+pub fn forced(text: &str, peer: &str) -> Option<u8> {
+    let of = |name: &str| {
+        text.lines()
+            .filter_map(|l| {
+                let (who, n) = l.trim().rsplit_once(char::is_whitespace)?;
+                (who.trim() == name).then(|| n.parse::<u8>().ok()).flatten()
+            })
+            .rfind(|n| *n > 0)
+    };
+    of(peer).or_else(|| of("*"))
+}
 
 /// A session older than this carries no data (WireGuard's
 /// REJECT_AFTER_TIME): a lane is admitted on a younger handshake only.
@@ -1382,6 +1406,17 @@ mod tests {
         assert!(!r.may(PEER, 1, t + REROLL_EVERY));
         assert!(r.may(PEER, 1, t + REROLL_PAUSE));
         assert_eq!(r.count(PEER, 1), 3);
+    }
+
+    #[test]
+    fn a_number_of_lanes_is_forced_by_name_or_for_every_tunnel() {
+        let text = "* 4\n\nlab 8\nold box 2\nlab  16 \nnonsense\nhq many\nzero 0\n";
+        assert_eq!(forced(text, "lab"), Some(16), "the last one holds");
+        assert_eq!(forced(text, "old box"), Some(2));
+        assert_eq!(forced(text, "hq"), Some(4), "no number: as every tunnel");
+        assert_eq!(forced(text, "zero"), Some(4));
+        assert_eq!(forced("lab 8", "hq"), None);
+        assert_eq!(forced("", "hq"), None);
     }
 
     #[test]

@@ -2,14 +2,18 @@
 //! RTM_GETSTATS dumps for the per-VLAN counters, RTM_GETROUTE lookups,
 //! RTNLGRP_LINK and the groups of the addresses for the link watch).
 
+use std::net::{IpAddr, SocketAddr};
+
 use futures_util::StreamExt as _;
-use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+use rtnetlink::packet_core::{
+    DefaultNla, NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+};
 use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteMetric};
 use rtnetlink::packet_route::stats::{
     BridgeXstat, LinkXstatGroup, StatsAttribute, StatsFilterMask, StatsMessage,
 };
@@ -20,7 +24,9 @@ use tokio::sync::mpsc;
 
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
-use super::observe::{FdbEntry, FdbEvent, LinkChange, LinkEvent, ObserveOps, VlanCounters};
+use super::observe::{
+    FdbEntry, FdbEvent, LinkChange, LinkEvent, ObserveOps, RoutePath, VlanCounters,
+};
 use super::{SysError, SysResult};
 
 /// Kernel ticks per second of `NDA_CACHEINFO` (USER_HZ).
@@ -195,31 +201,83 @@ fn oif_of(msg: &RouteMessage) -> Option<u32> {
     })
 }
 
-impl ObserveOps for Netlink {
-    async fn output_interface(
-        &self,
-        dst: std::net::IpAddr,
-        src: Option<std::net::IpAddr>,
-    ) -> SysResult<Option<u32>> {
-        use std::net::IpAddr;
-        let address = |a: IpAddr| match a {
-            IpAddr::V4(a) => RouteAddress::Inet(a),
-            IpAddr::V6(a) => RouteAddress::Inet6(a),
-        };
-        let full = if dst.is_ipv6() { 128 } else { 32 };
-        let mut msg = RouteMessage::default();
-        msg.header.address_family = if dst.is_ipv6() {
-            AddressFamily::Inet6
-        } else {
-            AddressFamily::Inet
-        };
-        msg.header.destination_prefix_length = full;
+fn route_request(dst: IpAddr, src: Option<IpAddr>) -> RouteMessage {
+    let address = |a: IpAddr| match a {
+        IpAddr::V4(a) => RouteAddress::Inet(a),
+        IpAddr::V6(a) => RouteAddress::Inet6(a),
+    };
+    let full = if dst.is_ipv6() { 128 } else { 32 };
+    let mut msg = RouteMessage::default();
+    msg.header.address_family = if dst.is_ipv6() {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    };
+    msg.header.destination_prefix_length = full;
+    msg.attributes
+        .push(RouteAttribute::Destination(address(dst)));
+    if let Some(src) = src.filter(|s| s.is_ipv6() == dst.is_ipv6()) {
+        msg.header.source_prefix_length = full;
+        msg.attributes.push(RouteAttribute::Source(address(src)));
+    }
+    msg
+}
+
+// linux/rtnetlink.h. The two ports are in network byte order. On a
+// lane these are the ports at route selection, before tc rewrites them.
+fn udp_request(dst: SocketAddr, src: Option<IpAddr>, sport: Option<u16>) -> RouteMessage {
+    const RTA_IP_PROTO: u16 = 27;
+    const RTA_SPORT: u16 = 28;
+    const RTA_DPORT: u16 = 29;
+    let mut msg = route_request(dst.ip(), src);
+    let mut add = |kind, value| {
         msg.attributes
-            .push(RouteAttribute::Destination(address(dst)));
-        if let Some(src) = src.filter(|s| s.is_ipv6() == dst.is_ipv6()) {
-            msg.header.source_prefix_length = full;
-            msg.attributes.push(RouteAttribute::Source(address(src)));
+            .push(RouteAttribute::Other(DefaultNla::new(kind, value)));
+    };
+    add(RTA_IP_PROTO, vec![17]); // UDP
+    if let Some(port) = sport {
+        add(RTA_SPORT, port.to_be_bytes().to_vec());
+    }
+    add(RTA_DPORT, dst.port().to_be_bytes().to_vec());
+    msg
+}
+
+/// A successful lookup without RTAX_MTU uses the MTU of its output link.
+/// A missing route, missing link or invalid metric gives no such evidence.
+fn udp_path(msg: &RouteMessage) -> Option<(RoutePath, Option<u16>)> {
+    let mut path = RoutePath {
+        index: oif_of(msg).filter(|i| *i != 0)?,
+        table: u32::from(msg.header.table),
+        source: None,
+        gateway: None,
+    };
+    let mut mtu = None;
+    for attr in &msg.attributes {
+        match attr {
+            RouteAttribute::Table(t) => path.table = *t,
+            RouteAttribute::PrefSource(RouteAddress::Inet(a)) => path.source = Some((*a).into()),
+            RouteAttribute::PrefSource(RouteAddress::Inet6(a)) => path.source = Some((*a).into()),
+            RouteAttribute::Gateway(RouteAddress::Inet(a)) => path.gateway = Some((*a).into()),
+            RouteAttribute::Gateway(RouteAddress::Inet6(a)) => path.gateway = Some((*a).into()),
+            RouteAttribute::Metrics(metrics) => {
+                for metric in metrics {
+                    if let RouteMetric::Mtu(m) = metric {
+                        mtu = Some(u16::try_from(*m).ok().filter(|v| *v != 0)?);
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    Some((path, mtu))
+}
+
+impl Netlink {
+    async fn lookup_route(
+        &self,
+        dst: IpAddr,
+        msg: RouteMessage,
+    ) -> SysResult<Option<RouteMessage>> {
         // A lookup, not a dump: one answer.
         let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(msg));
         req.header.flags = NLM_F_REQUEST;
@@ -232,12 +290,37 @@ impl ObserveOps for Netlink {
                 // No route (unreachable, a source that is not ours, ...).
                 NetlinkPayload::Error(err) if err.code.is_some() => return Ok(None),
                 NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(m)) => {
-                    return Ok(oif_of(&m));
+                    return Ok(Some(m));
                 }
                 _ => {}
             }
         }
         Ok(None)
+    }
+
+    /// Fresh RTM_GETROUTE for an outer UDP packet, including the kernel's
+    /// cached PMTU where it differs from the MTU of the output interface.
+    pub async fn udp_route(
+        &self,
+        dst: SocketAddr,
+        src: Option<IpAddr>,
+        sport: Option<u16>,
+    ) -> SysResult<Option<(RoutePath, Option<u16>)>> {
+        let msg = udp_request(dst, src, sport);
+        let Some(reply) = self.lookup_route(dst.ip(), msg).await? else {
+            return Ok(None);
+        };
+        Ok(udp_path(&reply).map(|(mut path, mtu)| {
+            path.source = src.or(path.source);
+            (path, mtu)
+        }))
+    }
+}
+
+impl ObserveOps for Netlink {
+    async fn output_interface(&self, dst: IpAddr, src: Option<IpAddr>) -> SysResult<Option<u32>> {
+        let msg = route_request(dst, src);
+        Ok(self.lookup_route(dst, msg).await?.as_ref().and_then(oif_of))
     }
 
     async fn vlan_stats(&self) -> SysResult<Vec<VlanCounters>> {
@@ -426,9 +509,59 @@ mod tests {
         BridgeVlanXstats, BridgeXstat, LinkXstatGroup, StatsAttribute, StatsMessage,
     };
 
-    use rtnetlink::packet_route::route::{RouteAttribute, RouteMessage};
+    use rtnetlink::packet_core::DefaultNla;
+    use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteMetric};
 
-    use super::{VlanCounters, oif_of, parse_vlan_stats};
+    use super::{VlanCounters, oif_of, parse_vlan_stats, udp_path, udp_request};
+
+    #[test]
+    fn udp_lookup_uses_the_outer_ports_in_network_order() {
+        let dst = "192.0.2.1:4660".parse().unwrap();
+        let msg = udp_request(dst, None, Some(0x5678));
+        let attr = |kind, bytes| RouteAttribute::Other(DefaultNla::new(kind, bytes));
+        assert_eq!(
+            &msg.attributes[1..],
+            &[
+                attr(27, vec![17]),
+                attr(28, vec![0x56, 0x78]),
+                attr(29, vec![0x12, 0x34]),
+            ]
+        );
+        let dst = "[2001:db8::1]:4660".parse().unwrap();
+        let msg = udp_request(dst, Some("2001:db8::2".parse().unwrap()), None);
+        assert_eq!(msg.header.source_prefix_length, 128);
+        assert_eq!(msg.header.destination_prefix_length, 128);
+        assert_eq!(
+            &msg.attributes[2..],
+            &[attr(27, vec![17]), attr(29, vec![0x12, 0x34])]
+        );
+    }
+
+    #[test]
+    fn a_route_without_a_cached_mtu_differs_from_a_failed_lookup() {
+        let mut msg = RouteMessage::default();
+        assert_eq!(udp_path(&msg), None);
+        let gw = "192.0.2.254".parse().unwrap();
+        msg.attributes = vec![
+            RouteAttribute::Oif(7),
+            RouteAttribute::Table(2345),
+            RouteAttribute::Gateway(RouteAddress::Inet(gw)),
+        ];
+        let (path, metric) = udp_path(&msg).unwrap();
+        assert_eq!(
+            (path.index, path.table, path.gateway),
+            (7, 2345, Some(gw.into()))
+        );
+        assert_eq!(metric, None);
+        for (mtu, expected) in [(1492, Some(1492)), (0, None), (65536, None)] {
+            msg.attributes.push(RouteAttribute::Metrics(vec![
+                RouteMetric::Lock(0),
+                RouteMetric::Mtu(mtu),
+            ]));
+            assert_eq!(udp_path(&msg), expected.map(|n| (path, Some(n))));
+            msg.attributes.pop();
+        }
+    }
 
     #[test]
     fn the_output_interface_of_a_lookup() {

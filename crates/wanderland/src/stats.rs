@@ -70,10 +70,17 @@ pub struct VlanRate {
 /// The VLAN counters of one sample, by port index and VLAN.
 type VlanSample = BTreeMap<(u32, u16), VlanCounters>;
 
-/// The bytes received and sent of every interface, from the text of
+/// Hardware or kernel receive counters, before adding traffic of the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rx {
+    pub bytes: u64,
+    pub packets: u64,
+}
+
+/// Receive counters and bytes sent of every interface, from the text of
 /// `/proc/net/dev`: `<name>: <rx bytes> <rx packets> … (8 columns) <tx
 /// bytes> …`.
-fn dev_counters(text: &str) -> Vec<(String, u64, u64)> {
+fn dev_counters(text: &str) -> Vec<(String, Rx, u64)> {
     text.lines()
         .filter_map(|line| {
             let (name, values) = line.split_once(':')?;
@@ -81,7 +88,11 @@ fn dev_counters(text: &str) -> Vec<(String, u64, u64)> {
                 .split_whitespace()
                 .map(|v| v.parse().ok())
                 .collect::<Option<_>>()?;
-            Some((name.trim().to_string(), *values.first()?, *values.get(8)?))
+            let rx = Rx {
+                bytes: *values.first()?,
+                packets: *values.get(1)?,
+            };
+            Some((name.trim().to_string(), rx, *values.get(8)?))
         })
         .collect()
 }
@@ -185,7 +196,10 @@ pub fn spawn(
             let now = Instant::now();
             let mut out = BTreeMap::new();
             let mut next = BTreeMap::new();
-            for (name, rx_bytes, tx_bytes) in dev_counters(&text) {
+            let devices = dev_counters(&text);
+            crate::tuning::observe(now, &devices);
+            for (name, received, tx_bytes) in devices {
+                let rx_bytes = received.bytes;
                 if let Some((then, rx, tx)) = last.get(&name) {
                     let secs = now.duration_since(*then).as_secs_f64();
                     out.insert(
@@ -263,8 +277,22 @@ vx-buero: 98765432 70000 0 3 0 0 0 12 4321 50 0 0 0 0 0 0
         assert_eq!(
             dev_counters(text),
             [
-                ("lo".to_string(), 123_456, 123_456),
-                ("vx-buero".to_string(), 98_765_432, 4321),
+                (
+                    "lo".to_string(),
+                    Rx {
+                        bytes: 123_456,
+                        packets: 100
+                    },
+                    123_456
+                ),
+                (
+                    "vx-buero".to_string(),
+                    Rx {
+                        bytes: 98_765_432,
+                        packets: 70_000
+                    },
+                    4321
+                ),
             ]
         );
     }

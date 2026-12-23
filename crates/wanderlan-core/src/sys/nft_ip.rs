@@ -660,9 +660,16 @@ pub(crate) async fn list_tables() -> SysResult<String> {
 /// Runs `nft -f -` with `script`.
 pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
     WRITES.fetch_add(1, Ordering::SeqCst);
+    let result = run_script(what, script, &["-f", "-"]).await;
+    WRITES.fetch_add(1, Ordering::SeqCst);
+    result
+}
+
+/// Runs nft with `args`, which read `script` from its input.
+async fn run_script(what: &str, script: &str, args: &[&str]) -> SysResult<()> {
     let run = async {
         let mut child = tokio::process::Command::new(NFT)
-            .args(["-f", "-"])
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -673,9 +680,7 @@ pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
         }
         child.wait_with_output().await
     };
-    let result = nft_output(what, tokio::time::timeout(NFT_TIMEOUT, run).await).map(drop);
-    WRITES.fetch_add(1, Ordering::SeqCst);
-    result
+    nft_output(what, tokio::time::timeout(NFT_TIMEOUT, run).await).map(drop)
 }
 
 /// Reads the state from `nft -j list table ip wanderlan` (or `ip6`, whose
@@ -928,6 +933,12 @@ fn relay_chains_of(json: &str) -> BTreeSet<String> {
 /// [`crate::relay::nft_delete_script`]).
 pub async fn apply_relay(what: &str, script: &str) -> SysResult<()> {
     apply_script(what, script).await
+}
+
+/// Whether nftables and the kernel would take a script of the lane relay
+/// ([`crate::relay::nft_announce_check`]): nothing is changed.
+pub async fn check_relay(what: &str, script: &str) -> SysResult<()> {
+    run_script(what, script, &["--check", "-f", "-"]).await
 }
 
 #[cfg(test)]

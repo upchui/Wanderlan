@@ -31,9 +31,19 @@ text=$(x site1 "wanderlan speedtest site5 --seconds 1" 2>&1)
 check "the text names the split frames" grep -q "Path MTU 1400: full frames are split in two outside" <<<"$text"
 check "the TCP row names it" grep -q '^  TCP (transport) .* with [a-z0-9_]' <<<"$text"
 
-# RPS is a setting of each site: by default off, and nothing is measured.
+# No calibration on tunnel-up, including on sites whose /sys is read-only.
+for s in site1 site5; do
+  check "$s: RPS defaults to passive auto on all paths" x "$s" \
+    "wanderlan settings --json | jq -e '[.[] | select(.setting | startswith(\"rps-\")) | .value] | length == 3 and all(startswith(\"auto\"))'"
+  check "$s: no unsolicited RPS calibration" x "$s" \
+    "wanderlan status --json | jq -e 'all(.peers[]; .tuning == null)'"
+  for path in transport tunnel; do
+    check "$s: fix RPS of $path off" x "$s" "wanderlan settings rps-$path off --confirm"
+  done
+done
+check "site1: fixed off is explicit in local.toml" x site1 "grep -qx 'rps_transport = \"off\"' /etc/wanderlan/local.toml"
 tune=$(x site1 "wanderlan tune site5" 2>&1)
-check "tune: RPS is fixed by the settings at both ends (off by default)" \
+check "tune: RPS is fixed by the settings at both ends (explicit off)" \
   grep -q 'RPS is fixed by the settings here and at "site5"' <<<"$tune"
 # auto only on site5: site1 asks all the same (site5's side may be
 # measured). /sys is read-only in these containers, so it says why and
@@ -43,13 +53,13 @@ tune=$(x site1 "wanderlan tune site5" 2>&1)
 check "tune from a site that is off: site5 is asked, and says why not" \
   grep -q 'nor at "site5" (/sys cannot be written here' <<<"$tune"
 check "site1: rps-transport auto" x site1 "wanderlan settings rps-transport auto --confirm"
-check "the setting is in local.toml" x site1 "grep -qx 'rps_transport = \"auto\"' /etc/wanderlan/local.toml"
+check "auto is omitted from local.toml" x site1 "! grep -q '^rps_transport =' /etc/wanderlan/local.toml"
 tune=$(x site1 "wanderlan tune site5" 2>&1)
 check "tune: RPS cannot be changed here, and says why" grep -q 'RPS cannot be changed here (/sys cannot be written here' <<<"$tune"
 check "the status keeps it for the peer (shown in the terminal UI)" \
   x site1 "wanderlan status --json | jq -e '.peers[] | select(.name == \"site5\") | .tuning.state == \"unchangeable\"'"
 for s in site1 site5; do
-  x "$s" "wanderlan settings rps-transport default --confirm" >/dev/null
+  x "$s" "wanderlan settings rps-tunnel default --confirm" >/dev/null
 done
 
 perf=$(x site5 "wanderlan perf --seconds 1" 2>&1)

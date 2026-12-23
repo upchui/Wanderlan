@@ -104,6 +104,18 @@
 //!   to a MAC other than the router's, but SSDP to the group with UDP to
 //!   port 1900 where the router answers UPnP.
 //!
+//! Incoming, on the port of a router ([`BreakoutHook::tag`]), which the
+//! table had nothing for: its frames, untagged, get the tag of the VLAN of
+//! the port in their metadata, as the bridge gives it to them by the PVID a
+//! moment later (`__allowed_ingress`). In between is the prerouting hook of
+//! the bridge: with `br_netfilter` and `bridge-nf-call-iptables` it takes
+//! every untagged IP frame through connection tracking and all prerouting
+//! chains of the box, also those of connections on the fast path, which the
+//! box is through with. A tagged one passes it as it is (`br_nf_pre_routing`,
+//! `bridge-nf-filter-vlan-tagged` 0), as the frames of the devices do on a
+//! tagged trunk. Only where the bridge does that: elsewhere there is no
+//! program for it.
+//!
 //! Where it differs, harmless: the map holds
 //! [`super::hook::ROUTERS6_MAP_SIZE`] routers of all VLANs, the oldest go
 //! when it is full (the sets held 64 per VLAN, and took no more); IPv6 with
@@ -650,6 +662,19 @@ fn tree128(a: &mut Asm, ranges: &[(u128, u128)], inside: Label, outside: Label) 
 /// (rewritten or as it was). It never drops a frame. Nothing is left in the
 /// registers.
 pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next: Label) {
+    if let Some(vid) = bo.tag.filter(|v| (1..=0x0fff).contains(v)) {
+        // (A port of a router has nothing else to do for its frames.)
+        a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
+        a.jmpi(JNE, R2, 0, next);
+        a.mov(R1, R6);
+        a.movi(R2, be16(ETH_P_8021Q));
+        a.movi(R3, i32::from(vid));
+        // (Where it fails the frame has no tag, and the bridge gives it the
+        // same one.)
+        a.call(SKB_VLAN_PUSH);
+        a.ja(next);
+        return;
+    }
     // The VLANs that learn, with their numbers (the first of a VLAN).
     let mut learn: Vec<(i32, u16)> = Vec::new();
     for v in &bo.learn6 {
@@ -1516,6 +1541,18 @@ mod tests {
         }
     }
 
+    /// The incoming frames of the port of the router, where the bridge hands
+    /// untagged ones to netfilter.
+    fn port_in() -> HookSpec {
+        HookSpec {
+            breakout: BreakoutHook {
+                tag: Some(30),
+                ..BreakoutHook::default()
+            },
+            ..HookSpec::new(Direction::Ingress)
+        }
+    }
+
     /// The incoming frames of the trunk port with the breakout check on in
     /// VLAN 30.
     fn trunk_in_checked() -> HookSpec {
@@ -1866,14 +1903,15 @@ mod tests {
     }
 
     /// What a run of [`run`] took and left: instructions, loads of the
-    /// frame, the return value, the frame, updates of the maps of the
-    /// breakout check.
+    /// frame, the return value, the frame, its tag, updates of the maps of
+    /// the breakout check.
     #[derive(Debug)]
     struct Ran {
         insns: usize,
         loads: usize,
         ret: i32,
         frame: Vec<u8>,
+        tag: Option<(u16, u16)>,
         updates: usize,
     }
 
@@ -1913,6 +1951,7 @@ mod tests {
         const MAP: u64 = 7 << 40;
         const OTHER: u64 = 9 << 40;
         let mut frame = skb.frame.clone();
+        let mut tag = skb.tag;
         let mut stack = [0u8; 512];
         let mut r = [0u64; 11];
         r[1] = CTX;
@@ -1994,7 +2033,7 @@ mod tests {
                         u64::from_le_bytes(v)
                     } else {
                         assert_eq!(r[src], CTX, "only the skb, the stack, the map read");
-                        let (proto, tci) = skb.tag.unwrap_or_default();
+                        let (proto, tci) = tag.unwrap_or_default();
                         let to = &frame[..6];
                         let pkt_type = if to == [0xff; 6] {
                             PACKET_BROADCAST
@@ -2007,7 +2046,7 @@ mod tests {
                             SKB_LEN => frame.len() as u64,
                             SKB_PKT_TYPE => pkt_type as u64,
                             SKB_PROTOCOL => u64::from(u16::from_ne_bytes([frame[12], frame[13]])),
-                            SKB_VLAN_PRESENT => u64::from(skb.tag.is_some()),
+                            SKB_VLAN_PRESENT => u64::from(tag.is_some()),
                             SKB_VLAN_PROTO => u64::from(proto.to_be()),
                             SKB_VLAN_TCI => u64::from(tci),
                             SKB_INGRESS_IFINDEX => u64::from(skb.came_in_on),
@@ -2063,6 +2102,12 @@ mod tests {
                                     frame[to..to + len].copy_from_slice(&stack[from..from + len]);
                                     r[0] = 0;
                                 }
+                                SKB_VLAN_PUSH => {
+                                    assert_eq!((r[1], tag), (CTX, None), "one tag");
+                                    let proto = u16::try_from(r[2]).unwrap();
+                                    tag = Some((u16::from_be(proto), r[3] as u16));
+                                    r[0] = 0;
+                                }
                                 KTIME_GET_NS => r[0] = now,
                                 MAP_LOOKUP_ELEM if r[1] == MAP => {
                                     found = read(&stack, r[2], 8);
@@ -2109,6 +2154,7 @@ mod tests {
                                 loads,
                                 ret: r[0] as i32,
                                 frame,
+                                tag,
                                 updates,
                             };
                         }
@@ -2404,6 +2450,39 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A frame of the router gets the tag the bridge would give it: that of
+    /// 802.1Q with the VLAN of the port and no priority, whatever it carries.
+    /// One that has a tag keeps it.
+    #[test]
+    fn the_frames_of_the_router_get_the_tag_of_their_vlan() {
+        let insns = hookgen::program(&port_in());
+        let public = v4(DEVICE, PUBLIC4, 6, &[], 0, &tcp(443, 5000));
+        let arp = [eth([0xff; 6], ROUTER, 0x0806), vec![0; 28]].concat();
+        for (tag, want, cost) in [
+            (None, (0x8100, 30), 7),
+            (Some((0x8100, 0x6028)), (0x8100, 0x6028), 2),
+            (Some((0x88a8, 30)), (0x88a8, 30), 2),
+        ] {
+            for frame in [&public, &arp] {
+                let skb = Skb {
+                    came_in_on: 21,
+                    tag,
+                    frame: frame.clone(),
+                };
+                let ran = run(&insns, &skb, &mut BTreeMap::new(), 0);
+                assert_eq!((ran.ret, ran.tag), (TC_ACT_UNSPEC, Some(want)));
+                assert_eq!(&ran.frame, frame, "as it was");
+                assert_eq!((ran.insns - 3, ran.loads), (cost, 0));
+            }
+        }
+        // No VLAN of a bridge: no tag.
+        for vid in [0, 0x1000] {
+            let mut none = port_in();
+            none.breakout.tag = Some(vid);
+            assert_eq!(hookgen::program(&none).len(), 3);
+        }
     }
 
     /// The breakout check learns the gateway of a device where its frames
@@ -3245,6 +3324,16 @@ mod tests {
         fn marked(to: [u8; 6], from: [u8; 6], daddr: [u8; 4], mark: u16) -> Vec<u8> {
             let mut f = v4(to, daddr, 17, &[], 0, &udp(mark, 9));
             f[6..12].copy_from_slice(&from);
+            // (With br_netfilter the bridge drops an untagged frame whose
+            // header checksum is wrong.)
+            let mut sum: u32 = f[14..34]
+                .chunks(2)
+                .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            f[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
             f
         }
 
@@ -3341,8 +3430,9 @@ mod tests {
         /// the programs of a breakout on them: a frame of R never reaches
         /// U; one from T to a public address reaches R (its destination
         /// rewritten), one to a private address U and not R; one from U to
-        /// R does not reach R; one of the box itself to R leaves U. All with
-        /// only the capabilities of the service.
+        /// R does not reach R; one of the box itself to R leaves U. The same
+        /// for the frames of R where they get their tag at P. All with only
+        /// the capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn the_bridge_sends_frames_to_the_internet_to_the_router() {
@@ -3448,23 +3538,32 @@ mod tests {
 
                     // From the router to a MAC nobody has (flooded): to the
                     // trunk port, not into the tunnel (as soon as the ports
-                    // forward).
-                    let mut got = Vec::new();
-                    for _ in 0..10 {
-                        send(&at_r, &marked(somewhere, ROUTER, [10, 30, 0, 9], 1));
-                        got = marks(&at_t);
-                        if !got.is_empty() {
-                            break;
+                    // forward). So too with its tag from the port on.
+                    for mark in [1, 11] {
+                        if mark == 11 {
+                            let tag = BreakoutHook {
+                                tag: Some(30),
+                                ..BreakoutHook::default()
+                            };
+                            attach(p, Direction::Ingress, tag).await;
                         }
+                        let mut got = Vec::new();
+                        for _ in 0..10 {
+                            send(&at_r, &marked(somewhere, ROUTER, [10, 30, 0, 9], mark));
+                            got = marks(&at_t);
+                            if !got.is_empty() {
+                                break;
+                            }
+                        }
+                        assert!(
+                            got.contains(&(mark, somewhere)),
+                            "from the router: to the trunk ({mark})"
+                        );
+                        assert!(
+                            !marks(&at_u).iter().any(|(m, _)| *m == mark),
+                            "never into the tunnel ({mark})"
+                        );
                     }
-                    assert!(
-                        got.iter().any(|(m, _)| *m == 1),
-                        "from the router: to the trunk"
-                    );
-                    assert!(
-                        !marks(&at_u).iter().any(|(m, _)| *m == 1),
-                        "never into the tunnel"
-                    );
                     // From the trunk port to a public address: the router.
                     send(&at_t, &tagged(&marked(GATEWAY, DEVICE, PUBLIC4, 2), 30));
                     assert_eq!(marks(&at_r), [(2, ROUTER)], "to the router");

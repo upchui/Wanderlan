@@ -67,8 +67,7 @@ pub struct BoxInterfaceStatus {
     /// The addresses it has now.
     #[serde(default)]
     pub addresses: Vec<BoxAddress>,
-    /// The gateways of the VLAN known (used only for [`Self::routes`] and
-    /// [`Self::default_route`]).
+    /// The VLAN gateways for replies beyond the subnet, one per family.
     #[serde(default)]
     pub gateways: Vec<IpAddr>,
     /// The DHCP server that gave the address.
@@ -77,7 +76,7 @@ pub struct BoxInterfaceStatus {
     /// When the lease is renewed, in seconds.
     #[serde(default)]
     pub renew_secs: Option<u64>,
-    /// The networks behind the gateway it reaches and answers.
+    /// Additional networks for new connections of the box.
     #[serde(default)]
     pub routes: Vec<IpNet>,
     /// New connections of the box to everywhere else are to leave here.
@@ -123,6 +122,10 @@ impl BoxInterfaceStatus {
     pub fn of(spec: &BoxSpec, live: &Live) -> Self {
         let s = &spec.settings;
         let text = |list: &[&str]| list.iter().map(|t| (*t).to_string()).collect();
+        let gateways: Vec<_> = [false, true]
+            .into_iter()
+            .filter_map(|v6| live.gateway(v6))
+            .collect();
         Self {
             vid: spec.vid,
             tunnel: spec.tunnel_name.clone(),
@@ -147,18 +150,10 @@ impl BoxInterfaceStatus {
                 BoxIpv6::Static(_) => "static",
             }
             .into(),
-            gateways: live
-                .gateway
-                .map(IpAddr::V4)
-                .into_iter()
-                .chain(live.gateway6.map(IpAddr::V6))
-                .collect(),
+            default_route_active: s.default_route && spec.carried && !gateways.is_empty(),
+            gateways,
             routes: s.routes.iter().copied().collect(),
             default_route: s.default_route,
-            default_route_active: s.default_route
-                && spec.carried
-                && ((live.v4.is_some() && live.gateway.is_some())
-                    || (live.v6.is_some() && live.gateway6.is_some())),
             dns: s.dns.clone(),
             dns_domains: s.dns_domains.clone(),
             allow: s.allow.iter().map(ToString::to_string).collect(),
@@ -167,15 +162,20 @@ impl BoxInterfaceStatus {
         }
     }
 
-    /// From where the box is reached by this interface: `its own subnet
-    /// only`, `its own subnet and 198.51.100.0/24`, `everywhere`.
+    /// From where this interface can reply, before service restrictions.
     pub fn reach(&self) -> String {
-        if self.gateways.is_empty() || (!self.default_route && self.routes.is_empty()) {
-            "its own subnet only".into()
-        } else if self.default_route {
-            "everywhere, through the gateway of the VLAN".into()
-        } else {
-            format!("its own subnet and {}", words(&self.routes))
+        match (
+            self.gateways.iter().any(IpAddr::is_ipv4),
+            self.gateways.iter().any(IpAddr::is_ipv6),
+        ) {
+            (false, false) => "its own subnet only".into(),
+            (true, false) if self.ipv6 != "off" => {
+                "any IPv4 network and only its own IPv6 subnet".into()
+            }
+            (false, true) if self.ipv4 != "off" => {
+                "any IPv6 network and only its own IPv4 subnet".into()
+            }
+            _ => "any network routed to the VLAN".into(),
         }
     }
 
@@ -184,16 +184,16 @@ impl BoxInterfaceStatus {
         if self.allow.is_empty() {
             return "Nothing on the box is reachable from the VLAN.".into();
         }
-        let from = if self.allow_from.is_empty() {
-            String::new()
+        let services = words(&self.allow);
+        if self.allow_from.is_empty() {
+            format!("{services} reachable from {}.", self.reach())
         } else {
-            format!(", there only {}", words(&self.allow_from))
-        };
-        format!(
-            "{} reachable from {}{from}.",
-            words(&self.allow),
-            self.reach()
-        )
+            format!(
+                "{services} allowed only from {}. Replies possible to {}.",
+                words(&self.allow_from),
+                self.reach()
+            )
+        }
     }
 
     /// The state in a few words: `ok, renews in 5h 12m`, `waits: DHCP`,
@@ -228,15 +228,19 @@ impl BoxInterfaceStatus {
                 self.mac_parts.join(" and ")
             ));
         }
-        if !self.gateways.is_empty() {
-            let used = if self.default_route {
-                "for everything (default route)".to_string()
-            } else if self.routes.is_empty() {
-                "not used (the settings routes and default_route use it)".into()
-            } else {
-                format!("for {}", words(&self.routes))
-            };
-            out.push(format!("gateway {}: {used}", words(&self.gateways)));
+        for gateway in &self.gateways {
+            let mut line = format!("gateway {gateway} for replies beyond the subnet");
+            let routes: Vec<_> = self
+                .routes
+                .iter()
+                .filter(|net| net.addr().is_ipv6() == gateway.is_ipv6())
+                .collect();
+            if self.default_route_active {
+                line += " and new connections (default route)";
+            } else if !routes.is_empty() {
+                line += &format!(" and new connections to {}", words(&routes));
+            }
+            out.push(line);
         }
         if !self.dns.is_empty() {
             let used = if self.dns_domains.is_empty() {
@@ -295,8 +299,9 @@ mod tests {
         let plain = of(BoxInterface::default());
         assert_eq!(
             plain.reachable(),
-            "ssh, ping reachable from its own subnet only."
+            "ssh, ping reachable from any network routed to the VLAN."
         );
+        assert!(!plain.default_route_active);
         let routes = || ["198.51.100.0/24".parse().unwrap()].into();
         let routed = of(BoxInterface {
             routes: routes(),
@@ -305,13 +310,14 @@ mod tests {
         });
         assert_eq!(
             routed.reachable(),
-            "ssh, ping reachable from its own subnet and 198.51.100.0/24, there only 198.51.100.0/24."
+            "ssh, ping allowed only from 198.51.100.0/24. Replies possible to any network \
+             routed to the VLAN."
         );
         let all = of(BoxInterface {
             default_route: true,
             ..BoxInterface::default()
         });
-        assert!(all.reach().starts_with("everywhere"));
+        assert_eq!(all.reach(), plain.reach());
         assert!(all.default_route_active);
         // Without a gateway neither reaches further.
         let spec = spec(BoxInterface {
@@ -324,6 +330,37 @@ mod tests {
         };
         let status = BoxInterfaceStatus::of(&spec, &without);
         assert_eq!(status.reach(), "its own subnet only");
+    }
+
+    #[test]
+    fn a_gateway_must_fit_the_current_address_and_family() {
+        let spec = spec(BoxInterface {
+            ipv6: BoxIpv6::Slaac,
+            default_route: true,
+            ..BoxInterface::default()
+        });
+        let mut live = Live {
+            v6: Some("2001:db8:10::57/64".parse().unwrap()),
+            gateway6: Some("2001:db8:20::1".parse().unwrap()),
+            ..live()
+        };
+        let status = BoxInterfaceStatus::of(&spec, &live);
+        assert_eq!(
+            status.reach(),
+            "any IPv4 network and only its own IPv6 subnet"
+        );
+        for invalid in ["192.0.2.57", "192.0.2.255", "192.0.2.0", "198.51.100.1"] {
+            live.gateway = Some(invalid.parse().unwrap());
+            let status = BoxInterfaceStatus::of(&spec, &live);
+            assert!(status.gateways.is_empty());
+            assert!(!status.default_route_active);
+        }
+        live.gateway6 = Some("fe80::1".parse().unwrap());
+        let status = BoxInterfaceStatus::of(&spec, &live);
+        assert_eq!(
+            status.reach(),
+            "any IPv6 network and only its own IPv4 subnet"
+        );
     }
 
     #[test]

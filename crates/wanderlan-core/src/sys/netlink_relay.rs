@@ -16,7 +16,9 @@ use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage, Rule
 
 use super::netlink::Netlink;
 use super::{SysError, SysResult};
-use crate::relay::{LEG_ADVMSS, RT_PROTOCOL, RelayRoute, RelayRule, RouteTarget, TABLE_BASE};
+use crate::relay::{
+    LEG_ADVMSS, PORTS, RT_PROTOCOL, RelayRoute, RelayRule, RouteTarget, TABLE_BASE,
+};
 
 /// `EEXIST`, `ENOENT`, `ESRCH`.
 const EEXIST: i32 = 17;
@@ -111,7 +113,7 @@ fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<
             _ => {}
         }
     }
-    if !(TABLE_BASE..TABLE_BASE + 4).contains(&table) {
+    if !(0..PORTS.len()).any(|slot| table == TABLE_BASE + slot as u32) {
         return None;
     }
     let dst = (
@@ -280,7 +282,7 @@ mod tests {
         msg.header.family = rtnetlink::packet_route::AddressFamily::Inet;
         msg.header.src_len = 32;
         msg.attributes.extend([
-            RuleAttribute::Priority(1091),
+            RuleAttribute::Priority(1061),
             RuleAttribute::Table(TABLE_BASE + 1),
             RuleAttribute::Source(IpAddr::V4(Ipv4Addr::new(241, 1, 2, 3))),
             RuleAttribute::IpProtocol(IpProtocol::Tcp),
@@ -293,12 +295,12 @@ mod tests {
         assert_eq!(rule_of(&msg), None);
         msg.attributes
             .push(RuleAttribute::Protocol(RouteProtocol::Other(RT_PROTOCOL)));
-        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), true)[1];
+        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), true, 4)[1];
         assert_eq!(rule_of(&msg), Some(Some(want)));
         // With `iif lo`: the rule of a box without strict reverse path
         // filtering; another input interface is none of the relay's.
         msg.attributes.push(RuleAttribute::Iifname("lo".into()));
-        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), false)[1];
+        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), false, 4)[1];
         assert_eq!(rule_of(&msg), Some(Some(want)));
         msg.attributes.pop();
         msg.attributes.push(RuleAttribute::Iifname("eth0".into()));
@@ -356,7 +358,7 @@ mod tests {
         );
         // Another table, another protocol: not the relay's.
         let other = RouteMessageBuilder::<Ipv4Addr>::new()
-            .table_id(TABLE_BASE + 4)
+            .table_id(TABLE_BASE + 16)
             .protocol(RouteProtocol::Other(RT_PROTOCOL))
             .build();
         assert_eq!(route_of(&other, &names), None);
@@ -389,8 +391,8 @@ mod tests {
                 // before 1.3.18 wrote them everywhere), then those of `iif
                 // lo` next to them (they differ only in that): the first
                 // go by their messages and leave the others.
-                let strict = crate::relay::rules(own, true);
-                let rules = crate::relay::rules(own, false);
+                let strict = crate::relay::rules(own, true, 16);
+                let rules = crate::relay::rules(own, false, 16);
                 for r in strict.iter().chain(&rules) {
                     net.add_relay_rule(r).await.unwrap();
                 }
@@ -429,10 +431,12 @@ mod tests {
                     |_| "lo".to_string(),
                     &[crate::relay::LegPeer {
                         inner: peer,
-                        lanes: 2,
+                        active: 2,
                         live: [1].into(),
                         mtu: 1420,
+                        mtus: [1440, 1440, 1420, 1440],
                     }],
+                    16,
                 );
                 net.wg_add_address(1, "lo", own).await.unwrap();
                 for r in &routes {

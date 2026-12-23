@@ -54,6 +54,7 @@
 //! horizon a loop could form, the rest it can do without. A program the
 //! kernel refused with the learning of the devices loses that first.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::breakout::is_breakout_name;
@@ -1501,19 +1502,31 @@ pub fn diverted_vlans(name: &str) -> Vec<u16> {
 }
 
 /// The breakouts frames may go to now: at least one family breaks out,
-/// the veth pair is in place ([`breakout_ready`]), and all the rest of it
-/// is in the kernel ([`crate::sys::breakout::BreakoutState::holds`]). The
-/// reconciliation puts the rest in place first (so a new breakout gets
+/// the veth pair is in place ([`breakout_ready`]), and all its router needs
+/// is in the kernel ([`crate::sys::breakout::BreakoutState::holds`]), each
+/// for the families of which that is so (the other one breaks out not yet).
+/// The reconciliation puts the rest in place first (so a new breakout gets
 /// frames from the round after) and takes it away only after the programs
 /// stopped sending frames there. Not read: none.
-pub fn routable<'a>(desired: &'a Desired, actual: &Actual) -> Vec<&'a BreakoutSpec> {
+pub fn routable<'a>(desired: &'a Desired, actual: &Actual) -> Vec<Cow<'a, BreakoutSpec>> {
     if actual.breakout_error.is_some() {
         return Vec::new();
     }
+    let not_yet = || Err("not in place yet".to_string());
     desired
         .breakout
         .iter()
-        .filter(|s| s.active() && breakout_ready(s, actual) && actual.breakout.holds(s))
+        .filter(|s| breakout_ready(s, actual))
+        .filter_map(|s| {
+            let mut now = Cow::Borrowed(s);
+            if s.v4.is_ok() && !actual.breakout.holds(s, false) {
+                now.to_mut().v4 = not_yet();
+            }
+            if s.v6.is_ok() && !actual.breakout.holds(s, true) {
+                now.to_mut().v6 = not_yet();
+            }
+            now.active().then_some(now)
+        })
         .collect()
 }
 
@@ -1545,6 +1558,8 @@ struct Port<'a> {
 ///   them until it is gone);
 /// * a router gets only the frames for it from a trunk port (and the SSDP
 ///   searches where it answers UPnP): on the way out of its port;
+/// * where the bridge hands its untagged frames to netfilter, those of a
+///   router get their tag on the way in of its port;
 /// * a VLAN with UPnP of its own: the SSDP of the gateway of the network
 ///   does not reach its devices, nor theirs it, and that of its router
 ///   passes, for the routable breakouts (as the table of 1.1.x had all of
@@ -1606,7 +1621,7 @@ pub fn breakout_of(
     // Where the box is the UPnP gateway of a VLAN: only while its router
     // gets frames (the SSDP of the gateway of the network is hidden from it
     // then too).
-    let upnp_now = |s: &BreakoutSpec| upnp(s) && routable.iter().any(|r| r.id == s.id);
+    let upnp_now = |s: &BreakoutSpec| routable.iter().any(|r| r.id == s.id && upnp(r));
     let sorted = |mut v: Vec<u32>| {
         v.sort_unstable();
         v.dedup();
@@ -1733,6 +1748,9 @@ pub fn breakout_of(
             mac: spec.mac,
             upnp: upnp_now(spec),
         });
+        if actual.bridge_netfilter {
+            part(&mut out, &spec.port, Direction::Ingress).tag = Some(spec.vid);
+        }
     }
     out.retain(|_, part| *part != BreakoutHook::default());
     out
@@ -2390,8 +2408,17 @@ mod tests {
             ecn,
             [("eth0", false, vec![51822]), ("wg0", true, vec![51822])]
         );
-        let alone = &hooks[&("eth0".to_string(), Direction::Ingress)];
+        let ingress = ("eth0".to_string(), Direction::Ingress);
+        let default = &hooks[&ingress];
+        assert!(default.learn.is_none() && default.rehash.is_some());
+        // With tunnel steering fixed off ECN still works on its own.
+        let mut off = d.clone();
+        for tunnel in &mut off.tunnels {
+            tunnel.rps = false;
+        }
+        let alone = &super::hooks(&off, &there)[&ingress];
         assert!(alone.learn.is_none() && alone.rehash.is_none());
+        assert_eq!(alone.ecn, default.ecn);
         // Without tunnels: nothing on the uplinks.
         let mut none = d.clone();
         none.tunnels.clear();
@@ -2568,6 +2595,30 @@ mod tests {
         );
     }
 
+    /// The frames of the routers get their tag at their ports only where the
+    /// bridge hands untagged ones to netfilter, and only at the ports there
+    /// are; nothing else changes with it.
+    #[test]
+    fn the_frames_of_a_router_are_tagged_where_the_bridge_calls_netfilter() {
+        let (d, there) = breakouts();
+        let without = hooks(&d, &there);
+        let mut called = there.clone();
+        called.bridge_netfilter = true;
+        let mut with = hooks(&d, &called);
+        for (port, vid) in [("wlbp20", 20), ("wlbp30", 30)] {
+            let place = (port.to_string(), Direction::Ingress);
+            assert!(!without.contains_key(&place));
+            let spec = with.remove(&place).unwrap();
+            let tag = BreakoutHook {
+                tag: Some(vid),
+                ..BreakoutHook::default()
+            };
+            assert_eq!(spec.breakout, tag);
+            assert!(spec.name().ends_with(&format!(" botag={vid}")));
+        }
+        assert_eq!(with, without);
+    }
+
     /// The breakout check of VLAN 30: its divert learns the gateways, the
     /// trunk port catches the answers from the tunnel; nothing of it
     /// without the check (above) or while the breakout is not in place.
@@ -2597,12 +2648,9 @@ mod tests {
         );
         // VLAN 30 not in place: nothing to catch.
         let mut half30 = there.clone();
-        let rule = crate::sys::breakout::wanted(&d.breakout[1..2])
-            .rules
-            .into_iter()
-            .next()
-            .unwrap();
-        half30.breakout.rules.remove(&rule);
+        for rule in crate::sys::breakout::wanted(&d.breakout[1..2]).rules {
+            half30.breakout.rules.remove(&rule);
+        }
         assert!(part(&d, &half30, Direction::Egress).catch.is_empty());
     }
 
@@ -2616,21 +2664,31 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(diverted(&d, &there), [20, 30]);
-        // A routing rule of VLAN 20 missing (written last): not for it.
+        // The routing rules of VLAN 20 missing (written last), of one
+        // family and then of both: not for it.
+        let families = |there: &Actual| {
+            let hooks = hooks(&d, there);
+            let divert = &hooks[&("ens19".to_string(), Direction::Ingress)]
+                .breakout
+                .divert;
+            (divert.iter())
+                .map(|d| (d.vlan.vid, d.keep4.is_some(), d.keep6.is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(families(&there), [(20, true, true), (30, true, true)]);
         let mut half = there.clone();
-        let rule = crate::sys::breakout::wanted(&d.breakout[..1])
-            .rules
-            .into_iter()
-            .next()
-            .unwrap();
-        half.breakout.rules.remove(&rule);
+        let rules = crate::sys::breakout::wanted(&d.breakout[..1]).rules;
+        half.breakout.rules.retain(|r| !rules.contains(r) || r.v6);
+        assert_eq!(families(&half), [(20, false, true), (30, true, true)]);
+        half.breakout.rules.retain(|r| !rules.contains(r));
         assert_eq!(diverted(&d, &half), [30]);
         // Its port down: neither.
         let mut down = there.clone();
         down.links.get_mut("wlbp20").unwrap().admin_up = false;
         assert_eq!(diverted(&d, &down), [30]);
-        // VLAN 30 (UPnP) not in place: its router neither answers UPnP nor
-        // gets the SSDP searches, and the SSDP of the network is not hidden.
+        // The IPv4 of VLAN 30 (UPnP) not in place: its router neither
+        // answers UPnP nor gets the SSDP searches, and the SSDP of the
+        // network is not hidden.
         let mut half30 = there.clone();
         let rule = crate::sys::breakout::wanted(&d.breakout[1..2])
             .rules

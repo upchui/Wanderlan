@@ -22,6 +22,17 @@
 //! rarely, and what follows then is one segment per waiting subflow, none
 //! sooner than its plain timer lets it.
 //!
+//! # One lane of several
+//!
+//! Where only one lane is gone, the probes go on over another and say
+//! nothing of it, and the connections go on over the other lanes. The
+//! subflows on it wait for their timers, up to two minutes after the lane is
+//! back, and it carries nothing for as long (nor has the room of its packets,
+//! [`super::headers`]). Nothing but such a subflow can tell that it is back:
+//! so once a second one of them tries, the one that waited longest
+//! ([`Lanes`]), one segment on a lane that carries nothing. As soon as the
+//! peer acknowledges data there, all that wait on it try again.
+//!
 //! What makes them try again is a message of the box to itself, which a
 //! firewall of the box may drop. Then they wait for their timers, as without
 //! all this: the kernel does not count the messages as taken
@@ -155,6 +166,98 @@ impl Paths {
         }
         p.back = None;
         Answer::Goes
+    }
+}
+
+/// A subflow of a lane that is gone doubled its timer this often: it waits
+/// for longer than half a second.
+const GONE: u8 = 2;
+
+/// A lane that carries nothing while others do.
+#[derive(Debug, Clone, Copy)]
+struct Out {
+    since: Instant,
+    /// It carried again at the last tick.
+    back: bool,
+}
+
+/// The subflows of one lane to try again after a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retry {
+    pub peer: Ipv4Addr,
+    pub lane: u8,
+    /// The lane is just back, after so long.
+    pub back: Option<Duration>,
+    pub subflows: Vec<Subflow>,
+}
+
+/// The lanes that are gone while others to the same peer are not.
+#[derive(Debug, Default)]
+pub struct Lanes {
+    out: BTreeMap<(Ipv4Addr, u8), Out>,
+    /// The bytes acknowledged of each subflow at the last tick.
+    acked: BTreeMap<(Ipv4Addr, (u16, u16)), u64>,
+}
+
+impl Lanes {
+    /// After a tick with the subflows `sample`: those to try again now. Of a
+    /// lane that is out one, of one just back every one that waits, once
+    /// more at the next tick.
+    pub fn tick(&mut self, now: Instant, sample: &[Subflow]) -> Vec<Retry> {
+        let mut carried: BTreeSet<(Ipv4Addr, u8)> = BTreeSet::new();
+        let mut waiting: BTreeMap<(Ipv4Addr, u8), Vec<Subflow>> = BTreeMap::new();
+        let mut acked = BTreeMap::new();
+        for s in sample {
+            let key = (s.peer, s.ports);
+            if self.acked.get(&key).is_some_and(|before| s.acked > *before) {
+                carried.insert((s.peer, s.lane));
+            }
+            acked.insert(key, s.acked);
+            if s.doublings > 0 {
+                waiting.entry((s.peer, s.lane)).or_default().push(*s);
+            }
+        }
+        self.acked = acked;
+        self.out.retain(|lane, _| waiting.contains_key(lane));
+        let mut tries = Vec::new();
+        for ((peer, lane), mut subflows) in waiting {
+            let at = (peer, lane);
+            let carries = carried.contains(&at);
+            let mut back = None;
+            match self.out.get(&at).copied() {
+                // (Once more: a try may have been lost.)
+                Some(out) if out.back => {
+                    self.out.remove(&at);
+                }
+                Some(out) if carries => {
+                    self.out.insert(at, Out { back: true, ..out });
+                    back = Some(now.saturating_duration_since(out.since));
+                }
+                None if carries => continue,
+                out => {
+                    let others = carried.iter().any(|(p, l)| *p == peer && *l != lane);
+                    let gone = subflows.iter().any(|s| s.doublings >= GONE);
+                    if out.is_none() {
+                        if !gone || !others {
+                            continue;
+                        }
+                        let since = now;
+                        self.out.insert(at, Out { since, back: false });
+                    }
+                    // (One that tried has the fewest doublings again: each
+                    // has its turn.)
+                    subflows.sort_by_key(|s| std::cmp::Reverse(s.doublings));
+                    subflows.truncate(1);
+                }
+            }
+            tries.push(Retry {
+                peer,
+                lane,
+                back,
+                subflows,
+            });
+        }
+        tries
     }
 }
 
@@ -343,6 +446,123 @@ mod tests {
         // (Not to be read: nothing is claimed.)
         assert!(t.heard(None));
         assert!(Tried { before: None, ..t }.heard(Some(7)));
+    }
+
+    fn subflow(peer: Ipv4Addr, lane: u8, port: u16, acked: u64, doublings: u8) -> Subflow {
+        Subflow {
+            peer,
+            lane,
+            ports: (port, wanderlan_core::relay::PORT_FIRST + u16::from(lane)),
+            acked,
+            received: 0,
+            min_rtt_us: 0,
+            rtt_us: 0,
+            sent_ms: 0,
+            pmtu: 0,
+            doublings,
+            unacked: 1,
+            flight: 1000,
+            retrans: 0,
+            again: 0,
+            token: 0,
+        }
+    }
+
+    /// What a tick tries: by lane, whether it is back, the ports.
+    fn tried(retries: &[Retry]) -> Vec<(u8, Option<Duration>, Vec<u16>)> {
+        let ports = |r: &Retry| r.subflows.iter().map(|s| s.ports.0).collect();
+        retries.iter().map(|r| (r.lane, r.back, ports(r))).collect()
+    }
+
+    #[test]
+    fn of_a_lane_that_is_gone_one_subflow_a_second_tries() {
+        let t0 = Instant::now();
+        let mut lanes = Lanes::default();
+        // Lane 0 carries at each tick, three subflows wait on lane 3.
+        let mut at = |n: u64, waits: &[(u16, u64, u8)]| {
+            let mut sample = vec![subflow(PEER, 0, 1, 1000 * (n + 1), 0)];
+            let of = |(port, acked, doublings): &(u16, u64, u8)| {
+                subflow(PEER, 3, *port, *acked, *doublings)
+            };
+            sample.extend(waits.iter().map(of));
+            tried(&lanes.tick(t0 + ms(1000 * n), &sample))
+        };
+        assert_eq!(at(0, &[(1, 5, 0), (2, 5, 0), (3, 5, 0)]), vec![]);
+        // One doubling is nothing yet.
+        assert_eq!(at(1, &[(1, 5, 1), (2, 5, 1), (3, 5, 1)]), vec![]);
+        // The one that waits longest; then the others, as that one starts
+        // anew.
+        assert_eq!(
+            at(2, &[(1, 5, 2), (2, 5, 3), (3, 5, 2)]),
+            [(3, None, vec![2])]
+        );
+        assert_eq!(
+            at(3, &[(1, 5, 3), (2, 5, 1), (3, 5, 2)]),
+            [(3, None, vec![1])]
+        );
+        assert_eq!(
+            at(4, &[(1, 5, 1), (2, 5, 1), (3, 5, 1)]),
+            [(3, None, vec![1])]
+        );
+        // The first has its answer: the lane is back, all others try, once
+        // more at the next tick, then nobody.
+        assert_eq!(
+            at(5, &[(1, 9, 0), (2, 5, 2), (3, 5, 2)]),
+            [(3, Some(ms(3000)), vec![2, 3])]
+        );
+        assert_eq!(
+            at(6, &[(1, 12, 0), (2, 7, 0), (3, 5, 1)]),
+            [(3, None, vec![3])]
+        );
+        assert_eq!(at(7, &[(1, 15, 0), (2, 9, 0), (3, 5, 1)]), vec![]);
+    }
+
+    #[test]
+    fn a_lane_that_carries_or_a_path_that_is_gone_is_left_alone() {
+        let t0 = Instant::now();
+        // A subflow waits on a lane that carries another one (losses).
+        let mut lanes = Lanes::default();
+        for n in 0..5 {
+            let sample = [
+                subflow(PEER, 0, 1, 1000 * n, 0),
+                subflow(PEER, 3, 1, 1000 * n, 0),
+                subflow(PEER, 3, 2, 5, 3),
+            ];
+            assert_eq!(lanes.tick(t0 + ms(1000 * n), &sample), vec![]);
+        }
+        // Nothing gets through on any lane (the probes tell when it is
+        // back), or on those to another peer only.
+        let mut lanes = Lanes::default();
+        for n in 0..5 {
+            let sample = [
+                subflow(PEER, 0, 1, 5, 3),
+                subflow(PEER, 3, 1, 5, 3),
+                subflow(OTHER, 1, 1, 1000 * n, 0),
+            ];
+            assert_eq!(lanes.tick(t0 + ms(1000 * n), &sample), vec![]);
+        }
+    }
+
+    /// The connections may be idle by the time the lane is back: it is tried
+    /// on. Without a subflow that waits it is forgotten.
+    #[test]
+    fn a_lane_that_is_gone_is_tried_until_nobody_waits() {
+        let t0 = Instant::now();
+        let mut lanes = Lanes::default();
+        let mut at = |n: u64, busy: u64, waits: bool| {
+            let mut sample = vec![subflow(PEER, 0, 1, busy, 0)];
+            if waits {
+                sample.push(subflow(PEER, 3, 1, 5, 4));
+            }
+            lanes.tick(t0 + ms(1000 * n), &sample).len()
+        };
+        assert_eq!(at(0, 1, true), 0);
+        assert_eq!(at(1, 2, true), 1);
+        for n in 2..20 {
+            assert_eq!(at(n, 2, true), 1);
+        }
+        assert_eq!(at(20, 2, false), 0);
+        assert_eq!(at(21, 2, true), 0, "nothing goes elsewhere now");
     }
 
     #[test]

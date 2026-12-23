@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum as _;
 use wanderlan_core::api::{ConfigInput, ConfigTexts, Interface, Request};
 use wanderlan_core::config;
+use wanderlan_core::config::LaneKey;
 use wanderlan_core::config::settings::{self, Setting};
 
 use crate::cli::args::{ChangeArgs, SettingName};
@@ -76,6 +77,7 @@ pub(crate) async fn settings(
                 .map(|v| v.get_name().to_string())
                 .unwrap_or_default();
             let shown = match setting_of(*name) {
+                Some(Setting::LaneCount) => settings::show_lanes(&network, &local),
                 Some(setting) => settings::show(&network, &local, me, setting),
                 None if *name == SettingName::TunnelAddress => {
                     settings::show_tunnel_addresses(&network, &local, me)
@@ -86,7 +88,6 @@ pub(crate) async fn settings(
                 None if *name == SettingName::RelayQueue => {
                     settings::show_relay_queues(&network, &local)
                 }
-                None if *name == SettingName::Lanes => settings::show_lanes(&network, &local),
                 None => settings::show_tunnel_modes(&network, &local),
             };
             if json {
@@ -110,7 +111,7 @@ pub(crate) async fn settings(
     let Some(setting) = setting_of(name) else {
         // tunnel-mode <site> <nat|auto>, tunnel-address <site>
         // <address|default>, loss-budget <site> <percent|auto|off>,
-        // relay-queue <site> <ms|off|auto>, lanes <site> <1-4|default>: a
+        // relay-queue <site> <ms|off|auto>: a
         // setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
         let Some(mode) = mode else {
@@ -126,17 +127,6 @@ pub(crate) async fn settings(
                 SettingName::RelayQueue => network
                     .find(site)
                     .map(|peer| local.relay_queue(peer.id).label()),
-                SettingName::Lanes => network.find(site).map(|peer| {
-                    local.lanes(peer.id).map_or_else(
-                        || {
-                            format!(
-                                "default (follows the other end; set at neither end: {} where both boxes run the lane relay, else 1)",
-                                wanderlan_core::lanes::LANES_MAX
-                            )
-                        },
-                        |n| n.to_string(),
-                    )
-                }),
                 _ => network
                     .find(site)
                     .map(|peer| local.tunnel_pin(peer.id).to_string()),
@@ -155,7 +145,6 @@ pub(crate) async fn settings(
             SettingName::RelayQueue => {
                 settings::apply_relay_queue(&network, &mut local, me, site, mode)
             }
-            SettingName::Lanes => settings::apply_lanes(&network, &mut local, me, site, mode),
             _ => settings::apply_tunnel_mode(&network, &mut local, me, site, mode),
         }
         .map_err(|e| anyhow!(e))?;
@@ -166,20 +155,34 @@ pub(crate) async fn settings(
         let local = config::render_local(&local, Some(&network));
         return send_edit(&client, Some(&running), &network, local, change, &done).await;
     };
-    if name == SettingName::Shape
-        && let Some(site) = value
+    if matches!(
+        setting,
+        Setting::Shape | Setting::LaneCount | Setting::Lanes(_)
+    ) && let Some(site) = value
         && (mode.is_some()
             || (settings::parse(setting, site).is_err() && network.find(site).is_ok()))
     {
-        // shape <site> <off|auto|rate|default>: that of one tunnel.
-        let Some(shape) = mode else {
+        // shape <site> <off|auto|rate|default>, lanes-min <site> <n|default>
+        // and so on: that of one tunnel.
+        let Some(own) = mode else {
             let peer = network.find(site).map_err(|e| anyhow!(e))?.id;
-            println!("{}", settings::show_shape(&local, peer));
+            let shown = match setting {
+                Setting::LaneCount => settings::show_tunnel_lanes(&local, peer),
+                Setting::Lanes(key) => settings::show_lane_setting(&local, peer, key),
+                _ => settings::show_shape(&local, peer),
+            };
+            println!("{shown}");
             return Ok(ExitCode::SUCCESS);
         };
         let before = local.clone();
-        let done =
-            settings::apply_shape(&network, &mut local, me, site, shape).map_err(|e| anyhow!(e))?;
+        let done = match setting {
+            Setting::LaneCount => settings::apply_lanes(&network, &mut local, me, site, own),
+            Setting::Lanes(key) => {
+                settings::apply_lane_setting(&network, &mut local, me, key, site, own)
+            }
+            _ => settings::apply_shape(&network, &mut local, me, site, own),
+        }
+        .map_err(|e| anyhow!(e))?;
         if local == before {
             println!("Unchanged: {done}.");
             return Ok(ExitCode::SUCCESS);
@@ -247,7 +250,7 @@ pub(crate) async fn settings(
 }
 
 /// The setting a name of the command line stands for (`None`: the mode,
-/// the address, the loss budget, the relay queue or the lanes of a tunnel,
+/// the address, the loss budget, or the relay queue of a tunnel,
 /// which name the tunnel too).
 fn setting_of(name: SettingName) -> Option<Setting> {
     Some(match name {
@@ -270,11 +273,17 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,
         SettingName::Priority => Setting::Priority,
+        SettingName::Lanes => Setting::LaneCount,
+        SettingName::LanesMin => Setting::Lanes(LaneKey::Min),
+        SettingName::LanesMax => Setting::Lanes(LaneKey::Max),
+        SettingName::LanesStart => Setting::Lanes(LaneKey::Start),
+        SettingName::LanesCpu => Setting::Lanes(LaneKey::Cpu),
+        SettingName::LanesRetest => Setting::Lanes(LaneKey::Retest),
+        SettingName::LanesGain => Setting::Lanes(LaneKey::Gain),
         SettingName::TunnelMode
         | SettingName::TunnelAddress
         | SettingName::LossBudget
-        | SettingName::RelayQueue
-        | SettingName::Lanes => {
+        | SettingName::RelayQueue => {
             return None;
         }
     })

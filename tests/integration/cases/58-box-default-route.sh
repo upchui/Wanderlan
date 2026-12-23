@@ -123,6 +123,8 @@ wait_eq 60 "after a restart it is there again" ok box_of site3 39 .state
 wait_for 5 "with the same address" has6 "$address"
 
 x c-site1 "ip -6 addr add 2001:db8:ffff::99/128 dev lo"
+wait_for 15 "the advertised router carries replies before a default route is requested" \
+  x c-site1 "ping -c 2 -i 0.2 -W 1 -I 2001:db8:ffff::99 ${address%/*}"
 check "2001:db8:ffff::99 is not reached by the uplink" \
   x site3 "! ping -c 2 -i 0.2 -W 1 2001:db8:ffff::99"
 check "the default route of IPv6 through VLAN 39" \

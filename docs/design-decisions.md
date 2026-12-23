@@ -426,7 +426,7 @@
   tunnels ([Installation](installation.md#older-kernels)). A kernel from 6.6
   on that is built without something a site needs is not refused: no
   version ran there (`wanderlan kernel` says what is missing).
-* <a id="rps-tunnel-on-top"></a>**RPS of the tunnel interfaces is calibrated on top of the
+* <a id="rps-tunnel-on-top"></a>**Manual RPS calibration tests the tunnel interfaces on top of the
   transport's**, in a second round with what the transport kept, not over
   every combination of both (twice as long again): the tunnel interface
   takes only the work after a packet is unpacked, so its best setting
@@ -490,10 +490,11 @@
   gateway; either in the main table could take the packets of the tunnel
   the VLAN comes through, and the box would cut itself off. So each [box
   interface](box-interfaces.md) has a routing table of its own, and rules
-  lead there only what belongs there. The box answers in the subnet of the
-  VLAN alone, unless `routes` names more: a box reachable through the
-  gateway of every VLAN would be reachable from more places than its owner
-  had in mind. The veth pair is an ordinary port of the bridge, so the BPF
+  lead there only what belongs there. Replies with the VLAN address can
+  always use its gateway. This lets a firewall route to the box without
+  changing the source address. `allow_from` restricts which sources may
+  connect. `routes` selects additional destinations for new connections
+  from the box. The veth pair is an ordinary port of the bridge, so the BPF
   programs know nothing of it. The filter is at the ingress of the interface
   itself and works without connection tracking, which the kernel switches on
   for the whole network namespace as soon as one rule asks for it, and

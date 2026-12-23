@@ -484,6 +484,12 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.storm != Storm::default() {
         let _ = writeln!(out, "storm = {}", storm(local.storm));
     }
+    if let Some(n) = local.box_lanes {
+        let _ = writeln!(out, "lanes = {n}");
+    }
+    for (key, value) in local.lane_settings.written() {
+        let _ = writeln!(out, "{} = {value}", key.key());
+    }
     if !local.storm_vlans.is_empty() {
         out.push_str(
             "\n# Broadcast and multicast limits of single VLANs (frames/s, or \"off\").\n[storm_vlans]\n",
@@ -529,6 +535,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         .chain(local.shapes.keys())
         .chain(local.lanes.keys())
         .chain(local.tunnel_interfaces.keys())
+        .chain(
+            local
+                .tunnel_lane_settings
+                .iter()
+                .filter(|(_, s)| !s.is_empty())
+                .map(|(s, _)| s),
+        )
         .copied()
         .collect();
     if !local.interfaces.is_empty() {
@@ -541,7 +554,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         let budget = local.loss_budget(site);
         let queue = local.relay_queue(site);
         let shape = local.shapes.get(&site).copied();
-        let lanes = local.lanes(site);
+        let lanes = local.lanes.get(&site).copied();
+        let lane_settings = local.tunnel_lane_settings.get(&site);
+        let lane_settings = lane_settings.copied().unwrap_or_default();
         let address = local.tunnel_address(site);
         let label = comment(&name(site));
         out.push('\n');
@@ -602,11 +617,22 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 );
             }
         }
-        if let Some(n) = lanes {
+        if let Some(Some(n)) = lanes {
             let _ = writeln!(
                 out,
                 "# The tunnel to \"{label}\" has {n} WireGuard lane{} (set here).",
                 if n == 1 { "" } else { "s" }
+            );
+        }
+        if !lane_settings.is_empty() {
+            let _ = writeln!(
+                out,
+                "# How the tunnel to \"{label}\" finds its number of WireGuard lanes by itself{}.",
+                if local.lanes(site).is_some() {
+                    " (not used with the fixed number)"
+                } else {
+                    ""
+                }
             );
         }
         // (No address of the network here: it would go stale with it.)
@@ -632,8 +658,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         if let Some(shape) = shape {
             let _ = writeln!(out, "shape = \"{shape}\"");
         }
-        if let Some(n) = lanes {
+        if let Some(Some(n)) = lanes {
             let _ = writeln!(out, "lanes = {n}");
+        } else if lanes == Some(None) {
+            out.push_str("lanes = \"auto\"\n");
+        }
+        for (key, value) in lane_settings.written() {
+            let _ = writeln!(out, "{} = {value}", key.key());
         }
         if let Some(address) = address {
             let _ = writeln!(out, "address = \"{address}\"");

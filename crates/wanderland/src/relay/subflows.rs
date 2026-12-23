@@ -12,11 +12,12 @@
 //! smoothed round trip of those that send, from which they take the queue
 //! the legs keep ([`sending`]), and what each peer's subflows carried on
 //! the line since the last sample ([`Carried`]: the bytes that went into a
-//! leg's buffer may wait there for seconds). Read only.
+//! leg's buffer may wait there for seconds), and over how many subflows
+//! its connections go ([`Moved::spread`]). Read only.
 //!
 //! One thing here does touch sockets: [`clear_time_wait`] destroys
 //! (`SOCK_DESTROY`) the sockets in TIME_WAIT whose local end is the inner
-//! address and the port of lane 1 to 3. The kernel's listener of a signal
+//! address and the port of a subflow beside the first. The kernel's listener of a signal
 //! endpoint binds without `SO_REUSEADDR`: after a restart, the closed
 //! subflows of the run before would keep it from listening there for up
 //! to a minute.
@@ -27,7 +28,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
 use wanderlan_core::api::RelayLaneStatus;
-use wanderlan_core::relay::{self, PORT_FIRST, PORT_LAST, PORTS};
+use wanderlan_core::relay::{self, PORT_RANGES, PORTS};
 
 /// `NETLINK_SOCK_DIAG`, `SOCK_DIAG_BY_FAMILY`, `SOCK_DESTROY`.
 const NETLINK_SOCK_DIAG: libc::c_int = 4;
@@ -42,6 +43,11 @@ const ACKED: u16 = 0x0001 | 0x0004;
 /// `INET_DIAG_REQ_BYTECODE` (request), `INET_DIAG_INFO` (answer).
 const REQ_BYTECODE: u16 = 1;
 const INFO: u16 = 2;
+/// `INET_DIAG_ULP_INFO` (answer; without being asked for), in it
+/// `INET_ULP_INFO_MPTCP`, and in that `MPTCP_SUBFLOW_ATTR_TOKEN_LOC`.
+const ULP_INFO: u16 = 19;
+const ULP_MPTCP: u16 = 3;
+const TOKEN_LOC: u16 = 2;
 /// The bytecode's operations.
 const BC_JMP: u8 = 1;
 const BC_S_GE: u8 = 2;
@@ -63,6 +69,13 @@ const MIN_RTT_AT: usize = 148;
 const SENT_AT: usize = 44;
 /// `tcpi_pmtu`.
 const PMTU_AT: usize = 60;
+/// `tcpi_unacked`.
+const UNACKED_AT: usize = 24;
+/// `tcpi_total_retrans`.
+const RETRANS_AT: usize = 100;
+/// `tcpi_bytes_sent`, `tcpi_bytes_retrans` of them.
+const BYTES_SENT_AT: usize = 200;
+const BYTES_AGAIN_AT: usize = 208;
 /// `tcpi_backoff`.
 const BACKOFF_AT: usize = 4;
 /// A subflow that sent data this recently sends ([`sending`]; ms).
@@ -95,6 +108,16 @@ pub struct Subflow {
     /// How often its retransmission timer doubled since the peer last
     /// acknowledged something new (0: it does not wait for one).
     pub doublings: u8,
+    /// The segments on their way (sent, not acknowledged).
+    pub unacked: u32,
+    /// The bytes of them (the most there are where the kernel does not tell).
+    pub flight: u64,
+    /// The segments it sent again since it began, and their bytes.
+    pub retrans: u32,
+    pub again: u64,
+    /// The token of its connection on this box, the same for all of its
+    /// subflows (0: not told, which needs `CAP_NET_ADMIN`).
+    pub token: u32,
 }
 
 /// An operation of the bytecode: its code, where to jump when true and
@@ -111,36 +134,50 @@ fn port(p: u16) -> Vec<u8> {
     op(0, 0, p)
 }
 
-/// The bytecode that keeps the sockets with a port of the leg at either
-/// end (`sport` in [`PORT_FIRST`]..=[`PORT_LAST`] or `dport` so), as `ss`
-/// compiles such a filter: each comparison is an operation with the port
-/// in a second.
-fn bytecode() -> Vec<u8> {
-    [
-        op(BC_S_GE, 8, 20),
-        port(PORT_FIRST),
-        op(BC_S_LE, 8, 12),
-        port(PORT_LAST),
+/// A range of ports at one end of a socket: the two comparisons and the
+/// ports.
+type Range = ((u8, u8), (u16, u16));
+
+/// The bytecode that keeps the sockets with a port in one of `ranges`, as
+/// `ss` compiles such a filter: each comparison is an operation with the
+/// port in a second; a range that matches jumps to the end (taken), the last
+/// one that does not past it.
+fn any_of(ranges: &[Range]) -> Vec<u8> {
+    let len = (ranges.len() * 20).saturating_sub(4);
+    let mut code = Vec::with_capacity(len);
+    for ((least, most), (first, last)) in ranges {
+        code.extend(op(*least, 8, 20));
+        code.extend(port(*first));
+        code.extend(op(*most, 8, 12));
+        code.extend(port(*last));
         // (Both true: to the end, taken.)
-        op(BC_JMP, 4, 20),
-        op(BC_D_GE, 8, 20),
-        port(PORT_FIRST),
-        op(BC_D_LE, 8, 12),
-        port(PORT_LAST),
-    ]
-    .concat()
+        if code.len() < len {
+            let to_end = u16::try_from(len - code.len()).unwrap_or(u16::MAX);
+            code.extend(op(BC_JMP, 4, to_end));
+        }
+    }
+    code
 }
 
-/// The bytecode that keeps the sockets with the local port of lane 1 to 3
-/// (`sport` in `PORTS[1]`..=[`PORT_LAST`]): those of the signal endpoints.
+/// The comparisons of the local port (at least, at most), and of the far one.
+const LOCAL: (u8, u8) = (BC_S_GE, BC_S_LE);
+const FAR: (u8, u8) = (BC_D_GE, BC_D_LE);
+
+/// The bytecode that keeps the sockets with a port of the leg
+/// ([`PORT_RANGES`]) at either end.
+fn bytecode() -> Vec<u8> {
+    let ends = [LOCAL, FAR].into_iter();
+    let ranges: Vec<Range> = ends
+        .flat_map(|end| PORT_RANGES.iter().map(move |r| (end, *r)))
+        .collect();
+    any_of(&ranges)
+}
+
+/// The bytecode that keeps the sockets with the local port of a subflow
+/// beside the first: those of the signal endpoints.
 fn lane_ports() -> Vec<u8> {
-    [
-        op(BC_S_GE, 8, 20),
-        port(PORTS[1]),
-        op(BC_S_LE, 8, 12),
-        port(PORT_LAST),
-    ]
-    .concat()
+    let [(_, last), above] = PORT_RANGES;
+    any_of(&[(LOCAL, (PORTS[1], last)), (LOCAL, above)])
 }
 
 /// A request of `kind` (sequence number `seq`, `flags`) for the TCP
@@ -194,7 +231,7 @@ pub fn request(seq: u32) -> Vec<u8> {
 }
 
 /// The dump request (sequence number `seq`) for the TCP sockets of IPv4
-/// in TIME_WAIT with the local port of lane 1 to 3.
+/// in TIME_WAIT with the local port of a subflow beside the first.
 fn time_wait_request(seq: u32) -> Vec<u8> {
     diag_request(
         seq,
@@ -239,7 +276,8 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 
 /// The id (`struct inet_diag_sockid`) of the socket of one `struct
 /// inet_diag_msg`, where it is in TIME_WAIT with its local end at `own`
-/// and the port of lane 1 to 3 (the kernel's filter again: never another).
+/// and the port of a subflow beside the first (the kernel's filter again:
+/// never another).
 fn time_waiting(msg: &[u8], own: Ipv4Addr) -> Option<[u8; 48]> {
     if msg.len() < DIAG_MSG
         || i32::from(msg[0]) != libc::AF_INET
@@ -279,6 +317,26 @@ fn walk(buf: &[u8], mut each: impl FnMut(&[u8])) -> Part {
     Part::More
 }
 
+/// The attributes in `b` (`struct nlattr`, one after the other): the kind of
+/// each (without its flags) and what it holds.
+fn attrs(b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let len = usize::from(u16_at(b, at)?);
+        let kind = u16_at(b, at + 2)? & 0x3fff;
+        let value = b.get(at..at + len)?.get(4..)?;
+        at += len.next_multiple_of(4);
+        Some((kind, value))
+    })
+}
+
+/// The token of the connection of a subflow, from its `INET_DIAG_ULP_INFO`.
+fn token(ulp: &[u8]) -> Option<u32> {
+    let (_, mptcp) = attrs(ulp).find(|(kind, _)| *kind == ULP_MPTCP)?;
+    let (_, token) = attrs(mptcp).find(|(kind, _)| *kind == TOKEN_LOC)?;
+    u32_at(token, 0)
+}
+
 /// The subflow of one `struct inet_diag_msg` (with its attributes), where
 /// it is one of `own`.
 fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
@@ -292,7 +350,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
     if src != own {
         return None;
     }
-    let lane = relay::lane_of_port(sport).or_else(|| relay::lane_of_port(dport))?;
+    let lane = relay::subflow_of_ports(sport, dport)?;
     let mut s = Subflow {
         peer: dst,
         lane,
@@ -304,16 +362,16 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         sent_ms: u32::MAX,
         pmtu: 0,
         doublings: 0,
+        unacked: 0,
+        flight: 0,
+        retrans: 0,
+        again: 0,
+        token: 0,
     };
-    let mut at = DIAG_MSG;
-    while at + 4 <= msg.len() {
-        let len = usize::from(u16_at(msg, at)?);
-        let kind = u16_at(msg, at + 2)?;
-        if len < 4 || at + len > msg.len() {
-            break;
-        }
-        if kind == INFO {
-            let info = &msg[at + 4..at + len];
+    for (kind, info) in attrs(&msg[DIAG_MSG..]) {
+        if kind == ULP_INFO {
+            s.token = token(info).unwrap_or(0);
+        } else if kind == INFO {
             s.acked = u64_at(info, ACKED_AT).unwrap_or(0);
             s.received = u64_at(info, RECEIVED_AT).unwrap_or(0);
             let rtt = |at| u32_at(info, at).filter(|r| *r != 0 && *r != u32::MAX);
@@ -322,8 +380,15 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             s.sent_ms = u32_at(info, SENT_AT).unwrap_or(u32::MAX);
             s.pmtu = u32_at(info, PMTU_AT).unwrap_or(0);
             s.doublings = info.get(BACKOFF_AT).copied().unwrap_or(0);
+            s.unacked = u32_at(info, UNACKED_AT).unwrap_or(0);
+            s.retrans = u32_at(info, RETRANS_AT).unwrap_or(0);
+            let sent = u64_at(info, BYTES_SENT_AT).zip(u64_at(info, BYTES_AGAIN_AT));
+            s.again = u64_at(info, BYTES_AGAIN_AT).unwrap_or(0);
+            // (Its SYN can be among what is acknowledged, never in the other.)
+            s.flight = sent.map_or(u64::MAX, |(sent, again)| {
+                (sent.saturating_sub(again) + 1).saturating_sub(s.acked)
+            });
         }
-        at += len.next_multiple_of(4);
     }
     Some(s)
 }
@@ -429,7 +494,7 @@ pub fn dump(own: Ipv4Addr) -> io::Result<Vec<Subflow>> {
     Ok(out)
 }
 
-/// A peer's kernel joined at this box's ports of lanes 1 to 3 (those of its
+/// A peer's kernel joined at this box's ports after the first (those of its
 /// signal endpoints): a subflow of the sample `all` has such a port here.
 pub fn joined(all: &[Subflow]) -> bool {
     all.iter().any(|s| PORTS[1..].contains(&s.ports.0))
@@ -482,8 +547,8 @@ pub fn any(own: Ipv4Addr) -> io::Result<std::collections::BTreeSet<(Ipv4Addr, u1
     Ok(out)
 }
 
-/// The ids of the sockets in TIME_WAIT at `own` and the port of lane 1 to
-/// 3 now.
+/// The ids of the sockets in TIME_WAIT at `own` and the port of a subflow
+/// beside the first now.
 fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
     let mut out = Vec::new();
     diag.dump(&time_wait_request(1), |msg| {
@@ -493,8 +558,8 @@ fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
 }
 
 /// Destroys the sockets in TIME_WAIT whose local end is `own` and the
-/// port of lane 1 to 3: how many went (one whose time ran out meanwhile
-/// does not count). An error where the kernel cannot (`EPERM` without
+/// port of a subflow beside the first: how many went (one whose time ran out
+/// meanwhile does not count). An error where the kernel cannot (`EPERM` without
 /// `CAP_NET_ADMIN`; `EOPNOTSUPP` without `CONFIG_INET_DIAG_DESTROY`, or
 /// where it destroys no socket in TIME_WAIT): those then go when their
 /// time runs out, within a minute.
@@ -538,31 +603,68 @@ pub fn sending(sample: &[Subflow]) -> Rtts {
     out
 }
 
+/// A connection that carried at least one part in so many of what the one
+/// that carried the most did says how many lanes can be used
+/// ([`Moved::spread`]).
+const MUCH: u64 = 4;
+
+/// What the subflows of a peer carried between two samples.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// The bytes they sent (acknowledged) and received.
+    pub bytes: [u64; 2],
+    /// Those they sent once more.
+    pub again: u64,
+    /// The fewest subflows of a connection that sent much of it
+    /// ([`MUCH`]): it can use no more lanes than that (0: none sent).
+    pub spread: u8,
+}
+
 /// What the subflows of each peer carried on the line between two samples.
 #[derive(Debug, Default)]
 pub struct Carried {
     /// By subflow (peer, ports): the bytes it sent that were acknowledged,
-    /// and those it received, at the last sample.
-    last: HashMap<(Ipv4Addr, (u16, u16)), (u64, u64)>,
+    /// those it received, and those it sent again, at the last sample.
+    last: HashMap<(Ipv4Addr, (u16, u16)), [u64; 3]>,
 }
 
 impl Carried {
-    /// Takes a sample: per peer the bytes its subflows sent (acknowledged)
-    /// and received since the last one. (One first seen counts from now on:
-    /// what it carried before may be of any time.)
-    pub fn since(&mut self, sample: &[Subflow]) -> BTreeMap<Ipv4Addr, [u64; 2]> {
-        let mut out: BTreeMap<Ipv4Addr, [u64; 2]> = BTreeMap::new();
+    /// Takes a sample: per peer what its subflows sent (acknowledged) and
+    /// received since the last one. (One first seen counts from now on: what
+    /// it carried before may be of any time.)
+    pub fn since(&mut self, sample: &[Subflow]) -> BTreeMap<Ipv4Addr, Moved> {
+        let mut out: BTreeMap<Ipv4Addr, Moved> = BTreeMap::new();
         let mut now = HashMap::with_capacity(sample.len());
+        // (Per connection: what it sent, its subflows.)
+        let mut conns: BTreeMap<(Ipv4Addr, u32), (u64, u8)> = BTreeMap::new();
         for s in sample {
             let key = (s.peer, s.ports);
             let moved = out.entry(s.peer).or_default();
-            if let Some((acked, received)) = self.last.get(&key) {
-                moved[0] += s.acked.saturating_sub(*acked);
-                moved[1] += s.received.saturating_sub(*received);
+            let conn = conns.entry((s.peer, s.token)).or_default();
+            conn.1 = conn.1.saturating_add(1);
+            if let Some([acked, received, again]) = self.last.get(&key) {
+                let sent = s.acked.saturating_sub(*acked);
+                moved.bytes[0] += sent;
+                moved.bytes[1] += s.received.saturating_sub(*received);
+                moved.again += s.again.saturating_sub(*again);
+                conn.0 += sent;
             }
-            now.insert(key, (s.acked, s.received));
+            now.insert(key, [s.acked, s.received, s.again]);
         }
         self.last = now;
+        for (peer, moved) in &mut out {
+            let of = |((to, token), conn): (&(Ipv4Addr, u32), &(u64, u8))| {
+                (to == peer && *token != 0 && conn.0 > 0).then_some(*conn)
+            };
+            let most = conns.iter().filter_map(of).map(|c| c.0).max().unwrap_or(0);
+            moved.spread = conns
+                .iter()
+                .filter_map(of)
+                .filter(|c| c.0.saturating_mul(MUCH) >= most)
+                .map(|c| c.1)
+                .min()
+                .unwrap_or(0);
+        }
         out
     }
 }
@@ -598,6 +700,7 @@ impl Tally {
                     subflows,
                     tx_bytes,
                     rx_bytes,
+                    short: None,
                 }
             })
             .collect()
@@ -633,7 +736,13 @@ mod tests {
     #[test]
     fn the_filter_takes_a_port_of_the_leg_at_either_end() {
         let code = bytecode();
-        assert_eq!(code.len(), 36);
+        assert_eq!(code.len(), 76);
+        for p in PORTS {
+            assert!(takes(&code, p, 40000) && takes(&code, 40000, p), "{p}");
+        }
+        for p in [51803, 51816, 51823, 51828] {
+            assert!(!takes(&code, p, 40000) && !takes(&code, 40000, p), "{p}");
+        }
         assert!(takes(&code, 51824, 40000));
         assert!(takes(&code, 51827, 40000));
         assert!(takes(&code, 40000, 51825));
@@ -642,8 +751,8 @@ mod tests {
         assert!(!takes(&code, 51823, 51828));
         assert!(!takes(&code, 40000, 443));
         let req = request(7);
-        assert_eq!(req.len(), 16 + 56 + 40);
-        assert_eq!(u32_at(&req, 0), Some(112));
+        assert_eq!(req.len(), 16 + 56 + 80);
+        assert_eq!(u32_at(&req, 0), Some(152));
         assert_eq!(u16_at(&req, 4), Some(SOCK_DIAG_BY_FAMILY));
         assert_eq!(u32_at(&req, 8), Some(7));
     }
@@ -679,9 +788,29 @@ mod tests {
             .copy_from_slice(&u32::from(sport % 7 + 28_000).to_ne_bytes());
         info[SENT_AT..SENT_AT + 4].copy_from_slice(&u32::from(dport / 100).to_ne_bytes());
         info[PMTU_AT..PMTU_AT + 4].copy_from_slice(&1468u32.to_ne_bytes());
+        info[UNACKED_AT..UNACKED_AT + 4].copy_from_slice(&5u32.to_ne_bytes());
+        info[RETRANS_AT..RETRANS_AT + 4].copy_from_slice(&6u32.to_ne_bytes());
+        info[BYTES_SENT_AT..BYTES_SENT_AT + 8].copy_from_slice(&9000u64.to_ne_bytes());
+        info[BYTES_AGAIN_AT..BYTES_AGAIN_AT + 8].copy_from_slice(&6000u64.to_ne_bytes());
         m.extend_from_slice(&u16::try_from(4 + info.len()).unwrap().to_ne_bytes());
         m.extend_from_slice(&INFO.to_ne_bytes());
         m.extend_from_slice(&info);
+        // As the kernel nests them: the name (5 bytes and 3 to fill up), then
+        // MPTCP's with the tokens of the other box and of this one.
+        let attr = |kind: u16, value: &[u8]| {
+            let mut a = u16::try_from(4 + value.len())
+                .unwrap()
+                .to_ne_bytes()
+                .to_vec();
+            a.extend_from_slice(&kind.to_ne_bytes());
+            a.extend_from_slice(value);
+            a.resize(a.len().next_multiple_of(4), 0);
+            a
+        };
+        let tokens = [attr(1, &7u32.to_ne_bytes()), attr(2, &9u32.to_ne_bytes())].concat();
+        // (With the flag for nested ones, as newer kernels may set it.)
+        let ulp = [attr(1, b"mptcp\0"), attr(ULP_MPTCP | 0x8000, &tokens)].concat();
+        m.extend_from_slice(&attr(ULP_INFO, &ulp));
         let mut b = Vec::new();
         b.extend_from_slice(&u32::try_from(16 + m.len()).unwrap().to_ne_bytes());
         b.extend_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
@@ -718,6 +847,11 @@ mod tests {
                     sent_ms: 518,
                     pmtu: 1468,
                     doublings: 3,
+                    unacked: 5,
+                    flight: 2001,
+                    retrans: 6,
+                    again: 6000,
+                    token: 9,
                 },
                 Subflow {
                     peer,
@@ -730,6 +864,11 @@ mod tests {
                     sent_ms: 400,
                     pmtu: 1468,
                     doublings: 3,
+                    unacked: 5,
+                    flight: 2001,
+                    retrans: 6,
+                    again: 6000,
+                    token: 9,
                 },
             ]
         );
@@ -794,22 +933,25 @@ mod tests {
     }
 
     #[test]
-    fn the_time_wait_filter_takes_only_the_local_ports_of_lanes_1_to_3() {
+    fn the_time_wait_filter_takes_only_the_local_ports_of_the_endpoints() {
         let code = lane_ports();
-        assert_eq!(code.len(), 16);
+        assert_eq!(code.len(), 36);
+        for p in &PORTS[1..] {
+            assert!(takes(&code, *p, 40000) && !takes(&code, 40000, *p), "{p}");
+        }
         assert!(takes(&code, 51825, 40000));
         assert!(takes(&code, 51827, 40000));
         assert!(!takes(&code, 51824, 40000));
         assert!(!takes(&code, 51828, 40000));
         assert!(!takes(&code, 40000, 51825));
         let req = time_wait_request(1);
-        assert_eq!(req.len(), 16 + 56 + 20);
+        assert_eq!(req.len(), 16 + 56 + 40);
         assert_eq!(u16_at(&req, 4), Some(SOCK_DIAG_BY_FAMILY));
         assert_eq!(u16_at(&req, 6), Some(DUMP));
         // (No extensions; the states: TIME_WAIT only.)
         assert_eq!(req[18], 0);
         assert_eq!(u32_at(&req, 20), Some(1 << 6));
-        assert_eq!(u16_at(&req, 72), Some(20));
+        assert_eq!(u16_at(&req, 72), Some(40));
         assert_eq!(u16_at(&req, 74), Some(REQ_BYTECODE));
         assert_eq!(&req[76..], &code[..]);
     }
@@ -934,7 +1076,7 @@ mod tests {
         let s = |lane: u8, acked, received| Subflow {
             peer,
             lane,
-            ports: (40000 + u16::from(lane), PORT_FIRST),
+            ports: (40000 + u16::from(lane), PORTS[0]),
             acked,
             received,
             min_rtt_us: 0,
@@ -942,6 +1084,11 @@ mod tests {
             sent_ms: 0,
             pmtu: 0,
             doublings: 0,
+            unacked: 0,
+            flight: 0,
+            retrans: 0,
+            again: 0,
+            token: 0,
         };
         let mut t = Tally::default();
         t.update(&[s(0, 100, 10), s(1, 200, 20)]);
@@ -963,7 +1110,7 @@ mod tests {
         let s = |port, acked, received| Subflow {
             peer,
             lane: 0,
-            ports: (port, PORT_FIRST),
+            ports: (port, PORTS[0]),
             acked,
             received,
             min_rtt_us: 0,
@@ -971,15 +1118,77 @@ mod tests {
             sent_ms: 0,
             pmtu: 0,
             doublings: 0,
+            unacked: 0,
+            flight: 0,
+            retrans: 0,
+            again: 0,
+            token: 0,
+        };
+        let moved = |bytes, again| {
+            let spread = 0;
+            BTreeMap::from([(
+                peer,
+                Moved {
+                    bytes,
+                    again,
+                    spread,
+                },
+            )])
         };
         let mut c = Carried::default();
         // (A start: what they carried before counts for nothing.)
-        assert_eq!(c.since(&[s(1, 9 << 30, 5 << 30)]), [(peer, [0, 0])].into());
+        assert_eq!(c.since(&[s(1, 9 << 30, 5 << 30)]), moved([0, 0], 0));
         // One went on, one is new, none went away.
-        let got = c.since(&[s(1, (9 << 30) + 700, (5 << 30) + 30), s(2, 4000, 10)]);
-        assert_eq!(got, [(peer, [700, 30])].into());
+        let mut one = s(1, (9 << 30) + 700, (5 << 30) + 30);
+        one.again = 90;
+        let mut two = s(2, 4000, 10);
+        two.again = 50;
+        assert_eq!(c.since(&[one, two]), moved([700, 30], 90));
         // The first is gone (its bytes do not count against the others).
-        assert_eq!(c.since(&[s(2, 5000, 10)]), [(peer, [1000, 0])].into());
+        two.acked = 5000;
+        assert_eq!(c.since(&[two]), moved([1000, 0], 0));
         assert_eq!(c.since(&[]), BTreeMap::new());
+    }
+
+    #[test]
+    fn the_spread_is_the_fewest_subflows_of_a_connection_that_sent_much() {
+        let (a, b) = (Ipv4Addr::new(240, 0, 0, 2), Ipv4Addr::new(240, 0, 0, 3));
+        // The connection `token` to `peer` with `n` subflows that sent `sent`
+        // each since the start.
+        let conn = |peer: Ipv4Addr, token: u32, n: u16, sent: u64| {
+            (0..n).map(move |i| Subflow {
+                peer,
+                lane: u8::try_from(i).unwrap(),
+                ports: (40000 + i + 100 * u16::try_from(token).unwrap(), PORTS[0]),
+                acked: sent,
+                received: 0,
+                min_rtt_us: 0,
+                rtt_us: 0,
+                sent_ms: 0,
+                pmtu: 0,
+                doublings: 0,
+                unacked: 0,
+                flight: 0,
+                retrans: 0,
+                again: 0,
+                token,
+            })
+        };
+        let at = |sent: [u64; 4]| -> Vec<Subflow> {
+            conn(a, 1, 8, sent[0])
+                .chain(conn(a, 2, 4, sent[1]))
+                .chain(conn(b, 3, 16, sent[2]))
+                .chain(conn(b, 4, 2, sent[3]))
+                .collect()
+        };
+        let mut c = Carried::default();
+        let spread = |m: BTreeMap<Ipv4Addr, Moved>| (m[&a].spread, m[&b].spread);
+        assert_eq!(spread(c.since(&at([0; 4]))), (0, 0), "nothing sent yet");
+        // One with 4 subflows sent next to nothing; of two that sent much the
+        // one with fewer counts.
+        assert_eq!(spread(c.since(&at([1000, 10, 1000, 4000]))), (8, 2));
+        // (Now the one with 4 sent more than a quarter of the other.)
+        assert_eq!(spread(c.since(&at([2000, 1010, 2000, 4000]))), (4, 16));
+        assert_eq!(spread(c.since(&at([2000, 1010, 2000, 4000]))), (0, 0));
     }
 }

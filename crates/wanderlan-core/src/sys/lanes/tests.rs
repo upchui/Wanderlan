@@ -3,6 +3,7 @@
 use std::net::Ipv6Addr;
 
 use super::*;
+use crate::lanes::MOST_TUNNELS;
 use crate::sys::hook::{HookSpec, LaneWire};
 use crate::sys::tc::Direction;
 
@@ -96,6 +97,58 @@ pub(crate) fn steer(many: bool) -> Steer {
     }
 }
 
+/// The steering of so many tunnels with so many lanes each (lane 0 too).
+fn tunnels(n: u16, lanes: u8) -> Steer {
+    let peer = |i: u16| {
+        let [a, b] = i.to_be_bytes();
+        SteerPeer {
+            inner: Ipv4Addr::new(10, 99, a, b),
+            lanes: (1..lanes).map(|l| (l, 10 + u32::from(l))).collect(),
+            first: 0,
+            stripe: 0,
+        }
+    };
+    Steer {
+        port: 51829,
+        peers: (0..n).map(peer).collect(),
+        stamp: false,
+    }
+}
+
+/// The program of a network's WireGuard device with that steering, or why
+/// its jumps do not reach.
+fn steering_of(steer: Steer, access: Access) -> Result<Vec<Insn>, String> {
+    assembled(steer, access).try_finish()
+}
+
+fn assembled(steer: Steer, access: Access) -> Asm {
+    crate::sys::hookgen::assemble(&HookSpec {
+        steer: Some(steer),
+        access,
+        count: false,
+        ..HookSpec::new(Direction::Egress)
+    })
+}
+
+/// The jumps of the program reach over all tunnels with the lanes a box offers
+/// for so many ([`crate::lanes::most_for`]), before the kernel adds to it.
+#[test]
+fn the_steering_has_room_for_many_tunnels() {
+    let lanes = |n: usize| crate::lanes::most_for(n);
+    for n in MOST_TUNNELS {
+        assert!(lanes(n + 1) < lanes(n), "{n} is the last one");
+        let (count, lanes) = (u16::try_from(n).unwrap(), lanes(n));
+        for access in Access::ALL {
+            let program = steering_of(tunnels(count, lanes), access);
+            assert!(program.is_ok(), "{n} tunnels, {lanes} lanes, {access:?}");
+        }
+    }
+    // (Twenty more have room only with steps on the way of the jumps.)
+    let more = || assembled(tunnels(70, 16), Access::Helper);
+    assert!(more().without_steps().is_err());
+    assert!(more().try_finish().is_ok());
+}
+
 #[test]
 fn strict_reverse_path_filtering_of_a_lane_device_is_the_larger_of_all_and_its_own() {
     let dir = std::env::temp_dir().join(format!("wl-lanes-rp-{}", std::process::id()));
@@ -130,44 +183,72 @@ fn strict_reverse_path_filtering_of_a_lane_device_is_the_larger_of_all_and_its_o
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One value per lane, `first` those of the lanes from 0 on, the others 0.
+fn by_lane<T: Copy + Default, const N: usize>(first: [T; N]) -> [T; LANES] {
+    let mut out = [T::default(); LANES];
+    out[..N].copy_from_slice(&first);
+    out
+}
+
 /// The weights choose as the program does: the most score less the steps,
 /// ties to the lower lane, only among the live ones.
 #[test]
 fn weights_choose_the_most_room_less_the_steps() {
     let w = Weights {
         generation: 5,
-        score: [100, 400, 300, 900],
-        step: [10, 100, 100, 0],
+        score: by_lane([100, 400, 300, 900]),
+        step: by_lane([10, 100, 100, 0]),
         ..Weights::default()
     };
     let live = [0, 1, 2];
-    assert_eq!(w.choose(&live, [0; 4]), 1);
-    assert_eq!(w.choose(&live, [0, 1, 0, 0]), 1, "a tie: the lower lane");
-    assert_eq!(w.choose(&live, [0, 2, 0, 0]), 2);
-    assert_eq!(w.choose(&live, [0, 9, 9, 0]), 0, "all used up");
-    assert_eq!(w.choose(&[0], [0; 4]), 0);
+    assert_eq!(w.choose(&live, [0; LANES]), 1);
+    assert_eq!(
+        w.choose(&live, by_lane([0, 1, 0, 0])),
+        1,
+        "a tie: the lower lane"
+    );
+    assert_eq!(w.choose(&live, by_lane([0, 2, 0, 0])), 2);
+    assert_eq!(w.choose(&live, by_lane([0, 9, 9, 0])), 0, "all used up");
+    assert_eq!(w.choose(&[0], [0; LANES]), 0);
+    // A lane that takes no new flows, however much room it has; lane 0
+    // takes them where no other does.
+    let idle = |idle: u32| Weights { idle, ..w };
+    assert_eq!(idle(1 << 1).choose(&live, [0; LANES]), 2);
+    assert_eq!(idle(1 << 1 | 1 << 2).choose(&live, [0; LANES]), 0);
+    assert_eq!(idle(u32::MAX).choose(&live, [0; LANES]), 0);
+    // The last lane there can be.
+    let mut far = w;
+    far.score[LANES - 1] = 1000;
+    assert_eq!(far.choose(&[0, 1, 15], [0; LANES]), 15);
 }
 
 /// The weights in the map as the program reads them: the generation at 0,
-/// the stripe at 4 (zero where there is none, as before it had a place),
-/// the scores at 8, the steps at 24, 40 bytes.
+/// the stripe at 4 (zero where there is none), the idle lanes at 8, the
+/// counts of new flows at 16 (none yet), the scores at 32, the steps behind
+/// them.
 #[test]
 fn the_weights_are_laid_out_as_the_program_reads_them() {
     let at = |b: &[u8; Weights::SIZE], i: i16| {
         let i = usize::try_from(i).unwrap();
         u32::from_ne_bytes(b[i..i + 4].try_into().unwrap())
     };
-    let w = Weights {
+    let mut w = Weights {
         generation: 5,
         stripe: 3,
-        score: [100, 400, 300, 900],
-        step: [10, 100, 70, 0],
+        idle: 0x8002,
+        score: by_lane([100, 400, 300, 900]),
+        step: by_lane([10, 100, 70, 0]),
     };
+    (w.score[LANES - 1], w.step[LANES - 1]) = (77, 7);
     let b = w.to_bytes();
-    assert_eq!(b.len(), 40);
+    assert_eq!(b.len(), 160);
     assert_eq!(at(&b, W_GEN), 5);
     assert_eq!(at(&b, W_STRIPE), 3);
-    for l in 0..4 {
+    assert_eq!(at(&b, W_IDLE), 0x8002);
+    let new = usize::try_from(W_NEW).unwrap();
+    assert_eq!(b[new..new + LANES], [0; LANES]);
+    assert_eq!(usize::try_from(W_SCORE).unwrap(), new + LANES);
+    for l in 0..LANES {
         let off = 4 * i16::try_from(l).unwrap();
         assert_eq!(at(&b, W_SCORE + off), w.score[l]);
         assert_eq!(at(&b, W_STEP + off), w.step[l]);
@@ -231,6 +312,30 @@ fn a_striped_flow_goes_round_the_live_lanes_from_its_own() {
     // The count wraps in its 24 bits, the stripe stays.
     let word = 0xffff_ff05;
     assert_eq!(striped(&live, word).unwrap().1, 5);
+}
+
+/// A lost direction need not take a lane out of the live set. Test
+/// three ARP attempts a second apart, then the full 40 s of a lane
+/// outage. Include a set with a gap in its lane numbers.
+#[test]
+fn arp_retries_reach_another_lane_during_a_one_way_outage() {
+    for mut peer in steer(true).peers {
+        for n in (1..=peer.lanes.len()).rev() {
+            peer.lanes.truncate(n);
+            let lanes = live(&peer);
+            for start in (0..(1u64 << ARP_SHIFT)).step_by(1_000_000) {
+                let mut last = None;
+                let mut lost = 0;
+                for sec in 0..40 {
+                    let at = start + sec * 1_000_000_000;
+                    let lane = lanes[(at >> ARP_SHIFT) as usize % lanes.len()];
+                    lost = if last == Some(lane) { lost + 1 } else { 1 };
+                    assert!(lost < 3, "{lanes:?}, {start}, {sec}");
+                    last = Some(lane);
+                }
+            }
+        }
+    }
 }
 
 /// The keys of the maps as the programs build them.
@@ -949,6 +1054,34 @@ mod in_kernel {
         f
     }
 
+    /// The kernel takes the steering of as many tunnels as a box offers lanes
+    /// for: its verifier goes through a million instructions at most (340,000
+    /// for 64 tunnels with 16 lanes).
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_kernel_takes_the_steering_of_many_tunnels() {
+        let maps = maps();
+        for n in MOST_TUNNELS {
+            let (count, lanes) = (u16::try_from(n).unwrap(), crate::lanes::most_for(n));
+            for access in Access::ALL {
+                let mut insns = steering_of(tunnels(count, lanes), access).unwrap();
+                set_maps(
+                    &mut insns,
+                    &[
+                        (MAP_LANES, maps.pins.fd().as_raw_fd()),
+                        (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
+                        (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
+                    ],
+                );
+                let loaded = restricted(|| crate::sys::bpf::load_stats(&insns, "test_steer"));
+                match loaded {
+                    Ok((_, log)) => eprintln!("{n} tunnels, {lanes} lanes, {access:?}: {log}"),
+                    Err(e) => panic!("{n} tunnels, {lanes} lanes, {access:?}: {e}"),
+                }
+            }
+        }
+    }
+
     /// The steering: a new flow goes to the lane with the most score less
     /// its steps, a later frame of it stays there, a new generation of the
     /// weights starts the counts anew, without weights the static lane; a
@@ -982,12 +1115,12 @@ mod in_kernel {
             assert_eq!(send(base), 2);
             let mut w = Weights {
                 generation: 5,
-                score: [100, 400, 300, 50],
-                step: [10, 100, 100, 10],
+                score: by_lane([100, 400, 300, 50]),
+                step: by_lane([10, 100, 100, 10]),
                 ..Weights::default()
             };
             restricted(|| maps.set_weights(1, peer, &w)).unwrap();
-            let mut new = [0u8; 4];
+            let mut new = [0u8; LANES];
             for sport in base + 1..base + 8 {
                 let want = w.choose(&live, new);
                 assert_eq!(send(sport), u32::from(want), "{access:?} flow {sport}");
@@ -999,6 +1132,17 @@ mod in_kernel {
             w.generation = 6;
             restricted(|| maps.set_weights(1, peer, &w)).unwrap();
             assert_eq!(send(base + 20), 1);
+            // A lane that takes no new flows: the next ones go elsewhere,
+            // those pinned to it stay.
+            w.generation = 7;
+            w.idle = 1 << 1;
+            restricted(|| maps.set_weights(1, peer, &w)).unwrap();
+            assert_eq!(send(base + 21), 2, "{access:?}: lane 1 is idle");
+            assert_eq!(send(base + 20), 1, "{access:?}: a pinned flow stays");
+            w.generation = 8;
+            w.idle = 0b1110;
+            restricted(|| maps.set_weights(1, peer, &w)).unwrap();
+            assert_eq!(send(base + 22), 0, "{access:?}: only lane 0 is left");
             // A pin to a lane that is not live: made anew.
             let other = Ipv4Addr::new(10, 99, 0, 4);
             let f = packet(other, base + 30, 51829, 17);
@@ -1026,6 +1170,101 @@ mod in_kernel {
                 assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()));
             }
             assert_eq!(pin(base + 41), None);
+        }
+    }
+
+    /// ARP requests and replies use the lane of the clock even if a flow
+    /// with the same hash already has a pin. No change to that flow, or
+    /// to a short IP fragment whose payload looks like an ARP header.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn arp_uses_the_clock_instead_of_the_flow_pin() {
+        use crate::sys::pacer::monotonic_ns;
+
+        let maps = maps();
+        let steer = steer(true);
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            for peer in &steer.peers {
+                let lanes = live(peer);
+                let lane = || lanes[(monotonic_ns() >> ARP_SHIFT) as usize % lanes.len()];
+                let send = |f: &[u8]| lane_of(test_run(&prog, f).unwrap().0);
+                let mut f = packet(peer.inner, 42, steer.port, 17);
+                f.resize(96, 0);
+                f[3] = 96;
+                f[25] = 76;
+                f[28] = 8;
+                let pinned = send(&f);
+                for tag in [false, true] {
+                    let mut frame = f.clone();
+                    let at = if tag { 52 } else { 48 };
+                    if tag {
+                        frame[48..52].copy_from_slice(&[0x81, 0, 0, 20]);
+                    }
+                    for op in [1, 2] {
+                        frame[at..at + 10].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, op]);
+                        let before = lane();
+                        let got = send(&frame);
+                        assert!(got == before || got == lane(), "{access:?}, {tag}, {op}");
+                    }
+                    frame[7] = 1;
+                    assert_eq!(send(&frame), pinned);
+                    frame[7] = 0;
+                    frame[at + 1] = 0;
+                    assert_eq!(send(&frame), pinned);
+                    assert_eq!(pin_of(&maps, peer.inner, 42), (pinned.into(), 0));
+                }
+            }
+        }
+    }
+
+    /// With all the lanes there can be: the verifier takes the program, and
+    /// 32 new flows go two to each lane where all have the same room; the
+    /// upper half idle, the next ones take the lower half.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn sixteen_lanes_share_the_new_flows() {
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 5);
+        let last = u8::try_from(LANES - 1).unwrap();
+        let steer = Steer {
+            port: 51829,
+            peers: vec![SteerPeer {
+                inner: peer,
+                lanes: (1..=last).map(|l| (l, 10 + u32::from(l))).collect(),
+                first: 0,
+                stripe: 0,
+            }],
+            stamp: false,
+        };
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            let lane =
+                |sport: u16| match test_run(&prog, &packet(peer, sport, 51829, 17)).unwrap().0 {
+                    UNSPEC => 0,
+                    index => usize::try_from(index - 10).unwrap(),
+                };
+            let mut w = Weights {
+                generation: 1,
+                score: [1000; LANES],
+                step: [10; LANES],
+                ..Weights::default()
+            };
+            restricted(|| maps.set_weights(1, peer, &w)).unwrap();
+            let base = 10_000 + 1000 * (access as u16 + 1);
+            let mut got = [0u8; LANES];
+            for sport in base..base + 32 {
+                got[lane(sport)] += 1;
+            }
+            assert_eq!(got, [2; LANES], "{access:?}");
+            w.generation = 2;
+            w.idle = 0xff00;
+            restricted(|| maps.set_weights(1, peer, &w)).unwrap();
+            let mut got = [0u8; LANES];
+            for sport in base + 32..base + 48 {
+                got[lane(sport)] += 1;
+            }
+            assert_eq!(got, by_lane([2; 8]), "{access:?}: the upper half is idle");
         }
     }
 
@@ -1060,8 +1299,8 @@ mod in_kernel {
                 for sport in base..base + 8 {
                     let w = Weights {
                         generation: u32::from(sport),
-                        score: [10, 20, 30, 40],
-                        step: [1; 4],
+                        score: by_lane([10, 20, 30, 40]),
+                        step: by_lane([1; 4]),
                         ..Weights::default()
                     };
                     restricted(|| maps.set_weights(1, peer, &w)).unwrap();
@@ -1150,8 +1389,9 @@ mod in_kernel {
         Weights {
             generation,
             stripe,
-            score: [100, 400, 300, 50],
-            step: [10, 100, 100, 10],
+            score: by_lane([100, 400, 300, 50]),
+            step: by_lane([10, 100, 100, 10]),
+            ..Weights::default()
         }
     }
 
@@ -1194,7 +1434,7 @@ mod in_kernel {
                 restricted(|| maps.set_weights(1, peer, &weights(generation, stripe.into())))
                     .unwrap();
                 let sport = base + 2 + u16::try_from(k).unwrap();
-                let first = weights(generation, 0).choose(&live, [0; 4]);
+                let first = weights(generation, 0).choose(&live, [0; LANES]);
                 let got = flow(sport, 13);
                 assert_eq!(
                     got,

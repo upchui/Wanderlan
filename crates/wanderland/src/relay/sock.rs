@@ -40,10 +40,15 @@ const TCP_ESTABLISHED: u8 = 1;
 const SO_SNDBUFFORCE: libc::c_int = 32;
 const SO_RCVBUFFORCE: libc::c_int = 33;
 
-/// The keepalive of a leg: idle, interval, count (a dead peer shows within
-/// a minute; a warm leg in the pool is idle).
-pub const KEEPALIVE: (Duration, Duration, u32) =
-    (Duration::from_secs(30), Duration::from_secs(10), 3);
+/// A keepalive: idle, interval, count.
+pub type Keepalive = (Duration, Duration, u32);
+/// The keepalive of a leg (a dead peer shows within a minute; a warm leg in
+/// the pool is idle).
+pub const KEEPALIVE: Keepalive = (Duration::from_secs(30), Duration::from_secs(10), 3);
+/// That of a warm leg at rest ([`super::leg`]: the peer answers the daemon's
+/// probes). Every subflow of every warm leg sends it, from both ends: the
+/// largest part of what a tunnel with lanes sends without a transfer.
+pub const KEEPALIVE_REST: Keepalive = (Duration::from_secs(120), Duration::from_secs(10), 3);
 
 /// A new MPTCP socket of IPv4 (non-blocking, close on exec).
 #[allow(unsafe_code)]
@@ -102,7 +107,7 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     set_receive_buffer(&fd, receive)?;
     let on = libc::c_int::from(nodelay);
     set(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, &on)?;
-    keepalive(fd)
+    keepalive(&fd, KEEPALIVE)
 }
 
 /// Begins the congestion control of a leg anew on all its subflows: what BBR
@@ -234,9 +239,11 @@ pub fn unacknowledged(fd: &impl AsRawFd) -> Option<u64> {
     if rc == 0 { u64::try_from(n).ok() } else { None }
 }
 
-/// The keepalive of [`KEEPALIVE`].
-fn keepalive(fd: libc::c_int) -> io::Result<()> {
-    let (idle, interval, count) = KEEPALIVE;
+/// The keepalive of a leg, on all its subflows. On a running one whose last
+/// packet is longer ago than the new idle time, the kernel asks the peer at
+/// once (`tcp_sock_set_keepidle_locked`).
+pub fn keepalive(fd: &impl AsRawFd, (idle, interval, count): Keepalive) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
     let secs = |d: Duration| libc::c_int::try_from(d.as_secs()).unwrap_or(libc::c_int::MAX);
     let on: libc::c_int = 1;
     set(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on)?;
@@ -520,23 +527,22 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
     // (mptcp_info after the head, up to its mptcpi_snd_una, at 24.)
     const UNA_AT: usize = FULL_INFO + 24;
     const HEAD: usize = UNA_AT + 8;
-    const MOST: usize = 8;
     let fd = fd.as_raw_fd();
-    let mut sfinfo = [0u8; MOST * SFINFO];
-    let mut tcpinfo = [0u8; MOST * WND_INFO];
+    let mut sfinfo = [0u8; SUBFLOWS_MAX * SFINFO];
+    let mut tcpinfo = [0u8; SUBFLOWS_MAX * WND_INFO];
     let mut head = [0u8; HEAD];
     let put32 = |b: &mut [u8], at: usize, v: usize| {
         b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
     };
     put32(&mut head, 4, WND_INFO);
     put32(&mut head, 12, SFINFO);
-    put32(&mut head, 20, MOST);
+    put32(&mut head, 20, SUBFLOWS_MAX);
     head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
     head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
     let mut len = libc::socklen_t::try_from(HEAD).ok()?;
     // SAFETY: the socket is open; `head` and `len` live for the call and
     // `len` is the size of `head`; the arrays `head` points to live for the
-    // call and hold `MOST` entries of the sizes `head` gives.
+    // call and hold `SUBFLOWS_MAX` entries of the sizes `head` gives.
     let rc = unsafe {
         libc::getsockopt(
             fd,
@@ -581,7 +587,7 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
     }
     let u32_at =
         |at: usize| usize::try_from(u32::from_ne_bytes(head[at..at + 4].try_into().ok()?)).ok();
-    let (size, n) = (u32_at(4)?, u32_at(16)?.min(MOST));
+    let (size, n) = (u32_at(4)?, u32_at(16)?.min(SUBFLOWS_MAX));
     if size < WND_INFO {
         return None;
     }
@@ -619,6 +625,48 @@ mod tests {
     fn the_probe_knows_the_kernels_congestion_controls() {
         assert!(probe_cc("cubic").is_ok() || probe_cc("reno").is_ok());
         assert!(probe_cc("nosuchcc").is_err());
+    }
+
+    /// The idle time of the keepalive of `fd` (s), as the kernel has it.
+    #[allow(unsafe_code)]
+    fn idle_time(fd: &impl AsRawFd) -> u64 {
+        let mut secs: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into `secs`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&raw mut secs).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        u64::try_from(secs).unwrap()
+    }
+
+    /// The keepalive of a running leg changes ([`keepalive`]): the kernel
+    /// has the idle time asked for. (Skipped where it has no MPTCP.)
+    #[tokio::test]
+    async fn a_running_leg_takes_another_keepalive() {
+        let Ok(fd) = mptcp_socket() else {
+            eprintln!("no MPTCP socket: skipped");
+            return;
+        };
+        let listener = tokio_socket(fd);
+        listener
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let listener = listener.listen(4).unwrap();
+        let client = tokio_socket(mptcp_socket().unwrap())
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        for ka in [KEEPALIVE, KEEPALIVE_REST, KEEPALIVE] {
+            keepalive(&client, ka).unwrap();
+            assert_eq!(idle_time(&client), ka.0.as_secs());
+        }
     }
 
     /// What a leg holds is what the other end did not take yet: all that

@@ -31,6 +31,7 @@ use serde_spanned::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
+use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
     Breakout, BreakoutCheck, Breakouts, Changes, CheckMode, CheckSilent, ConntrackSkip,
@@ -288,6 +289,34 @@ struct RawLocal {
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
     interfaces: Option<box_interfaces::RawBoxInterfaces>,
+    lanes: Option<Spanned<RawLimit>>,
+    lanes_min: Option<Spanned<RawLane>>,
+    lanes_max: Option<Spanned<RawLane>>,
+    lanes_start: Option<Spanned<RawLane>>,
+    lanes_cpu: Option<Spanned<RawLane>>,
+    lanes_retest: Option<Spanned<RawLane>>,
+    lanes_gain: Option<Spanned<RawLane>>,
+}
+
+/// A setting of `lanes = auto`: a number, a word, or a switch (`true` for
+/// `"on"`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawLane {
+    Num(i64),
+    Switch(bool),
+    Text(String),
+}
+
+impl RawLane {
+    fn into_text(self) -> String {
+        match self {
+            Self::Num(n) => n.to_string(),
+            Self::Switch(true) => "on".into(),
+            Self::Switch(false) => "off".into(),
+            Self::Text(text) => text,
+        }
+    }
 }
 
 /// A limit: a number, or a word (`off`).
@@ -307,7 +336,13 @@ struct RawLocalTunnel {
     loss_budget: Option<Spanned<String>>,
     relay_queue: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
-    lanes: Option<Spanned<i64>>,
+    lanes: Option<Spanned<RawLimit>>,
+    lanes_min: Option<Spanned<RawLane>>,
+    lanes_max: Option<Spanned<RawLane>>,
+    lanes_start: Option<Spanned<RawLane>>,
+    lanes_cpu: Option<Spanned<RawLane>>,
+    lanes_retest: Option<Spanned<RawLane>>,
+    lanes_gain: Option<Spanned<RawLane>>,
     address: Option<Spanned<String>>,
     interfaces: Option<box_interfaces::RawBoxInterfaces>,
 }
@@ -1084,6 +1119,48 @@ fn parse_network_2(
             rekeyed,
         })
     }
+}
+
+/// The same choice at box and tunnel level. The caller handles absence.
+fn lane_count(lw: &mut Lowering, path: &FieldPath, raw: RawLimit, who: &str) -> Option<u8> {
+    let most = crate::lanes::LANES_MAX;
+    match raw {
+        RawLimit::Num(n) => lw
+            .int_in_range(path, n, 1, i64::from(most))
+            .and_then(|n| u8::try_from(n).ok()),
+        RawLimit::Text(text) => {
+            if text.trim() != "auto" {
+                lw.error(
+                    path.clone(),
+                    format!(
+                        "the lanes of {who}: \"{text}\" is not \"auto\" (it finds its number by itself); a fixed number is 1 to {most}, without quotes"
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// The settings of `lanes = auto`, of the box or of the tunnel whose table
+/// is at `at` (`tunnels.<id>.`), named by `of` in an error.
+fn lane_settings(
+    lw: &mut Lowering,
+    at: &str,
+    of: &str,
+    raw: [(LaneKey, Option<Spanned<RawLane>>); 6],
+) -> LaneSettings {
+    let mut settings = LaneSettings::default();
+    for (key, value) in raw {
+        let path = FieldPath::local(&format!("{at}{}", key.key()));
+        let Some(value) = lw.take(&path, value) else {
+            continue;
+        };
+        if let Err(e) = settings.set(key, &value.into_text()) {
+            lw.error(path, format!("{}{of}: {e}", key.key()));
+        }
+    }
+    settings
 }
 
 /// A storm limit (`storm`, an entry of `[storm_vlans]`, named `what`):
@@ -1941,6 +2018,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut relay_queues = std::collections::BTreeMap::new();
     let mut shapes = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
+    let mut tunnel_lane_settings = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
     let mut tunnel_interfaces = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
@@ -1952,6 +2030,12 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             (tunnel.relay_queue.is_some(), "relay_queue"),
             (tunnel.shape.is_some(), "shape"),
             (tunnel.lanes.is_some(), "lanes"),
+            (tunnel.lanes_min.is_some(), "lanes_min"),
+            (tunnel.lanes_max.is_some(), "lanes_max"),
+            (tunnel.lanes_start.is_some(), "lanes_start"),
+            (tunnel.lanes_cpu.is_some(), "lanes_cpu"),
+            (tunnel.lanes_retest.is_some(), "lanes_retest"),
+            (tunnel.lanes_gain.is_some(), "lanes_gain"),
             (tunnel.address.is_some(), "address"),
             (tunnel.interfaces.is_some(), "interfaces"),
         ]
@@ -2043,15 +2127,32 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 Err(e) => lw.error(path, format!("the shape of the tunnel to \"{name}\": {e}")),
             }
         }
-        // Its WireGuard lanes: 1 is kept as written (never more than one,
-        // not the same as following the other end, which is no entry).
         let path = FieldPath::local(&format!("tunnels.{id}.lanes"));
-        if let Some(n) = lw.take(&path, tunnel.lanes).and_then(|v| {
-            lw.int_in_range(&path, v, 1, i64::from(crate::lanes::LANES_MAX))
-                .and_then(|v| u8::try_from(v).ok())
-        }) && lanes.insert(id, n).is_some()
+        if let Some(raw) = lw.take(&path, tunnel.lanes) {
+            let fixed = lane_count(&mut lw, &path, raw, &format!("the tunnel to \"{name}\""));
+            if lanes.insert(id, fixed).is_some() {
+                twice(&mut lw, path);
+            }
+        }
+        // How it finds its number, where that differs from the box's.
+        let at = format!("tunnels.{id}.");
+        let own = lane_settings(
+            &mut lw,
+            &at,
+            &format!(" of the tunnel to \"{name}\""),
+            [
+                (LaneKey::Min, tunnel.lanes_min),
+                (LaneKey::Max, tunnel.lanes_max),
+                (LaneKey::Start, tunnel.lanes_start),
+                (LaneKey::Cpu, tunnel.lanes_cpu),
+                (LaneKey::Retest, tunnel.lanes_retest),
+                (LaneKey::Gain, tunnel.lanes_gain),
+            ],
+        );
+        if let Some((first, _)) = own.written().next()
+            && tunnel_lane_settings.insert(id, own).is_some()
         {
-            twice(&mut lw, path);
+            twice(&mut lw, FieldPath::local(&format!("{at}{}", first.key())));
         }
         // Where this box reaches that site (the validation checks it
         // against the network).
@@ -2200,6 +2301,23 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         }
     }
     let interfaces = box_interfaces::lower(&mut lw, "interfaces", raw.interfaces);
+    let path = FieldPath::local("lanes");
+    let box_lanes = lw
+        .take(&path, raw.lanes)
+        .and_then(|v| lane_count(&mut lw, &path, v, "this box"));
+    let lane_settings = lane_settings(
+        &mut lw,
+        "",
+        "",
+        [
+            (LaneKey::Min, raw.lanes_min),
+            (LaneKey::Max, raw.lanes_max),
+            (LaneKey::Start, raw.lanes_start),
+            (LaneKey::Cpu, raw.lanes_cpu),
+            (LaneKey::Retest, raw.lanes_retest),
+            (LaneKey::Gain, raw.lanes_gain),
+        ],
+    );
     let local = Local {
         self_id,
         trunk,
@@ -2210,6 +2328,9 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         relay_queues,
         shapes,
         lanes,
+        box_lanes,
+        lane_settings,
+        tunnel_lane_settings,
         tunnel_addresses,
         commit_timeout,
         mtu_probe_interval,

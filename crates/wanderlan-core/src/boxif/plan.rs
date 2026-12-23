@@ -864,6 +864,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateways_change_independently_of_the_addresses_and_other_vlans() {
+        let sys = Fake::new(None);
+        let one = spec(BoxInterface {
+            ipv6: BoxIpv6::Slaac,
+            ..BoxInterface::default()
+        });
+        let two = second();
+        let mut first = Live {
+            v6: Some("2001:db8:10::57/64".parse().unwrap()),
+            gateway6: Some("2001:db8:10::1".parse().unwrap()),
+            ..live()
+        };
+        let other = Live {
+            v4: Some("192.0.20.57/24".parse().unwrap()),
+            gateway: Some("192.0.20.1".parse().unwrap()),
+            ..Live::default()
+        };
+        let apply = async |first: &Live| {
+            let boxes = [(&one, first), (&two, &other)];
+            let out = put_in_place(&sys, &boxes, &common(), false).await.unwrap();
+            assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
+            let state = sys.state();
+            assert_eq!(state.rules, rules(&boxes, &common()).0);
+            assert_eq!(state.routes, &routes(&one, first) | &routes(&two, &other));
+            assert_eq!(state.filter, Some(filter(&boxes, &common()).hash));
+            out.done
+        };
+        apply(&first).await;
+        assert_eq!(sys.state().sysctls["ipv4/conf/wlh10/rp_filter"], "2");
+        first.gateway = Some("192.0.2.2".parse().unwrap());
+        let steps = apply(&first).await;
+        assert!(matches!(&steps[..], [Step::DelRoute(_), Step::AddRoute(_)]));
+        // Router lifetime ends before the address. The source rule and
+        // unreachable route stay in place, also when DHCP loses its router.
+        for v6 in [true, false] {
+            if v6 {
+                first.gateway6 = None;
+            } else {
+                first.gateway = None;
+            }
+            let steps = apply(&first).await;
+            assert!(matches!(
+                &steps[..],
+                [Step::DelRoute(r), Step::Filter(_)] if r.to.addr().is_ipv6() == v6
+            ));
+        }
+        assert!(apply(&first).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn an_interface_that_goes_is_down_before_its_filter_and_there_until_it() {
         let sys = Fake::new(None);
         let (one, two) = (spec(BoxInterface::default()), second());

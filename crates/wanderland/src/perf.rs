@@ -185,7 +185,59 @@ struct Load(BTreeMap<u32, Ticks>);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CpuTimes(BTreeMap<u32, Ticks>);
 
+/// Whether local receive work has room to spread. Count only CPUs that
+/// RPS can use. System time includes unrelated tasks and is not evidence
+/// of a receive bottleneck.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReceiveLoad {
+    pub pressure: bool,
+    pub constrained: bool,
+    pub two_cores: bool,
+}
+
 impl CpuTimes {
+    /// A complete, monotonic sample on every eligible core. Invalid samples
+    /// must never look like idle time or a saturated CPU.
+    pub fn receive_since(&self, before: &Self, cores: &BTreeSet<usize>) -> Option<ReceiveLoad> {
+        if cores.len() < 2 || !self.0.keys().eq(before.0.keys()) {
+            return None;
+        }
+        let two = cores.len() == 2;
+        let mut hot = false;
+        let mut idle = 0;
+        let mut stolen = false;
+        for cpu in cores {
+            let id = u32::try_from(*cpu).ok()?;
+            let new = self.0.get(&id)?;
+            let old = before.0.get(&id)?;
+            if new.total <= old.total
+                || new.idle < old.idle
+                || new.softirq < old.softirq
+                || new.steal < old.steal
+            {
+                return None;
+            }
+            let t = new.since(*old);
+            if t.idle.saturating_add(t.softirq).saturating_add(t.steal) > t.total {
+                return None;
+            }
+            let free = percent(t.idle, t.total);
+            let work = percent(t.softirq, t.total);
+            idle = idle.max(free);
+            stolen |= percent(t.steal, t.total) >= STEAL;
+            hot |= if two {
+                free <= 5 && work >= 90
+            } else {
+                free <= 100 - SATURATED && work >= BUSY_CORE
+            };
+        }
+        Some(ReceiveLoad {
+            pressure: hot && idle >= if two { 80 } else { 40 } && !stolen,
+            constrained: stolen || idle < if two { 25 } else { 15 },
+            two_cores: two,
+        })
+    }
+
     /// Now, from `/proc/stat`.
     pub fn now() -> Self {
         std::fs::read_to_string("/proc/stat")
@@ -206,7 +258,13 @@ impl CpuTimes {
             else {
                 continue;
             };
-            let values: Vec<u64> = parts.take(8).filter_map(|v| v.parse().ok()).collect();
+            let Some(values) = parts
+                .take(8)
+                .map(|v| v.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             if values.len() < 7 {
                 continue;
             }
@@ -221,6 +279,22 @@ impl CpuTimes {
             out.insert(cpu, ticks);
         }
         Self(out)
+    }
+
+    /// Of each core since `before`: its number, the share of its time it was
+    /// busy and that of the kernel's work in it (interrupts, softirqs, its
+    /// threads; %).
+    pub fn shares_since(&self, before: &Self) -> Vec<(u32, u32, u32)> {
+        let share = |part: u64, all: u64| u32::try_from(part * 100 / all).unwrap_or(100);
+        let cores = self.since(before).0.into_iter();
+        cores
+            .filter(|(_, t)| t.total > 0)
+            .map(|(cpu, t)| {
+                let busy = t.total.saturating_sub(t.idle);
+                let kernel = t.irq + t.softirq + t.system;
+                (cpu, share(busy, t.total), share(kernel, t.total))
+            })
+            .collect()
     }
 
     /// The busiest core since `before` (its number and its share of network
@@ -1050,12 +1124,10 @@ impl Load {
 fn rps_tunnel_fix(rps_tunnel: RpsMode) -> &'static str {
     match rps_tunnel {
         RpsMode::Off => {
-            "`wanderlan settings rps-tunnel auto` measures whether RPS on the tunnel interfaces spreads the work after the unpacking, and keeps it only where it helps"
+            "`wanderlan settings rps-tunnel auto` uses local receive and CPU load to spread work after unpacking"
         }
         RpsMode::On => "rps-tunnel = on spreads the work after the unpacking already",
-        RpsMode::Auto => {
-            "rps-tunnel = auto keeps RPS on the tunnel interfaces where its measurement found that it helps (`wanderlan tune <site>` measures again)"
-        }
+        RpsMode::Auto => "rps-tunnel = auto follows local receive and CPU load after unpacking",
     }
 }
 
@@ -1208,7 +1280,7 @@ fn cores_finding(network: &Network, rates: Rates, setup: Setup) -> Finding {
         // follows WireGuard, which runs where it hands the packets on (one
         // of the cores that decrypt, or its thread).
         (true, false, true) => format!(
-            "an encrypted tunnel comes in as one flow, on one receive queue: the core of that queue takes it in (the driver, GRO, WireGuard) and decrypts a share like every core. More queues move the other flows of that queue (the trunks, the return trip, more tunnels): {multiqueue}; an endpoint belongs on a device behind the trunk; RPS of the transport moves the rest of the intake to one other core, only as measured (`rps-transport = auto`); or {plain}; for what follows WireGuard (the bridge, the trunk), {}",
+            "an encrypted tunnel comes in as one flow, on one receive queue: the core of that queue takes it in (the driver, GRO, WireGuard) and decrypts a share like every core. More queues move the other flows of that queue (the trunks, the return trip, more tunnels): {multiqueue}; an endpoint belongs on a device behind the trunk; RPS of the transport moves the rest of the intake to one other core, under local load (`rps-transport = auto`); or {plain}; for what follows WireGuard (the bridge, the trunk), {}",
             rps_tunnel_fix(rps_tunnel)
         ),
         _ => format!("more receive queues: {multiqueue}; see the queues below"),
@@ -1237,10 +1309,10 @@ fn nat_fix(rps_tunnel: RpsMode) -> String {
     let direct = "a client its server reaches from outside (a public address, a forwarded UDP port) runs the tunnel `direct`, with a port per flow, which also spreads the unpacking";
     match rps_tunnel {
         RpsMode::Off => format!(
-            "`wanderlan settings rps-tunnel auto` (measured with the peers, kept only where it helps) or `on`: RPS on the tunnel interfaces spreads the flows inside once they are unpacked (neither more queues nor RPS on the transport can, the unpacking itself stays on that core); {direct}"
+            "`wanderlan settings rps-tunnel auto` (local receive and CPU load) or `on`: RPS on the tunnel interfaces spreads the flows inside once they are unpacked (neither more queues nor RPS on the transport can, the unpacking itself stays on that core); {direct}"
         ),
         mode => format!(
-            "rps-tunnel = {} spreads the flows inside once they are unpacked; the unpacking itself stays on that core: {direct}",
+            "rps-tunnel = {} can spread the flows inside once they are unpacked; the unpacking itself stays on that core: {direct}",
             mode.as_str()
         ),
     }
@@ -1461,9 +1533,10 @@ fn queue_finding(q: &QueueCase, cpus: u32, loaded: bool) -> Finding {
         }
         (RpsMode::Auto, None, None) => (
             format!(
-                "{nic}: one receive queue; {key} = auto, not measured yet (RPS off until then)"
+                "{nic}: one receive queue; RPS {} ({key} = auto, local receive and CPU load)",
+                if q.rps_set { "on" } else { "off" }
             ),
-            format!("`wanderlan tune <site>` measures now; {multiqueue}"),
+            multiqueue,
         ),
         (RpsMode::On, _, None) if key == "rps-trunk" => (
             format!(
@@ -1484,12 +1557,12 @@ fn queue_finding(q: &QueueCase, cpus: u32, loaded: bool) -> Finding {
             ),
             if q.encrypted {
                 format!(
-                    "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; for an encrypted tunnel {}; {multiqueue}",
+                    "`wanderlan settings {key} auto` follows local receive and CPU load; for an encrypted tunnel {}; {multiqueue}",
                     rps_tunnel_fix(q.rps_tunnel)
                 )
             } else {
                 format!(
-                    "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; {multiqueue}"
+                    "`wanderlan settings {key} auto` follows local receive and CPU load; {multiqueue}"
                 )
             },
         ),
@@ -1507,7 +1580,7 @@ fn queue_finding(q: &QueueCase, cpus: u32, loaded: bool) -> Finding {
                 )
             } else {
                 format!(
-                    "{multiqueue}; or `wanderlan settings {key} auto` (measured with the peers, kept only where it helps)"
+                    "{multiqueue}; or `wanderlan settings {key} auto` (local receive and CPU load)"
                 )
             },
         ),
@@ -1825,15 +1898,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     }
 
     // The receive queues, and what the settings say (and measured). A NIC
-    // that is a trunk and carries tunnels too gets `rps_transport` (as the
-    // daemon sets it).
+    // that carries several paths gets the same precedence as in tuning.
     let mut nics: Vec<(&String, RpsMode, &'static str)> = underlay
         .iter()
         .map(|n| (n, input.rps_transport, "rps-transport"))
         .chain(trunk_nics.iter().map(|n| (n, input.rps_trunk, "rps-trunk")))
         .collect();
-    // Stable: of the same NIC the first (the transport) stays.
-    nics.sort_by(|a, b| a.0.cmp(b.0));
+    nics.sort_by_key(|(name, mode, _)| (*name, std::cmp::Reverse(tuning::rank(*mode))));
     nics.dedup_by(|a, b| a.0 == b.0);
     // The cards an encrypted tunnel leaves by: more queues do not spread it.
     let encrypted_nics: BTreeSet<String> = input
@@ -1879,6 +1950,28 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             without_irq,
         };
         findings.push(queue_finding(&case, cpus, loaded));
+    }
+
+    // A tunnel has its own RX queue after unpacking. Its setting may
+    // differ from the transport's even when both are automatic.
+    for nic in &input.tunnels {
+        let mode = input.rps_tunnel;
+        let actual = if tuning::rps_set(nic) { "on" } else { "off" };
+        let reason = match mode {
+            RpsMode::Off => "system setting".to_string(),
+            _ if tuning::mode(nic) != mode => tuning::cannot(nic).unwrap_or_default(),
+            RpsMode::Auto if tuning::calibrated(nic).is_some() => "manual calibration".into(),
+            RpsMode::Auto => "local receive and CPU load".into(),
+            RpsMode::On => "fixed".into(),
+        };
+        findings.push(Finding {
+            level: FindingLevel::Ok,
+            text: format!(
+                "{nic}: RPS {actual} (rps-tunnel = {}, {reason})",
+                mode.as_str()
+            ),
+            fix: None,
+        });
     }
 
     // What the network cards take over of the tunnel packets: the advice
@@ -2591,6 +2684,7 @@ mod tests {
             key,
             setting,
             virtio: true,
+            rps_tunnel: RpsMode::Off,
             ..QueueCase::default()
         };
         let all = |f: &Finding| format!("{} {}", f.text, f.fix.as_deref().unwrap_or_default());
@@ -2619,7 +2713,24 @@ mod tests {
         );
         assert!(others.text.contains("not by wanderlan"), "{others:?}");
         assert!(!all(&others).contains("costs more"), "{others:?}");
-        // (c) rps-transport on: auto measures it.
+        for key in ["rps-transport", "rps-trunk"] {
+            for (rps_set, expected) in [(true, "RPS on"), (false, "RPS off")] {
+                let auto = queue_finding(
+                    &QueueCase {
+                        rps_set,
+                        ..case(key, RpsMode::Auto)
+                    },
+                    2,
+                    true,
+                );
+                assert!(
+                    auto.text.contains(expected) && auto.text.contains("local receive"),
+                    "{auto:?}"
+                );
+                assert!(!all(&auto).contains("tune"), "{auto:?}");
+            }
+        }
+        // (c) rps-transport on: auto follows the local load.
         let transport = queue_finding(&case("rps-transport", RpsMode::On), 4, true);
         assert!(
             transport

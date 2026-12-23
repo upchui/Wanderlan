@@ -10,7 +10,9 @@ mod box_interfaces;
 mod calibration;
 mod change;
 mod join;
+mod lane_auto;
 mod lanes;
+mod pmtu;
 mod publish;
 mod report;
 mod signing;
@@ -315,7 +317,7 @@ pub enum Input {
         event: shared_switch::DhcpEvent,
     },
     /// A calibration (optimization) of the tunnel to a peer, started by
-    /// this box, began measuring (after its delay and its turn).
+    /// this box, began measuring (after waiting its turn).
     TuningStarted {
         /// The peer.
         peer: SiteId,
@@ -324,8 +326,6 @@ pub enum Input {
     Calibrated {
         /// The peer.
         peer: SiteId,
-        /// Started by itself (not asked for).
-        automatic: bool,
         /// What came out, or why not.
         result: Result<Box<crate::speedtest::Calibration>, String>,
     },
@@ -602,6 +602,8 @@ struct Controller {
     config: Option<Config>,
     pending: Option<Pending>,
     runtime: Runtime,
+    /// Outer routes checked against the DF probes, per peer of this network.
+    path_mtus: BTreeMap<SiteId, pmtu::Recovery>,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
@@ -743,7 +745,7 @@ struct Controller {
     /// What the log said of the WireGuard of the encrypted peers.
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
-    wg_watch_next: Instant,
+    wg_watch_next: status::WatchAt,
     /// When [`Self::refresh_carrying`] looks next.
     carrying_next: Instant,
     /// The lowest WireGuard lane of the network that failed in a reconcile,
@@ -761,6 +763,16 @@ struct Controller {
     /// Until when each tunnel keeps the lanes it no longer agrees on
     /// (`Runtime::lanes_kept`).
     lane_kept_until: BTreeMap<SiteId, Instant>,
+    /// The tunnels whose lanes of the run of the daemon before this one were
+    /// looked for ([`Self::keep_lanes_of_before`]).
+    lanes_looked: BTreeSet<SiteId>,
+    /// The peers that read a note on the lanes
+    /// ([`ProbeEvent::LaneNotes`]).
+    lane_readers: BTreeSet<SiteId>,
+    /// When each note of this box goes to its peer again, and how often it
+    /// went since it changed (a message may get lost; see
+    /// `daemon/lanes.rs`).
+    lane_told: BTreeMap<SiteId, (Instant, u32)>,
     /// When the reconciles put the peers of the lanes into their devices,
     /// by (peer, lane).
     lane_set: BTreeMap<(SiteId, u8), Instant>,
@@ -816,27 +828,13 @@ struct Controller {
     upnp_rules_old: bool,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
-    /// The peers whose tunnel moved to another interface since the last
-    /// round (calibrated there).
-    underlay_moved: BTreeSet<SiteId>,
     /// The interface the tunnel to each peer runs by.
     underlay_by_peer: BTreeMap<SiteId, String>,
-    /// The peers whose tunnel was up at the last reconcile: one that comes
-    /// up is calibrated with.
-    tunnels_up: BTreeSet<SiteId>,
     /// The peers with a tunnel in the configuration at the last reconcile.
     tunnel_peers: BTreeSet<SiteId>,
-    /// `rps_transport` and `rps_tunnel` at the last reconcile: going to
-    /// `auto` calibrates the tunnels that are up, not only new ones.
-    last_rps_transport: Option<(config::RpsMode, config::RpsMode)>,
     /// One calibration at a time on this box (each loads its tunnel fully);
     /// the others wait for their turn.
     calibration_turn: Arc<tokio::sync::Semaphore>,
-    /// Calibrations by itself that have not begun yet, by peer: set, one
-    /// stops (one by hand measures the same tunnel).
-    calibrations_waiting: BTreeMap<SiteId, Arc<std::sync::atomic::AtomicBool>>,
-    /// When the receive work of an interface was calibrated (or tried) last.
-    calibration_tried: BTreeMap<(String, SiteId), Instant>,
     /// The optimization of the tunnel to each peer (for the status), and
     /// when the peer last said something about one it runs.
     tuning: BTreeMap<SiteId, (api::TuningStatus, Instant)>,
@@ -896,6 +894,18 @@ struct Controller {
     /// The network the relay served at the last lanes tick
     /// ([`crate::relay::Relay::claim`]): the offers follow a change.
     relay_claim: Option<String>,
+    /// The lanes this box sends on as a test forces them
+    /// ([`crate::lanes::FORCE_ENV`]), by peer.
+    lane_force: BTreeMap<SiteId, u8>,
+    /// How `lanes = auto` finds the number of lanes of each tunnel that has
+    /// none set, and what the cores do meanwhile (see
+    /// `daemon/lane_auto.rs`).
+    lane_laws: BTreeMap<SiteId, lane_auto::TunnelLaw>,
+    lane_cores: crate::lanes::cores::Cores,
+    /// Total WireGuard traffic at the last CPU sample, including fixed lanes.
+    lane_moved: Option<(Instant, u64)>,
+    /// The lanes the send limit of each of them goes by now.
+    lane_limits: BTreeMap<SiteId, crate::sendlimit::Lanes>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1180,7 +1190,6 @@ pub async fn run(args: Args) -> Result<()> {
         crate::tuning::restore_all();
         crate::congestion::restore_all();
         crate::reasm::restore_all();
-        crate::reasm::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1203,6 +1212,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
     crate::tuning::restore_all();
     crate::congestion::restore_all();
+    crate::reasm::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -1343,7 +1353,12 @@ impl Controller {
             ("keepalive", keepalive::spawn(keepalive_rx)),
             (
                 "loop guard",
-                fdb_guard::spawn(&shared.sys, ports_rx, inputs_tx.clone()),
+                fdb_guard::spawn(
+                    &shared.sys,
+                    ports_rx,
+                    inputs_tx.clone(),
+                    shared.relay.clone(),
+                ),
             ),
             (
                 "switch check",
@@ -1408,6 +1423,7 @@ impl Controller {
             config: None,
             pending: None,
             runtime,
+            path_mtus: BTreeMap::new(),
             applied_key: None,
             last_error: None,
             address_problem: None,
@@ -1470,13 +1486,16 @@ impl Controller {
             wg_ready: BTreeMap::new(),
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
-            wg_watch_next: Instant::now(),
+            wg_watch_next: status::WatchAt::Regular(Instant::now()),
             carrying_next: Instant::now(),
             lane_failure: None,
             lanes_refused: None,
             lanes_again: false,
             lane_endpoints: BTreeMap::new(),
             lane_kept_until: BTreeMap::new(),
+            lanes_looked: BTreeSet::new(),
+            lane_readers: BTreeSet::new(),
+            lane_told: BTreeMap::new(),
             lane_set: BTreeMap::new(),
             lane_health: crate::lanes::LaneHealth::default(),
             lane_paused: BTreeMap::new(),
@@ -1499,14 +1518,9 @@ impl Controller {
             upnp_written: None,
             upnp_rules_old: false,
             underlay_nics: BTreeSet::new(),
-            underlay_moved: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
-            tunnels_up: BTreeSet::new(),
             tunnel_peers: BTreeSet::new(),
-            last_rps_transport: None,
             calibration_turn: Arc::new(tokio::sync::Semaphore::new(1)),
-            calibrations_waiting: BTreeMap::new(),
-            calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
             speedtests: Arc::default(),
             deferred_direct: BTreeMap::new(),
@@ -1525,6 +1539,11 @@ impl Controller {
             relay: shared.relay.clone(),
             relay_hooks: 0,
             relay_claim: None,
+            lane_force: BTreeMap::new(),
+            lane_laws: BTreeMap::new(),
+            lane_cores: crate::lanes::cores::Cores::default(),
+            lane_moved: None,
+            lane_limits: BTreeMap::new(),
         };
         (ctl, inputs, probe_events, services)
     }
@@ -1564,6 +1583,7 @@ impl Controller {
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
         loop {
+            let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
             let deadline = self.pending.as_ref().map(|p| p.deadline);
             tokio::select! {
@@ -1579,6 +1599,7 @@ impl Controller {
                 // uplink, say): what follows from it, now.
                 Ok(()) = links.changed() => self.reconcile().await,
                 _ = second.tick() => self.every_second().await,
+                () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,
                 () = sleep_until_opt(deadline) => {
@@ -1591,6 +1612,10 @@ impl Controller {
                     if let Some(at) = next_flush {
                         self.flushes.remove(&at);
                     }
+                    debug!(
+                        "Flushing learned MAC addresses of {} again after the topology changed",
+                        self.bridges.join(", ")
+                    );
                     self.flush_bridges().await;
                 }
                 // (The others end with `services`.)
@@ -2030,14 +2055,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 /// wanderlan can only add to that, not switch it off, so untagged frames of
 /// the trunk then pass iptables and conntrack.
 fn bridge_netfilter_warning() -> Option<String> {
-    let on = |name: &str| {
-        std::fs::read_to_string(format!("/proc/sys/net/bridge/{name}"))
-            .is_ok_and(|v| v.trim() == "1")
-    };
-    let calls: Vec<&str> = ["bridge-nf-call-iptables", "bridge-nf-call-ip6tables"]
-        .into_iter()
-        .filter(|n| on(n))
-        .collect();
+    let calls = wanderlan_core::sys::bridge_netfilter();
     (!calls.is_empty()).then(|| {
         format!(
             "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput. Set net.bridge.{} = 0 if nothing on this host needs it.",
@@ -2597,6 +2615,8 @@ impl Controller {
     /// and forth: the IPv4 MSS in the name of the outgoing program of a
     /// tunnel (`mss=1406/1386`), that of the smallest path with that MSS
     /// through such a tunnel ([`wanderlan_core::mtu::Encap::pmtu_for_mss`]).
+    /// Only where the tunnels are still there (a crash without the cleanup of
+    /// the service): one that is built anew asks the path first.
     fn seed_measurements(&mut self, actual: &reconcile::Actual) {
         let Some(cfg) = &self.config else { return };
         if cfg.mss().is_some() {
@@ -2629,6 +2649,7 @@ impl Controller {
                     wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
                 };
                 self.runtime.pmtu.insert(peer.id, encap.pmtu_for_mss(mss));
+                self.path_mtus.entry(peer.id).or_default().adopt();
             }
         }
     }
@@ -2862,17 +2883,20 @@ impl Controller {
         {
             self.sync.renamed_from = Some(before.name.clone());
         }
-        let old_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
+        let choices = |cfg: &Config| (cfg.local.box_lanes, cfg.local.lanes.clone());
+        let old_lanes = self.config.as_ref().map(choices);
         self.config = cfg;
         self.config_id += 1;
         // A lanes setting changed: the lanes are tried anew (a failed lane,
         // the pause of a tunnel whose setting changed).
-        let new_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
+        let new_lanes = self.config.as_ref().map(choices);
         if new_lanes != old_lanes {
             self.lane_failure = None;
             let (old, new) = (old_lanes.unwrap_or_default(), new_lanes.unwrap_or_default());
-            self.lane_paused
-                .retain(|peer, _| old.get(peer) == new.get(peer));
+            self.lane_paused.retain(|peer, _| {
+                old.1.get(peer).copied().unwrap_or(old.0)
+                    == new.1.get(peer).copied().unwrap_or(new.0)
+            });
         }
         // No tunnels without a configuration (a reset): the pacer forgets
         // them at once.
@@ -2906,6 +2930,16 @@ impl Controller {
             .retain(|name, _| grace.contains_key(name));
         self.runtime
             .pmtu
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
+            .provisional_pmtu
+            .retain(|peer| new_peers.contains_key(peer));
+        self.runtime
+            .mtu_held
+            .retain(|peer| new_peers.contains_key(peer));
+        self.path_mtus
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.control_endpoints
             .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
             .direct
@@ -3447,15 +3481,11 @@ impl Controller {
                     let _ = reply.send(to_value(&api::Done {}));
                 }
             }
-            Input::Calibrated {
-                peer,
-                automatic,
-                result,
-            } => {
+            Input::Calibrated { peer, result } => {
                 // What the peer received from here (with what it keeps;
                 // the tunnel's stage, where measured, came last).
                 let up = result.as_ref().ok().and_then(|c| c.measured_up);
-                self.calibrated(peer, automatic, result);
+                self.calibrated(peer, result);
                 if let Some(bps) = up {
                     self.measured_up(peer, bps).await;
                 }
@@ -3513,12 +3543,24 @@ impl Controller {
                 let result = self.finish_join(params, result).await;
                 let _ = reply.send(result);
             }
-            Input::Probe(ProbeEvent::Pmtu { peer, pmtu }) => {
-                let old = match pmtu {
-                    Some(p) => self.runtime.pmtu.insert(peer, p),
-                    None => self.runtime.pmtu.remove(&peer),
-                };
-                if old != pmtu {
+            Input::Probe(ProbeEvent::Pmtu {
+                peer,
+                target,
+                started,
+                pmtu,
+            }) => {
+                let known = self.probe_config.borrow().peers.contains_key(&peer);
+                // (Before its identity is confirmed there is no tunnel to
+                // the peer. The one built then takes the size.)
+                let confirmed = self.runtime.identity.get(&peer) == Some(&PeerIdentity::Confirmed);
+                if known
+                    && self
+                        .path_mtus
+                        .entry(peer)
+                        .or_default()
+                        .measured(target, started, pmtu)
+                    && confirmed
+                {
                     self.reconcile().await;
                 }
             }
@@ -3645,10 +3687,17 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::LaneNotes { peer, reads }) => {
+                self.lane_reader(peer, reads).await;
+            }
+            Input::Probe(ProbeEvent::Reachable { peer }) => self.tell_lanes_again(peer),
             Input::Probe(ProbeEvent::Table { peer, plain }) => {
-                // (Not one of the table: what the peer says of the bundles.)
+                // (Not one of the table: what the peer says of the bundles,
+                // or of its lanes.)
                 if let Some(note) = wanderlan_core::sys::bundle::LossNote::decode(&plain) {
                     crate::bundle::heard(topology::inner_address(&peer), note);
+                } else if let Some(note) = wanderlan_core::lanes::LaneNote::from_bytes(&plain) {
+                    self.peer_lane_note(peer, note).await;
                 } else if self
                     .table_cmds
                     .try_send(crate::table::Cmd::Message { peer, plain })
@@ -4191,6 +4240,8 @@ impl Controller {
 
     /// Housekeeping: automatic confirmation of synced changes, sync retries.
     async fn every_second(&mut self) {
+        // What this box says of its lanes, again where it is due.
+        self.tell_lanes(Instant::now());
         // A client tells its server what its breakouts do.
         self.report_breakouts().await;
         // Settings of RPS for a measurement that ran out.
@@ -4251,7 +4302,7 @@ impl Controller {
         }
         self.learn_endpoints().await;
         self.recheck_wireguard_resets().await;
-        self.watch_wireguard().await;
+        self.watch_wireguard(false).await;
         self.refresh_carrying().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
@@ -4725,17 +4776,6 @@ impl Controller {
         self.runtime.underlay_ether = ether;
         self.underlay_nics = underlay.values().cloned().collect();
         if self.underlay_by_peer != underlay {
-            // A tunnel that moved to another interface is calibrated there
-            // (see `calibrate_new_tunnels`).
-            for (peer, nic) in &underlay {
-                if self
-                    .underlay_by_peer
-                    .get(peer)
-                    .is_some_and(|old| old != nic)
-                {
-                    self.underlay_moved.insert(*peer);
-                }
-            }
             self.underlay_by_peer = underlay;
             // The peers learn which interface a calibration changes.
             self.publish();
@@ -4772,7 +4812,16 @@ impl Controller {
         }
         self.table_slots(&cfg);
         self.limit_slots(&cfg);
-        let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
+        let mut desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        // The lanes of the run before first: the paths of all lanes that
+        // stay bound the MTU of their tunnel.
+        if self.keep_lanes_of_before(&desired).await {
+            desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        }
+        if self.refresh_path_mtus(&cfg, &desired).await {
+            desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        }
+        let desired = Arc::new(desired);
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
             self.error_once(format!("No tunnel to site \"{peer}\": {reason}"));
@@ -4910,11 +4959,7 @@ impl Controller {
                 "Flushing learned MAC addresses of {} because the topology changed",
                 bridges.join(", ")
             );
-            for bridge in bridges {
-                if let Err(e) = reconcile::flush_learned(&self.sys, bridge).await {
-                    warn!("{e}");
-                }
-            }
+            self.flush_bridges().await;
             let now = Instant::now();
             self.flushes
                 .extend(FOLLOW_UP_FLUSHES.iter().map(|d| now + *d));
@@ -4940,11 +4985,12 @@ impl Controller {
             .filter(|t| self.segments.contains_key(&t.bridge))
             .map(|t| (t.name.clone(), cfg.local.rps_trunk))
             .collect();
-        rps.extend(
-            self.underlay_nics
-                .iter()
-                .map(|n| (n.clone(), cfg.local.rps_transport)),
-        );
+        for name in &self.underlay_nics {
+            let mode = rps.entry(name.clone()).or_insert(cfg.local.rps_transport);
+            if crate::tuning::rank(cfg.local.rps_transport) > crate::tuning::rank(*mode) {
+                *mode = cfg.local.rps_transport;
+            }
+        }
         rps.extend(
             desired
                 .tunnels
@@ -4956,10 +5002,16 @@ impl Controller {
         let under = desired
             .tunnels
             .iter()
-            .filter_map(|t| Some((t.name.clone(), self.underlay_by_peer.get(&t.peer)?.clone())))
+            .filter_map(|t| {
+                let transport = crate::tuning::Transport {
+                    name: self.underlay_by_peer.get(&t.peer)?.clone(),
+                    single_flow: t.encap.wireguard || t.params.source_port.is_some(),
+                };
+                Some((t.name.clone(), transport))
+            })
             .collect();
         crate::tuning::want(&self.network, rps, under);
-        self.calibrate_new_tunnels(&cfg, &desired);
+        self.follow_calibrations(&desired);
         Ok(changes)
     }
 
@@ -5056,6 +5108,7 @@ impl Controller {
                             setting: cfg.local.shape_of(p.peer),
                             missing: applied.limit_missing.clone(),
                             lifted: self.runtime.unshaped.contains(&p.peer),
+                            lanes: self.lane_limits.get(&p.peer).copied().unwrap_or_default(),
                         });
                     crate::sendlimit::Fed {
                         peer: p.peer,
@@ -5204,6 +5257,10 @@ impl Controller {
                     .map(|t| crate::fwcheck::Way {
                         tunnel: t.name.clone(),
                         server: t.peer,
+                        wireguard: desired.wireguard.iter().find_map(|w| {
+                            let peer = w.peer(t.peer)?;
+                            Some((w.name.clone(), peer.set.public_key))
+                        }),
                     }),
                 source,
                 check: b.check,
@@ -5848,12 +5905,22 @@ impl Controller {
         self.segments.get(bridge).map_or(bridge, String::as_str)
     }
 
-    /// Forgets the learned MAC addresses of the bridges of this network.
+    /// Forgets the learned MAC addresses of the bridges of this network (the
+    /// lane relay those it mirrored before: [`crate::relay::Relay::flushing`]).
     async fn flush_bridges(&self) {
-        for name in &self.bridges {
-            if let Err(e) = reconcile::flush_learned(&self.sys, name).await {
-                warn!("{e}");
+        let flush = async {
+            for name in &self.bridges {
+                if let Err(e) = reconcile::flush_learned(&self.sys, name).await {
+                    warn!("{e}");
+                }
             }
+        };
+        match &self.relay {
+            Some(relay) => {
+                let bridges = self.bridges.iter().map(|b| crate::sockopt::ifindex(b));
+                relay.flushing(&bridges.collect::<Vec<_>>(), flush).await;
+            }
+            None => flush.await,
         }
     }
 
@@ -6150,19 +6217,16 @@ impl Controller {
     }
 
     /// Interface index → the peers whose tunnel leaves through it, as the
-    /// kernel routes the tunnel packets (from our address, with the policy
-    /// rules, e.g. of a VPN).
+    /// kernel routes the tunnel packets (including policy rules).
     async fn tunnel_interfaces(&self) -> BTreeMap<u32, Vec<SiteId>> {
         let mut out: BTreeMap<u32, Vec<SiteId>> = BTreeMap::new();
         let Some(cfg) = &self.config else {
             return out;
         };
-        // (A client whose address is gone sends from the one it has now.)
-        let local = self
-            .runtime
-            .source6
-            .map(IpAddr::V6)
-            .or_else(|| cfg.self_site().map(|s| s.address));
+        // As in desired::derive_in, only IPv6 binds a source. The IPv4
+        // address in the network may belong to a router in front of us,
+        // in which case a lookup from that address finds no interface.
+        let local = self.own_address();
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {

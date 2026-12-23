@@ -193,7 +193,7 @@ pub enum Command {
     },
     /// Measure with a peer whether spreading the receive work over the cores
     /// (RPS) helps, on both boxes, and keep the better setting (about 30 s
-    /// of full load; done by itself whenever a tunnel comes up).
+    /// of full load per stage, only on request).
     ///
     /// For `rps_transport = "auto"` (or `rps_tunnel`) here or there: both
     /// cards keep what all their tunnels speak for (the tunnel interfaces
@@ -461,21 +461,23 @@ pub enum Command {
     /// `wanderlan settings relay-queue hq 10ms`,
     /// `wanderlan settings shape hq 90mbit`,
     /// `wanderlan settings lanes hq 3`,
+    /// `wanderlan settings lanes-max hq 8`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address, loss-budget, relay-queue and lanes (and shape,
-        /// for one tunnel): the site at the other end of the tunnel; for
-        /// storm-vlan and priority: the VLAN.
+        /// tunnel-address, loss-budget, relay-queue and lanes (and shape and
+        /// lanes-..., for one tunnel): the site at the other end of the
+        /// tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
         /// for relay-queue: auto, off, or milliseconds such as 25ms;
         /// for shape of one tunnel: auto, off, a rate such as 90mbit, or
-        /// default (as the box); for lanes: 1 to 4 or default;
+        /// default (as the box); for lanes: 1 to 16 or auto; for lanes-...
+        /// of one tunnel: its value or default (as the box);
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
         mode: Option<String>,
@@ -581,9 +583,9 @@ pub enum Command {
     },
     /// Addresses of this box itself in VLANs of the network: an interface
     /// per VLAN, reached through the tunnels and from the trunk like any
-    /// device there (SSH and ping, unless set otherwise). Only its own
-    /// subnet, until --routes or --default-route name more. Without
-    /// arguments: the interfaces of this box.
+    /// device there (SSH and ping, unless set otherwise). With a VLAN
+    /// gateway any routed network can reach it. Use --allow-from to
+    /// restrict access. Without arguments: the interfaces of this box.
     Interface {
         #[command(subcommand)]
         action: Option<InterfaceAction>,
@@ -966,8 +968,8 @@ pub struct InterfaceArgs {
     /// 192.0.2.57/24, or "off".
     #[arg(long)]
     pub ipv4: Option<String>,
-    /// The gateway of the VLAN, "auto": the one DHCP names. Used only for
-    /// --routes and --default-route.
+    /// The VLAN gateway for replies beyond the subnet. "auto" uses the
+    /// gateway from DHCP.
     #[arg(long)]
     pub gateway: Option<String>,
     /// "off" (the default), "slaac" (from the router of the VLAN), or an
@@ -977,9 +979,8 @@ pub struct InterfaceArgs {
     /// As --gateway, "auto": the router that advertises itself.
     #[arg(long)]
     pub gateway6: Option<String>,
-    /// Networks behind the gateway that this box reaches through it and
-    /// that reach this box, e.g. 198.51.100.0/24; "none" (the default): only
-    /// the subnet of the VLAN.
+    /// Additional networks for new connections from this box through the
+    /// gateway, e.g. 198.51.100.0/24. Defaults to "none".
     #[arg(long)]
     pub routes: Option<String>,
     /// New connections of this box to everywhere else leave through the
@@ -1272,14 +1273,14 @@ pub enum SettingName {
     /// UDP port of this site's tunnels.
     TunnelPort,
     /// Spread the receive work of the interfaces the tunnel packets come in
-    /// by over the cores (RPS): off, on, or auto (measured with each peer).
+    /// by over the cores (RPS): off, on, or auto (default, local load).
     RpsTransport,
-    /// Spread the receive work of the trunk ports over the cores (RPS): off
-    /// or on.
+    /// Spread the receive work of the trunk ports over the cores (RPS): off,
+    /// on, or auto (default, local load).
     RpsTrunk,
     /// Spread the frames of the tunnel interfaces over the cores after they
     /// are unpacked (RPS; the flows inside a tunnel through NAT or an
-    /// encrypted tunnel): off, on, or auto (measured with each peer).
+    /// encrypted tunnel): off, on, or auto (default, local load).
     RpsTunnel,
     /// Which tunnel packets skip connection tracking: clients (the client
     /// tunnels of a site with clients), all (on a server every tunnel), off.
@@ -1363,13 +1364,34 @@ pub enum SettingName {
     /// with a queue of your own). It caps what this box sends; set it at
     /// both ends for both ways.
     RelayQueue,
-    /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
-    /// (extra WireGuard devices of the tunnel, each its own UDP flow on
-    /// the path), `<site> 1` (never more than one), `<site> default`
-    /// (follow what the other end sets; set at neither end: four where
-    /// both boxes run the lane relay, else one). The tunnel gets as many
-    /// as both ends can (encrypted tunnels only).
+    /// The WireGuard lane count for this box or one tunnel. Use `auto`
+    /// (the default) or a fixed number from `1` to `16`. Use `<site> auto`
+    /// to override a fixed box and `<site> default` to inherit the box.
+    /// A fixed choice at either end applies in both directions. Two fixed
+    /// choices use the lower number. With 1.5.0 or older at most four
+    /// lanes are available.
     Lanes,
+    /// The least lanes auto goes down to (2 to 16; 2 where nothing is set):
+    /// `<n>` for every tunnel without a fixed number, `<site> <n>` for the
+    /// one to a site, `default` (as the box, or the default).
+    LanesMin,
+    /// The most lanes a tunnel without a fixed number gets (2 to 16; as many
+    /// as both boxes can where nothing is set): `<n>`, or `<site> <n>`.
+    /// Never more than the other end allows.
+    LanesMax,
+    /// The lanes auto starts with: cores (the smaller usable count,
+    /// up to 8) or 2 to 16: `<value>`, or `<site> <value>`.
+    LanesStart,
+    /// Whether auto takes more lanes than cores only while no core is full:
+    /// on or off: `<value>`, or `<site> <value>`.
+    LanesCpu,
+    /// When auto tests again: auto (after 30 minutes, then twice as long each
+    /// time up to 8 hours), a time such as 30m, or never (the first result
+    /// stays): `<value>`, or `<site> <value>`.
+    LanesRetest,
+    /// The gain from which on auto keeps more lanes (3% to 100%; 10% where
+    /// nothing is set): `<value>`, or `<site> <value>`.
+    LanesGain,
 }
 
 /// Whether a command line (without the program) that clap refuses is
@@ -1437,6 +1459,23 @@ mod tests {
         Args::try_parse_from(std::iter::once("wanderlan").chain(args.iter().copied()))
             .map(|a| a.command)
             .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[test]
+    fn all_rps_paths_accept_auto_on_off_and_default() {
+        for (name, setting) in [
+            ("rps-transport", SettingName::RpsTransport),
+            ("rps-trunk", SettingName::RpsTrunk),
+            ("rps-tunnel", SettingName::RpsTunnel),
+        ] {
+            for mode in ["auto", "on", "off", "default"] {
+                assert!(matches!(
+                    parse(&["settings", name, mode, "--confirm"]),
+                    Some(Command::Settings { setting: Some(s), value: Some(v), .. })
+                        if s == setting && v == mode
+                ));
+            }
+        }
     }
 
     #[test]

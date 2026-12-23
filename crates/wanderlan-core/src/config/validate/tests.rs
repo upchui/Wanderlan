@@ -108,9 +108,20 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         !text.contains("rps_") && !text.contains("skip_conntrack") && !text.contains("shape"),
         "{text}"
     );
-    local.rps_transport = RpsMode::Auto;
+    assert_eq!(
+        [local.rps_transport, local.rps_trunk, local.rps_tunnel],
+        [RpsMode::Auto; 3]
+    );
+    let explicit = format!("{EXAMPLE_LOCAL}rps_trunk = \"auto\"\n");
+    assert_eq!(
+        crate::config::parse_local(&explicit, Some(&network))
+            .unwrap()
+            .local,
+        local
+    );
+    local.rps_transport = RpsMode::Off;
     local.rps_trunk = RpsMode::On;
-    local.rps_tunnel = RpsMode::Auto;
+    local.rps_tunnel = RpsMode::Off;
     local.skip_conntrack = ConntrackSkip::All;
     local.shape = Shape::Rate(1_500_000_000);
     local.storm = Storm::Limit(1000);
@@ -118,9 +129,9 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
-        "rps_transport = \"auto\"",
+        "rps_transport = \"off\"",
         "rps_trunk = \"on\"",
-        "rps_tunnel = \"auto\"",
+        "rps_tunnel = \"off\"",
         "skip_conntrack = \"all\"",
         "shape = \"1.5gbit\"",
         "storm = 1000\n",
@@ -1120,7 +1131,7 @@ fn a_tunnel_has_wireguard_lanes_of_its_own() {
     };
     assert_eq!(again.local, cfg.local);
     // Out of range: an error at its line that says the range.
-    for wrong in ["0", "5", "\"2\""] {
+    for wrong in ["0", "17", "\"2\""] {
         let text =
             format!("self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = {wrong}\n");
         let err = single_error(EXAMPLE_NETWORK, &text);
@@ -1132,9 +1143,9 @@ fn a_tunnel_has_wireguard_lanes_of_its_own() {
     }
     let err = single_error(
         EXAMPLE_NETWORK,
-        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 5\n",
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 17\n",
     );
-    assert!(err.message.contains("between 1 and 4"), "{err}");
+    assert!(err.message.contains("between 1 and 16"), "{err}");
     // A site that is no peer: a warning.
     let nowhere = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nlanes = 2\n";
     let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
@@ -1146,6 +1157,126 @@ fn a_tunnel_has_wireguard_lanes_of_its_own() {
         "{:?}",
         outcome.warnings
     );
+}
+
+#[test]
+fn a_tunnel_can_override_fixed_box_lanes_with_auto_or_another_number() {
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\nlanes = 16\n[tunnels.heim]\nlanes = \"auto\"\n[tunnels.buero]\nlanes = 1\n";
+    let Loaded::Configured(cfg) = load(EXAMPLE_NETWORK, local).unwrap().loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.lanes("haus3".into()), Some(16));
+    assert_eq!(cfg.local.lanes("heim".into()), None);
+    assert_eq!(cfg.local.lanes("buero".into()), Some(1));
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let Loaded::Configured(again) = load(EXAMPLE_NETWORK, &rendered).unwrap().loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    for wrong in ["0", "17", "\"16\""] {
+        let bad = local.replace("lanes = 16", &format!("lanes = {wrong}"));
+        assert!(load(EXAMPLE_NETWORK, &bad).is_err());
+    }
+}
+
+#[test]
+fn how_a_tunnel_finds_its_lanes_is_set_for_the_box_and_for_the_tunnel() {
+    use crate::config::{LaneFrom, LaneKey, LaneRetest, LaneStart};
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\nlanes_max = 8\nlanes_cpu = false\nlanes_retest = \"never\"\n\n[tunnels.heim]\nlanes = \"auto\"\nlanes_max = 4\nlanes_start = \"cores\"\nlanes_cpu = \"on\"\nlanes_gain = \"15 %\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.lanes("heim".into()), None, "explicit auto");
+    let heim = cfg.local.lane_auto("heim".into());
+    assert_eq!((heim.min, heim.max, heim.gain), (2, Some(4), 15));
+    assert_eq!(heim.start, LaneStart::Cores);
+    assert!(heim.cpu);
+    assert_eq!(heim.retest, LaneRetest::Never);
+    assert_eq!(heim.from(LaneKey::Retest), LaneFrom::Box);
+    assert_eq!(heim.from(LaneKey::Start), LaneFrom::Tunnel);
+    let other = cfg.local.lane_auto("buero".into());
+    assert_eq!((other.max, other.cpu), (Some(8), false));
+    // Written back as set, also where it is the default.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let id = crate::identity::SiteId::provisional("heim");
+    assert!(
+        rendered.contains("lanes_max = 8\nlanes_cpu = \"off\"\nlanes_retest = \"never\"\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "# How the tunnel to \"heim\" finds its number of WireGuard lanes by itself.\n[tunnels.\"{id}\"]\nlanes = \"auto\"\nlanes_max = 4\nlanes_start = \"cores\"\nlanes_cpu = \"on\"\nlanes_gain = \"15%\"\n"
+        )),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // A value out of range, and those that contradict each other: an error
+    // at the line to change.
+    for (lines, line, says) in [
+        (
+            "lanes_min = 0\n",
+            3,
+            "lanes_min: \"0\" is no least number of lanes",
+        ),
+        (
+            "lanes_retest = \"10s\"\n",
+            3,
+            "lanes_retest: \"10s\": a test comes again after",
+        ),
+        (
+            "lanes_max = 2\nlanes_min = 4\n",
+            4,
+            "lanes_min: the least number of lanes, 4 (set on the box), is above the most, 2 (set on the box)",
+        ),
+        (
+            "lanes_min = 4\n\n[tunnels.heim]\nlanes_gain = 20\nlanes_max = 2\n",
+            7,
+            "lanes_max of the tunnel to \"heim\": the least number of lanes, 4 (set on the box), is above the most, 2 (set for the tunnel)",
+        ),
+        (
+            "\n[tunnels.heim]\nlanes_max = 4\nlanes_start = 8\n",
+            6,
+            "the number of lanes to start with, 8 (set for the tunnel), is above the most, 4 (set for the tunnel)",
+        ),
+        (
+            "\n[tunnels.heim]\nlanes = \"many\"\n",
+            5,
+            "\"many\" is not \"auto\"",
+        ),
+    ] {
+        let text = format!("self = \"haus2\"\ntrunk = \"ens19\"\n{lines}");
+        let err = single_error(EXAMPLE_NETWORK, &text);
+        assert_eq!(
+            (err.file, err.line),
+            (ConfigFile::Local, Some(line)),
+            "{err}"
+        );
+        assert!(err.message.contains(says), "{err}");
+    }
+    // Beside a fixed number, and for a site that is no peer: a warning.
+    for (lines, says) in [
+        (
+            "[tunnels.heim]\nlanes = 3\nlanes_min = 2\n",
+            "has a fixed number of lanes (lanes = 3); lanes_min is not used",
+        ),
+        (
+            "[tunnels.nowhere]\nlanes_gain = \"20%\"\n",
+            "this setting of its lanes is not used",
+        ),
+    ] {
+        let text = format!("self = \"haus2\"\ntrunk = \"ens19\"\n\n{lines}");
+        let outcome = load(EXAMPLE_NETWORK, &text).expect("only a warning");
+        assert!(
+            outcome.warnings.iter().any(|w| w.message.contains(says)),
+            "{:?}",
+            outcome.warnings
+        );
+    }
 }
 
 #[test]

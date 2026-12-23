@@ -1885,6 +1885,104 @@ mod tests {
         }
     }
 
+    /// The way out of a network's device with `n` tunnels of `lanes` lanes
+    /// each and all that goes out with them in one program: the steering, the
+    /// compression with its table, the legs' packets without the MPTCP option
+    /// (`headers`), the bundling, a send limit for as many as have one.
+    fn many_tunnels(n: usize, lanes: u8, access: Access, headers: bool) -> HookSpec {
+        use crate::sys::hook::{
+            Bundle, BundleHold, BundlePeer, Compress, Headers, Steer, SteerPeer,
+        };
+        let own = std::net::Ipv4Addr::new(247, 128, 0, 1);
+        let n = u8::try_from(n).unwrap();
+        let inner = |i: u8| std::net::Ipv4Addr::new(247, 128, 1 + i / 100, 1 + i % 100);
+        let numbered = || (0..n).map(|i| (inner(i), i)).collect();
+        HookSpec {
+            access,
+            count: true,
+            steer: Some(Steer {
+                port: 51824,
+                peers: (0..n)
+                    .map(|i| SteerPeer {
+                        inner: inner(i),
+                        lanes: (1..lanes).map(|l| (l, 1000 + u32::from(l))).collect(),
+                        first: 0,
+                        stripe: 0,
+                    })
+                    .collect(),
+                stamp: false,
+            }),
+            compress: Some(Compress {
+                l3: true,
+                port: 51824,
+                peers: (0..n).map(|i| (inner(i), 51824)).collect(),
+                table: numbered(),
+            }),
+            headers: headers.then(|| Headers {
+                l3: true,
+                own,
+                peers: numbered(),
+            }),
+            bundle: Some(Bundle {
+                l3: true,
+                peers: (0..n)
+                    .map(|i| BundlePeer {
+                        inner: inner(i),
+                        port: 51823,
+                        room: 1440,
+                    })
+                    .collect(),
+                hold: Some(BundleHold {
+                    to: 92,
+                    ns: bundle::HOLD_NS,
+                }),
+            }),
+            limit: Some(limit::Limit {
+                l3: true,
+                peers: (0..n.min(u8::try_from(limit::SLOTS).unwrap()))
+                    .map(|i| limit::LimitPeer {
+                        inner: inner(i),
+                        slot: i,
+                        over: limit::OVER_V4,
+                    })
+                    .collect(),
+            }),
+            ..HookSpec::new(Direction::Egress)
+        }
+    }
+
+    /// The way in of a trunk port with `vlans` VLANs that break out, each with
+    /// the most exceptions.
+    fn many_breakouts(vlans: u16, access: Access) -> HookSpec {
+        let (keep4, keep6) = keep(crate::breakout::MAX_EXCEPT as u32);
+        let divert: Vec<Divert> = (0..vlans)
+            .map(|k| Divert {
+                vlan: BreakoutVlan {
+                    vid: 10 + k,
+                    id: k + 1,
+                },
+                mac: [2, 0, 0, 0, 0xb0, u8::try_from(k).unwrap()],
+                keep4: Some(keep4.clone()),
+                keep6: Some(keep6.clone()),
+                upnp: true,
+                natpmp: true,
+                router_addr: false,
+                check: false,
+            })
+            .collect();
+        HookSpec {
+            vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+            breakout: BreakoutHook {
+                untagged_vid: Some(10),
+                learn6: divert.iter().map(|d| d.vlan).collect(),
+                divert,
+                ..BreakoutHook::default()
+            },
+            access,
+            ..HookSpec::new(Direction::Ingress)
+        }
+    }
+
     /// Every program of [`specs`] with its name, the counter of a speed
     /// test ([`crate::sys::speed`]; a magic above 2^31 too), and the marker
     /// and the DHCP watch of the switch check
@@ -1938,6 +2036,50 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Where the jump at `at` leads (`None`: no jump).
+    fn jump(insns: &[Insn], at: usize) -> Option<usize> {
+        let insn = insns[at];
+        let op = insn.code & 0xf0;
+        let jumps =
+            insn.code & 0x07 == JMP32 || (insn.code & 0x07 == JMP && ![CALL, EXIT].contains(&op));
+        jumps.then(|| at + 1 + usize::try_from(insn.off).expect("no jump goes back"))
+    }
+
+    /// The widest jump of a program: over how many instructions once the
+    /// kernel has put in as many of its own as it can ([`grown`]), and where.
+    fn widest(insns: &[Insn]) -> (usize, usize) {
+        let grown = grown(insns);
+        (0..insns.len())
+            .filter_map(|at| jump(insns, at).map(|to| (grown[to] - grown[at + 1], at)))
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// What a program does, however its jumps get to their places: every
+    /// instruction but the `ja`s, which of them comes next, and which one
+    /// where it jumps.
+    fn ways(insns: &[Insn]) -> Vec<(Insn, usize, Option<usize>)> {
+        let ja = |at: usize| insns.get(at).is_some_and(|i| i.code == JMP | JA);
+        let mut before = vec![0];
+        for at in 0..insns.len() {
+            before.push(before[at] + usize::from(!ja(at)));
+        }
+        let lands = |mut at: usize| {
+            while ja(at) {
+                at = jump(insns, at).unwrap();
+            }
+            before[at]
+        };
+        (0..insns.len())
+            .filter(|at| !ja(*at))
+            .map(|at| {
+                let to = jump(insns, at).map(lands);
+                let off = if to.is_some() { 0 } else { insns[at].off };
+                (Insn { off, ..insns[at] }, lands(at + 1), to)
+            })
+            .collect()
     }
 
     /// The return values the program sets (`mov r0, imm`).
@@ -2010,12 +2152,18 @@ mod tests {
     /// since only the departure times through the helper are left, which
     /// every box with Linux 5.18 or later had already, two programs and
     /// 8 518 instructions fewer, the same ones twice: those of commit
-    /// 7d2033c2 with the helper give the digest of that change alone.)
+    /// 7d2033c2 with the helper give the digest of that change alone;
+    /// since the steering has weights for 16 lanes, a mask of those that
+    /// take no new flows, and the counts of the new flows in the weights
+    /// and no longer in the pins, [`crate::sys::lanes`], 806 fewer: of 780
+    /// programs the 70 with a steering changed, and no other; since the
+    /// steering sends ARP round the lanes, 372 more, in the 10 of these
+    /// programs that have one.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x66f9_46ec, 496, 998_081));
+        assert_eq!(relay_off_digest(), (0x7f6a_46a2, 496, 997_647));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2204,20 +2352,22 @@ mod tests {
 
     /// Without the resequencing the programs of the lanes are those of
     /// before it came (with the striping of commit feaa6be), byte for
-    /// byte: the same hashes, the same names. (The steering with one change
-    /// since: it takes the fragments of a packet too.)
+    /// byte: the same hashes, the same names. (The steering with three
+    /// changes since: it takes the fragments of a packet too, it has weights
+    /// for 16 lanes, with the counts of the new flows in them, and it sends
+    /// ARP independently of the flow pins.)
     #[test]
     fn without_the_resequencing_the_lanes_stay_as_they_were() {
         assert_eq!(
             lane_hashes(),
             [
-                0xcc38_1bfd,
-                0x72f7_da93,
-                0x97fa_1b1b,
+                0x6adc_7590,
+                0xe823_f587,
+                0x2fcb_1624,
                 0xf7ef_f1ae,
-                0x73df_a922,
-                0xfe67_0df0,
-                0x9e41_643a,
+                0x6003_baa7,
+                0x79cd_5f64,
+                0xaf46_9971,
                 0xf7ef_f1ae,
             ]
         );
@@ -2563,64 +2713,92 @@ mod tests {
         }
     }
 
+    /// The kernel puts instructions of its own into a program while it loads
+    /// it, and refuses all of it where a jump no longer reaches its place
+    /// then. None gets that far, in any program ([`programs`]) nor with as
+    /// many tunnels as a box has each number of lanes for
+    /// ([`crate::lanes::most_for`]) and all that goes out with them. (How much
+    /// the kernel puts in at most is an assumption: [`Insn::most`], held
+    /// against the kernel by
+    /// `the_kernel_puts_no_more_into_a_program_than_the_jumps_allow_for`.)
+    #[test]
+    fn every_jump_reaches_its_place_in_the_kernel_too() {
+        for (what, insns) in programs() {
+            let (over, at) = widest(&insns);
+            assert!(over <= REACH, "{what}: the jump at {at} goes over {over}");
+        }
+        for n in crate::lanes::MOST_TUNNELS {
+            for (access, headers) in Access::ALL
+                .into_iter()
+                .flat_map(|a| [(a, false), (a, true)])
+            {
+                let lanes = crate::lanes::most_for(n);
+                let what = format!("{n} tunnels, {lanes} lanes, {access:?}, headers {headers}");
+                let spec = many_tunnels(n, lanes, access, headers);
+                let insns = program(&spec);
+                let (over, at) = widest(&insns);
+                assert!(over <= REACH, "{what}: the jump at {at} goes over {over}");
+                // The steps on the way of a jump change nothing else. (A
+                // program with a jump too far before the kernel adds to it has
+                // nothing to compare with.)
+                if let Ok(plain) = assemble(&spec).without_steps() {
+                    assert_eq!(ways(&insns), ways(&plain), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The test above finds what the kernel refused: 85 tunnels with 8 lanes
+    /// without steps, whose jumps all reach before the kernel adds to them.
+    /// A program whose jumps all reach stays as it is, that of few tunnels
+    /// among them: it has not one instruction more.
+    #[test]
+    fn only_jumps_that_would_not_reach_take_steps() {
+        for access in Access::ALL {
+            let mut same = 0;
+            for spec in specs() {
+                let spec = HookSpec { access, ..spec };
+                let plain = assemble(&spec).without_steps().unwrap();
+                if widest(&plain).0 <= REACH {
+                    assert_eq!(program(&spec), plain, "{}", spec.name());
+                    same += 1;
+                }
+            }
+            assert!(same > 0, "{access:?}");
+            let spec = many_tunnels(85, 8, access, true);
+            let plain = assemble(&spec).without_steps().unwrap();
+            assert!(widest(&plain).0 > REACH, "{access:?}: {:?}", widest(&plain));
+            for (n, lanes) in [(1, 4), (1, 16), (4, 16), (10, 4), (16, 8)] {
+                let spec = many_tunnels(n, lanes, access, true);
+                let plain = assemble(&spec).without_steps().unwrap();
+                assert_eq!(program(&spec), plain, "{n} tunnels, {lanes} lanes");
+            }
+        }
+    }
+
     /// The jumps of BPF reach 32767 instructions, and the size of the
     /// program of a trunk port grows with its VLANs that break out (each
     /// with up to [`crate::breakout::MAX_EXCEPT`] exceptions per family,
-    /// about 2300 instructions): a dozen of them with the most fit; twice
-    /// as many do not, and the load says so (before the kernel is asked)
-    /// instead of jumping elsewhere.
+    /// about 2300 instructions): a dozen of them with the most fit, twice as
+    /// many with steps on the way of the jumps. Where there is no place for a
+    /// step the program is refused (before the kernel is asked) instead of
+    /// jumping elsewhere.
     #[test]
     fn a_program_too_large_for_its_jumps_is_refused() {
-        let (keep4, keep6) = keep(crate::breakout::MAX_EXCEPT as u32);
-        let spec = |vlans: u16, access| {
-            let divert: Vec<Divert> = (0..vlans)
-                .map(|k| Divert {
-                    vlan: BreakoutVlan {
-                        vid: 10 + k,
-                        id: k + 1,
-                    },
-                    mac: [2, 0, 0, 0, 0xb0, u8::try_from(k).unwrap()],
-                    keep4: Some(keep4.clone()),
-                    keep6: Some(keep6.clone()),
-                    upnp: true,
-                    natpmp: true,
-                    router_addr: false,
-                    check: false,
-                })
-                .collect();
-            HookSpec {
-                vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
-                breakout: BreakoutHook {
-                    untagged_vid: Some(10),
-                    learn6: divert.iter().map(|d| d.vlan).collect(),
-                    divert,
-                    ..BreakoutHook::default()
-                },
-                access,
-                ..HookSpec::new(Direction::Ingress)
-            }
-        };
         for access in Access::ALL {
-            let insns = assemble(&spec(12, access)).try_finish().unwrap();
-            for (at, insn) in insns.iter().enumerate() {
-                let op = insn.code & 0xf0;
-                if (insn.code & 0x07 == JMP && op != CALL && op != EXIT)
-                    || insn.code & 0x07 == JMP32
-                {
-                    let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
-                    assert!(
-                        (0..i64::try_from(insns.len()).unwrap()).contains(&target),
-                        "{access:?}: jump at {at}"
-                    );
+            for vlans in [12, 24] {
+                let insns = program(&many_breakouts(vlans, access));
+                for at in 0..insns.len() {
+                    let inside = jump(&insns, at).is_none_or(|to| to < insns.len());
+                    assert!(inside, "{access:?}, {vlans} VLANs: jump at {at}");
                 }
+                let (over, at) = widest(&insns);
+                assert!(over <= REACH, "{access:?}, {vlans} VLANs: {over} at {at}");
             }
-            // Refused as the verifier refuses a program too complex: the
-            // helper variant and the reduced spec are tried.
-            let why = load(&spec(24, access), Maps::default()).unwrap_err();
-            assert!(
-                why.refused() && !why.transient() && why.message.contains("too many for BPF"),
-                "{why}"
-            );
+            // Without steps 24 are too many.
+            let why = assemble(&many_breakouts(24, access)).without_steps();
+            let why = why.unwrap_err();
+            assert!(why.contains("too many for BPF"), "{why}");
         }
         // A jump over 40 000 instructions, one to a place never set.
         let mut a = Asm::default();
@@ -2631,7 +2809,13 @@ mod tests {
         }
         a.bind(end);
         a.exit();
-        assert!(a.try_finish().is_err());
+        // Refused as the verifier refuses a program too complex: the
+        // helper variant and the reduced spec are tried.
+        let why = LoadError::too_large(a.try_finish().unwrap_err());
+        assert!(
+            why.refused() && !why.transient() && why.message.contains("too many for BPF"),
+            "{why}"
+        );
         let mut a = Asm::default();
         let nowhere = a.label();
         a.ja(nowhere);
@@ -3792,6 +3976,128 @@ mod tests {
             if let Err(e) = restricted(crate::sys::bpf::probe) {
                 panic!("the probe: {e}");
             }
+        }
+
+        /// The kernel puts no more instructions of its own into a program than
+        /// [`Insn::most`] says, or a jump could miss its place after all: held
+        /// against every program the daemon would load here and against those
+        /// of many tunnels. (With `net.core.bpf_jit_harden = 2` it puts in the
+        /// most.)
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_puts_no_more_into_a_program_than_the_jumps_allow_for() {
+            use crate::lanes::{MOST_TUNNELS, most_for};
+            use std::os::fd::AsFd as _;
+            restricted(|| {
+                let maps = DaemonMaps::new();
+                for access in Access::ALL {
+                    let many = MOST_TUNNELS.map(|n| many_tunnels(n, most_for(n), access, true));
+                    let mut most = (0, String::new());
+                    for spec in specs().into_iter().chain(many).filter(loads_here) {
+                        let spec = HookSpec { access, ..spec };
+                        let insns = program(&spec);
+                        // (That the kernel takes it is for other tests to say.)
+                        let Ok(fd) = load(&spec, maps.of(&spec, 0)) else {
+                            continue;
+                        };
+                        let (is, may) = (
+                            crate::sys::bpf::loaded_insns(fd.as_fd()).unwrap(),
+                            *grown(&insns).last().unwrap(),
+                        );
+                        let line = format!("{} became {is}, at most {may}", insns.len());
+                        assert!(is <= may, "{}: {line}", spec.name());
+                        most = most.max((is * 1000 / may, line));
+                    }
+                    assert!(most.0 > 0, "nothing loaded");
+                    eprintln!("{access:?}: nearest to the most: {}", most.1);
+                }
+            });
+        }
+
+        /// A trunk port with so many breakouts that its program has steps on
+        /// the way of the jumps: the kernel takes it, or refuses it for good
+        /// (the daemon tries one with less then), and never fails as if it
+        /// lacked memory.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_program_with_steps_is_taken_or_refused_for_good() {
+            restricted(|| {
+                let maps = DaemonMaps::new();
+                for access in Access::ALL {
+                    for vlans in [12, 24, 48] {
+                        let spec = many_breakouts(vlans, access);
+                        let said = match load(&spec, maps.of(&spec, 0)) {
+                            Ok(_) => "taken".to_string(),
+                            Err(e) => {
+                                assert!(e.refused(), "{access:?}, {vlans} VLANs: {e}");
+                                format!("refused: {e}")
+                            }
+                        };
+                        eprintln!("{access:?}, {vlans} VLANs that break out: {said}");
+                    }
+                }
+            });
+        }
+
+        /// More than four lanes cost no tunnel anything else: with as many
+        /// tunnels as a box has 16 and 8 lanes for
+        /// ([`crate::lanes::most_for`]) the kernel takes the steering and all
+        /// that goes out with it in one program. (Linux 6.6 takes the short
+        /// headers with no number of tunnels.) With as many as have 4 and 2
+        /// lanes too, but for the verifier of older kernels, which gives up
+        /// after a million instructions: that is a refusal the daemon goes by
+        /// (no failure that passes), and the kernel takes the lanes with what
+        /// the daemon leaves then ([`crate::datapath::hooks`]).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_takes_everything_beside_the_lanes_of_many_tunnels() {
+            use crate::lanes::{MOST_TUNNELS, most_for};
+            // (As the daemon: read directly, and through the helpers where the
+            // kernel refuses that.)
+            let takes = |maps: &DaemonMaps, spec: &HookSpec| {
+                let by = |access: Access| {
+                    let spec = HookSpec {
+                        access,
+                        ..spec.clone()
+                    };
+                    load(&spec, maps.of(&spec, 0)).map(|_| access)
+                };
+                by(Access::Direct).or_else(|_| by(Access::Helper))
+            };
+            let all = |n: usize, headers| many_tunnels(n, most_for(n), Access::Helper, headers);
+            // What the daemon leaves out, one after the other.
+            type Leave = fn(&mut HookSpec);
+            let less: [(&str, Leave); 4] = [
+                ("the short headers", |s| s.headers = None),
+                ("the bundling", |s| s.bundle = None),
+                ("the send limits", |s| s.limit = None),
+                ("the compression", |s| s.compress = None),
+            ];
+            let old = crate::kernel::running() < Some((6, 18));
+            restricted(|| {
+                let maps = DaemonMaps::new();
+                let headers = takes(&maps, &all(1, true)).is_ok();
+                for n in MOST_TUNNELS {
+                    let mut spec = all(n, headers);
+                    let what = format!("{n} tunnels, {} lanes, headers {headers}", most_for(n));
+                    let mut without = Vec::new();
+                    let mut left = less.iter();
+                    let access = loop {
+                        match takes(&maps, &spec) {
+                            Ok(access) => break access,
+                            Err(e) if old && most_for(n) <= 4 && e.refused() => {
+                                let Some((block, leave)) = left.next() else {
+                                    panic!("{what}: not even the lanes alone: {e}");
+                                };
+                                leave(&mut spec);
+                                without.push(*block);
+                            }
+                            Err(e) => panic!("{what}, without {without:?}: {e}"),
+                        }
+                    };
+                    eprintln!("{what}: {access:?}, without {without:?}");
+                }
+            });
         }
 
         /// Frames for every way of the blocks: those of the measurement

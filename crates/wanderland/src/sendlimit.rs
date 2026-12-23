@@ -40,6 +40,7 @@ use wanderlan_core::sys::limit::{self, Counters, Ctl, LimitMaps, ROUNDS};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::pacer::monotonic_ns;
 
+pub use self::law::Lanes;
 use self::law::{Law, Learned, Left, Said, Sample, Tunnel};
 use crate::probe::Teller;
 
@@ -205,6 +206,8 @@ pub struct FedLimit {
     pub missing: Option<String>,
     /// The tunnel is measured: no limit meanwhile.
     pub lifted: bool,
+    /// The lanes the tunnel sends on, where `lanes = auto` finds how many.
+    pub lanes: Lanes,
 }
 
 impl FedLimit {
@@ -235,6 +238,38 @@ struct Shown {
     rate: Option<u64>,
     note: Option<String>,
     counts: Counters,
+    passed: Passed,
+    /// `auto` looks for the rate of the path, or tries a little more, on the
+    /// number of lanes that holds; it `learns` that rate first.
+    tries: bool,
+    learns: bool,
+    /// The last limit that was found several times there (bytes/s, 0: none).
+    firm: f64,
+}
+
+/// Bytes sent by the whole tunnel and the allowance over the same time.
+/// A relay tick can span several rates while `auto` tries a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Passed {
+    pub bytes: u64,
+    pub allowed: u64,
+    /// The steady rate without a temporary trial (bits/s, 0 if unknown).
+    pub rate: u64,
+}
+
+impl Passed {
+    /// A new tunnel starts its counters over.
+    pub fn since(&self, last: &Self) -> Self {
+        let mut delta = Self {
+            rate: self.rate,
+            ..Self::default()
+        };
+        if self.bytes >= last.bytes && self.allowed >= last.allowed {
+            delta.bytes = self.bytes - last.bytes;
+            delta.allowed = self.allowed - last.allowed;
+        }
+        delta
+    }
 }
 
 /// The send limits of the box: the handle of their task.
@@ -324,7 +359,7 @@ impl SendLimits {
         if let Some(maps) = limit::made_limit_maps() {
             for l in tunnels.iter().filter_map(|t| t.limit.as_ref()) {
                 if !l.holds() {
-                    let _ = maps.set(l.slot, Ctl::default());
+                    let _ = maps.end(l.slot, false);
                 }
             }
         }
@@ -380,6 +415,57 @@ impl SendLimits {
         })
     }
 
+    /// The current rate for the socket bound and the counters for the
+    /// window controller, from the same observation.
+    pub fn for_relay(&self, network: &str, peer: SiteId) -> Option<(u64, Passed)> {
+        self.inner
+            .shown
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(network.to_string(), peer))
+            .map(|s| (s.rate.unwrap_or(0), s.passed))
+    }
+
+    /// The tunnel of `network` to `peer` sends on `lanes` from now on, as its
+    /// next feed says too.
+    pub fn set_lanes(&self, network: &str, peer: SiteId, lanes: Lanes) {
+        let mut feeds = self.feeds();
+        let tunnels = feeds.networks.get_mut(network).map(|(_, t)| t);
+        let limit = tunnels
+            .and_then(|t| t.iter_mut().find(|t| t.peer == peer)?.limit.as_mut())
+            .filter(|l| l.lanes != lanes);
+        let Some(limit) = limit else {
+            return;
+        };
+        limit.lanes = lanes;
+        feeds.generation += 1;
+        drop(feeds);
+        self.inner.wake.notify_one();
+    }
+
+    /// Whether the limit of the tunnel of `network` to `peer` tries other
+    /// rates right now, on the number of lanes that holds.
+    pub fn tries(&self, network: &str, peer: SiteId) -> bool {
+        self.shows(network, peer, |s| s.tries)
+    }
+
+    /// Whether it is still on its way to what the path carries.
+    pub fn learns(&self, network: &str, peer: SiteId) -> bool {
+        self.shows(network, peer, |s| s.learns)
+    }
+
+    /// The last limit that was found several times (bytes/s, 0: none).
+    pub fn firm(&self, network: &str, peer: SiteId) -> f64 {
+        self.shows(network, peer, |s| s.firm)
+    }
+
+    fn shows<T: Default>(&self, network: &str, peer: SiteId, what: fn(&Shown) -> T) -> T {
+        let shown = self.inner.shown.read();
+        let shown = shown.unwrap_or_else(PoisonError::into_inner);
+        let key = (network.to_string(), peer);
+        shown.get(&key).map(what).unwrap_or_default()
+    }
+
     /// Ends every limit and the task, which writes what it learned.
     pub async fn stop(&self) {
         self.inner
@@ -428,6 +514,7 @@ struct Live {
     /// have the number of their round, and when (ns).
     written: Option<((u64, bool), u64)>,
     counts: Counters,
+    passed: Passed,
     /// What had left, over the last moments (s, bytes).
     path: VecDeque<(f64, u64)>,
     asked: VecDeque<Asked>,
@@ -453,6 +540,7 @@ impl Live {
             limit,
             written: None,
             counts: Counters::default(),
+            passed: Passed::default(),
             path: VecDeque::new(),
             asked: VecDeque::new(),
             seq: 0,
@@ -486,13 +574,30 @@ impl Live {
     }
 
     /// Takes the counters at `now`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn count(&mut self, counts: Counters, now: f64) {
+        // Count only intervals covered by the rate actually written to the
+        // map. Skip the first reading after a reset or an expired lease.
+        if let Some(&(at, before)) = self.path.back()
+            && let Some(((rate, _), written)) = self.written
+            && rate > 0
+            && secs(written) <= at
+            && now <= secs(written + LEASE_NS)
+            && let Some(bytes) = counts.bytes.checked_sub(before)
+        {
+            self.passed.bytes = self.passed.bytes.saturating_add(bytes);
+            let allowed = (rate as f64 / 8.0 * (now - at).max(0.0)) as u64;
+            self.passed.allowed = self.passed.allowed.saturating_add(allowed);
+        }
         self.counts = counts;
         self.path.push_back((now, counts.bytes));
         while self.path.len() > 2 && self.path.get(1).is_some_and(|(t, _)| now - t >= BUSY_SPAN) {
             self.path.pop_front();
         }
-        #[allow(clippy::cast_precision_loss)]
         let rate = self.path.front().map_or(0.0, |(t, bytes)| {
             counts.bytes.saturating_sub(*bytes) as f64 / (now - t).max(0.05)
         });
@@ -586,7 +691,7 @@ async fn run(mut core: Core, limits: SendLimits, mut messages: mpsc::Receiver<Ca
     }
     if let Some(maps) = limit::made_limit_maps() {
         for l in core.live.values() {
-            let _ = maps.set(l.limit.slot, Ctl::default());
+            let _ = maps.end(l.limit.slot, false);
         }
     }
     core.keep(None);
@@ -660,6 +765,13 @@ impl Core {
                 }
             } else {
                 self.unlearn(&key, now);
+            }
+            let lanes = limit.lanes;
+            if let Some(t) = self.law.tunnels.get_mut(&key)
+                && t.set_lanes(lanes, now)
+                && let Some(live) = self.live.get_mut(&key)
+            {
+                live.asked.clear();
             }
             match self.live.get_mut(&key) {
                 Some(live) => {
@@ -858,7 +970,14 @@ impl Core {
             }
         }
         for (key, said) in self.law.tick(now) {
-            if let Some(live) = self.live.get_mut(&key) {
+            let Some(live) = self.live.get_mut(&key) else {
+                continue;
+            };
+            if self.law.tunnels.get(&key).is_some_and(Tunnel::on_other) {
+                // (What another number of lanes carries, for some seconds.)
+                let name = &live.fed.name;
+                debug!("The tunnel to \"{name}\" on the lanes that are compared: {said:?}");
+            } else {
                 tell(live, said);
             }
         }
@@ -912,11 +1031,14 @@ impl Core {
             if !due {
                 continue;
             }
-            let ctl = Ctl {
-                stamp,
-                ..Ctl::new(rate, now_ns + LEASE_NS)
+            let slot = live.limit.slot;
+            let set = if rate == 0 {
+                maps.end(slot, stamp)
+            } else {
+                let ctl = Ctl::new(rate, now_ns + LEASE_NS);
+                maps.set(slot, Ctl { stamp, ..ctl })
             };
-            match maps.set(live.limit.slot, ctl) {
+            match set {
                 Ok(()) => live.written = Some(((rate, stamp), now_ns)),
                 Err(e) => warn!("The send limit to \"{}\": {e}", live.fed.name),
             }
@@ -1000,12 +1122,23 @@ impl Core {
                 let rate = self.rate(key, live, now);
                 let law = self.law.tunnels.get(key);
                 let note = note(live, law, now);
+                let finds = law.filter(|t| {
+                    live.limit.setting == Shape::Auto && live.limit.holds() && !t.on_other()
+                });
+                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::learned).unwrap_or(r)));
                 (
                     key.clone(),
                     Shown {
                         rate: rate.map(bits),
                         note,
                         counts: live.counts,
+                        passed: Passed {
+                            rate: steady,
+                            ..live.passed
+                        },
+                        tries: finds.is_some_and(|t| t.checking() || t.trying()),
+                        learns: finds.is_some_and(|t| t.learns(now)),
+                        firm: law.map_or(0.0, |t| t.usual().firm()),
                     },
                 )
             })
@@ -1070,6 +1203,7 @@ impl Core {
 
 /// What of `t` is kept for the next start.
 fn learned(t: &Tunnel, now: f64) -> Option<Learned> {
+    let t = t.usual();
     Some(Learned {
         rate: t.learned()?,
         firm: t.firm(),
@@ -1287,6 +1421,7 @@ mod tests {
             setting: Shape::Auto,
             missing: None,
             lifted: false,
+            lanes: Lanes::default(),
         };
         let mut live = Live::new(fed, limit);
         let counts = |n: u32| {
@@ -1317,8 +1452,7 @@ mod tests {
         assert!(kept("").is_empty());
     }
 
-    #[test]
-    fn a_tunnel_is_busy_with_traffic_and_mute_without_answers() {
+    fn tunnel() -> Live {
         let fed = Fed {
             peer: SiteId::from_bytes([1; 32]),
             name: "lab".into(),
@@ -1331,8 +1465,45 @@ mod tests {
             setting: Shape::Auto,
             missing: None,
             lifted: false,
+            lanes: Lanes::default(),
         };
-        let mut live = Live::new(fed, limit);
+        Live::new(fed, limit)
+    }
+
+    #[test]
+    fn what_a_limit_let_out_is_counted_by_the_rates_that_held() {
+        let mut live = tunnel();
+        let mut tick = |t: u64, bytes, rate| {
+            let now = t * 1_000_000_000;
+            live.count(
+                Counters {
+                    bytes,
+                    ..Counters::default()
+                },
+                secs(now),
+            );
+            live.written = Some(((rate, false), now));
+            live.passed
+        };
+        assert_eq!(tick(1, 5_000, 0), Passed::default());
+        let start = tick(2, 9_000, 80_000);
+        assert_eq!(start, Passed::default());
+        let first = tick(3, 18_000, 120_000);
+        assert_eq!((first.bytes, first.allowed), (9_000, 10_000));
+        let second = tick(4, 33_000, 80_000);
+        let trial = second.since(&first);
+        assert_eq!((trial.bytes, trial.allowed), (15_000, 15_000));
+        // Expired lease, new counters, then an open tunnel.
+        assert_eq!(tick(8, 77_000, 80_000), second);
+        assert_eq!(tick(9, 100, 0), second);
+        assert_eq!(tick(10, 70_000, 80_000), second);
+        assert_eq!(tick(11, 80_000, 0).since(&second).allowed, 10_000);
+        assert_eq!(first.since(&second), Passed::default());
+    }
+
+    #[test]
+    fn a_tunnel_is_busy_with_traffic_and_mute_without_answers() {
+        let mut live = tunnel();
         let mut bytes = 0;
         let mut at = |live: &mut Live, t: f64, more: u64| {
             bytes += more;

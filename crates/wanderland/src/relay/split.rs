@@ -59,7 +59,7 @@ use wanderlan_core::relay::{
     self, Header, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
-    AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
+    AnyFlow, DivKey, DivKey6, DivValue, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
     RelayMaps, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
@@ -68,7 +68,7 @@ use super::cap::{self, Caps};
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
 use super::memory;
-use super::resume::{self, Answer, Outages, Paths, Tried};
+use super::resume::{self, Answer, Lanes, Outages, Paths, Tried};
 use super::splice::{Counts, End, Engine, How, Job};
 use super::trips::Trips;
 use super::{NetInput, Settings, TunnelPorts, sock};
@@ -244,6 +244,9 @@ pub struct Splitter {
     /// What those probes tell of the paths, and what makes the subflows go
     /// on once one is back ([`resume`]; `None`: off, or the kernel refuses).
     paths: Mutex<Paths>,
+    /// The lanes that are gone while the path is not; what the kernel had
+    /// taken before the last try there ([`Self::lanes`]).
+    lanes: Mutex<(Lanes, Option<u64>)>,
     resume: Option<wanderlan_core::sys::resume::Resume>,
     /// Per peer: the outages after which its subflows went on at once; and
     /// whether the log said that the box drops the messages for that.
@@ -320,6 +323,7 @@ impl Splitter {
             trips: Mutex::default(),
             round_trips: Mutex::default(),
             paths: Mutex::default(),
+            lanes: Mutex::default(),
             resume: settings.resume.then(resume_kernel).flatten(),
             outages: Mutex::default(),
             dropped_told: AtomicBool::new(false),
@@ -372,10 +376,18 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.queue_ms?)))
                     .collect(),
             );
+            let lanes = peers.iter().map(|p| (p.inner, (p.active, p.test)));
+            caps.set_lanes(&lanes.collect());
             caps.set_limits(
                 peers
                     .iter()
-                    .filter_map(|p| Some((p.inner, p.limit_bps?)))
+                    .filter_map(|p| Some((p.inner, p.limit?.0)))
+                    .collect(),
+            );
+            caps.let_out(
+                peers
+                    .iter()
+                    .filter_map(|p| Some((p.inner, p.limit?.1)))
                     .collect(),
             );
             caps.probed(
@@ -642,6 +654,53 @@ impl Splitter {
         }
     }
 
+    /// After a tick with the subflows `sample` of this box (`own`): on a lane
+    /// that is gone while the others are not one that waits tries again, all
+    /// of them once it is back ([`Lanes`]).
+    pub fn lanes(&self, own: Ipv4Addr, sample: &[super::subflows::Subflow]) {
+        let Some(kernel) = self.resume.as_ref() else {
+            return;
+        };
+        let mut lanes = lock(&self.lanes);
+        let retries = lanes.0.tick(std::time::Instant::now(), sample);
+        if retries.is_empty() {
+            lanes.1 = None;
+            return;
+        }
+        let taken = wanderlan_core::sys::resume::taken();
+        if let (Some(before), Some(now)) = (lanes.1, taken)
+            && now == before
+        {
+            self.not_resumed("the kernel got none of them");
+        }
+        lanes.1 = None;
+        for r in retries {
+            let lane = wanderlan_core::lanes::number(r.lane);
+            match resume::resume(kernel, own, r.peer, &r.subflows) {
+                Ok(n) => {
+                    if n > 0 {
+                        lanes.1 = taken;
+                    }
+                    if let Some(gone) = r.back {
+                        info!(
+                            "Lane relay: lane {lane} to {} carries again after {:.0} s: {n} more waiting subflow{} went on at once",
+                            r.peer,
+                            gone.as_secs_f64(),
+                            if n == 1 { "" } else { "s" }
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.not_resumed("the send is refused");
+                }
+                Err(e) => debug!(
+                    "Lane relay: the subflows on lane {lane} to {} wait on: {e}",
+                    r.peer
+                ),
+            }
+        }
+    }
+
     /// The messages that make waiting subflows try again did not reach the
     /// kernel, for `why`: said once (they wait for their timers then, as
     /// without this).
@@ -651,7 +710,8 @@ impl Splitter {
             return;
         }
         warn!(
-            "Lane relay: after an outage its subflows wait for their timers, up to some seconds: \
+            "Lane relay: after an outage its subflows wait for their timers, up to some seconds, \
+             up to two minutes after one of a single lane: \
              this box drops the ICMP messages \"destination unreachable\" it sends itself for them \
              ({why}); a firewall on it should let ICMP on lo through"
         );
@@ -666,6 +726,13 @@ impl Splitter {
     /// What the status shows of the caps of the legs to `peer`.
     pub fn caps(&self, peer: Ipv4Addr) -> Option<cap::View> {
         lock(&self.caps).view(peer)
+    }
+
+    /// What the legs to `peer` did up to the last tick of the caps.
+    pub fn worked(&self, peer: Ipv4Addr) -> cap::Worked {
+        let mut worked = lock(&self.caps).worked(std::time::Instant::now(), peer);
+        worked.ping = lock(&self.trips).last(peer);
+        worked
     }
 
     /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
@@ -863,14 +930,6 @@ impl Splitter {
             return;
         };
         self.shared.hold(keys.flow());
-        // The MAC the device's SYN went to (the far router or the server):
-        // the mirror keeps it after the bridge forgot it.
-        let to = FdbKey {
-            net: bridge,
-            vlan,
-            mac: inj.src,
-        };
-        self.shared.split_to(to, div.vx);
         let ctx = Ctx {
             side: Side::Device,
             shown: self.next_id(),

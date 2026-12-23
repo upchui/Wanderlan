@@ -1,19 +1,18 @@
 //! Receive work spread over the CPUs (RPS), as the site's settings say:
 //! `rps_transport` for the interfaces the tunnel packets come in by,
 //! `rps_trunk` for the trunk ports, `rps_tunnel` for the tunnel interfaces
-//! (`off`, `on`, and for the transport and the tunnels `auto`).
+//! (`auto`, `on`, `off`).
 //!
 //! A NIC with one receive queue (a VM without multiqueue, many small boxes)
 //! does all the work of what it receives on one core: unpacking the tunnel
 //! packets, the bridge, tc, nftables. RPS hands the packets to the other
 //! cores by their flow. On bare metal that can double the throughput; in a
 //! VM every hand-off is an expensive interrupt (with two cores it cost a
-//! third). `auto` measures it (see `speedtest::calibrate`): off and on with
-//! each peer, through its tunnel, and where the NIC has interrupts of its
-//! own a third setting, [`Rps::NoIrq`]: on, but without the cores that take
-//! them ([`irq_cpus`]; its NAPI poll runs there, and that core is the
-//! busiest anyway). A NIC carries the tunnels to several peers and RPS is
-//! one setting of the NIC: each tunnel's measurement is kept, and the NIC
+//! third). Auto uses local receive counters and CPU time (see `passive`).
+//! Only a manual `tune` measures off and on with a peer, including a third
+//! choice excluding IRQ cores where available. Its result has precedence
+//! while the measured tunnel is up. RPS is one setting of the NIC. Each
+//! tunnel's measurement is kept, and the NIC
 //! gets what all of them together speak for ([`choose`]: a setting only if
 //! it brings clearly more in total than the one before it, and no tunnel
 //! clearly less); a tunnel that is gone drops out. Only NICs with one
@@ -35,6 +34,10 @@
 //! in `__netif_receive_skb_core`, without RPS. The settings for such a
 //! transport go to the NICs below it ([`real_nics`]: the lower interfaces,
 //! down to those that are neither).
+
+mod passive;
+
+pub use passive::observe;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -170,6 +173,8 @@ struct Nic {
     original: String,
     /// What the settings say for it.
     mode: RpsMode,
+    /// Passive policy and last receive sample for this interface only.
+    passive: passive::Policy,
     /// A setting for a measurement (`auto`).
     lease: Option<Lease>,
     /// A peer that held it for [`HOLD`], and until when it waits.
@@ -223,8 +228,13 @@ impl Nic {
             (Some(lease), RpsMode::Auto) => lease.rps,
             (_, RpsMode::On) => Rps::On,
             (_, RpsMode::Off) => Rps::Off,
+            (_, RpsMode::Auto) if self.follows_load() => self.passive.rps(),
             (_, RpsMode::Auto) => decision(self).rps,
         }
+    }
+
+    fn follows_load(&self) -> bool {
+        self.mode == RpsMode::Auto && self.lease.is_none() && !self.tunnels.values().any(|m| m.up)
     }
 
     /// The value of `rps_cpus` for [`Nic::rps`]; [`Rps::NoIrq`] as
@@ -290,14 +300,35 @@ impl Nic {
         }
     }
 
-    /// Writes what [`Nic::rps`] says.
-    fn apply(&mut self, name: &str) {
-        let value = self.value(name);
-        match write(&self.path, &value) {
-            Ok(()) => self.written = Some(value),
-            Err(e) => debug!("Cannot set RPS of {name}: {e}"),
+    /// Change the mask only if it is still our own. Sysfs may pad it
+    /// with leading zeros or whole zero words when read back.
+    fn set_mask(&mut self, value: String) -> Result<bool, String> {
+        if !matches_mask(&self.path, self.written.as_deref()) {
+            return Err(format!("{} changed outside wanderlan", self.path.display()));
         }
+        if self.written.as_ref() == Some(&value) {
+            return Ok(false);
+        }
+        write(&self.path, &value)?;
+        self.written = Some(value);
+        Ok(true)
     }
+
+    /// True if the recovery record needs updating.
+    fn apply(&mut self, name: &str) -> bool {
+        self.set_mask(self.value(name)).unwrap_or_else(|e| {
+            debug!("Cannot set RPS of {name}: {e}");
+            false
+        })
+    }
+}
+
+/// Older recovery records did not include the mask that was set.
+fn matches_mask(path: &Path, expected: Option<&str>) -> bool {
+    let normalize = |s: &str| s.trim().trim_start_matches(['0', ',']).to_ascii_lowercase();
+    expected.is_none_or(|written| {
+        std::fs::read_to_string(path).is_ok_and(|current| normalize(written) == normalize(&current))
+    })
 }
 
 /// A setting is kept only with at least this share (percent) of what the
@@ -361,7 +392,11 @@ fn decision(entry: &Nic) -> Decision {
             .try_fold(0u64, |sum, r| r.of(rps).map(|bps| sum.saturating_add(bps)))
     };
     Decision {
-        rps: choose(&measured),
+        rps: if measured.is_empty() {
+            entry.passive.rps()
+        } else {
+            choose(&measured)
+        },
         tunnels: measured.len(),
         rates: Rates {
             off: sum(Rps::Off).unwrap_or(0),
@@ -379,10 +414,19 @@ struct State {
     wanted: BTreeMap<String, BTreeMap<String, RpsMode>>,
     /// By network: the transport interface the packets of each tunnel
     /// interface come in by.
-    under: BTreeMap<String, BTreeMap<String, String>>,
+    under: BTreeMap<String, BTreeMap<String, Transport>>,
+    baseline: Option<passive::Baseline>,
     /// NICs that cannot be changed (several queues, set by someone else,
     /// `/sys` read-only), with why: said once.
     cannot: BTreeMap<String, String>,
+}
+
+/// How packets arrive for a tunnel. With WireGuard or a fixed outer
+/// source port, the flows inside can be spread only after unpacking.
+#[derive(Debug)]
+pub struct Transport {
+    pub name: String,
+    pub single_flow: bool,
 }
 
 impl State {
@@ -393,7 +437,10 @@ impl State {
         self.under
             .values()
             .find_map(|under| under.get(nic))
-            .map_or_else(|| vec![nic.to_string()], |transport| real_nics(transport))
+            .map_or_else(
+                || vec![nic.to_string()],
+                |transport| real_nics(&transport.name),
+            )
     }
 }
 
@@ -407,11 +454,11 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 /// What network `network` wants: `mode` for each of `nics` (its transport
 /// interfaces with `rps_transport`, its trunk ports with `rps_trunk`, its
 /// tunnel interfaces with `rps_tunnel`; a VLAN interface or bond stands for
-/// the NICs below it, [`real_nics`]). Several networks on one NIC: `auto`
-/// before `on` before `off`. `under`: the transport interface the packets
+/// the NICs below it, [`real_nics`]). Several networks on one NIC: `on`
+/// before `off` before `auto`. `under`: the transport interface the packets
 /// of each tunnel interface come in by (the interrupts [`Rps::NoIrq`] of
 /// the tunnel interface stays away from).
-pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<String, String>) {
+pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<String, Transport>) {
     let mut real: BTreeMap<String, RpsMode> = BTreeMap::new();
     for (name, mode) in nics {
         for nic in real_nics(&name) {
@@ -423,10 +470,10 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
     }
     let nics = real;
     with(|state| {
-        let before: Vec<(String, u32)> = state
+        let before: Vec<_> = state
             .nics
             .iter()
-            .map(|(n, nic)| (n.clone(), nic.ifindex))
+            .map(|(n, nic)| (n.clone(), nic.ifindex, nic.written.clone()))
             .collect();
         state.wanted.insert(network.to_string(), nics);
         state.under.insert(network.to_string(), under);
@@ -461,6 +508,8 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
                     nic.path = new.path;
                     nic.ifindex = new.ifindex;
                     nic.original = new.original;
+                    nic.written = new.written;
+                    nic.passive = passive::Policy::default();
                     nic.apply(name);
                     true
                 }
@@ -480,10 +529,15 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
             .cloned()
             .collect();
         for name in gone {
-            if let Some(nic) = state.nics.remove(&name) {
-                if let Err(e) = write(&nic.path, &nic.original) {
-                    debug!("Cannot put back RPS of {name}: {e}");
-                }
+            if let Some(nic) = state.nics.remove(&name)
+                && put_back(
+                    &name,
+                    &nic.path,
+                    nic.ifindex,
+                    &nic.original,
+                    nic.written.as_deref(),
+                )
+            {
                 log_change!("RPS of {name} back to how it was");
             }
         }
@@ -498,6 +552,9 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
             if let Some(nic) = state.nics.get_mut(&name) {
                 if nic.mode != mode {
                     nic.mode = mode;
+                    nic.passive = passive::Policy::default();
+                    nic.lease = None;
+                    nic.tunnels.clear();
                     nic.apply(&name);
                 }
                 continue;
@@ -534,7 +591,7 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
         if !state
             .nics
             .iter()
-            .map(|(n, nic)| (n.clone(), nic.ifindex))
+            .map(|(n, nic)| (n.clone(), nic.ifindex, nic.written.clone()))
             .eq(before)
         {
             save(state);
@@ -548,12 +605,12 @@ pub fn wanted(network: &str) -> BTreeMap<String, RpsMode> {
     with(|state| state.wanted.get(network).cloned().unwrap_or_default()).unwrap_or_default()
 }
 
-/// Which of two settings of one NIC wins: `auto` before `on` before `off`.
-fn rank(mode: RpsMode) -> u8 {
+/// Which of two settings of one NIC wins: `on` before `off` before `auto`.
+pub fn rank(mode: RpsMode) -> u8 {
     match mode {
-        RpsMode::Off => 0,
-        RpsMode::On => 1,
-        RpsMode::Auto => 2,
+        RpsMode::Auto => 0,
+        RpsMode::Off => 1,
+        RpsMode::On => 2,
     }
 }
 
@@ -583,7 +640,7 @@ fn cannot_one(nic: &str) -> Option<String> {
                 .cannot
                 .get(nic)
                 .cloned()
-                .unwrap_or_else(|| format!("RPS of {nic} {FIXED} (off; auto measures)")),
+                .unwrap_or_else(|| format!("RPS of {nic} {FIXED} (off)")),
         ),
     })
     .unwrap_or_else(|| Some("internal error".into()))
@@ -592,7 +649,7 @@ fn cannot_one(nic: &str) -> Option<String> {
 /// The mode the settings give `nic` (`off` if none; a real NIC, see
 /// [`real_nics`]).
 pub fn mode(nic: &str) -> RpsMode {
-    with(|state| state.nics.get(nic).map_or(RpsMode::Off, |n| n.mode)).unwrap_or_default()
+    with(|state| state.nics.get(nic).map_or(RpsMode::Off, |n| n.mode)).unwrap_or(RpsMode::Off)
 }
 
 /// The NIC as wanderlan may change it, or why not.
@@ -616,29 +673,35 @@ fn prepare(nic: &str) -> Result<Nic, String> {
             original.trim()
         ));
     }
-    // Writing the same value back tells whether it can be written at all.
-    write(&path, &original)?;
+    // Check access without writing to every idle Auto queue.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| write_error(&path, &e))?;
     Ok(Nic {
         path,
         ifindex: index,
-        original,
+        original: original.clone(),
         mode: RpsMode::Off,
+        passive: passive::Policy::default(),
         lease: None,
         rest: None,
         tunnels: BTreeMap::new(),
         irq_from: vec![nic.to_string()],
-        written: None,
+        written: Some(original),
     })
 }
 
 fn write(path: &Path, value: &str) -> Result<(), String> {
-    std::fs::write(path, value).map_err(|e| {
-        if e.raw_os_error() == Some(libc::EROFS) {
-            "/sys cannot be written here (a container?)".to_string()
-        } else {
-            format!("{}: {e}", path.display())
-        }
-    })
+    std::fs::write(path, value).map_err(|e| write_error(path, &e))
+}
+
+fn write_error(path: &Path, e: &std::io::Error) -> String {
+    if e.raw_os_error() == Some(libc::EROFS) {
+        "/sys cannot be written here (a container?)".to_string()
+    } else {
+        format!("{}: {e}", path.display())
+    }
 }
 
 /// Sets RPS of `nic` (of every NIC below it, [`real_nics`]) for a
@@ -663,10 +726,8 @@ fn try_setting_one(nic: &str, peer: &str, rps: Rps, lease: Duration) -> Result<(
         let had = entry.lease.is_some();
         let result = entry.lease_to(nic, peer, rps, Instant::now(), lease);
         // Set, or a lease that ended: as it says now.
-        if result.is_ok() || (had && entry.lease.is_none()) {
-            let value = entry.value(nic);
-            write(&entry.path, &value)?;
-            entry.written = Some(value);
+        if (result.is_ok() || (had && entry.lease.is_none())) && entry.set_mask(entry.value(nic))? {
+            save(state);
         }
         result
     })
@@ -723,6 +784,7 @@ pub fn record(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
 fn record_one(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
+        entry.passive = passive::Policy::default();
         entry.tunnels.insert(
             peer.to_string(),
             Measured {
@@ -735,8 +797,12 @@ fn record_one(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
         if entry.lease.as_ref().is_some_and(|l| l.peer == peer) {
             entry.lease = None;
         }
-        entry.apply(nic);
-        Ok(decision(entry))
+        let changed = entry.apply(nic);
+        let kept = decision(entry);
+        if changed {
+            save(state);
+        }
+        Ok(kept)
     })
     .unwrap_or_else(|| Err("internal error".into()))
 }
@@ -762,8 +828,12 @@ fn forgo_one(nic: &str, peer: &str) -> Result<Decision, String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
         entry.forgo(peer);
-        entry.apply(nic);
-        Ok(decision(entry))
+        let changed = entry.apply(nic);
+        let kept = decision(entry);
+        if changed {
+            save(state);
+        }
+        Ok(kept)
     })
     .unwrap_or_else(|| Err("internal error".into()))
 }
@@ -774,7 +844,7 @@ fn forgo_one(nic: &str, peer: &str) -> Result<Decision, String> {
 /// `carried` names the NICs the packets of a tunnel come in by now, where
 /// that is known (its measurement leaves the NICs it moved away from; those
 /// of other networks and of tunnels not named stay). Their NICs get the
-/// setting the tunnels that are up speak for (off without any).
+/// setting the tunnels that are up speak for (local load without any).
 pub fn tunnels(
     up: &BTreeSet<String>,
     down: &BTreeSet<String>,
@@ -782,12 +852,16 @@ pub fn tunnels(
     carried: &BTreeMap<String, BTreeSet<String>>,
 ) {
     with(|state| {
+        let mut changed = false;
         for (name, nic) in &mut state.nics {
             let before = nic.rps();
             nic.follow(name, up, down, removed, carried);
             if nic.rps() != before {
-                nic.apply(name);
+                changed |= nic.apply(name);
             }
+        }
+        if changed {
+            save(state);
         }
     });
 }
@@ -819,11 +893,15 @@ impl Nic {
 pub fn expire_leases() {
     with(|state| {
         let now = Instant::now();
+        let mut changed = false;
         for (name, nic) in &mut state.nics {
             if nic.lease.as_ref().is_some_and(|l| l.until <= now) {
                 nic.lease = None;
-                nic.apply(name);
+                changed |= nic.apply(name);
             }
+        }
+        if changed {
+            save(state);
         }
     });
 }
@@ -833,7 +911,12 @@ pub fn expire_leases() {
 pub fn calibrated(nic: &str) -> Option<Calibrated> {
     with(|state| {
         let entry = state.nics.get(nic)?;
-        let last = entry.tunnels.values().map(|m| m.at).max()?;
+        let last = entry
+            .tunnels
+            .values()
+            .filter(|m| m.up)
+            .map(|m| m.at)
+            .max()?;
         Some(Calibrated {
             decision: decision(entry),
             ago: last.elapsed(),
@@ -849,7 +932,13 @@ pub fn restore_all() {
         state.under.clear();
         state.cannot.clear();
         for (name, nic) in std::mem::take(&mut state.nics) {
-            put_back(&name, &nic.path, nic.ifindex, &nic.original);
+            put_back(
+                &name,
+                &nic.path,
+                nic.ifindex,
+                &nic.original,
+                nic.written.as_deref(),
+            );
         }
         save(state);
     });
@@ -857,7 +946,10 @@ pub fn restore_all() {
 
 /// Puts back the old value of one NIC, if it is still the same interface:
 /// true if it was written.
-fn put_back(name: &str, path: &Path, index: u32, original: &str) -> bool {
+fn put_back(name: &str, path: &Path, index: u32, original: &str, expected: Option<&str>) -> bool {
+    if expected == Some(original) || !matches_mask(path, expected) {
+        return false;
+    }
     if ifindex(name) != Some(index) {
         debug!("{name} is gone or new: nothing to put back");
         return false;
@@ -880,6 +972,9 @@ struct Record {
     boot_id: String,
     /// By name: the `rps_cpus` file, the interface index, the old value.
     nics: BTreeMap<String, (PathBuf, u32, String)>,
+    /// Do not undo a later change by another administrator.
+    #[serde(default)]
+    written: BTreeMap<String, String>,
 }
 
 /// The boot the records belong to.
@@ -904,6 +999,11 @@ fn save(state: &State) {
     }
     let record = Record {
         boot_id: boot_id(),
+        written: state
+            .nics
+            .iter()
+            .filter_map(|(name, n)| Some((name.clone(), n.written.clone()?)))
+            .collect(),
         nics: state
             .nics
             .iter()
@@ -945,7 +1045,13 @@ pub fn restore_recorded() {
         // From another boot: the NICs started anew.
         Ok(record) if record.boot_id == boot_id() => {
             for (name, (path, index, original)) in &record.nics {
-                if put_back(name, path, *index, original) {
+                if put_back(
+                    name,
+                    path,
+                    *index,
+                    original,
+                    record.written.get(name).map(String::as_str),
+                ) {
                     log_change!("RPS of {name} back to how it was (left by an earlier run)");
                 }
             }
@@ -960,7 +1066,11 @@ pub fn restore_recorded() {
 
 /// The interface index of `nic`, if it is there.
 fn ifindex(nic: &str) -> Option<u32> {
-    std::fs::read_to_string(PathBuf::from(NET).join(nic).join("ifindex"))
+    ifindex_in(&Path::new(NET).join(nic))
+}
+
+fn ifindex_in(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join("ifindex"))
         .ok()?
         .trim()
         .parse()
@@ -1021,17 +1131,17 @@ pub fn rps_set(nic: &str) -> bool {
 
 /// The receive queues of `nic` (`queues/rx-*`).
 pub fn rx_queues(nic: &str) -> std::io::Result<Vec<PathBuf>> {
-    queues(nic, "rx-")
+    queues(&Path::new(NET).join(nic), "rx-")
 }
 
 /// The send queues of `nic` (`queues/tx-*`, those it uses).
 pub fn tx_queues(nic: &str) -> std::io::Result<Vec<PathBuf>> {
-    queues(nic, "tx-")
+    queues(&Path::new(NET).join(nic), "tx-")
 }
 
 /// The queues of `nic` whose names start with `prefix`.
-fn queues(nic: &str, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(PathBuf::from(NET).join(nic).join("queues"))?
+fn queues(dir: &Path, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir.join("queues"))?
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .map(|e| e.path())
@@ -1232,6 +1342,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_accepts_old_records_and_respects_later_mask_changes() {
+        let legacy = r#"{"boot_id":"boot","nics":{"eth0":["mask",5,"0"]}}"#;
+        let mut record: Record = serde_json::from_str(legacy).unwrap();
+        assert!(record.written.is_empty());
+        record.written.insert("eth0".into(), "ff".into());
+        let saved = serde_json::to_string(&record).unwrap();
+        let read: Record = serde_json::from_str(&saved).unwrap();
+        let path = std::env::temp_dir().join(format!("wl-rps-recovery-{}", std::process::id()));
+        let expected = read.written.get("eth0").map(String::as_str);
+        std::fs::write(&path, "00000000,000000ff\n").unwrap();
+        assert!(matches_mask(&path, expected));
+        std::fs::write(&path, "00000004\n").unwrap();
+        assert!(!matches_mask(&path, expected));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn masks_and_cpu_lists() {
         assert_eq!(mask(&cpu_list("0-3")), "f");
         assert_eq!(mask(&cpu_list("0-11")), "fff");
@@ -1344,6 +1471,7 @@ mod tests {
             ifindex: 1,
             original: "0".into(),
             mode: RpsMode::Auto,
+            passive: passive::Policy::default(),
             lease: None,
             rest: None,
             tunnels: BTreeMap::from([
@@ -1402,6 +1530,7 @@ mod tests {
             ifindex: 1,
             original: "0".into(),
             mode: RpsMode::Auto,
+            passive: passive::Policy::default(),
             lease: None,
             rest: None,
             tunnels: BTreeMap::from([
@@ -1441,6 +1570,7 @@ mod tests {
             ifindex: 1,
             original: "0".into(),
             mode: RpsMode::Auto,
+            passive: passive::Policy::default(),
             lease: None,
             rest: None,
             tunnels: BTreeMap::new(),

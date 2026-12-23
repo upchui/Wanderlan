@@ -7,8 +7,8 @@
 
 use wanderlan_core::api::ConfigTexts;
 use wanderlan_core::config::{
-    Diagnostic, FieldPath, Local, LocalVid, LossBudget, Network, RelayQueue, Severity, Site,
-    TunnelPin, TunnelVlans, VlanMap, VlanSet, parse_local, parse_network, render_local,
+    Diagnostic, FieldPath, LaneKey, Local, LocalVid, LossBudget, Network, RelayQueue, Severity,
+    Site, TunnelPin, TunnelVlans, VlanMap, VlanSet, parse_local, parse_network, render_local,
     render_network, validate,
 };
 use wanderlan_core::identity::SiteId;
@@ -304,7 +304,10 @@ impl Draft {
                 loss_budgets: local_setting!(loss_budgets),
                 relay_queues: local_setting!(relay_queues),
                 shapes: local_setting!(shapes),
+                box_lanes: local_setting!(box_lanes),
                 lanes: local_setting!(lanes),
+                lane_settings: local_setting!(lane_settings),
+                tunnel_lane_settings: local_setting!(tunnel_lane_settings),
                 tunnel_addresses: local_setting!(tunnel_addresses),
                 commit_timeout: local_setting!(commit_timeout),
                 mtu_probe_interval: local_setting!(mtu_probe_interval),
@@ -500,6 +503,11 @@ impl Draft {
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
                 + usize::from(l.priority != self.local.priority)
+                + usize::from(l.box_lanes != self.local.box_lanes)
+                + LaneKey::ALL
+                    .iter()
+                    .filter(|k| l.lane_settings.get(**k) != self.local.lane_settings.get(**k))
+                    .count()
                 + l.tunnel_trunks
                     .keys()
                     .chain(self.local.tunnel_trunks.keys())
@@ -540,7 +548,16 @@ impl Draft {
                     .chain(self.local.lanes.keys())
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
-                    .filter(|k| l.lanes(**k) != self.local.lanes(**k))
+                    .filter(|k| l.lanes.get(*k) != self.local.lanes.get(*k))
+                    .count()
+                + l.tunnel_lane_settings
+                    .keys()
+                    .chain(self.local.tunnel_lane_settings.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| {
+                        l.tunnel_lane_settings.get(*k) != self.local.tunnel_lane_settings.get(*k)
+                    })
                     .count()
                 + l.tunnel_addresses
                     .keys()
@@ -703,12 +720,34 @@ impl Draft {
             .chain(self.local.lanes.keys())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .filter(|id| before.lanes(**id) != self.local.lanes(**id))
+            .filter(|id| before.lanes.get(*id) != self.local.lanes.get(*id))
             .map(|id| {
                 let name = self.network.label(*id);
-                match self.local.lanes(*id) {
-                    None => format!("Lanes of the tunnel to {name}: default (this box)"),
-                    Some(n) => format!("Lanes of the tunnel to {name}: {n} (this box)"),
+                match self.local.lanes.get(id) {
+                    None => format!("Lanes of the tunnel to {name} as the box (this box)"),
+                    Some(None) => format!("Lanes of the tunnel to {name}: auto (this box)"),
+                    Some(Some(n)) => format!("Lanes of the tunnel to {name}: {n} (this box)"),
+                }
+            });
+        let lane_settings = before
+            .tunnel_lane_settings
+            .keys()
+            .chain(self.local.tunnel_lane_settings.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| {
+                before.tunnel_lane_settings.get(*id) != self.local.tunnel_lane_settings.get(*id)
+            })
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.tunnel_lane_settings.get(id) {
+                    None => {
+                        format!("Auto lanes of the tunnel to {name} as the box again (this box)")
+                    }
+                    Some(set) => format!(
+                        "Auto lanes of the tunnel to {name}: {} (this box)",
+                        set.summary()
+                    ),
                 }
             });
         let addresses = before
@@ -730,6 +769,7 @@ impl Draft {
             .chain(queues)
             .chain(shapes)
             .chain(lanes)
+            .chain(lane_settings)
             .chain(addresses)
             .collect();
         changes.sort();

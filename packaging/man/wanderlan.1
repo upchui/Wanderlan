@@ -273,7 +273,7 @@ Print JSON.
 \fISITE\fR [\fB\-\-json\fR]
 .YS
 .PP
-Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up).
+Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request).
 .PP
 For \fBrps_transport = "auto"\fR (or \fBrps_tunnel\fR) here or there: both cards keep what all their tunnels speak for (the tunnel interfaces take 30 s more). Where the sending box limited the test and no setting received 10 % more than another, a box keeps what it had (inconclusive).
 .TP
@@ -696,7 +696,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings shape hq 90mbit\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings shape hq 90mbit\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings lanes\-max hq 8\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -718,13 +718,13 @@ UDP and TCP port of this site's daemon.
 UDP port of this site's tunnels.
 .TP
 \fBrps\-transport\fR
-Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): off, on, or auto (measured with each peer).
+Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): off, on, or auto (default, local load).
 .TP
 \fBrps\-trunk\fR
-Spread the receive work of the trunk ports over the cores (RPS): off or on.
+Spread the receive work of the trunk ports over the cores (RPS): off, on, or auto (default, local load).
 .TP
 \fBrps\-tunnel\fR
-Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel): off, on, or auto (measured with each peer).
+Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel): off, on, or auto (default, local load).
 .TP
 \fBskip\-conntrack\fR
 Which tunnel packets skip connection tracking: clients (the client tunnels of a site with clients), all (on a server every tunnel), off.
@@ -772,14 +772,32 @@ The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\
 The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms; latency first: a ping beside a transfer waits less, at a small cost in rate), \fB<site> off\fR (no cap, the most rate, and that ping waits: throughput first), \fB<site> 25ms\fR (1 to 1000 ms: as auto, with a queue of your own). It caps what this box sends; set it at both ends for both ways.
 .TP
 \fBlanes\fR
-The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets; set at neither end: four where both boxes run the lane relay, else one). The tunnel gets as many as both ends can (encrypted tunnels only).
+The WireGuard lane count for this box or one tunnel. Use \fBauto\fR (the default) or a fixed number from \fB1\fR to \fB16\fR. Use \fB<site> auto\fR to override a fixed box and \fB<site> default\fR to inherit the box. A fixed choice at either end applies in both directions. Two fixed choices use the lower number. With 1.5.0 or older at most four lanes are available.
+.TP
+\fBlanes\-min\fR
+The least lanes auto goes down to (2 to 16; 2 where nothing is set): \fB<n>\fR for every tunnel without a fixed number, \fB<site> <n>\fR for the one to a site, \fBdefault\fR (as the box, or the default).
+.TP
+\fBlanes\-max\fR
+The most lanes a tunnel without a fixed number gets (2 to 16; as many as both boxes can where nothing is set): \fB<n>\fR, or \fB<site> <n>\fR. Never more than the other end allows.
+.TP
+\fBlanes\-start\fR
+The lanes auto starts with: cores (the smaller usable count, up to 8) or 2 to 16: \fB<value>\fR, or \fB<site> <value>\fR.
+.TP
+\fBlanes\-cpu\fR
+Whether auto takes more lanes than cores only while no core is full: on or off: \fB<value>\fR, or \fB<site> <value>\fR.
+.TP
+\fBlanes\-retest\fR
+When auto tests again: auto (after 30 minutes, then twice as long each time up to 8 hours), a time such as 30m, or never (the first result stays): \fB<value>\fR, or \fB<site> <value>\fR.
+.TP
+\fBlanes\-gain\fR
+The gain from which on auto keeps more lanes (3% to 100%; 10% where nothing is set): \fB<value>\fR, or \fB<site> <value>\fR.
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes (and shape, for one tunnel): the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes (and shape and lanes\-..., for one tunnel): the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for shape of one tunnel: auto, off, a rate such as 90mbit, or default (as the box); for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for shape of one tunnel: auto, off, a rate such as 90mbit, or default (as the box); for lanes: 1 to 16 or auto; for lanes\-... of one tunnel: its value or default (as the box); for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.
@@ -1029,7 +1047,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 [\fBlist\fR|\fBadd\fR|\fBset\fR|\fBrenew\fR|\fBremove\fR]
 .YS
 .PP
-Addresses of this box itself in VLANs of the network: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until \-\-routes or \-\-default\-route name more. Without arguments: the interfaces of this box.
+Addresses of this box itself in VLANs of the network: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use \-\-allow\-from to restrict access. Without arguments: the interfaces of this box.
 .SS "wanderlan interface list"
 .SY "wanderlan interface list"
 [\fB\-\-json\fR]
@@ -1059,7 +1077,7 @@ Its MAC address: "derived" (the default: computed from this box, the network and
 "dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
 .TP
 \fB\-\-gateway\fR\ \fIGATEWAY\fR
-The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP.
 .TP
 \fB\-\-ipv6\fR\ \fIIPV6\fR
 "off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
@@ -1068,7 +1086,7 @@ The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes an
 As \-\-gateway, "auto": the router that advertises itself.
 .TP
 \fB\-\-routes\fR\ \fIROUTES\fR
-Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none".
 .TP
 \fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
 New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
@@ -1107,7 +1125,7 @@ Its MAC address: "derived" (the default: computed from this box, the network and
 "dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
 .TP
 \fB\-\-gateway\fR\ \fIGATEWAY\fR
-The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP.
 .TP
 \fB\-\-ipv6\fR\ \fIIPV6\fR
 "off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
@@ -1116,7 +1134,7 @@ The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes an
 As \-\-gateway, "auto": the router that advertises itself.
 .TP
 \fB\-\-routes\fR\ \fIROUTES\fR
-Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none".
 .TP
 \fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
 New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
@@ -1414,7 +1432,7 @@ The interface carrying the VLANs, or several (\fB["ens19", "ens22"]\fR, bridged 
 The name of the bridge of the trunk and the tunnels, for a box that has a \fBbr0\fR of its own: at most 15 characters, not \fBwl\-\[u2026]\fR, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it before the setup on such a box, or later with \fBwanderlan settings bridge <name>\fR: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in \fBwl\-<trunk>\fR. Default: \fBbr0\fR.
 .TP
 \fBtunnels\fR = \fItable\fR
-The tunnels of this box with a trunk, mode, loss budget, relay queue, lanes or address of their own; below.
+The tunnels of this box with a trunk, mode, loss budget, relay queue, shape, lanes or address of their own; below.
 .TP
 \fBcommit_timeout\fR = \fIduration\fR
 The time to confirm a change on this site (10 s to 1 h). Default: \fBnetwork.commit_timeout\fR.
@@ -1426,13 +1444,13 @@ How often this site measures the path MTU (at least 10 s). Default: \fBnetwork.m
 A fixed TCP MSS (536 to 1460) on the tunnels of this site instead of the measured value. Default: \fBnetwork.mss\fR.
 .TP
 \fBrps_transport\fR = \fI"off", "on" or "auto"\fR
-Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS); \fB"auto"\fR: measured with the peers (\fBwanderlan tune\fR). Default: \fBoff\fR.
+Spread incoming tunnel traffic across cores on a single\-queue card (RPS). \fB"auto"\fR follows local receive and CPU load without sending test traffic. \fB"on"\fR spreads flows and \fB"off"\fR leaves the system setting alone. Default: \fBauto\fR.
 .TP
-\fBrps_trunk\fR = \fI"off" or "on"\fR
-The same for the trunk ports. Default: \fBoff\fR.
+\fBrps_trunk\fR = \fI"off", "on" or "auto"\fR
+The same for the trunk ports. Default: \fBauto\fR.
 .TP
 \fBrps_tunnel\fR = \fI"off", "on" or "auto"\fR
-The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT or an encrypted tunnel). Default: \fBoff\fR.
+The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT or an encrypted tunnel). Default: \fBauto\fR.
 .TP
 \fBskip_conntrack\fR = \fI"clients", "all" or "off"\fR
 Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\fR (on a site with clients those that come in at its tunnel port, from clients and servers alike), \fB"all"\fR (on a server every tunnel packet, both ways), \fB"off"\fR. A lane server of WireGuard lanes skips it for its WireGuard port at \fB"clients"\fR too (and for its lanes' ports where it is the lane server of every tunnel with lanes); with \fB"off"\fR it runs one lane. Default: \fBclients\fR.
@@ -1463,6 +1481,27 @@ VLANs with a limit of their own instead of \fBstorm\fR, e.g. \fB20 = 5000\fR, \f
 .TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.
+.TP
+\fBlanes\fR = \fI"auto" or integer, 1 to 16\fR
+The default WireGuard lane count on this box. A tunnel can set its own number or explicitly choose \fB"auto"\fR. \fBwanderlan settings lanes default\fR removes this setting before a downgrade. Default: \fBauto\fR.
+.TP
+\fBlanes_min\fR = \fIinteger, 2 to 16\fR
+How few WireGuard lanes a tunnel without a fixed number (\fBlanes\fR of the tunnel) goes down to while it finds its own. This key and the five below count for what this box sends (the other box goes by its own), hold for every tunnel without one of its own (\fB[tunnels."<identity>"]\fR), and are not used where the number is fixed. What contradicts another one (the least above the most, a start outside of both) is refused. \fBwanderlan settings lanes\-min <n>|default\fR. Older versions refuse a local.toml with any of the six: set them back to default before a downgrade. Default: \fB2\fR.
+.TP
+\fBlanes_max\fR = \fIinteger, 2 to 16\fR
+The most WireGuard lanes such a tunnel gets. The smaller number of the two ends holds, both ways. \fBwanderlan settings lanes\-max <n>|default\fR. Default: \fBas many as both boxes can\fR.
+.TP
+\fBlanes_start\fR = \fI"cores" or integer, 2 to 16\fR
+How many lanes such a tunnel starts with. The default \fB"cores"\fR uses the smaller usable count, up to 8 within the configured limits. \fBwanderlan settings lanes\-start <n>|cores|default\fR. Default: \fBcores\fR.
+.TP
+\fBlanes_cpu\fR = \fI"on" or "off"\fR
+\fB"on"\fR: more lanes than cores only while no core is full, and back to the cores where one is and the lanes above them bring nothing; \fB"off"\fR: whatever the cores do. \fBwanderlan settings lanes\-cpu on|off|default\fR. Default: \fBon\fR.
+.TP
+\fBlanes_retest\fR = \fI"auto", a duration (1m to 7days) or "never"\fR
+When another number of lanes is tested again: \fB"auto"\fR 30 minutes after the last test, then twice as long each time up to 8 hours; a time such as \fB"30m"\fR: always after it; \fB"never"\fR: the first result stays until the line is another one. \fBwanderlan settings lanes\-retest <time>|auto|never\fR. Default: \fBauto\fR.
+.TP
+\fBlanes_gain\fR = \fIshare in percent, "3%" to "100%"\fR
+The gain from which on more lanes stay. \fBwanderlan settings lanes\-gain <percent>|default\fR. Default: \fB10%\fR.
 .SS "local.toml: [tunnels.\(dq<identity>\(dq]"
 The tunnel from this box to one site, by the identity of that site.
 .TP
@@ -1481,8 +1520,26 @@ The queue the lane relay's connections from this box to that site may keep at th
 \fBshape\fR = \fI"off", "auto" or a rate\fR
 The most this box sends into its tunnel to that site, instead of the \fBshape\fR of the box: \fB"off"\fR, \fB"auto"\fR or a rate such as \fB"90mbit"\fR. It limits what this box sends, its upload on the tunnel: set it at both ends for both ways. Tunnels with rates of their own on one upload: the sum has to stay below what the upload carries. \fBwanderlan settings shape <site> <rate>|off|auto|default\fR. Older versions refuse a local.toml with it: set it back to default before a downgrade. Default: \fBas `shape` of the box\fR.
 .TP
-\fBlanes\fR = \fIinteger, 1 to 4\fR
-The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own; the lane relay carries one TCP connection of a device over all of them (see DAEMON). The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none; where neither sets it, 4 where both boxes run the lane relay, else one. \fB1\fR means never more than one, whatever the other end sets (and no split). Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR), and inside the tunnel TCP 51824 to 51827 (the lane relay's connections). \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1\fR.
+\fBlanes\fR = \fI"auto" or integer, 1 to 16\fR
+The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx15\fR, local UDP ports 51825 to 51827 and, from the fifth lane on, 61004 to 61015), each its own UDP flow on the path, for paths whose routers spread flows over links of their own; the lane relay carries one TCP connection of a device over several of them (see DAEMON). \fB"auto"\fR: the tunnel follows a number set at the other end; set at neither end it finds its own where both boxes run the lane relay (the six keys below), else it has one lane. A number: fixed, whatever the cores do; the smaller of two set numbers counts, and the tunnel gets as many as both ends can (four at most with a box of 1.5.0 or older). \fB1\fR means never more than one, whatever the other end sets (and no split). Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR), and inside the tunnel TCP 51824 to 51827 and 51804 to 51815 (the lane relay's connections). \fBwanderlan settings lanes <site> <1\-16>|auto|default\fR. Before going back to 1.5.0 remove explicit auto and numbers above four with \fBdefault\fR. Default: \fBas `lanes` of the box\fR.
+.TP
+\fBlanes_min\fR = \fIinteger, 2 to 16\fR
+How few lanes the tunnel goes down to while it finds its own number, instead of \fBlanes_min\fR of the box; not used beside a fixed \fBlanes\fR. \fBwanderlan settings lanes\-min <site> <n>|default\fR. Older versions refuse a local.toml with it or one of the five below: set them back to default before a downgrade. Default: \fBas `lanes_min` of the box\fR.
+.TP
+\fBlanes_max\fR = \fIinteger, 2 to 16\fR
+The most lanes the tunnel gets then; the smaller number of the two ends holds. \fBwanderlan settings lanes\-max <site> <n>|default\fR. Default: \fBas `lanes_max` of the box\fR.
+.TP
+\fBlanes_start\fR = \fI"cores" or integer, 2 to 16\fR
+How many lanes the tunnel starts with then. \fBwanderlan settings lanes\-start <site> <n>|cores|default\fR. Default: \fBas `lanes_start` of the box\fR.
+.TP
+\fBlanes_cpu\fR = \fI"on" or "off"\fR
+Whether the tunnel takes more lanes than cores only while no core is full. \fBwanderlan settings lanes\-cpu <site> on|off|default\fR. Default: \fBas `lanes_cpu` of the box\fR.
+.TP
+\fBlanes_retest\fR = \fI"auto", a duration (1m to 7days) or "never"\fR
+When the tunnel tests another number of lanes again. \fBwanderlan settings lanes\-retest <site> <time>|auto|never|default\fR. Default: \fBas `lanes_retest` of the box\fR.
+.TP
+\fBlanes_gain\fR = \fIshare in percent, "3%" to "100%"\fR
+The gain from which on the tunnel keeps more lanes. \fBwanderlan settings lanes\-gain <site> <percent>|default\fR. Default: \fBas `lanes_gain` of the box\fR.
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.
@@ -1496,7 +1553,7 @@ Its MAC address, by which a DHCP server knows the box. \fB"derived"\fR: computed
 Its IPv4 address: from the DHCP server of the VLAN, or this one, e.g. \fB"192.0.2.57/24"\fR. Default: \fBdhcp\fR.
 .TP
 \fBgateway\fR = \fIIPv4 address\fR
-The gateway of the VLAN. It is used only for \fBroutes\fR and \fBdefault_route\fR. Default: \fBwhat DHCP names\fR.
+The gateway for replies beyond the VLAN subnet. Without a gateway only the local subnet can reach the box. Default: \fBwhat DHCP names\fR.
 .TP
 \fBipv6\fR = \fI"off", "slaac" or address/prefix\fR
 Its IPv6 address: from the router advertisements of the VLAN and the MAC address, or this one, e.g. \fB"2001:db8::57/64"\fR. Default: \fBoff\fR.
@@ -1505,7 +1562,7 @@ Its IPv6 address: from the router advertisements of the VLAN and the MAC address
 As \fBgateway\fR, for IPv6. Default: \fBthe router that advertises itself\fR.
 .TP
 \fBroutes\fR = \fIarray of networks\fR
-Networks behind the gateway that the box reaches through this interface and answers there, e.g. \fB["198.51.100.0/24"]\fR. Without them it is reached from the subnet of the VLAN only.
+Additional networks for new connections from the box through the gateway, e.g. \fB["198.51.100.0/24"]\fR. Replies need no entry.
 .TP
 \fBdefault_route\fR = \fIboolean\fR
 New connections of the box to everywhere leave here, while a tunnel with the VLAN is up; what wanderlan itself sends, and networks the box knows another way to, stay where they are. One interface of the box can have it. Default: \fBfalse\fR.
@@ -1520,7 +1577,7 @@ Only names in these domains are asked there, and only on a box with systemd\-res
 What the VLAN reaches on the box: \fBssh\fR, \fBping\fR, \fBhttp\fR, \fBhttps\fR, \fBsnmp\fR, or ports such as \fB"tcp/8443"\fR and \fB"udp/5000\-5010"\fR. All else is closed, and the ports of wanderlan always are. Default: \fB["ssh", "ping"]\fR.
 .TP
 \fBallow_from\fR = \fIarray of networks\fR
-Who reaches \fBallow\fR, of the senders the box answers (its subnet and \fBroutes\fR). Default: \fBall the box answers\fR.
+Limit access to the services in \fBallow\fR to these sources. With a gateway, the default includes all routed networks, also on upgrade to 1.5.1. Default: \fBall the box answers\fR.
 .SS "local.toml: [tunnels.\(dq<identity>\(dq.interfaces.<VLAN>]"
 The same in the VLANs of the tunnel to one site, where that tunnel has a trunk of its own.
 .TP
@@ -1702,9 +1759,10 @@ a router at home does it, also without a local breakout.
 .B Box interfaces
 A box has no address in the VLANs unless it gets one with \fBwanderlan
 interface\fR: by DHCP or entered, with a MAC address that stays the same.
-It is reached there, also through the tunnels, by SSH and ping (more with
-\fB\-\-allow\fR), from the subnet of the VLAN only (more with
-\fB\-\-routes\fR).
+With a VLAN gateway, SSH and ping are open by default to all networks
+routed to the VLAN. Without one only the local subnet can reach the box.
+Use \fB\-\-allow\fR to choose services and \fB\-\-allow\-from\fR to limit
+access to specific sources.
 The route of the box to its uplink never changes: each box interface has a
 routing table of its own.
 The derived MAC address is made from the machine id and the serial number
@@ -1906,9 +1964,9 @@ receive buffer where its device takes nothing and the box's TCP memory
 (\fBnet.ipv4.tcp_mem\fR) is little.
 .TP
 .B WANDERLAN_LANE_RELAY_NODELAY
-Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
-default), \fBmsk\fR (between the boxes), \fBlan\fR (to the device and the
-server), \fBall\fR.
+Which relay sockets send at once instead of with Nagle: \fBnone\fR,
+\fBmsk\fR (between the boxes), \fBlan\fR (to the device and the server;
+the default), \fBall\fR.
 .TP
 .B WANDERLAN_LANE_RELAY_PIPE\fR, \fBWANDERLAN_LANE_RELAY_POOL
 The bytes of each pipe of a split (default 1 MiB); the warm connections
@@ -2023,8 +2081,7 @@ peer and what its connections kept on the way, and
 A reset removes them.
 What belongs to the box stays over a reset of the default network, among
 it \fBrelay.json\fR (what the lane relay changed on the box, which the
-cleanup takes back) and \fBrelay\-destinations.json\fR (the MACs its
-splits went to); the relay removes both once no network has tunnels with
+cleanup takes back); the relay removes it once no network has tunnels with
 lanes. \fBcompress\-table\fR holds the boot of the daemon's last start
 (the kernel's boot id): a start in the same boot waits 150 s before the
 table of the compression gives indexes.
@@ -2128,12 +2185,11 @@ wanderlan map add lab 30 native \-\-confirm
 wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
 .EE
 .PP
-An address of this box itself in VLAN 10, by DHCP, reached by SSH from its
-subnet; then also from a subnet behind the gateway of that VLAN:
+Give the box an address in VLAN 10 by DHCP and restrict access to the
+local subnet and one network behind the gateway.
 .PP
 .EX
-wanderlan interface add 10 \-\-confirm
-wanderlan interface set 10 \-\-routes 198.51.100.0/24 \-\-confirm
+wanderlan interface add 10 \-\-allow\-from 192.0.2.0/24,198.51.100.0/24 \-\-confirm
 wanderlan interface
 .EE
 .PP

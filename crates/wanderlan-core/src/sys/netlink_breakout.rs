@@ -663,6 +663,10 @@ impl BreakoutOps for LinuxSystem {
         self.net.uplinks().await
     }
 
+    fn bridge_netfilter(&self) -> bool {
+        !super::bridge_netfilter().is_empty()
+    }
+
     async fn breakout_state(&self, sysctls: &[String]) -> SysResult<BreakoutState> {
         let names = self.net.link_flags().await?;
         let (rules, routes) = self.net.ours(&names).await?;

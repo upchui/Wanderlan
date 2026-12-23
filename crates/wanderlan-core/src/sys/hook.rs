@@ -311,7 +311,7 @@ pub struct PacerLanes {
     pub base: u32,
     /// The inner address of the peer (where the tunnel's packets go).
     pub peer: std::net::Ipv4Addr,
-    /// The lanes, lane 0 included (2 to 4).
+    /// The lanes, lane 0 included (2 to [`crate::lanes::LANES_MAX`]).
     pub n: u8,
 }
 
@@ -510,6 +510,11 @@ pub struct BreakoutHook {
     pub port_filter: Vec<(u32, bool)>,
     /// Egress of a breakout port: what may reach its router.
     pub to_port: Option<ToPort>,
+    /// Ingress of a breakout port: the frames of its router get the tag of
+    /// this VLAN (its PVID) here, before the bridge would give it to them.
+    /// Only where the bridge hands its untagged frames to netfilter
+    /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]).
+    pub tag: Option<u16>,
     /// Egress of a trunk port of a segment with the breakout check
     /// ([`crate::fwcheck`]), forwarded frames: the answers to the tests
     /// that come in through these interfaces (indexes: the tunnels of the
@@ -1027,6 +1032,9 @@ impl HookSpec {
         {
             rest.push("bodrop".into());
         }
+        if let Some(vid) = bo.tag {
+            rest.push(format!("botag={vid}"));
+        }
         if !self.split.is_empty() {
             rest.push(format!("split={}", self.split.len()));
         }
@@ -1289,6 +1297,11 @@ impl HookSpec {
         {
             parts.push("the frames of the breakout routers stay where they belong".into());
         }
+        if let Some(vid) = self.breakout.tag {
+            parts.push(format!(
+                "the frames of the breakout router get the tag of VLAN {vid} (the bridge hands untagged ones to netfilter)"
+            ));
+        }
         for from in &self.split {
             let vlans: Vec<String> = from
                 .vlans
@@ -1529,8 +1542,8 @@ pub struct HookName {
     pub nat: Option<u16>,
     /// The token `learn=`: learning where the clients behind NAT are.
     pub learn: bool,
-    /// The tokens `bo=`, `gw6=`, `bodrop`, `bocheck=`, `bocatch`: parts of
-    /// a local breakout.
+    /// The tokens `bo=`, `gw6=`, `bodrop`, `bocheck=`, `bocatch`, `botag=`:
+    /// parts of a local breakout.
     pub breakout: bool,
     /// The token `frag=`.
     pub frag: Option<u16>,
@@ -1589,6 +1602,7 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         } else if word.starts_with("bo=")
             || word.starts_with("gw6=")
             || word.starts_with("bocheck=")
+            || word.starts_with("botag=")
             || word == "bodrop"
             || word == "bocatch"
         {

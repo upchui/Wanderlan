@@ -39,6 +39,14 @@
 //!    ([`AGAIN`]) and tested again: the block goes where the firewall lets
 //!    it out now.
 //!
+//! 6. a TCP connection that ran already when it came to the breakout (it
+//!    began in the tunnel, while the breakout was not in place) is tested
+//!    like a new one, with a SYN. The firewall may know it, and drops a SYN
+//!    in the middle of a connection without a word: no answer says nothing
+//!    about the destination then. Only this connection is reset
+//!    ([`reset_script`]), and what the device opens instead gets a test of
+//!    its own.
+//!
 //! One test per connection (connection tracking entry), never per packet:
 //! a TCP connection, a UDP stream (as long as packets keep coming within
 //! connection tracking's timeout), an ICMP echo ID.
@@ -385,6 +393,8 @@ pub struct Flow {
     pub key: ProbeKey,
     /// The sequence number of an ICMP echo request (0 for TCP and UDP).
     pub seq: u16,
+    /// TCP: it ran already, its first packet here is not its SYN.
+    pub running: bool,
 }
 
 impl Flow {
@@ -534,12 +544,15 @@ pub fn parse_flow(packet: &[u8]) -> Result<Flow, Untestable> {
     match proto {
         PROTO_TCP | PROTO_UDP => {
             let ports = l4.get(0..4).ok_or(Untestable::Packet)?;
+            let flags = |f: &u8| f & (TCP_FIN | TCP_SYN | TCP_RST | TCP_ACK);
+            let begins = proto != PROTO_TCP || l4.get(13).map(flags) == Some(TCP_SYN);
             Ok(Flow {
                 key: key(
                     u16::from_be_bytes([ports[0], ports[1]]),
                     u16::from_be_bytes([ports[2], ports[3]]),
                 ),
                 seq: 0,
+                running: !begins,
             })
         }
         PROTO_ICMP | PROTO_ICMPV6 => {
@@ -551,6 +564,7 @@ pub fn parse_flow(packet: &[u8]) -> Result<Flow, Untestable> {
             Ok(Flow {
                 key: key(u16::from_be_bytes([icmp[4], icmp[5]]), 0),
                 seq: u16::from_be_bytes([icmp[6], icmp[7]]),
+                running: false,
             })
         }
         _ => Err(Untestable::Protocol),
@@ -611,8 +625,10 @@ pub fn reset_frame(
     frame(k, device_mac, gateway, vid, 64, l4)
 }
 
+const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
+const TCP_ACK: u8 = 0x10;
 
 /// A TCP header without options (`flags`, a window of 64240).
 fn tcp_segment(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
@@ -829,12 +845,18 @@ pub fn strict_verdict(
     })
 }
 
+/// How long the packets of a connection in the sets `reset…` are refused
+/// (seconds): a device sends what it waits an answer for several times in
+/// it. One that is silent for longer is tested again.
+const RESET_SECS: u32 = 60;
+
 /// The table of the check for the routers of the breakouts with it
 /// (`checked`: the router, how long a verdict holds in seconds): the sets
 /// of the verdicts, a block in them refuses (and renews itself; one of its
-/// packets in each `check_remember` is reported with [`AGAIN`]), a new
-/// connection without a verdict is reported to the daemon. Applied with
-/// `nft -f`: written anew as a whole (the sets come empty).
+/// packets in each `check_remember` is reported with [`AGAIN`]), a single
+/// connection to reset ([`reset_script`]), a new connection without a
+/// verdict is reported to the daemon. Applied with `nft -f`: written anew as
+/// a whole (the sets come empty).
 pub fn nft_script(checked: &[(String, u32)]) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
@@ -863,6 +885,10 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
                 "  set {verdict}{v}i {{ type {addr} . {addr}; size {VERDICTS_MAX}; flags {flags}; }}"
             );
         }
+        let _ = writeln!(
+            s,
+            "  set reset{v} {{ type {addr} . inet_service . {addr} . inet_service; size {VERDICTS_MAX}; flags timeout; }}"
+        );
     }
     let _ = writeln!(s, "  chain forward {{");
     let _ = writeln!(
@@ -900,6 +926,11 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
     );
     for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
         let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
+        // (Not a SYN: the device opens a new one with the same ports.)
+        let _ = writeln!(
+            s,
+            "    tcp flags & (fin | syn | rst | ack) != syn {ip} saddr . tcp sport . {ip} daddr . tcp dport @reset{v} goto cut"
+        );
         let _ = writeln!(
             s,
             "    meta l4proto {{ tcp, udp }} {tuple} @allow{v} accept"
@@ -976,6 +1007,22 @@ pub fn verdict_script(verdicts: &[(VerdictKey, Put, u32)]) -> String {
                 );
             }
         }
+    }
+    s
+}
+
+/// Resets the TCP connections of the tests `keys`, each by itself: what
+/// comes of them next (not a SYN) gets a TCP reset. Nothing is remembered
+/// about where they go.
+pub fn reset_script<'a>(keys: impl IntoIterator<Item = &'a ProbeKey>) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for k in keys {
+        let _ = writeln!(
+            s,
+            "add element inet {TABLE} reset{} {{ {} . {} . {} . {} timeout {RESET_SECS}s }}",
+            k.family, k.device, k.device_port, k.remote, k.remote_port
+        );
     }
     s
 }
@@ -1086,6 +1133,7 @@ mod tests {
                 remote: "203.0.113.1".parse().unwrap(),
             },
             seq: if proto == PROTO_ICMP { 3 } else { 0 },
+            running: false,
         }
     }
 
@@ -1108,6 +1156,27 @@ mod tests {
         assert_eq!(checksum(&[&pseudo, tcp]), 0);
         // The parsed first packet of the device gives the same flow.
         assert_eq!(parse_flow(&f[18..]), Ok(flow4(PROTO_TCP)));
+        // Any other packet of it: it ran already (also a SYN-ACK, or one of
+        // which the ports are all that is there).
+        let running = Ok(Flow {
+            running: true,
+            ..flow4(PROTO_TCP)
+        });
+        for flags in [
+            TCP_ACK,
+            TCP_ACK | 0x08,
+            TCP_FIN | TCP_ACK,
+            TCP_SYN | TCP_ACK,
+        ] {
+            let mut later = f[18..].to_vec();
+            later[20 + 13] = flags;
+            assert_eq!(parse_flow(&later), running, "{flags:#x}");
+        }
+        assert_eq!(parse_flow(&f[18..18 + 24]), running);
+        // (ECN and CWR are asked for with a SYN.)
+        let mut ecn = f[18..].to_vec();
+        ecn[20 + 13] = TCP_SYN | 0xc0;
+        assert_eq!(parse_flow(&ecn), Ok(flow4(PROTO_TCP)));
         // ICMP: identifier and sequence of the device's echo.
         let f = probe_frame(&flow4(PROTO_ICMP), dev, gw, 44, 2, 0);
         assert_eq!(f[18 + 8], 2);
@@ -1292,9 +1361,32 @@ mod tests {
             "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",
             "icmpv6 type echo-request log group 22344 snaplen 128",
             "meta l4proto tcp reject with tcp reset",
+            "set reset6 { type ipv6_addr . inet_service . ipv6_addr . inet_service; size 65536; flags timeout; }",
         ] {
             assert!(script.contains(needle), "{needle}\n{script}");
         }
+        // A single connection is reset before anything lets it pass, and
+        // its next SYN is not it any more.
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}\n{script}"))
+        };
+        let reset = at(
+            "tcp flags & (fin | syn | rst | ack) != syn ip saddr . tcp sport . ip daddr . tcp dport @reset4 goto cut",
+        );
+        assert!(at("ct state != new accept") < reset && reset < at("@allow4 accept"));
+        let v6 = ProbeKey {
+            family: FAMILY_V6,
+            device: "2001:db8:44::3".parse().unwrap(),
+            remote: "2001:db8:ffff::1".parse().unwrap(),
+            ..flow4(PROTO_TCP).key
+        };
+        assert_eq!(
+            reset_script(&[flow4(PROTO_TCP).key, v6]),
+            "add element inet wanderlan-fwcheck reset4 { 10.44.0.3 . 40000 . 203.0.113.1 . 25 timeout 60s }\n\
+             add element inet wanderlan-fwcheck reset6 { 2001:db8:44::3 . 40000 . 2001:db8:ffff::1 . 25 timeout 60s }\n"
+        );
         let key = flow4(PROTO_TCP).verdict_key();
         assert_eq!(
             verdict_script(&[(key, Put::Block, 60)]),

@@ -16,8 +16,9 @@ use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     BreakoutCheck, Changes, CheckGateway, CheckMode, CheckPace, CheckSilent, Diagnostic, FieldPath,
-    Forward, ForwardProto, Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity,
-    Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Forward, ForwardProto, LaneAuto, LaneKey, Local, LocalVid, LossBudget, Network, PortRange,
+    RelayQueue, Severity, Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
+    site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -318,7 +319,7 @@ impl Form {
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
             fields.extend(relay_queue_fields(draft.local.relay_queue(site.id)));
             fields.extend(shape_fields(&draft.local, site.id));
-            fields.push(lanes_field(draft.local.lanes(site.id)));
+            fields.extend(lanes_fields(&draft.local, site.id));
         }
         // Where this box reaches it (local.toml): only for a site this box
         // sends to, its server or another server (a client is answered
@@ -843,11 +844,9 @@ impl Form {
         let local = &draft.local;
         let mut fields = relay_queue_fields(local.relay_queue(site));
         fields.extend(shape_fields(local, site));
-        fields.extend([
-            loss_budget_field(local.loss_budget(site)),
-            lanes_field(local.lanes(site)),
-            tunnel_mode_field("Mode", local.tunnel_pin(site)),
-        ]);
+        fields.push(loss_budget_field(local.loss_budget(site)));
+        fields.extend(lanes_fields(local, site));
+        fields.push(tunnel_mode_field("Mode", local.tunnel_pin(site)));
         // Where this box reaches it: not for a client of this site, as in
         // the form of the site.
         if local.self_id.is_some_and(|me| {
@@ -940,7 +939,7 @@ impl Form {
         }
         let l = &draft.local;
         let n = &draft.network;
-        let fields = vec![
+        let mut fields = vec![
             Field::text(
                 Setting::CommitTimeout.key(),
                 "Commit timeout",
@@ -970,19 +969,19 @@ impl Form {
             setting_choice(
                 Setting::RpsTransport,
                 "RPS transport",
-                "receive work of the transport interface over the cores: off, on, auto (measured)",
+                "receive work of the transport interface over the cores: off, on, auto (local load)",
                 l.rps_transport.as_str(),
             ),
             setting_choice(
                 Setting::RpsTrunk,
                 "RPS trunk",
-                "receive work of the trunk ports over the cores: off or on",
+                "receive work of the trunk ports over the cores: off, on, auto (local load)",
                 l.rps_trunk.as_str(),
             ),
             setting_choice(
                 Setting::RpsTunnel,
                 "RPS tunnel",
-                "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (measured)",
+                "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (local load)",
                 l.rps_tunnel.as_str(),
             ),
             setting_choice(
@@ -1056,13 +1055,33 @@ impl Form {
                     settings::show_per_vlan(&l.priority)
                 },
             ),
-            Field::text(
-                Setting::Bridge.key(),
-                "Bridge",
-                "the bridge of the trunk and the tunnels; empty: br0",
-                l.bridge.clone().unwrap_or_default(),
-            ),
         ];
+        fields.push(Field::text(
+            "lanes",
+            "Lanes",
+            "WireGuard lanes on this box unless set for a tunnel. Use auto or 1 to 16.",
+            l.box_lanes
+                .map_or_else(|| "auto".to_string(), |n| n.to_string()),
+        ));
+        // How the tunnels without a fixed number of lanes find theirs.
+        let default = LaneAuto::default();
+        fields.extend(LaneKey::ALL.map(|key| {
+            let setting = Setting::Lanes(key);
+            if setting.choices().is_empty() {
+                let hint = format!("{}; empty: {}", key.hint(), default.label(key));
+                let own = l.lane_settings.get(key).unwrap_or_default();
+                Field::text(setting.key(), key.label(), hint, own)
+            } else {
+                let own = l.lane_settings.get(key).or_else(|| default.get(key));
+                setting_choice(setting, key.label(), key.hint(), &own.unwrap_or_default())
+            }
+        }));
+        fields.push(Field::text(
+            Setting::Bridge.key(),
+            "Bridge",
+            "the bridge of the trunk and the tunnels; empty: br0",
+            l.bridge.clone().unwrap_or_default(),
+        ));
         Self::new(FormKind::Local, "This host (local.toml)", fields, draft)
     }
 
@@ -1161,9 +1180,10 @@ impl Form {
     }
 
     /// Fields that depend on another one: the milliseconds of a relay queue
-    /// and the rate of a shape only with a value of one's own, NAT-PMP of a breakout only with
-    /// UPnP on, the settings of its breakout check only with the check on,
-    /// those of strict mode only there.
+    /// and the rate of a shape only with a value of one's own, the settings
+    /// of `lanes = auto` only without a fixed number, NAT-PMP of a breakout
+    /// only with UPnP on, the settings of its breakout check only with the
+    /// check on, those of strict mode only there.
     fn update_enabled(&mut self) {
         self.update_box_interface();
         if matches!(self.kind, FormKind::Forward(_)) {
@@ -1199,6 +1219,18 @@ impl Form {
                     "only with a rate of your own"
                 }
                 .into();
+            }
+            let fixed = self.value("lanes").parse::<u8>().is_ok();
+            for key in LaneKey::ALL {
+                if let Some(field) = self.field_mut(key.key()) {
+                    field.enabled = !fixed;
+                    let hint = field.hint.strip_prefix(LANES_FIXED).unwrap_or(&field.hint);
+                    field.hint = if fixed {
+                        format!("{LANES_FIXED}{hint}")
+                    } else {
+                        hint.to_string()
+                    };
+                }
             }
         }
         if matches!(self.kind, FormKind::Breakout(_)) {
@@ -1417,6 +1449,11 @@ impl Form {
             }
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "lanes" => {
                 FieldPath::local(&format!("tunnels.{id}.lanes"))
+            }
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id)
+                if LaneKey::ALL.iter().any(|k| k.key() == key) =>
+            {
+                FieldPath::local(&format!("tunnels.{id}.{key}"))
             }
             FormKind::Site(_) | FormKind::Invite | FormKind::Rename(_) | FormKind::OwnPorts(_) => {
                 FieldPath::site_field(i, key)
@@ -2275,7 +2312,28 @@ impl Form {
             local.set_loss_budget(id, self.parse_loss_budget()?);
         }
         if touched(self, "lanes") {
-            local.set_lanes(id, self.parse_lanes()?);
+            if matches!(self.value("lanes").trim(), "" | "default") {
+                local.lanes.remove(&id);
+            } else {
+                local.set_lanes(id, self.parse_lanes()?);
+            }
+        }
+        // (Whether they go together the validation says.)
+        for key in LaneKey::ALL {
+            let open = |f: &Field| f.touched && f.enabled;
+            if !self.field(key.key()).is_some_and(open) {
+                continue;
+            }
+            let text = self.value(key.key());
+            let own = if text.starts_with(AS_THE_BOX) {
+                ""
+            } else {
+                text.as_str()
+            };
+            if let Err(e) = local.set_lane_setting(Some(id), key, own) {
+                self.set_error(key.key(), e);
+                return None;
+            }
         }
         if touched(self, "tunnel_mode") {
             local.set_tunnel_pin(id, self.value("tunnel_mode").parse().unwrap_or_default());
@@ -2312,19 +2370,19 @@ impl Form {
         Some(())
     }
 
-    /// The lanes field: empty or `default` (as the other end sets; set at
-    /// neither end, four where both boxes run the lane relay).
+    /// The lanes field: empty, `auto` or `default` (it finds its number by
+    /// itself, or follows the other end), or a fixed number.
     fn parse_lanes(&mut self) -> Option<Option<u8>> {
         let text = self.value("lanes");
         let text = text.trim();
-        if text.is_empty() || text == "default" {
+        if matches!(text, "" | "auto" | "default") {
             return Some(None);
         }
         let max = wanderlan_core::lanes::LANES_MAX;
         match text.parse::<u8>() {
             Ok(n) if (1..=max).contains(&n) => Some(Some(n)),
             _ => {
-                self.set_error("lanes", format!("1 to {max} lanes, or default"));
+                self.set_error("lanes", format!("1 to {max} lanes, or auto"));
                 None
             }
         }
@@ -2370,6 +2428,18 @@ impl Form {
             let Some(setting) = Setting::from_key(key) else {
                 continue;
             };
+            // (Those that were changed, all of them at once: whether they go
+            // together the validation says.)
+            if let Setting::Lanes(lane) = setting {
+                if self.field(key).is_some_and(|f| f.touched)
+                    && let Err(msg) = candidate
+                        .local
+                        .set_lane_setting(None, lane, &self.value(key))
+                {
+                    self.set_error(key, msg);
+                }
+                continue;
+            }
             match settings::parse(setting, &self.value(key)) {
                 Ok(value) => values.push(value),
                 Err(msg) => self.set_error(key, msg),
@@ -2604,18 +2674,57 @@ fn tunnel_address_field(label: &'static str, address: Option<IpAddr>) -> Field {
     )
 }
 
-/// The field `lanes`: the WireGuard lanes of a tunnel of this box, as
-/// written (`default` follows the other end; set at neither end, four
-/// where both boxes run the lane relay).
-fn lanes_field(lanes: Option<u8>) -> Field {
-    Field::text(
+/// What the field `lanes` takes.
+const LANES_HINT: &str = "WireGuard lanes of this box's tunnel to it (each its own UDP flow on \
+    the path): auto (as many as the other end sets; set at neither end, as many as bring \
+    something where both boxes run the lane relay, else one), or a fixed number from 1 to 16; \
+    the tunnel gets as many as both ends can; only on this box";
+
+/// Before the hint of a setting of auto while the tunnel has a fixed number.
+const LANES_FIXED: &str = "not used with a fixed number of lanes; ";
+
+/// The start of a choice that is none of the tunnel's own.
+const AS_THE_BOX: &str = "as the box";
+
+/// The fields of the lanes of the tunnel of this box to `site`: `lanes`, a
+/// number or `auto`, and how auto finds one ([`LaneKey`]), empty where the
+/// box's holds.
+fn lanes_fields(local: &Local, site: SiteId) -> Vec<Field> {
+    let lanes = Field::text(
         "lanes",
         "Lanes",
-        "WireGuard lanes of this box's tunnel to it (each its own UDP flow on the path): 1 to 4, \
-         or default (as many as the other end sets; set at neither end: four where both boxes \
-         run the lane relay, else one); the tunnel gets as many as both ends can; only on this box",
-        lanes.map_or_else(|| "default".to_string(), |n| n.to_string()),
-    )
+        if local.box_lanes.is_some() {
+            "WireGuard lanes. Use default to inherit the box, auto to measure or 1 to 16 to fix."
+        } else {
+            LANES_HINT
+        },
+        local
+            .lanes(site)
+            .map_or_else(|| "auto".to_string(), |n| n.to_string()),
+    );
+    let own = local.tunnel_lane_settings.get(&site).copied();
+    let own = own.unwrap_or_default();
+    let of_box = LaneAuto::of(&local.lane_settings, None);
+    let settings = LaneKey::ALL.map(|key| {
+        let as_box = format!("{AS_THE_BOX} ({})", of_box.label(key));
+        let choices = Setting::Lanes(key).choices();
+        if choices.is_empty() {
+            let hint = format!("{}; empty: {as_box}", key.hint());
+            Field::text(
+                key.key(),
+                key.label(),
+                hint,
+                own.get(key).unwrap_or_default(),
+            )
+        } else {
+            let value = own.get(key).unwrap_or_else(|| as_box.clone());
+            let options = std::iter::once(as_box)
+                .chain(choices.into_iter().map(String::from))
+                .collect();
+            Field::choice(key.key(), key.label(), key.hint(), options, &value)
+        }
+    });
+    std::iter::once(lanes).chain(settings).collect()
 }
 
 /// What "Address from here" of a site sets.
@@ -2963,10 +3072,10 @@ mod tests {
             keys,
             [
                 "tunnel_address",
-                "lanes",
-                "shape_rate",
-                "shape",
-                "relay_queue_ms"
+                "lanes_gain",
+                "lanes_retest",
+                "lanes_cpu",
+                "lanes_start"
             ]
         );
         assert_eq!(form.value("tunnel_mode"), "auto");
@@ -3072,9 +3181,9 @@ mod tests {
                 .is_some_and(|e| e.contains("0.1 % to 10 %")),
             "{error:?}"
         );
-        // The lanes beside it: default follows the other end (no entry).
+        // The lanes beside it: default removes the entry.
         let mut form = Form::tunnel(&candidate, id("lab"));
-        assert_eq!(form.value("lanes"), "default");
+        assert_eq!(form.value("lanes"), "auto");
         form.focus_on("lanes");
         form.handle_key(&ctrl_u);
         type_text(&mut form, &candidate, "3");
@@ -3086,12 +3195,136 @@ mod tests {
             "only this box"
         );
         form.handle_key(&ctrl_u);
-        type_text(&mut form, &candidate, "5");
-        assert!(form.submit(&candidate).is_none(), "above 4");
+        type_text(&mut form, &candidate, "17");
+        assert!(form.submit(&candidate).is_none(), "above 16");
+        for auto in ["default", "auto"] {
+            form.focus_on("lanes");
+            form.handle_key(&ctrl_u);
+            type_text(&mut form, &candidate, auto);
+            let back = form.submit(&three).unwrap();
+            assert_eq!(back.local.lanes.is_empty(), auto == "default");
+        }
+    }
+
+    #[test]
+    fn auto_can_override_a_fixed_box_and_default_restores_it() {
+        let d = draft();
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let mut form = Form::local(&d, "lanes");
+        form.focus_on("lanes");
         form.handle_key(&ctrl_u);
-        type_text(&mut form, &candidate, "default");
-        let back = form.submit(&three).unwrap();
+        type_text(&mut form, &d, "16");
+        let fixed = form.submit(&d).unwrap();
+        assert_eq!(fixed.local.box_lanes, Some(16));
+        assert_eq!(fixed.local.lanes(id("lab")), Some(16));
+
+        let mut form = Form::tunnel(&fixed, id("lab"));
+        form.focus_on("lanes");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &fixed, "auto");
+        let auto = form.submit(&fixed).unwrap();
+        assert_eq!(auto.local.lanes(id("lab")), None);
+        assert_eq!(auto.local.box_lanes, Some(16));
+
+        let mut form = Form::tunnel(&auto, id("lab"));
+        form.focus_on("lanes");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &auto, "default");
+        let back = form.submit(&auto).unwrap();
+        assert_eq!(back.local.lanes(id("lab")), Some(16));
         assert!(back.local.lanes.is_empty());
+    }
+
+    /// How auto finds the number of lanes: fields of the tunnel (empty: as
+    /// the box) that rest with a fixed number, and of the box; what
+    /// contradicts another one is an error on its field.
+    #[test]
+    fn the_settings_of_auto_are_set_for_a_tunnel_and_for_the_box() {
+        let d = draft();
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let error = |form: &Form, key: &str| {
+            let field = form.field(key).expect("the field");
+            field.error.clone().unwrap_or_default()
+        };
+        let mut form = Form::tunnel(&d, id("lab"));
+        assert_eq!(form.value("lanes_min"), "");
+        assert_eq!(form.value("lanes_cpu"), "as the box (on)");
+        form.focus_on("lanes_max");
+        type_text(&mut form, &d, "8");
+        form.focus_on("lanes_cpu");
+        press(&mut form, &d, KeyCode::Right);
+        press(&mut form, &d, KeyCode::Right);
+        let own = form.submit(&d).unwrap();
+        let set = own.local.tunnel_lane_settings[&id("lab")];
+        assert_eq!(set.summary(), "most 8, CPU rule off");
+        assert_eq!(own.network_text(), d.network_text(), "only this box");
+        // Above the most: said at the field, both together go.
+        let mut form = Form::tunnel(&own, id("lab"));
+        assert_eq!(form.value("lanes_max"), "8");
+        form.focus_on("lanes_min");
+        type_text(&mut form, &own, "12");
+        assert!(form.submit(&own).is_none());
+        assert!(
+            error(&form, "lanes_min").contains("is above the most, 8"),
+            "{}",
+            error(&form, "lanes_min")
+        );
+        form.focus_on("lanes_max");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &own, "16");
+        let both = form.submit(&own).unwrap();
+        let set = both.local.tunnel_lane_settings[&id("lab")];
+        assert_eq!((set.min, set.max), (Some(12), Some(16)));
+        // With a fixed number they rest: shown so, and kept.
+        form.focus_on("lanes");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &both, "3");
+        for key in LaneKey::ALL {
+            let field = form.field(key.key()).unwrap();
+            assert!(!field.enabled, "{key:?}");
+            assert!(field.hint.starts_with(LANES_FIXED), "{}", field.hint);
+        }
+        let fixed = form.submit(&both).unwrap();
+        assert_eq!(fixed.local.lanes(id("lab")), Some(3));
+        assert_eq!(
+            fixed.local.tunnel_lane_settings,
+            both.local.tunnel_lane_settings
+        );
+        form.focus_on("lanes");
+        form.handle_key(&ctrl_u);
+        form.revalidate(&both);
+        let field = form.field("lanes_min").unwrap();
+        assert!(field.enabled && !field.hint.contains(LANES_FIXED));
+        // The box's: for every tunnel without one of its own.
+        let mut form = Form::local(&d, "lanes_min");
+        form.focus_on("lanes_min");
+        type_text(&mut form, &d, "4");
+        form.focus_on("lanes_retest");
+        type_text(&mut form, &d, "often");
+        assert!(form.submit(&d).is_none());
+        assert!(error(&form, "lanes_retest").contains("\"never\""));
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &d, "never");
+        let of_box = form.submit(&d).unwrap();
+        assert_eq!(
+            of_box.local.lane_settings.summary(),
+            "least 4, test again never"
+        );
+        let form = Form::tunnel(&of_box, id("lab"));
+        assert!(
+            form.field("lanes_min")
+                .unwrap()
+                .hint
+                .ends_with("empty: as the box (4)")
+        );
+        // Emptied at the tunnel: no entry, the box's holds again.
+        let mut form = Form::tunnel(&own, id("lab"));
+        form.focus_on("lanes_max");
+        form.handle_key(&ctrl_u);
+        form.focus_on("lanes_cpu");
+        press(&mut form, &own, KeyCode::Right);
+        let back = form.submit(&own).unwrap();
+        assert!(back.local.tunnel_lane_settings.is_empty());
     }
 
     /// The choices of the field `relay_queue` of `form`.
@@ -3260,6 +3493,12 @@ mod tests {
                 "shape_rate",
                 "loss_budget",
                 "lanes",
+                "lanes_min",
+                "lanes_max",
+                "lanes_start",
+                "lanes_cpu",
+                "lanes_retest",
+                "lanes_gain",
                 "tunnel_mode",
                 "tunnel_address"
             ]
@@ -3419,6 +3658,27 @@ mod tests {
     }
 
     #[test]
+    fn rps_choices_are_independent_and_default_to_auto() {
+        use wanderlan_core::config::RpsMode::{Auto, Off, On};
+        let d = draft();
+        let mut form = Form::local(&d, "rps_trunk");
+        for key in ["rps_transport", "rps_trunk", "rps_tunnel"] {
+            assert_eq!(form.field_value(key), "auto");
+            for mode in ["on", "off", "auto"] {
+                choose(&mut form, &d, key, mode);
+                assert_eq!(form.field_value(key), mode);
+            }
+        }
+        choose(&mut form, &d, "rps_trunk", "on");
+        choose(&mut form, &d, "rps_tunnel", "off");
+        let local = form.submit(&d).unwrap().local;
+        assert_eq!(
+            [local.rps_transport, local.rps_trunk, local.rps_tunnel],
+            [Auto, On, Off]
+        );
+    }
+
+    #[test]
     fn the_settings_of_this_host_parse_and_validate() {
         let d = draft();
         let mut form = Form::local(&d, "mss");
@@ -3498,6 +3758,13 @@ mod tests {
                 "storm",
                 "storm_vlans",
                 "priority",
+                "lanes",
+                "lanes_min",
+                "lanes_max",
+                "lanes_start",
+                "lanes_cpu",
+                "lanes_retest",
+                "lanes_gain",
                 "bridge"
             ]
         );

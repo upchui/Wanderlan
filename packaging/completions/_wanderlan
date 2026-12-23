@@ -615,9 +615,9 @@ mtu-check\:"How often this site measures the path MTU (at least 10s)"
 mss\:"A fixed TCP MSS on this site'\''s tunnels (536-1460)"
 control-port\:"UDP and TCP port of this site'\''s daemon"
 tunnel-port\:"UDP port of this site'\''s tunnels"
-rps-transport\:"Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS)\: off, on, or auto (measured with each peer)"
-rps-trunk\:"Spread the receive work of the trunk ports over the cores (RPS)\: off or on"
-rps-tunnel\:"Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel)\: off, on, or auto (measured with each peer)"
+rps-transport\:"Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS)\: off, on, or auto (default, local load)"
+rps-trunk\:"Spread the receive work of the trunk ports over the cores (RPS)\: off, on, or auto (default, local load)"
+rps-tunnel\:"Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel)\: off, on, or auto (default, local load)"
 skip-conntrack\:"Which tunnel packets skip connection tracking\: clients (the client tunnels of a site with clients), all (on a server every tunnel), off"
 fragments\:"Where IPv4 packets too large for the path are split\: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside. A tunnel with several lanes splits them by this box or between the boxes with each of the three"
 shape\:"What this box sends into a tunnel at most, counted as IP packets on the path\: off, auto, or a rate such as 90mbit; for every tunnel, or with a site for the one to it\: \`<site> 90mbit\`, \`<site> auto\`, \`<site> off\`, \`<site> default\` (as the box). On an encrypted tunnel it holds over all lanes and for everything in it, the lane relay too, and auto learns the rate in running traffic\: just below the one above which the path drops, and no limit until it knows it. On a plain tunnel (and an encrypted one with priority) it is a shaper (cake), and auto takes 90 % of what a speed test or calibration measured towards the peer. Several tunnels share the upload of the box\: with rates of your own, keep their sum below it"
@@ -633,9 +633,15 @@ tunnel-mode\:"How this box'\''s tunnel to a site runs\: \`<site> nat\` always th
 tunnel-address\:"Where this box reaches a site instead of at its address in the network\: \`<site> <address>\` (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \`<site> default\` its address in the network again. Only for its server or another server, in the family of the network; never synced"
 loss-budget\:"The share of retransmitted segments the tunnel to a site may have\: \`<site> 1%\` (0.1 % to 10 %), \`<site> auto\` (1 %), \`<site> off\` (only measured). The pacer of the tunnel holds its TCP to it"
 relay-queue\:"The queue the lane relay'\''s connections to a site may keep at the narrowest point of the path, a trade of rate for round trip\: \`<site> auto\` (the box'\''s default\: \`WANDERLAN_LANE_RELAY_QUEUE_MS\`, else 10 ms; latency first\: a ping beside a transfer waits less, at a small cost in rate), \`<site> off\` (no cap, the most rate, and that ping waits\: throughput first), \`<site> 25ms\` (1 to 1000 ms\: as auto, with a queue of your own). It caps what this box sends; set it at both ends for both ways"
-lanes\:"The WireGuard lanes of the tunnel to a site\: \`<site> 2\` to \`4\` (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \`<site> 1\` (never more than one), \`<site> default\` (follow what the other end sets; set at neither end\: four where both boxes run the lane relay, else one). The tunnel gets as many as both ends can (encrypted tunnels only)"))' \
-'::value -- Its value, or "default" (the network'\''s). For tunnel-mode, tunnel-address, loss-budget, relay-queue and lanes (and shape, for one tunnel)\: the site at the other end of the tunnel; for storm-vlan and priority\: the VLAN:_default' \
-'::mode -- For tunnel-mode\: nat or auto; for tunnel-address\: an IP address or default; for loss-budget\: a share such as 1%, auto or off; for relay-queue\: auto, off, or milliseconds such as 25ms; for shape of one tunnel\: auto, off, a rate such as 90mbit, or default (as the box); for lanes\: 1 to 4 or default; for storm-vlan\: frames/s, off or default; for priority\: voice, video, bulk or default (without it\: shown):_default' \
+lanes\:"The WireGuard lane count for this box or one tunnel. Use \`auto\` (the default) or a fixed number from \`1\` to \`16\`. Use \`<site> auto\` to override a fixed box and \`<site> default\` to inherit the box. A fixed choice at either end applies in both directions. Two fixed choices use the lower number. With 1.5.0 or older at most four lanes are available"
+lanes-min\:"The least lanes auto goes down to (2 to 16; 2 where nothing is set)\: \`<n>\` for every tunnel without a fixed number, \`<site> <n>\` for the one to a site, \`default\` (as the box, or the default)"
+lanes-max\:"The most lanes a tunnel without a fixed number gets (2 to 16; as many as both boxes can where nothing is set)\: \`<n>\`, or \`<site> <n>\`. Never more than the other end allows"
+lanes-start\:"The lanes auto starts with\: cores (the smaller usable count, up to 8) or 2 to 16\: \`<value>\`, or \`<site> <value>\`"
+lanes-cpu\:"Whether auto takes more lanes than cores only while no core is full\: on or off\: \`<value>\`, or \`<site> <value>\`"
+lanes-retest\:"When auto tests again\: auto (after 30 minutes, then twice as long each time up to 8 hours), a time such as 30m, or never (the first result stays)\: \`<value>\`, or \`<site> <value>\`"
+lanes-gain\:"The gain from which on auto keeps more lanes (3% to 100%; 10% where nothing is set)\: \`<value>\`, or \`<site> <value>\`"))' \
+'::value -- Its value, or "default" (the network'\''s). For tunnel-mode, tunnel-address, loss-budget, relay-queue and lanes (and shape and lanes-..., for one tunnel)\: the site at the other end of the tunnel; for storm-vlan and priority\: the VLAN:_default' \
+'::mode -- For tunnel-mode\: nat or auto; for tunnel-address\: an IP address or default; for loss-budget\: a share such as 1%, auto or off; for relay-queue\: auto, off, or milliseconds such as 25ms; for shape of one tunnel\: auto, off, a rate such as 90mbit, or default (as the box); for lanes\: 1 to 16 or auto; for lanes-... of one tunnel\: its value or default (as the box); for storm-vlan\: frames/s, off or default; for priority\: voice, video, bulk or default (without it\: shown):_default' \
 && ret=0
 ;;
 (trunk)
@@ -994,10 +1000,10 @@ _arguments "${_arguments_options[@]}" : \
 '--tunnel=[The site whose tunnel has a trunk of its own\: the VLAN of that trunk]:SITE:_default' \
 '--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
 '--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
-'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--gateway=[The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP]:GATEWAY:_default' \
 '--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
 '--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
-'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--routes=[Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none"]:ROUTES:_default' \
 '--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
 '--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
 '--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
@@ -1018,10 +1024,10 @@ _arguments "${_arguments_options[@]}" : \
 '--tunnel=[The site whose tunnel has a trunk of its own]:SITE:_default' \
 '--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
 '--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
-'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--gateway=[The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP]:GATEWAY:_default' \
 '--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
 '--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
-'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--routes=[Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none"]:ROUTES:_default' \
 '--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
 '--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
 '--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
@@ -1556,7 +1562,7 @@ _wanderlan_commands() {
 'probe:Measure the path MTU to all peers now' \
 'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
-'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
+'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
 'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \
@@ -1579,7 +1585,7 @@ _wanderlan_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
-'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use --allow-from to restrict access. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
@@ -1721,7 +1727,7 @@ _wanderlan__subcmd__help_commands() {
 'probe:Measure the path MTU to all peers now' \
 'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
-'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
+'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
 'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \
@@ -1744,7 +1750,7 @@ _wanderlan__subcmd__help_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
-'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use --allow-from to restrict access. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \

@@ -41,9 +41,9 @@ const TAG_FILE: &str = "tag";
 /// belongs to the box (the other networks, the sysctls a breakout changed,
 /// the RPS values and the TCP congestion control before wanderlan, the
 /// clsact qdiscs wanderlan added, the lane relay's record of what it
-/// changed and the MACs its splits went to; the relay removes those two
-/// itself once no network has tunnels with lanes; the addresses DHCP gave
-/// the box interfaces, where those of the network go with them).
+/// changed, which the relay removes itself once no network has tunnels with
+/// lanes; the addresses DHCP gave the box interfaces, where those of the
+/// network go with them).
 const BOX_STATE: &[&str] = &[
     NETWORKS_DIR,
     "breakout-sysctl",
@@ -51,7 +51,6 @@ const BOX_STATE: &[&str] = &[
     "tcp-congestion-before",
     "clsact",
     crate::relay::RECORD,
-    crate::relay::DESTINATIONS,
     crate::boxif::STATE_FILE,
 ];
 /// What a reset of another network keeps: its tag.
@@ -377,6 +376,12 @@ impl Paths {
     /// `crate::lanes::PortsFile`), for the next start.
     pub fn lanes(&self) -> PathBuf {
         self.state_dir.join("lanes.json")
+    }
+
+    /// The numbers of lanes `lanes = auto` found (see
+    /// `crate::lanes::auto::Found`), for the next start.
+    pub fn lanes_found(&self) -> PathBuf {
+        self.state_dir.join("lanes-auto.json")
     }
 
     /// Which client tunnels ran direct (see `crate::direct`), for the next

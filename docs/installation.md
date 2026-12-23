@@ -144,7 +144,7 @@ unless it has one of its own) and the two ports after the tunnel port
 | 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
 | 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server with encrypted tunnels (between servers at both) |
 | 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
-| 51824 to 51827 (fixed) | TCP | the [lane relay](how-it-works.md#the-lane-relay)'s connections between the inner addresses, inside WireGuard | nowhere: they never cross the network, and nftables drops what comes to them from outside WireGuard |
+| 51824 to 51827 and 51804 to 51815 (fixed) | TCP | the [lane relay](how-it-works.md#the-lane-relay)'s connections between the inner addresses, inside WireGuard | nowhere: they never cross the network, and nftables drops what comes to them from outside WireGuard |
 
 * **A server** must be reached by its clients and the other servers: let
   these ports in (from anywhere for clients behind NAT with changing
@@ -170,12 +170,13 @@ unless it has one of its own) and the two ports after the tunnel port
   nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
   INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlg+`: by the prefix, as a
   tunnel with lanes takes in on its lane devices too (`wlgx1` to
-  `wlgx3`). The [lane relay](how-it-works.md#the-lane-relay)'s
+  `wlgx15`). The [lane relay](how-it-works.md#the-lane-relay)'s
   connections come in there too, TCP from the peer's inner address to
-  this box's at 51824 (on `wlgx`) and 51825 to 51827 (on the lanes); a
+  this box's at 51824 to 51827 and, with more than four lanes, 51804 to
+  51815; a
   firewall that lets in only the VXLAN port inside must let these in as
   well. **On an update from a version before the relay**: an encrypted
-  tunnel set at neither end has four lanes now where both boxes run the
+  tunnel set at neither end has several lanes now where both boxes run the
   relay, so a firewall that lets in `wlgx` by its name must let in `wlg*`.
   What it drops is lost without a sign (the lanes count as up by their
   WireGuard handshakes): a connection on a lane that is dropped hangs.
@@ -220,6 +221,23 @@ the network stay plain after the update; `wanderlan encrypt --all on
 **Back to 1.1** only once every tunnel is plain again: `wanderlan encrypt
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
+
+**Before upgrading to 1.5.1**, check existing [box interfaces](box-interfaces.md#who-reaches-the-box).
+With a VLAN gateway, all routed networks can now reach allowed services
+(SSH and ping by default), even with no `routes` and `default_route = false`.
+To keep access local, set `allow_from` to the VLAN subnet before updating.
+Include any additional sources you want to keep, for both address families.
+Existing `allow` and `allow_from` restrictions still apply.
+
+**Back to 1.5.0 or older**. Before downgrading, remove the box-wide
+`lanes` entry with `wanderlan settings lanes default --confirm`. For each
+tunnel with explicit `"auto"` or more than four lanes, use
+`wanderlan settings lanes <site> default --confirm`. Reset the six
+`lanes-min`, `lanes-max`, `lanes-start`, `lanes-cpu`, `lanes-retest` and
+`lanes-gain` settings on each box and tunnel with `default`. Reset the
+start first or remove all the new entries together in the saved local
+configuration and validate it. Older versions reject the new keys and
+require a number for an explicit tunnel lane count.
 
 **Back to 1.4.0 or older**, take the settings back that those versions do not
 read, while every site still runs the newer version:

@@ -419,14 +419,15 @@ fn ports_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>>
             .collect();
         plain.dedup();
         // (The inner VXLAN port, the tunnel port + 2, and those of the
-        // lanes' devices beyond lane 1, + 3 to + 1 + the most lanes.)
+        // lanes' devices beyond lane 1 as far as a tunnel has them where
+        // nothing is set, + 3 to + 1 + their number.)
         let inside: Vec<String> = plain
             .iter()
             .map(|t| {
                 format!(
                     "{}-{}",
                     t.saturating_add(2),
-                    t.saturating_add(1 + u16::from(wanderlan_core::lanes::LANES_MAX))
+                    t.saturating_add(1 + u16::from(wanderlan_core::lanes::LANES_REST))
                 )
             })
             .collect();
@@ -485,7 +486,7 @@ fn tuning_line(
             Span::raw(format!("RPS transport {}{tunnel} (setting)", mode.as_str())),
             Span::styled(
                 format!(
-                    "   (Settings {}: auto measures it; t: the peer's side)",
+                    "   (Settings {}: auto follows load, t tests the peer)",
                     View::Settings.key()
                 ),
                 theme::dim(),
@@ -495,8 +496,12 @@ fn tuning_line(
     let Some(t) = &peer.tuning else {
         return Line::from(vec![
             label("Tuning"),
-            Span::styled("not measured yet", theme::dim()),
-            Span::styled("   (t: optimize now)", theme::dim()),
+            Span::raw(format!(
+                "RPS transport {}, tunnel {}",
+                mode.as_str(),
+                tunnel.as_str()
+            )),
+            Span::styled("   (local load, t to test)", theme::dim()),
         ]);
     };
     let ago = format::age(t.age_secs);
@@ -668,9 +673,11 @@ fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'stati
         (RelayQueue::Off, _) => "off (set here)".to_string(),
         (RelayQueue::Ms(ms), _) => format!("{ms} ms (set here)"),
     };
-    let lanes = local
-        .lanes(id)
-        .map_or_else(|| "default".to_string(), |n| format!("{n} (set here)"));
+    let lanes = match (local.lanes(id), local.tunnel_lane_settings.get(&id)) {
+        (Some(n), _) => format!("{n} (set here)"),
+        (None, Some(set)) => format!("auto ({}, set here)", set.summary()),
+        (None, None) => "auto".to_string(),
+    };
     let shape = local.shapes.get(&id).map_or_else(
         || format!("{} (as the box)", local.shape),
         |shape| format!("{shape} (set here)"),
@@ -714,6 +721,15 @@ fn labelled(head: &str, text: &str, width: usize, style: Style) -> Vec<Line<'sta
         .collect()
 }
 
+/// What `lanes = auto` does, where no number is set at either end (else the
+/// line of the lanes says what holds).
+fn lanes_auto(lanes: &wanderlan_core::api::LanesStatus, width: usize) -> Vec<Line<'static>> {
+    let found = matches!(lanes.decides.as_str(), "auto" | "rest");
+    let auto = lanes.auto.as_ref().filter(|_| found);
+    auto.map(|auto| labelled("Lanes auto", &auto.text(), width, theme::dim()))
+        .unwrap_or_default()
+}
+
 /// The encryption of the tunnel, its WireGuard lanes and its lane relay:
 /// with more than one lane, the agreement and a table of the lanes
 /// ([`lane_table`]), else the handshake on the line `Encryption`.
@@ -739,6 +755,7 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
                 style,
             ));
             lines.extend(labelled("Lanes", &lanes.text(), width, theme::dim()));
+            lines.extend(lanes_auto(lanes, width));
             lines.extend(lane_table(app, peer, wg, lanes, width));
         }
         _ => {
@@ -746,6 +763,7 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
             // One lane: why not more.
             if let Some(lanes) = wg.and_then(|w| w.lanes.as_ref()) {
                 lines.extend(labelled("Lanes", &lanes.text(), width, theme::dim()));
+                lines.extend(lanes_auto(lanes, width));
             }
         }
     }

@@ -404,15 +404,38 @@ impl BreakoutState {
                 .all(|path| want.sysctls.contains_key(path))
     }
 
-    /// True if `self` (observed) holds everything of `spec` but its veth
-    /// pair: its sysctls, the address of its router, its forwarding entry,
-    /// its routes and routing rules, and the table of wanderlan. The rules
-    /// are written after the table ([`BreakoutOps::set_breakout`]), so with
-    /// them the table has the breakout too, unless someone else removed it
-    /// since (`nft flush ruleset`, a firewall that starts anew): its router
-    /// can route what goes to it.
-    pub fn holds(&self, spec: &BreakoutSpec) -> bool {
-        let want = wanted(std::slice::from_ref(spec));
+    /// True if `self` (observed) holds all that the router of `spec` needs
+    /// for a family (`v6`), but its veth pair: the sysctls, its address, its
+    /// forwarding entry, the routes and routing rules of the family, and
+    /// the table of wanderlan. The rules are written after the table
+    /// ([`BreakoutOps::set_breakout`]), so with them the table has the
+    /// breakout too, unless someone else removed it since (`nft flush
+    /// ruleset`, a firewall that starts anew): its router can route what
+    /// goes to it.
+    ///
+    /// Only what it needs: a breakout that stands keeps its frames while
+    /// something else of it is still to be put in place. Its connections
+    /// would go through the tunnel meanwhile, and be cut when they come
+    /// back. So these do not count:
+    /// * the other family (IPv6 that comes later than IPv4);
+    /// * `accept_ra` of other interfaces than the router: it keeps the
+    ///   default routes of the box, and is wanted for every interface that
+    ///   comes (that of a container, say);
+    /// * the way back of NAT reflection (a port forward that is added).
+    pub fn holds(&self, spec: &BreakoutSpec, v6: bool) -> bool {
+        let (family, other) = if v6 {
+            (&spec.v6, "ipv4/")
+        } else {
+            (&spec.v4, "ipv6/")
+        };
+        if family.is_err() {
+            return false;
+        }
+        let mut bare = spec.clone();
+        bare.forwards.clear();
+        *(if v6 { &mut bare.v4 } else { &mut bare.v6 }) = Err(String::new());
+        let want = wanted(std::slice::from_ref(&bare));
+        let own_ra = conf(true, &spec.router, "accept_ra");
         self.nft.as_deref().is_some_and(|hash| hash != "?")
             && self.addresses.contains(&spec.router)
             && want.fdb.is_subset(&self.fdb)
@@ -421,6 +444,8 @@ impl BreakoutState {
             && spec
                 .sysctls
                 .iter()
+                .filter(|(path, _)| !path.starts_with(other))
+                .filter(|(path, _)| !path.ends_with("/accept_ra") || **path == own_ra)
                 .all(|(path, value)| self.sysctls.get(path) == Some(value))
     }
 }
@@ -1865,6 +1890,14 @@ pub trait BreakoutOps: Send + Sync {
     /// The interfaces with their addresses and default routes.
     fn uplinks(&self) -> impl Future<Output = SysResult<Uplinks>> + Send;
 
+    /// True if the bridge hands the untagged IP frames it gets to netfilter
+    /// (`br_netfilter` with `bridge-nf-call-iptables` or `-ip6tables`, as
+    /// Docker sets it): the frames of a router get their tag before
+    /// ([`super::hook::BreakoutHook::tag`]).
+    fn bridge_netfilter(&self) -> bool {
+        false
+    }
+
     /// What is in place, with the values of the sysctls `sysctls`.
     fn breakout_state(
         &self,
@@ -2316,7 +2349,7 @@ mod tests {
         // They are part of what must be there before frames go to it.
         let mut without = state.clone();
         without.rules.retain(|r| !r.drops());
-        assert!(state.holds(&strict) && !without.holds(&strict));
+        assert!(state.holds(&strict, false) && !without.holds(&strict, false));
         // A router only for port forwards has none of it.
         let mut only = strict;
         only.public = false;
@@ -2857,7 +2890,10 @@ mod tests {
         }));
         assert!(wanted(&[]).is_empty());
         // In place: all of it, with its rules (written last).
-        assert!(state.holds(&s));
+        let families =
+            |state: &BreakoutState, s: &BreakoutSpec| (state.holds(s, false), state.holds(s, true));
+        assert_eq!(families(&state, &s), (true, true));
+        // A rule of one family missing: the other one goes on.
         let mut without = state.clone();
         without.rules.remove(&RuleSpec {
             priority: RULE_PRIORITY,
@@ -2867,18 +2903,61 @@ mod tests {
             oif: None,
             table: BACK_TABLE_BASE | 10,
         });
-        assert!(!without.holds(&s));
+        assert_eq!(families(&without, &s), (false, true));
         let mut other = s.clone();
         other.except.clear();
-        assert!(
-            state.holds(&other),
+        assert_eq!(
+            families(&state, &other),
+            (true, true),
             "what is in the table is not part of it"
         );
-        assert!(!state.holds(&spec(20)));
+        assert_eq!(families(&state, &spec(20)), (false, false));
+        // A family that does not break out has nothing in place.
+        assert_eq!(families(&state, &spec(10)), (true, false));
         // The table flushed by someone else: the router routes nothing.
         let mut flushed = state.clone();
         flushed.nft = None;
-        assert!(!flushed.holds(&s));
+        assert_eq!(families(&flushed, &s), (false, false));
+    }
+
+    /// What is wanted besides what the router needs is no reason to stop
+    /// sending it frames: their connections would go through the tunnel for
+    /// a moment and be cut when they come back.
+    #[test]
+    fn a_breakout_stands_without_what_its_router_does_not_need() {
+        let mut s = spec(10);
+        s.v6 = Ok(Egress::Main {
+            dev: "ens18".into(),
+        });
+        let there = wanted(std::slice::from_ref(&s));
+        let with = |path: String, value: &str| {
+            let mut s = s.clone();
+            s.sysctls.insert(path, value.into());
+            (there.holds(&s, false), there.holds(&s, true))
+        };
+        // An interface that comes (a container's, the default bridge), and
+        // the uplink itself: their router advertisements.
+        for dev in ["veth1", "br0", "ens18"] {
+            assert_eq!(with(conf(true, dev, "accept_ra"), "2"), (true, true));
+        }
+        // What the router needs, for each family.
+        assert_eq!(
+            with(conf(false, "wlbo10", "forwarding"), "1"),
+            (false, true)
+        );
+        assert_eq!(with(conf(true, "all", "forwarding"), "1"), (true, false));
+        assert_eq!(with(conf(true, "wlbo10", "accept_ra"), "0"), (true, false));
+        // A port forward that is added: its way back comes on its own.
+        let mut forward = s.clone();
+        forward.forwards = vec![crate::forward::Forward::new(
+            10,
+            crate::forward::Proto::Tcp,
+            crate::forward::PortRange::single(443),
+            "10.10.0.5".parse().unwrap(),
+        )];
+        let all = wanted(std::slice::from_ref(&forward));
+        assert!(!there.satisfies(&all), "there is something to put in place");
+        assert!(there.holds(&forward, false) && there.holds(&forward, true));
     }
 
     #[test]

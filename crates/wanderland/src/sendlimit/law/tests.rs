@@ -15,7 +15,7 @@ const PACKET: f64 = 1500.0;
 const LANES: usize = 4;
 
 /// How much a tunnel wants to send.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Wants {
     /// At this rate, whatever is lost (UDP).
     Steady(f64),
@@ -1870,4 +1870,171 @@ fn a_pause_during_a_try_does_not_lower_the_limit_far() {
     for (least, what, buffer, sway) in worst {
         assert!(least > 98.0 * 0.8, "{what} {buffer} {sway}: {least}");
     }
+}
+
+/// `blocks` of 5 s on 4 lanes and on `other` in turns, as `lanes = auto`
+/// compares them; the path carries `rates` (Mbit/s) on them. What got through
+/// and the share lost of each block, those on `other` second.
+fn compare(p: &mut Path, other: u8, rates: (f64, f64), blocks: u32) -> Vec<[(f64, f64); 2]> {
+    let mut block = |lanes: u8, rate: f64| {
+        let now = Lanes {
+            usual: 4,
+            now: lanes,
+            other: Some(other),
+            still: true,
+        };
+        p.rate = rate * MBIT;
+        p.law.tunnels.get_mut(&1).unwrap().set_lanes(now, p.now);
+        p.reset();
+        p.run(5.0);
+        (p.rate(), p.loss())
+    };
+    (0..blocks)
+        .map(|_| [block(4, rates.0), block(other, rates.1)])
+        .collect()
+}
+
+/// How `lanes = auto` left the comparison, with `lanes` that hold.
+fn ends_with(p: &mut Path, lanes: u8) {
+    let over = Lanes {
+        usual: lanes,
+        now: lanes,
+        ..Lanes::default()
+    };
+    p.law.tunnels.get_mut(&1).unwrap().set_lanes(over, p.now);
+}
+
+/// Where another number of lanes carries the same the limit stays, and no more
+/// is lost than otherwise: neither on fewer, nor on more, where it tries at
+/// once whether there is more.
+#[test]
+fn a_comparison_of_lanes_loses_no_more_than_usual() {
+    for (wants, buffer) in [
+        (Wants::Steady(130.0), 60e3),
+        (Wants::Relay(4), 60e3),
+        (Wants::Tcp, 60e3),
+    ] {
+        for other in [2, 8] {
+            let mut p = Path::new(100.0, buffer, 0.0).with(1, wants, None);
+            ends_with(&mut p, 4);
+            p.run(30.0);
+            let before = p.limit(1).unwrap();
+            p.reset();
+            p.run(30.0);
+            let usual = p.loss();
+            let blocks = compare(&mut p, other, (100.0, 100.0), 6);
+            ends_with(&mut p, 4);
+            let after = p.limit(1).unwrap();
+            assert!((after / before - 1.0).abs() < 0.03, "{before} {after}");
+            let what = format!("{wants:?} {other}, {usual} else: {blocks:?}");
+            for [(four, lost), (there, lost_there)] in &blocks {
+                assert!((there / four - 1.0).abs() < 0.04, "{what}");
+                assert!(lost.max(*lost_there) < usual + 0.02, "{what}");
+            }
+            let all: f64 = blocks.iter().flatten().map(|(_, lost)| lost).sum();
+            assert!(all / 12.0 < usual + 0.004, "{what}");
+        }
+    }
+}
+
+/// With a limit per lane each number has its own: fewer lanes are cut once and
+/// not in every block, more find what they carry in the first of them, and
+/// the number that holds keeps its own.
+#[test]
+fn each_number_of_lanes_has_a_limit_of_its_own() {
+    for wants in [Wants::Steady(130.0), Wants::Relay(4)] {
+        for (other, carries) in [(2, 24.0), (8, 96.0)] {
+            let mut p = Path::new(48.0, 60e3, 0.0).with(1, wants, None);
+            ends_with(&mut p, 4);
+            p.run(40.0);
+            let four = p.limit(1).unwrap();
+            assert!((45.0..=48.0).contains(&four), "{four}");
+            let blocks = compare(&mut p, other, (48.0, carries), 4);
+            let what = format!("{wants:?} {other}: {blocks:?}");
+            for (n, [(rate, lost), (there, lost_there)]) in blocks.iter().enumerate() {
+                assert!((44.0..=48.1).contains(rate), "{what}");
+                assert!(*lost < 0.01, "{what}");
+                // (What the cut takes, once.)
+                assert!(*lost_there < if n == 0 { 0.3 } else { 0.015 }, "{what}");
+                let least = if n == 0 { 0.6 } else { 0.9 };
+                assert!(*there > carries * least, "{what}");
+            }
+            // The one that holds goes on with what it had, the other one with
+            // what was found for it.
+            let mut q = p;
+            ends_with(&mut q, if other == 8 { 8 } else { 4 });
+            let expected = if other == 8 { carries } else { 48.0 };
+            let limit = q.limit(1).unwrap();
+            assert!((limit / expected - 1.0).abs() < 0.08, "{what}: {limit}");
+            assert!(q.law.tunnels[&1].parked.is_none());
+        }
+    }
+}
+
+/// What is known of the other number goes with the limit of the one that
+/// holds; and that one is there again however the comparison ended.
+#[test]
+fn what_is_known_of_other_lanes_follows_the_line() {
+    let lanes = |usual, now, other| Lanes {
+        usual,
+        now,
+        other,
+        still: true,
+    };
+    let start = || {
+        let mut t = Tunnel::new(None, 0.0);
+        t.limit = Some(100.0 * MBIT);
+        assert!(!t.set_lanes(lanes(4, 4, None), 1.0));
+        assert!(t.set_lanes(lanes(4, 2, Some(2)), 2.0));
+        assert!(t.on_other() && t.usual().limit == Some(100.0 * MBIT));
+        t.limit = Some(60.0 * MBIT);
+        t
+    };
+    let is = |t: &Tunnel, rate: f64| (t.limit.unwrap() / MBIT - rate).abs() < 0.01;
+    let mut t = start();
+    assert!(t.set_lanes(lanes(4, 4, Some(2)), 7.0) && is(&t, 100.0));
+    // (The line got slower meanwhile.)
+    t.limit = Some(50.0 * MBIT);
+    assert!(t.set_lanes(lanes(4, 2, Some(2)), 12.0) && is(&t, 30.0));
+    assert!(t.set_lanes(lanes(4, 4, Some(2)), 17.0) && is(&t, 50.0));
+    // (Nothing holds it back any more: what was known is too old.)
+    t.limit = None;
+    assert!(t.set_lanes(lanes(4, 2, Some(2)), 22.0) && t.limit.is_none());
+    // It ends in a block with the other number: that one holds from now on,
+    // or the usual one goes on, also where nothing finds the number now.
+    let mut t = start();
+    assert!(!t.set_lanes(lanes(2, 2, None), 7.0) && is(&t, 60.0));
+    assert!(t.parked.is_none());
+    for after in [lanes(4, 4, None), Lanes::default()] {
+        let mut t = start();
+        assert!(t.set_lanes(after, 7.0) && is(&t, 100.0));
+        assert!(t.parked.is_none() && !t.on_other());
+    }
+    // (More lanes carried more: what they left is let go first.)
+    let mut t = Tunnel::new(None, 0.0);
+    t.limit = Some(50.0 * MBIT);
+    t.set_lanes(lanes(4, 4, None), 1.0);
+    t.set_lanes(lanes(4, 8, Some(8)), 2.0);
+    t.limit = Some(90.0 * MBIT);
+    t.set_lanes(lanes(4, 4, Some(8)), 7.0);
+    assert!(is(&t, 50.0) && t.limit(7.1).unwrap() < 45.0 * MBIT);
+    assert!((7.7..8.2).contains(&t.since), "{}", t.since);
+    assert_eq!(t.limit(8.2), t.limit);
+    // Another number by the settings: with what there is.
+    let mut t = start();
+    assert!(t.set_lanes(lanes(4, 4, None), 7.0));
+    assert!(!t.set_lanes(lanes(8, 8, None), 8.0) && is(&t, 100.0));
+}
+
+/// The first limit is on its way for some seconds, and then found.
+#[test]
+fn a_new_limit_says_how_long_it_learns() {
+    let mut p = Path::new(100.0, 60e3, 0.0).with(1, Wants::Tcp, None);
+    let mut learned = 0;
+    for _ in 0..300 {
+        p.run(0.1);
+        learned += u32::from(p.law.tunnels[&1].learns(p.now));
+    }
+    assert!(!p.law.tunnels[&1].learns(p.now));
+    assert!((1..200).contains(&learned), "{learned}");
 }

@@ -59,11 +59,11 @@ pub const SECTIONS: &[Section] = &[
                config differs, late replies). Red: unreachable or blocked by the loop guard. \
                The graphs show what came in above the line (green) and what went out \
                below it (magenta), each on its own scale; the daemon records the last hour, \
-               LOAD compares the tunnels. With RPS transport auto (Settings 8) here or at the \
-               peer, optimizing a tunnel (by itself when it comes up, or t) measures for about \
-               30 s with the peer whether spreading the receive work over the cores (RPS) helps, with full \
-               load on the transport meanwhile: a line above the peers, \"tuning…\" in its \
-               row and the status line show it; its details (Enter) what was kept. \
+               LOAD compares the tunnels. RPS auto (Settings 8) follows local receive and CPU \
+               load on transport, trunk and tunnel without sending test traffic. Press t to \
+               measure RPS with the peer at full load (about 30 s per stage). A line above \
+               the peers, \"tuning…\" in its row and the status line show it. The details \
+               (Enter) show what was kept. \
                In the details, n pins the tunnel to NAT: nat (always through NAT, one flow \
                from tunnel port to tunnel port) instead of auto (direct where the other end \
                is reached, else through NAT), or back to auto; only on this box, applied at \
@@ -170,9 +170,10 @@ pub const SECTIONS: &[Section] = &[
         text: "With an address in a VLAN this box is reached there like a device of it, \
                also through the tunnels (ssh from another site), and reaches the VLAN \
                itself; without one it only carries the frames. Open are ssh and ping, \
-               unless you choose other services, and only for senders in the subnet of \
-               the VLAN: for another network behind the gateway of the VLAN, enter it at \
-               Other networks. The route of this box to its uplink never changes, also \
+               unless you choose other services. With a gateway any network routed to \
+               the VLAN can reach them. Without one only the local subnet can. Use \
+               Only from to limit access. Other networks selects destinations for new \
+               connections from this box. The route to its uplink never changes, also \
                not with Default route on: the tunnels keep it. Nothing is forwarded \
                between such an address and the uplink. The derived MAC is computed from \
                the machine id and a serial number of the hardware: the DHCP server sees \

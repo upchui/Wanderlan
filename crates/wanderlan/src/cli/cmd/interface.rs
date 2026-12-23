@@ -475,8 +475,8 @@ mod tests {
         assert_eq!(
             details(&gateway),
             [
-                "wlh10: ssh reachable from its own subnet only.",
-                "  gateway 192.0.2.1: not used (the settings routes and default_route use it)",
+                "wlh10: ssh reachable from any network routed to the VLAN.",
+                "  gateway 192.0.2.1 for replies beyond the subnet",
             ]
         );
     }

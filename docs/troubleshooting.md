@@ -34,9 +34,10 @@
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
 * **The box is not reached at its address in a VLAN**: `wanderlan
-  interface` says from where it is reached. From another subnet only with
-  that one in `routes` (`wanderlan interface set <vlan> --routes
-  198.51.100.0/24`), and only the services in `allow`. A note names another
+  interface` shows the gateway used for replies to other subnets. Check
+  that it belongs to the right VLAN and address family, that the router
+  permits the connection and that the service listens on the VLAN address.
+  Check `allow` and `allow_from`. Replies need no `routes` entry. A note names another
   firewall on the box that drops what it does not accept (ufw, Proxmox VE):
   allow it there too.
 * **A box interface waits for DHCP**: `no tunnel with this VLAN is up` in its
@@ -68,7 +69,8 @@
   boxes run the [lane relay](how-it-works.md#the-lane-relay)), and a
   firewall on a box lets in `wlgx` by its name but not `wlgx1` to
   `wlgx3`, or lets in the VXLAN port inside but not the relay's TCP
-  51824 to 51827: the flows pinned to those lanes, or the relay's
+  51824 to 51827 (with more than four lanes 51804 to 51815 too): the
+  flows pinned to those lanes, or the relay's
   subflows, are dropped without a sign. Let in `wlg*` (`iifname "wlg*"
   accept`). `wanderlan settings lanes <site> 1` on one box keeps that
   tunnel at one lane meanwhile.
@@ -274,9 +276,9 @@
   itself](performance.md#tcp-of-the-box-itself)). In a VM with one
   queue per network device, Multiqueue spreads the frames of the trunk and
   of several tunnels over the cores (an encrypted tunnel is one flow and
-  stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames
-  from the trunk, and `rps_transport = "auto"` and `rps_tunnel = "auto"`
-  measure whether RPS helps the tunnel packets. For a lab of VMs see [Test
+  stays on one queue). [Automatic RPS](performance.md#automatic-receive-steering)
+  follows local load on the trunk, transport and tunnel. It waits for a
+  quiet interval to switch. For a lab of VMs see [Test
   labs in VMs](performance.md#test-labs-in-vms-proxmox): where the
   endpoint goes, pacing on the test senders, repeated runs and the drops
   in the host.
@@ -449,7 +451,7 @@ lanes](how-it-works.md#wireguard-lanes)):
 
 * **`this site runs no lane relay on the tunnel`** (or why: `this box:
   …`), **`the peer runs no lane relay on the tunnel`**: set at neither
-  end, a tunnel has four lanes only where both boxes run the [lane
+  end, a tunnel has more than one lane only where both boxes run the [lane
   relay](how-it-works.md#the-lane-relay) on it; see [The lane
   relay](#the-lane-relay) below. A box with `shape` and classes for VLANs
   (`[priority]`) offers none, and only the first network by name of a box with
@@ -459,8 +461,24 @@ lanes](how-it-works.md#wireguard-lanes)):
 * **the other end offers fewer, or follows**: set `lanes` there too
   (`wanderlan settings lanes <site> <n>` on that box), or it is an older
   version, which offers none.
+* **`the number set at the other end holds for both directions`**: `auto`
+  here finds nothing while a number is set there. `wanderlan settings lanes
+  <site> auto` on that box lets the tunnel [find its
+  number](how-it-works.md#lanes-auto); a number set here too counts where it
+  is the smaller one.
+* **`lanes = auto: finds no number: …`**: why, such as a box of 1.5.0 or older
+  at the other end, no lane relay, or a strict reverse path filtering
+  (`sysctl net.ipv4.conf.all.rp_filter`; 2, loose, lets `auto` work). The
+  tunnel keeps four lanes then, or one without the relay.
+* **`lanes = auto: …; the next test waits for a transfer …`**: nothing has
+  filled the line for 20 s yet. That is no fault.
+* **`lanes = auto: …; compares 2 and 4 lanes right now (compared 5 times so
+  far)`**: a test takes 4 to 24 comparisons of 10 s each, and two tests have
+  to agree before the number changes. In between it says that it tests again
+  in some seconds, or waits for another measurement: the relay's connections
+  and `shape = auto` have their turn then.
 * **`UDP … belongs to network …`**, **`the tunnel port … leaves no port
-  for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5) is taken by
+  for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5, from the fifth lane on 61004 to 61015) is taken by
   something else, or its device could not be made; the lanes from there
   on are left out, lane 1 runs.
 * **`lanes off for … min more: …`**: no handshake on any lane within
@@ -527,8 +545,8 @@ devices' TCP connections through it:
   hello: its relay is not up yet, or its firewall drops TCP
   51824 inside), `no warm leg to the peer with a subflow on every lane
   yet` or `warm legs lack a lane's subflow` (a lane's join does not come
-  through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane
-  is down), `the peer refused the last splits: none for a while` (three
+  through: its firewall drops TCP 51825 to 51827, or 51804 to 51815, on
+  `wlg*`, or the lane is down), `the peer refused the last splits: none for a while` (three
   in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
   After a restart of one or both boxes this lasts some seconds (up to
   1.3.30 often 50 to 60 s); a connection opened meanwhile stays unsplit
@@ -554,9 +572,13 @@ devices' TCP connections through it:
   the programs: …`; `the programs are not in place yet` and `2 subflows
   began without it` pass within seconds of a start, or once a long
   transfer from before it ends; `large packets left with it, tried again
-  in a while`: ten minutes long, the log says when it began. `…; packets
+  in a while`: ten minutes long, the log says when it began; `lane 4: its
+  data got no answer twice in a short time, tried again in a while`: that
+  lane comes and goes, half a minute long. `…; packets
   without the MPTCP option`: it is in use both ways
-  ([how](how-it-works.md#the-legs-packets-without-the-mptcp-option)). `(5
+  ([how](how-it-works.md#the-legs-packets-without-the-mptcp-option)).
+  `(with it on lane 4: 1 subflow got no answer for a second)`: nothing gets
+  through on that lane now, the others go on without the option. `(5
   that did not fit dropped)` counts the packets the programs dropped
   because they did not belong to a subflow as it is now; TCP sends them
   again. Many of them, or transfers that stall, are worth a report: set
@@ -616,16 +638,19 @@ lane).
 On the box itself:
 
 * `ss -Mtni '( sport >= :51824 and sport <= :51827 ) or ( dport >=
-  :51824 and dport <= :51827 )'`: the legs (MPTCP) and their subflows
-  (TCP, one per lane, the lane being the relay port at either end), with
-  their round trip, window and retransmissions.
-* `ip mptcp endpoint show` (the three signal endpoints at the inner
-  address, ports 51825 to 51827, on a box that is the lane server of a
-  peer; none on one that is lane client to all, such as a client site), `ip mptcp limits show` (6 subflows, 3
-  accepted announcements at least), `sysctl net.mptcp.add_addr_timeout
+  :51824 and dport <= :51827 )'`: the legs (MPTCP) and their first four
+  subflows (TCP, the subflow being the relay port at either end), with
+  their round trip, window and retransmissions; those above the fourth
+  are at 51804 to 51815.
+* `ip mptcp endpoint show` (a signal endpoint at the inner address for each
+  possible subflow but the first on a lane server, ports 51825 to 51827 and from 51804 on),
+  `ip mptcp limits show` (at least 6 subflows and 3 accepted announcements
+  with legs of four subflows, 8 and 7 with eight, 30 and 15 with sixteen),
+  `sysctl net.mptcp.add_addr_timeout
   net.mptcp.blackhole_timeout` (1 and 0 while the relay runs), `ip rule
-  show` (priorities 1090 to 1097, `proto 88`, `iif lo` unless `rp_filter`
-  is strict) and `ip route show table all proto 88` (the lane tables).
+  show` (priorities from 1060 and from 1076 on, `proto 88`, `iif lo`
+  unless `rp_filter` is strict; up to 1.5.0 1090 to 1097) and `ip route
+  show table all proto 88` (the lane tables).
 * `nstat -az 'MPTcp*'`, the kernel's MPTCP counters: `MPTcpExtMPJoinSynRx`
   and `MPTcpExtMPJoinAckRx` count the joins of the lanes that came in,
   `MPTcpExtAddAddrDrop` the announcements dropped (a lane's subflow comes
@@ -672,7 +697,7 @@ attach to a report.
   routing rules (the breakout's, the lane relay's by port, those of the box
   interfaces), the MPTCP
   endpoints and limits, the lane relay's legs and subflows (`ss -Mtni` of
-  its ports 51824 to 51827 only) and the kernel's MPTCP counters (see
+  its ports 51824 to 51827 and 51804 to 51815 only) and the kernel's MPTCP counters (see
   [The lane relay](#the-lane-relay));
 * `systemctl-status.txt`, `journal.txt` (the journal of the daemon of the
   last two days) and `nft-ruleset.txt`.

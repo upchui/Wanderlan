@@ -10,6 +10,54 @@ use wanderlan_core::sys::tc::TcAction;
 
 use super::*;
 
+/// One shared WG watch. Only an early outer call can request a deferred
+/// turn. The ordinary and deferred paths consume the same deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatchAt {
+    Regular(Instant),
+    Auto(Instant),
+    Pending(Instant),
+}
+
+impl WatchAt {
+    pub(super) fn wake(self) -> Option<Instant> {
+        match self {
+            Self::Pending(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn enter(&mut self, now: Instant, deferred: bool) -> bool {
+        if deferred && self.wake().is_none() {
+            return false;
+        }
+        let (Self::Regular(at) | Self::Auto(at) | Self::Pending(at)) = *self;
+        if now < at {
+            if matches!(*self, Self::Auto(_)) {
+                *self = Self::Pending(at);
+            }
+            return false;
+        }
+        // Consume once, even on a failed read. Never chain retries.
+        *self = Self::Regular(now + WG_WATCH_EVERY);
+        true
+    }
+
+    fn lanes(gate: Instant, observed: Instant, any_auto: bool, defer: bool) -> Self {
+        let due = gate + LANE_WATCH_EVERY;
+        if !any_auto {
+            return Self::Regular(due);
+        }
+        // The last lane may have returned long after the gate.
+        let due = due.max(observed + LANE_WATCH_EVERY / 2);
+        if defer {
+            Self::Auto(due)
+        } else {
+            Self::Regular(due)
+        }
+    }
+}
+
 /// How old the FDB snapshot used for the status may be.
 const FDB_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -941,17 +989,40 @@ impl Controller {
         })
     }
 
+    // A fixed tunnel (even a single lane) must not be read more often
+    // because it shares a device with an automatic one. Check again at wake.
+    fn can_defer_watch(&self, spec: &wanderlan_core::desired::WgSpec) -> bool {
+        !spec.peers.is_empty()
+            && spec.peers.len() == spec.lane_tunnels.len()
+            && spec.peers.iter().all(|p| {
+                self.lane_laws.contains_key(&p.peer)
+                    && !self.lane_force.contains_key(&p.peer)
+                    && self.lane_auto_on(p.peer).is_ok()
+            })
+            && std::env::var_os(crate::lanes::FORCE_ENV).is_none()
+    }
+
     /// The WireGuard of the encrypted tunnels, every
     /// [`WG_WATCH_EVERY`]: keeps since when each peer may shake hands
     /// ([`Self::wg_ready_now`]), and logs a problem the status names once
     /// when it starts and the handshake that ends it ([`crate::wg_watch`]).
-    pub(super) async fn watch_wireguard(&mut self) {
+    pub(super) async fn watch_wireguard(&mut self, deferred: bool) {
         let now = Instant::now();
-        if now < self.wg_watch_next {
+        if !self.wg_watch_next.enter(now, deferred) {
             return;
         }
-        self.wg_watch_next = now + WG_WATCH_EVERY;
         let derived = self.derived();
+        if deferred
+            && !derived
+                .desired
+                .as_ref()
+                .and_then(|d| d.wireguard.first())
+                .is_some_and(|s| self.can_defer_watch(s))
+        {
+            // The mode changed while waiting. Leave the regular call due.
+            self.wg_watch_next = WatchAt::Regular(now);
+            return;
+        }
         // (No encrypted tunnel: nothing to look at.)
         let (Some(cfg), Some(spec)) = (
             &self.config,
@@ -988,11 +1059,6 @@ impl Controller {
             },
             None => None,
         };
-        // With lanes every second: a lane that stops is out of the steering
-        // a few seconds after the rules see it, not a watch later.
-        if !spec.lane_tunnels.is_empty() {
-            self.wg_watch_next = now + LANE_WATCH_EVERY;
-        }
         let lane_devices = if spec.lane_tunnels.is_empty() && spec.lanes.is_empty() {
             super::lanes::LaneDevices::new()
         } else {
@@ -1052,6 +1118,23 @@ impl Controller {
         }
         self.tick_lanes(&spec, (&links, generation), device.as_ref(), &lane_devices)
             .await;
+        if !spec.lane_tunnels.is_empty() {
+            // tick_lane_auto refreshed the laws and stamped the CPU counters
+            // after the whole series of WG reads. No retry on partial reads.
+            let any = !self.lane_laws.is_empty()
+                && spec.lane_tunnels.iter().any(|t| {
+                    self.lane_laws.contains_key(&t.peer) && !self.lane_force.contains_key(&t.peer)
+                });
+            let complete = any
+                && device.is_some()
+                && spec
+                    .lanes
+                    .iter()
+                    .all(|l| lane_devices.contains_key(&l.lane));
+            let observed = self.lane_moved.map_or_else(Instant::now, |(at, _)| at);
+            self.wg_watch_next =
+                WatchAt::lanes(now, observed, any, complete && self.can_defer_watch(&spec));
+        }
     }
 
     /// The local breakouts of this site as the status has them, without
@@ -1482,3 +1565,6 @@ impl Controller {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod watch_tests;

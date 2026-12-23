@@ -516,13 +516,19 @@ pub fn bridge_for(trunk: &str, default_trunk: &str, bridge: &str) -> String {
 pub struct Runtime {
     /// Tunnel interfaces shut down by the loop guard.
     pub blocked: BTreeSet<String>,
-    /// Measured path MTU per peer site.
+    /// Usable outer MTU per peer, after the local route checks.
     pub pmtu: BTreeMap<SiteId, u16>,
+    /// Entries in `pmtu` that are only local budgets so far. They bound
+    /// their own tunnel but are not measurements for the preliminary MSS.
+    pub provisional_pmtu: BTreeSet<SiteId>,
+    /// A smaller local limit still applies, even if the DF probes or
+    /// the test of fragments would allow larger packets.
+    pub mtu_held: BTreeSet<SiteId>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
-    /// MTU of the interface the tunnel to a peer site leaves by: the path
-    /// MTU is at most that, so it gives an MSS until the path is measured.
+    /// Interface MTU from the preliminary address lookup. UDP policy and
+    /// learned endpoints can send the actual packets another way.
     pub underlay_mtu: BTreeMap<SiteId, u16>,
     /// The peers whose tunnel leaves by an Ethernet interface (as the kernel
     /// routes its packets now): their tunnels get a UDP checksum
@@ -626,6 +632,11 @@ pub struct Runtime {
     /// What the peers offer of WireGuard lanes for their tunnel to this
     /// site, as their probes say it; a peer without an entry says nothing.
     pub peer_lanes: BTreeMap<SiteId, crate::lanes::LaneOffer>,
+    /// What this box tells the peers that read it about its lanes beyond
+    /// the offers ([`crate::lanes::LaneNote`]).
+    pub lane_notes: BTreeMap<SiteId, crate::lanes::LaneNote>,
+    /// The last note of each peer that told one.
+    pub peer_lane_notes: BTreeMap<SiteId, crate::lanes::LaneNote>,
     /// Lanes a tunnel keeps for a while beyond its agreement (devices and
     /// peers; no new flow goes there): after this box's offer for it
     /// dropped, the peer stops sending on them before they go.
@@ -758,8 +769,15 @@ impl Runtime {
     }
 
     /// The WireGuard lanes of the tunnel to `peer` both ends agree on
-    /// (lane 0 included; [`crate::lanes::agreed`]).
+    /// (lane 0 included): by the notes of both where both told one
+    /// ([`crate::lanes::there`]), else by the offers in the probes
+    /// ([`crate::lanes::agreed`]).
     pub fn lanes_agreed(&self, peer: SiteId) -> u8 {
+        if let (Some(own), Some(theirs)) =
+            (self.lane_notes.get(&peer), self.peer_lane_notes.get(&peer))
+        {
+            return crate::lanes::there(own, theirs);
+        }
         crate::lanes::agreed(
             self.lane_offers
                 .get(&peer)
@@ -1787,14 +1805,24 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 
 /// True for the interfaces wanderlan makes itself whose name tells it: the
 /// bridges of the other trunks, the tunnels, the breakouts, the box
-/// interfaces (the bridge of the default trunk can have any name; its alias
-/// tells it).
+/// interfaces, the veths of the lane relay, those of the detour of the split
+/// and of the timer of the bundling (the bridge of the default trunk can
+/// have any name; its alias tells it).
 pub fn is_own_name(name: &str) -> bool {
+    use crate::sys::{bundle, detour};
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
         || topology::is_wg_device(name)
         || crate::breakout::is_breakout_name(name)
         || crate::boxif::is_box_name(name)
+        || crate::relay::is_wlr_name(name)
+        || [
+            detour::SEND_DEVICE,
+            detour::BACK_DEVICE,
+            bundle::SEND_DEVICE,
+            bundle::BACK_DEVICE,
+        ]
+        .contains(&name)
 }
 
 /// How one family leaves: by the default route (`uplink` `None`) or out of
@@ -2127,14 +2155,14 @@ pub(crate) fn keyed(cfg: &Config, runtime: &Runtime) -> Runtime {
 
 /// MSS clamping per tunnel port: a fixed value from the configuration, or
 /// the value derived from the measured path MTU of the peer (with the outer
-/// header of the tunnel's family). Ports without a measurement use the
-/// smaller of the smallest measured value and the MTU of the interface
-/// towards the peer (the path cannot be larger), so no TCP connection
-/// starts unclamped. Rules apply to SYNs entering and leaving through the
+/// header of the tunnel's family). Until then take the smallest measured
+/// path, the preliminary interface MTU and any local budget into account.
+/// Rules apply to SYNs entering and leaving through the
 /// port, so both ends of a connection see the smaller value.
 fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSet<MssRule> {
     let measured: BTreeMap<&str, u16> = tunnels
         .iter()
+        .filter(|t| !runtime.provisional_pmtu.contains(&t.peer))
         .filter_map(|t| runtime.pmtu.get(&t.peer).map(|p| (t.name.as_str(), *p)))
         .collect();
     // The smallest measured path, for tunnels not measured yet.
@@ -2143,9 +2171,14 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
     for t in tunnels {
         let encap = t.encap;
         let fallback = smallest.map(|p| encap.mss_for_pmtu(p));
+        // A provisional local cap may lower the preliminary MSS, but
+        // never replaces a smaller measurement on another tunnel.
         let underlay = runtime
             .underlay_mtu
             .get(&t.peer)
+            .into_iter()
+            .chain(runtime.pmtu.get(&t.peer))
+            .min()
             .map(|m| encap.mss_for_pmtu(*m));
         let preliminary = match (fallback, underlay) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -2260,9 +2293,8 @@ fn bundle_tunnels(
 
 /// The tunnels that split frames larger than their path, with the limit.
 /// Those with lanes always (no lane depends on fragments of the path); of
-/// the others, with `auto`, those whose path loses fragments, and, whatever
-/// the test of the fragments says, those that bundle ([`bundle_room`]): that
-/// saves bytes on any path.
+/// the others, with `auto`, those whose path loses fragments, those still
+/// limited locally and those that bundle ([`bundle_room`]).
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
@@ -2272,6 +2304,7 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
                 || match cfg.local.fragments {
                     Fragments::Auto => {
                         t.encap.family.is_v6()
+                            || runtime.mtu_held.contains(&t.peer)
                             || runtime.fragments_lost.contains(&t.peer)
                             || bundle_room(t, runtime).is_some()
                     }
@@ -2615,6 +2648,16 @@ mod tests {
         // auto: only towards the peer whose path loses fragments.
         let d = derive(&cfg, &runtime);
         assert_eq!(d.frag, [(tunnel(&d, "buero"), 1446)].into());
+        // A local limit remains even after the test of fragments clears.
+        let held = Runtime {
+            fragments_lost: BTreeSet::new(),
+            mtu_held: [haus3].into(),
+            ..runtime.clone()
+        };
+        assert_eq!(
+            derive(&cfg, &held).frag,
+            [(tunnel(&d, "haus3"), 1346)].into()
+        );
         // inside: every peer whose path is too small for a full frame (one
         // not measured yet: as its interface, else 1500).
         cfg.local.fragments = Fragments::Inside;
@@ -2731,6 +2774,40 @@ mod tests {
         runtime.unbundlers.clear();
         let kept = derive(&cfg, &runtime);
         assert!(kept.whole.is_empty() && kept.wireguard[0].route_mtu.is_empty());
+    }
+
+    /// Two boxes that told each other a note on their lanes have what the
+    /// notes say, also more than the offers in the probes have room for; with
+    /// only one of the notes (an older peer, one on its way) the offers hold.
+    #[test]
+    fn the_notes_of_both_ends_take_the_place_of_their_offers() {
+        use crate::lanes::{LaneNote, LaneOffer};
+        let peer = SiteId::from("nat1");
+        let note = |set: u8| LaneNote {
+            can: 16,
+            legs: 4,
+            set,
+            cores: 4,
+            wants: 4,
+            active: 4,
+            flags: 0,
+        };
+        let mut runtime = Runtime::default();
+        assert_eq!(runtime.lanes_agreed(peer), 1);
+        runtime
+            .lane_offers
+            .insert(peer, LaneOffer::new(Some(12), 16));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 16));
+        assert_eq!(runtime.lanes_agreed(peer), 4);
+        runtime.lane_notes.insert(peer, note(12));
+        assert_eq!(runtime.lanes_agreed(peer), 4, "the peer told none");
+        runtime.peer_lane_notes.insert(peer, note(0));
+        assert_eq!(runtime.lanes_agreed(peer), 12);
+        assert_eq!(runtime.lanes_built(peer), 12);
+        runtime.peer_lane_notes.insert(peer, note(1));
+        runtime.lanes_kept.insert(peer, 12);
+        assert_eq!(runtime.lanes_agreed(peer), 1);
+        assert_eq!(runtime.lanes_built(peer), 12, "kept a while");
     }
 
     /// A tunnel with lanes never sends a frame too large for the path in
@@ -4004,6 +4081,32 @@ mod tests {
                 .iter()
                 .any(|r| r.comment() == "wl mss oif vx-buero ip 1306")
         );
+    }
+
+    #[test]
+    fn a_local_budget_is_not_a_measurement_for_the_preliminary_mss() {
+        let cfg = config("heim");
+        let mut runtime = Runtime::default();
+        let peer = SiteId::provisional("haus2");
+        runtime.provisional_pmtu.insert(peer);
+        runtime.pmtu.insert(peer, 1480);
+        runtime.pmtu.insert("buero".into(), 1400);
+        runtime.underlay_mtu.insert("haus3".into(), 1500);
+        let clamp = |runtime: &Runtime, port: &str| {
+            derive(&cfg, runtime)
+                .mss
+                .iter()
+                .find(|r| r.port == port && !r.ipv6)
+                .map(|r| r.mss)
+        };
+        assert_eq!(clamp(&runtime, "vx-haus2"), Some(1306));
+        runtime.pmtu.insert(peer, 1320);
+        assert_eq!(clamp(&runtime, "vx-haus2"), Some(1226));
+        // A low provisional limit belongs to that tunnel alone.
+        assert_eq!(clamp(&runtime, "vx-haus3"), Some(1306));
+        runtime.provisional_pmtu.remove(&peer);
+        assert_eq!(clamp(&runtime, "vx-haus3"), Some(1226));
+        assert_eq!(clamp(&runtime, "vx-buero"), Some(1306));
     }
 
     #[test]
