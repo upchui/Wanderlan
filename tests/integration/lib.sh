@@ -503,6 +503,9 @@ box_users() {
   x "$site" "(setsid $nobody nc -lk 7071 >/dev/null 2>&1 </dev/null &)"
   wait_for 10 "$site: a service of uid 65534 listens" \
     x "$site" "ss -Hltne | grep ':7071 ' | grep -q 'uid:65534'"
+  # (No lane relay takes a ping, which would send in root's name.)
+  check "a ping of uid 65534 on $site reaches $client through the tunnel" \
+    x "$site" "$nobody ping -c 1 -W 2 -I $at $to"
   check "a program of uid 65534 on $site reaches $client through the tunnel" \
     x "$site" "$nobody nc -z -w 3 -s $at $to 7070"
   check "a service of uid 65534 on $site answers $client through the tunnel" \
