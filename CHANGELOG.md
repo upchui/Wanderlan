@@ -2,6 +2,364 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.2] - not released yet
+
+Security fixes. Other users of a box no longer reach the tunnels, the
+members of a network and devices in its LANs have fewer ways to disturb
+other sites, and the APT repository and the installation commands check the
+signing key.
+
+- **Update every box, the servers and the sites that invite first.** Several
+  fixes are enforced by the server or the inviting site; an older one keeps
+  the old behaviour.
+- **Confirm the keys of sites added by hand**
+  (`wanderlan online <site> --identity <key>`).
+- **Check the APT keyring** of boxes set up with the earlier installation
+  commands (see the entry under Installation and releases).
+- **Run monitoring that probes the inner addresses as root**, and keep
+  monitoring of the API within its connection limits.
+- **Review the members of the group `wanderlan`**: they control the daemon
+  through its API.
+
+### Other users of the box
+
+- Other users of the box no longer reach the tunnels. Only root sends to the
+  inner addresses (240.0.0.0/4, except the box's own and the limited
+  broadcast 255.255.255.255) and to the peers of plain tunnels at their
+  tunnel port, and only root binds a port of wanderlan, of every network of
+  the box and from the start of the daemon; another user gets "operation not
+  permitted", or "address in use" for a port. Sockets of other users that
+  reached the tunnels before are closed. A monitoring agent that probes the
+  inner addresses has to run as root. Where the kernel has no cgroup
+  programs or no cgroup v2 hierarchy is mounted, `wanderlan status` and
+  `wanderlan check` warn, as they do where the guard covers only the cgroup
+  of a container. The unit loads `udp_diag` for this.
+- When a socket of another user holds a port of wanderlan,
+  `wanderlan status` names its protocol, port, uid and socket inode;
+  wanderlan cannot take the port back, so close that socket. A sweep that
+  leaves something is reported and tried again. A reservation of the ports
+  that fails is logged, and reported in the status where the cgroup programs
+  are missing.
+- New chains in the nftables tables `ip wanderlan` and `ip6 wanderlan` drop
+  what the box would forward into a WireGuard device of wanderlan, what it
+  sends to an inner address with IP options or from a socket of another user
+  than root, and what it sends to itself at the port of a plain tunnel.
+  Containers and hosts the box routes for no longer reach the inner
+  addresses, and nothing the box forwards or masquerades, and nothing
+  another user sends, reaches a plain tunnel's peer at its tunnel port. The
+  chains are written in a transaction of their own: where nftables refuses
+  them, the rest of the tables stays in place and the reconcile reports the
+  error. A downgrade removes them when the daemon stops cleanly; after a
+  crash or a kill, run `wanderland --cleanup` before the older version
+  starts.
+- The ports of wanderlan are reserved while the daemon runs
+  (`net.ipv4.ip_local_reserved_ports`): no other socket gets one of them as
+  its own port. Ports the box reserved before stay reserved, and the value
+  before comes back when the daemon stops.
+- The records of what the daemon changed on the box (sysctls of the
+  breakouts, RPS, the TCP congestion control, the IPv4 reassembly, clsact
+  qdiscs) are written with mode 0640, so the group `wanderlan` can no longer
+  change them. The daemon and `wanderland --cleanup` put back only values of
+  the kind wanderlan sets, also from records an older version wrote, and
+  ignore anything else in them. The lock of the daemon is open to root only
+  and never through a symbolic link, and the record of the lane relay is
+  checked when it is read.
+- The lane relay's own `proc`, which it needs for the settings of its
+  namespace, is read-only once they are made. Where the kernel or the
+  container (such as an unprivileged LXC container) refuses both a read-only
+  remount and an unmount of it, the relay stays off and `wanderlan status`
+  says why. The unit allows `umount2` for this.
+- wanderland sets `no_new_privs` itself at its start, also where it runs
+  outside its systemd unit.
+
+### Membership and identities
+
+- Only an invitation that names a site (`wanderlan invite --name <site>`)
+  lets a box take over the entry of that site when it no longer answers;
+  such an invitation carries no other rules. `wanderlan invite` says when
+  the name is that of an existing site, and names the role of a server where
+  the site is one. A reset box rejoins with such an invitation. Update every
+  site that invites.
+- A site added by hand no longer takes the key of the first box that
+  answers: it starts offline, and its key is taken once a user confirms it
+  (`wanderlan online <site> --identity <key>`, or `o` in the terminal UI),
+  or when it is added with
+  `wanderlan site add <name> <address> --identity <key>`. A change that is
+  refused confirms no key. `wanderlan status` shows the key a site offers,
+  and the identity of a box also before it is configured. Edits and files no
+  longer give a site a key. Confirm the keys of sites added by hand;
+  networks written by hand name the sites with the keys of their boxes.
+  Update every site; an older one still takes a key on trust.
+- Two sites whose identities collide (the same inner address, VNI or
+  WireGuard key, also with this box or with another network of the box) no
+  longer get a tunnel; the status names this as CRITICAL, and
+  `wanderlan status --json` lists them in the new field `collisions`.
+  Servers refuse such identities when a box joins, when a site is added with
+  `--identity` and when a key is confirmed. A peer whose WireGuard key
+  another peer announced first gets its tunnel once that peer announces
+  another key or leaves the network. The route to an inner address no longer
+  replaces the route of another interface. Update every server; an older one
+  still admits them.
+- A control channel ends as soon as the key of the peer is no identity,
+  before this side sends its own, and a key whose point has a torsion part
+  is no identity. Keys of real boxes are not affected.
+
+### Signed networks and sync
+
+- A client takes the signatures of parts it does not see on trust only from
+  its uplink: no longer from a client below it, and never for a change of
+  the settings of `[network]` besides the VLANs. Update every site that has
+  clients of its own.
+- A record signed by a key that belongs to no site no longer replaces a
+  valid signature, and refused records that a client sends no longer count
+  the revision of the network on. Update every server; an older server keeps
+  the old behaviour.
+- A site removed long ago can no longer come back with the signatures it had
+  before its removal, and a signed part no longer takes another state under
+  the same number. A server keeps the highest number of the history it let
+  go in its signatures file; older versions ignore that line. A network
+  merged from two changes that other servers signed with the same number is
+  still taken. Update every server.
+- A server takes the view of a client at most 64 revisions above its own,
+  and a view with the same content one revision on at most, so a client can
+  no longer push the revision of the network far ahead; a client takes the
+  revision its uplink gave its content. Update every server.
+- A network fetched from a server or the uplink is held to the same bound as
+  an announced one: a revision more than 2^20 above that of this site is not
+  taken, and the status of the peer says to reset the site whose revision is
+  wrong and let it join again. `wanderlan status` lists it as
+  `sync failed:`. Each site needs this version for it.
+- A hello of a peer whose identity is not known yet no longer counts the
+  revision of the network on; the revision of such a peer comes only with
+  its network, fetched.
+- A change made here no longer waits for or fails over a newer network that
+  this site does not fetch, such as one a client with a key announces, one
+  refused here or too far ahead, or one a server announced and did not
+  bring. The log names such a peer once an hour at most.
+- A network that nests tables, keys and arrays deeper than 32 levels is
+  refused before it is read; such a text from another site could end the
+  daemon. Valid configurations are not affected.
+
+### The control port, probes and joins
+
+- The control port serves 64 connections at once, together with the former
+  control ports: 8 from one IPv4 address or IPv6 /64, 32 from one IPv6 /48,
+  and the last 16 only from the addresses of known peers. A connection has 5
+  seconds until its request. Connections closed for these limits are logged
+  once a minute at most. A site or a joining box whose connection is closed
+  at once now says "closed the connection at once (busy or a firewall)", and
+  says that the other side runs an older wanderlan only where its probes say
+  so.
+- Join attempts count from their start: at most 5 per minute from one IPv4
+  address or IPv6 /64, and 20 from one IPv6 /48, that do not prove the
+  invitation code, and at most 120 a minute from everywhere together. A box
+  with the code gets its attempt back. Beyond that the joining box sees "too
+  many join attempts from this network; try again in a minute" or "too many
+  join attempts right now; try again in a minute".
+- A site derives the keys of identities claimed in probes at most 8 times a
+  second per IPv4 /24 or IPv6 /64, and 64 times a second in all.
+- A site answers hellos, probes that do not open, copies of probes and
+  probes of peers whose identity it does not know at most 4 times a second
+  per IPv4 /24, IPv6 /64 and /48, and 256 times a second in all. The
+  identity that answered this site's hello at a peer's address keeps its
+  answers whatever others claim from there. Hosts behind NAT64 or Teredo
+  count by their own IPv4 address.
+- Probes of an older version that arrive while the encrypted probes of a
+  peer count no longer mark the peer as running an older wanderlan. One that
+  names no version is only logged.
+- A former control port tells a peer the current ports at each of its
+  addresses, and a copied probe no longer suppresses that; there only hellos
+  are limited.
+- Answers in the clear on the control port and the answers to a join name
+  the release of wanderlan without the commit.
+
+### Clients behind NAT
+
+- A server tests whether it reaches a client directly only at the address
+  where the client answered its challenge, and challenges a client at once
+  where its probes come from (at most once a second per address). Copies of
+  a client's probes sent from elsewhere no longer run its tunnel direct to
+  that address or take the place of its own probes. Once a peer answered a
+  probe, only the probes of the run of its daemon that answered count. Right
+  after a server starts, a client tunnel that does not run direct shows
+  "nat: not tested yet" for a moment. Update every server.
+- Keepalives with the VNI of a client from other addresses no longer push
+  out the client's own endpoint: the entries from the address of its control
+  traffic are kept first, and the last endpoint at that address stays, so
+  the tunnel of the client no longer goes down.
+
+### Tunnels and paths
+
+- At the inner port of the encrypted tunnels the box takes only what a peer
+  sends into its own tunnel: from its inner address with the VNI of the
+  tunnel to it (chain `wl-input` of the table `ip wanderlan`). Before, a
+  member of the network could send into the tunnel between this box and
+  another peer. Where nftables refuses the rule, the other chains go in all
+  the same and the reconcile reports the error.
+- ICMP "fragmentation needed" and "packet too big" messages that report a
+  path MTU more than 80 bytes below the narrowest measured path to a peer
+  are dropped where they quote a UDP packet of a port of wanderlan, or a
+  packet that is neither TCP nor UDP or carries options. Before, a forged
+  message from anywhere lowered the path MTU towards a peer for ten minutes.
+  The floor is never above the measured path, and a peer without a
+  measurement keeps the default (1280 bytes, 1281 over IPv6). The rules are
+  in a chain of their own, `wl-pmtu`, written in a transaction of their own.
+  When such a message is dropped, the paths are measured again, at most once
+  in five minutes. A message that quotes the port of another service on the
+  box is not covered.
+- A copied old message of the compression table or of the send limit no
+  longer disturbs the current one.
+- With `shape = "auto"`, what one tunnel lends another of its send limit for
+  a loss goes back as soon as the loss turns out not to depend on the rate,
+  a pair of tunnels lends again at most once within two minutes, and a
+  tunnel that keeps reporting loss, real or not, no longer stops the other
+  tunnels of the box from raising their limits to their share of the upload.
+- The pacer reads a TCP window scale of 255 as 14, like any other value
+  above 14; before, the windows of such a connection were read unscaled.
+
+### Lanes and the lane relay
+
+- The lanes of a tunnel are no longer switched off because a NAT or a second
+  uplink moves the address of the peer; only a move of lane 0 to or from the
+  address of a lane counts.
+- The lane relay limits each peer to its share of the file descriptors of
+  the box (at least 64 splits and legs). Legs beyond the share are reset and
+  counted in the new status field `relay.capped`; while a peer is at its
+  share, new connections to it pass unsplit. A split header must arrive
+  completely within 5 seconds.
+- The lane relay no longer lets a split overwrite the relay entries of the
+  flow of another peer or of the connection of a local device.
+- The accept tasks and the splice workers of the lane relay end with their
+  listener and engine.
+
+### The loop guard and the trunks
+
+- The loop guard shuts a tunnel or trunk port down only while at least 1000
+  broadcast and multicast frames a second come in through it (the program of
+  every trunk port and tunnel counts them); addresses that move without such
+  a storm, or where that count cannot be read, only give a warning. A port
+  it shut down comes up again on its own after 1 minute, then twice as long
+  each time up to an hour; `wanderlan unblock` still takes it up at once.
+  `wanderlan status --json` has the new field `blocked_retry`, and the
+  overview shows a blocked port on one row.
+- The loop guard tracks at most 65536 addresses per bridge; a flood of new
+  source addresses no longer grows its memory without limit, and the count
+  that finds a storm is not affected by it.
+- On a trunk port that carries tagged VLANs beside its untagged one, frames
+  the bridge would forward out untagged with a VLAN tag inside are dropped;
+  before, a sender in the untagged VLAN could reach another VLAN on the next
+  switch. `wanderlan status`, the overview and the event log (once an hour
+  per trunk) name them; `--json` has `hop_drops` and `hop_seen` per trunk.
+
+### UPnP and NAT-PMP at a breakout
+
+- The NAT-PMP socket of a breakout's gateway no longer shares its port with
+  other sockets on the box; SSDP still does. Where the NAT-PMP port is
+  taken, UPnP keeps running, the status says why NAT-PMP does not answer,
+  and it is tried again every 30 seconds.
+- A device keeps its UPnP and NAT-PMP ports only while the device check
+  finds it or its own checked NAT-PMP requests show that it is there; a port
+  renewed over UPnP no longer counts.
+- A device holds at most four UPnP connections at once, all its addresses
+  together; more are answered with 503.
+- A UPnP request still under way when its gateway stops no longer changes
+  anything.
+- A UPnP gateway reports changes of its devices at most once a second.
+
+### The breakout check and the devices
+
+- The breakout check holds the learned gateway of a device while the device
+  uses it; another gateway takes over only after 30 seconds.
+- IPv6 routers of a breakout VLAN are learned only from advertisements valid
+  by RFC 4861, and a VLAN learns at most 16 new routers an hour; the status
+  of the breakout, `wanderlan status` and the terminal UI say when that
+  share is used up (`routers6_full`).
+- Verdict lines of the breakout check are limited to one per second per
+  router.
+- The DHCP watch without BPF reads at most 1040 frames of each tap per pass
+  and keeps at most 16 waiting requests per client.
+- At most 8192 device names are kept; a known name never gives way to a new
+  one, and a new name comes only where there is room.
+
+### The API
+
+- The API socket takes at most 64 connections, 16 per user; root gets 4 more
+  of both. A request line must end within 10 s once it started. A client is
+  disconnected when more than 8 MiB or 1024 messages wait for it, or when it
+  leaves a message unread for 30 s; `wanderlan log -f` and the terminal UI
+  connect again. A refused connection gets an error with `"closed": true`,
+  which the command line and the terminal UI show as a refusal, and
+  `wanderlan check` reports CRITICAL. Monitoring that keeps many connections
+  open must stay within these limits.
+- The history `subscribe` sends takes 4 MiB at most; where it would take
+  more, it starts with a warning that says how many older events are left
+  out. An API connection that waits for its next request keeps at most 64
+  KiB of the memory of a long request line.
+- The answer to `mac_table` holds the newest 16384 entries at most; where
+  there are more, `status` gives the total in the new field
+  `mac_table_total`. The MAC view of the terminal UI shows "N of M", and
+  `wanderlan macs` and `wanderlan vlan` say so on stderr; their JSON is
+  unchanged.
+
+### What other sites write to the terminal
+
+- Texts from other sites show format characters and other default ignorable
+  characters as `?`; variation selectors and joiners within emoji stay.
+- Events and the journal keep at most 2048 characters of a message, and a
+  reason another site gives for a refusal at most 1 KiB; longer texts end in
+  `…`.
+
+### The terminal UI
+
+- The terminal UI draws once for a burst of events or answers instead of
+  once per message, so it keeps up with a busy network.
+- The overview of the terminal UI gives its header about a third of the
+  window at most, so the peers stay in view however many problems are
+  listed; it keeps the problems first and says how many lines it leaves out.
+  It now also shows identities that collide, the guard of other users and
+  identities not confirmed yet.
+- The terminal UI wraps text by terminal columns in linear time, handles
+  large lists without quadratic scans, and cleans the journal lines it shows
+  while the daemon is not reachable.
+
+### The command line
+
+- `wanderlan support` leaves out networks whose names are not valid and
+  names the archive after the host when the site name is not valid;
+  errors.txt lists what was left out.
+
+### Installation and releases
+
+- The installation commands in the README install the signing key of the
+  repository only after checking its fingerprint
+  (`F6C4 00CF 318B FD47 E3A6  B8A7 7BC2 D7AE 6699 82D4`). A box set up with
+  the earlier commands keeps working; check that
+  `gpg --show-keys /usr/share/keyrings/wanderlan.gpg` shows exactly this
+  key, else run the first command of the README again (see
+  [Installation](docs/installation.md)).
+- A publication first checks the APT repository as published against the
+  signing key: InRelease must carry exactly one good signature of it, the
+  indices the hashes it signs, every file in the pool must be a package they
+  list, and no other file may be on the branch; otherwise nothing is
+  published. A branch without InRelease is published only with an empty
+  pool, or with `APT_BOOTSTRAP=1` set by hand (see docs/releases.md).
+- The release workflows keep no token in their checkouts: only the commands
+  that push the tag and the APT repository get it, and the signing of the
+  repository runs without network and sees the packages read-only.
+- The workflows run their actions at fixed commits, and the builds and tests
+  start from images at fixed digests; maintainers update them as described
+  in docs/development.md. Dependabot proposes new versions of the actions
+  and the crates every week, and a daily audit with cargo-deny (deny.toml)
+  checks the crates for advisories, yanked versions, licenses and sources.
+
+### Crates
+
+- serde_json goes to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659; none applied to the way wanderlan uses it), and the
+  crate toml to 1.2.3.
+- The lock holds no yanked crate versions: serde 1.0.230, pin-project-lite
+  0.2.19, ecdsa 0.17.1.
+
 ## [1.5.1] - 2026-12-23
 
 ### Before you upgrade from 1.5.0

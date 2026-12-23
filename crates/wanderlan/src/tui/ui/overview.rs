@@ -465,7 +465,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
         ));
     }
     // Sites added by hand: the identity their box offers waits for a user
-    // to confirm it; one online without any came from before 1.4.1.
+    // to confirm it; one online without any came from before 1.5.1.
     for peer in status.peers.iter().filter(|p| p.offered_identity.is_some()) {
         lines.push((
             Weight::Warning,
