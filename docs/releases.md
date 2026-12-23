@@ -2,7 +2,8 @@
 
 # Maintainers: releases and the APT repository
 
-Publishing is automatic: every push to `main` whose CI run is green (fmt,
+Publishing is automatic, unless an approval is asked for
+([below](#approving-a-publication)): every push to `main` whose CI run is green (fmt,
 clippy, tests, packages for amd64 and arm64 with a smoke test, integration
 tests, systemd test) is published by `publish.yml`:
 
@@ -68,13 +69,54 @@ the package `<version>` in the repository forever; on any other commit it
 fails. To start a new version line, set e.g. `1.4.0` in `Cargo.toml`: the
 next push is 1.4.0, the one after it 1.4.1.
 
-One-time setup (done for this repository):
+## Approving a publication
+
+Both jobs that sign, `APT repository` in `publish.yml` and in
+`release.yml`, name the GitHub environment `apt`. An environment without
+rules changes nothing: every green push is published as described above,
+and GitHub creates the environment on the first run. With the settings
+below a person approves each publication first, and until then neither the
+tag `apt/<version>` nor the signing key is touched. So a push to `main` with
+somebody else's hands on it does not reach the boxes on its own.
+
+Under Settings → Environments → `apt`:
+
+1. "Required reviewers": the maintainers who may approve. Leave "Prevent
+   self-review" off while there is only one: nobody else could approve
+   their pushes.
+2. Turn off "Allow administrators to bypass configured protection rules".
+3. "Deployment branches and tags": "Selected branches and tags", with the
+   branch `main` (`publish.yml`) and the tag `v*` (`release.yml`). A
+   workflow on another branch that names the environment then gets
+   nothing.
+4. "Environment secrets": add `APT_GPG_PRIVATE_KEY`, and
+   `APT_GPG_PASSPHRASE` if the key has one. After the next publication
+   went through, delete both under Settings → Secrets and variables →
+   Actions. This step counts: a secret of the repository is there for
+   every workflow on every branch, without an approval.
+
+A waiting run is approved on its page (Actions → the run → "Review
+deployments"), after a look at the commits since the last tag `apt/*`.
+Pushes that wait side by side carry the same version number, so approve the
+newest, which has the commits of the others, and reject the rest; an older
+one approved later is refused, since the number is taken. CI keeps the
+packages for 7 days: after that the publication stops before its tag, and
+CI has to run again (or the next push brings the commits along). An
+approval is worth as much as the account that gives it: a classic token
+with the scope `repo`, or a fine-grained one that may write deployments,
+approves as well, so do not leave such a token of a reviewer on machines
+that build or push.
+
+## Setup
+
+One-time (done for this repository; the approval above is a choice):
 
 1. Create the signing key (RSA 4096) outside the repository with
    `scripts/gen-apt-key.sh ~/wanderlan-apt-key` and commit its public part
    as `key.gpg`. Current fingerprint:
    `F6C4 00CF 318B FD47 E3A6  B8A7 7BC2 D7AE 6699 82D4`.
-2. Store `private.asc` as the repository secret `APT_GPG_PRIVATE_KEY` and
+2. Store `private.asc` as the secret `APT_GPG_PRIVATE_KEY` of the
+   environment `apt` (above; a secret of the repository works too) and
    keep a backup offline; without it a publication stops and changes nothing.
 3. GitHub Pages: "Deploy from a branch", branch `gh-pages`, folder `/`.
 
@@ -93,4 +135,5 @@ Locally: `scripts/build.sh` (with `WANDERLAN_VERSION=…` for a specific
 version), `scripts/smoke-test.sh dist <package version>`,
 `scripts/test-apt-repo.sh` (the repository script with a throwaway key),
 `scripts/test-version.sh` (the numbering, the previous version and the tag
-`apt/<version>` in throwaway repositories).
+`apt/<version>` in throwaway repositories), `scripts/test-workflows.sh`
+(every job that signs names the environment `apt`).

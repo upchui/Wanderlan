@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Creates the signing key of the APT repository (RSA 4096, no expiry) in
-# Docker. The private key must never be committed: store it as the GitHub
-# secret APT_GPG_PRIVATE_KEY and keep a backup offline.
+# Docker. The private key must never be committed: store it as the secret
+# APT_GPG_PRIVATE_KEY of the GitHub environment apt (docs/releases.md) and
+# keep a backup offline.
 #
 # Usage: scripts/gen-apt-key.sh <output-dir>
 #   <output-dir>/private.asc  armored private key (for the secret)

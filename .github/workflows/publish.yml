@@ -6,7 +6,8 @@ name: Publish
 # apt/<version> first, which scripts/version.sh counts on from (the commits
 # after it are the next version); then the installation from the
 # repository is tested. A push is one version, however many commits it brings.
-# Nothing to do by hand: pushing to main is enough.
+# Nothing to do by hand: pushing to main is enough, unless the environment
+# apt of the repository asks for an approval first (docs/releases.md).
 on:
   workflow_run:
     workflows: [CI]
@@ -24,6 +25,9 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
+    # Holds the signing key, and its rules decide who has to approve before
+    # this job starts, so before the tag. Without any it changes nothing.
+    environment: apt
     permissions:
       actions: read
       contents: write

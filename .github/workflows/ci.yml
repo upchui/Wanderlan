@@ -71,6 +71,8 @@ jobs:
         run: scripts/test-apt-repo.sh
       - name: Version numbering
         run: scripts/test-version.sh
+      - name: The signing key stays in the environment apt
+        run: scripts/test-workflows.sh
 
   build:
     name: build ${{ needs.version.outputs.version }} (${{ needs.version.outputs.commit }})

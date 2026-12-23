@@ -14,7 +14,7 @@ inputs:
     description: Commit message on gh-pages
     required: true
   signing-key:
-    description: Armored private signing key (secret APT_GPG_PRIVATE_KEY)
+    description: Armored private signing key (secret APT_GPG_PRIVATE_KEY of the environment apt)
     required: false
     default: ""
   passphrase:
@@ -35,7 +35,7 @@ runs:
         APT_GPG_PRIVATE_KEY: ${{ inputs.signing-key }}
       run: |
         if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
-          echo "::error title=APT signing key missing::The repository secret APT_GPG_PRIVATE_KEY is not set. Add the armored private key under Settings > Secrets and variables > Actions (see docs/releases.md). Nothing was published."
+          echo "::error title=APT signing key missing::The secret APT_GPG_PRIVATE_KEY is neither in the environment apt nor in the repository. Add the armored private key under Settings > Environments > apt (see docs/releases.md). Nothing was published."
           exit 1
         fi
     - name: Build the repository tools image

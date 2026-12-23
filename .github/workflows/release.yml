@@ -93,6 +93,7 @@ jobs:
     name: APT repository
     needs: [version, release]
     runs-on: ubuntu-24.04
+    environment: apt   # the signing key, and an approval if it asks for one
     permissions:
       contents: write
     steps:
