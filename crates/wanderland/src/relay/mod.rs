@@ -196,6 +196,9 @@ pub struct NetInput {
     /// The splits and legs each peer may have here (`relay_share` in
     /// `local.toml`); `None`: as many as the descriptors leave room for.
     pub share: Option<u32>,
+    /// A server here has to answer to the MAC of the device that asked
+    /// (`relay_mac_check` in `local.toml`).
+    pub mac_check: bool,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -1137,6 +1140,12 @@ impl Relay {
             lanes: on_lanes,
             ipv6,
             ipv6_why,
+            past: self
+                .inner
+                .splitter
+                .as_ref()
+                .map(|s| s.past(peer))
+                .unwrap_or_default(),
             ipv6_splits: count.v6,
             outages: outages.count,
             outage_ms: (outages.count > 0)
@@ -1623,6 +1632,7 @@ mod tests {
             segments: BTreeMap::new(),
             unrelayed: BTreeMap::new(),
             share: None,
+            mac_check: true,
         }
     }
 

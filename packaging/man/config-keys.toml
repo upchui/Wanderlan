@@ -630,7 +630,7 @@ Whether ICMP messages that a packet was too big are dropped where they \
 would lower the path MTU of the packets of wanderlan below what this box \
 measured: `"on"` they are, and the paths are measured again; `"off"`: every \
 such message counts, also a forged one. Older versions refuse a local.toml \
-with this key or the one below. `wanderlan settings pmtu-guard`."""
+with this key or the two below. `wanderlan settings pmtu-guard`."""
 
 [[table.key]]
 key = "relay_share"
@@ -642,6 +642,19 @@ once at most: `"auto"` what the open files of the daemon leave room for, \
 shared alike among the peers, at least 64; a number: that many for each \
 peer. The lower number of the two boxes counts; new connections beyond it \
 go through the tunnel unsplit. `wanderlan settings relay-share`."""
+
+[[table.key]]
+key = "relay_mac_check"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+Whether the lane relay opens a connection to a server at this site only \
+where the server answers to the MAC of the device that asked: `"on"`: a \
+device cannot connect with the address of another one of its VLAN; one that \
+sends from another MAC than it is answered at (a router with VRRP or CARP, \
+some bonded network cards) goes past the relay, at the speed of one lane. \
+`"off"`: every answer counts, only where every device of the VLANs is \
+trusted. `wanderlan settings relay-mac-check`."""
 
 [[table.key]]
 key = "priority"

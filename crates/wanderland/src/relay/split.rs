@@ -20,7 +20,15 @@
 //!   address and port connects to the server (3 s); the outcome is the
 //!   reply; on OK the splicing both ways. B does not ask whether the next
 //!   hop is local (v0): what the header names is connected, a server behind
-//!   another tunnel takes that tunnel unsplit.
+//!   another tunnel takes that tunnel unsplit. The server's answer counts
+//!   only where it goes to the MAC the device's SYN came from
+//!   ([`DivValue::check`]): else the split is refused
+//!   ([`Status::OtherMac`]), and A leaves the connections of that MAC alone
+//!   for [`PAST_FOR`] ([`Splitter::go_past`]). So a device gets nothing here
+//!   under the address of another one that it would not get without the
+//!   relay. (A router with a shared address, or a host that sends from
+//!   another port than it receives at, loses one connection that way, and
+//!   the relay's speed.)
 //! - The end: the entries of a flow stay [`LINGER`] after its end (late
 //!   segments), [`FAIL_LINGER`] after a split that failed before its
 //!   splicing (the reset of its socket goes out through them) or that was
@@ -64,11 +72,12 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
+use wanderlan_core::breakout::mac_text;
 use wanderlan_core::relay::{
     self, Header, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
-    AnyFlow, DivKey, DivKey6, DivValue, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
+    AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
     RelayMaps, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
@@ -101,6 +110,12 @@ pub const FAIL_LINGER: Duration = Duration::from_secs(5);
 /// how long.
 pub const TRIP_AFTER: u32 = 3;
 pub const TRIP_FOR: Duration = Duration::from_secs(30);
+/// How long the connections of a device a server answered at another MAC go
+/// past the relay ([`Splitter::go_past`]).
+const PAST_FOR: Duration = Duration::from_secs(24 * 3600);
+/// The first and the longest wait between two looks at whether the server
+/// answered to another MAC ([`Splitter::other_mac`]).
+const LOOK: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(200));
 /// How long a prune waits for the workers to reset the splits.
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 /// How long a leg that answered a header with a refusal stays open (the
@@ -149,6 +164,9 @@ struct Ctx {
     vlan: u16,
     device: SocketAddr,
     server: SocketAddr,
+    /// The MAC the device's SYN came from (a router's, where it is behind
+    /// one).
+    mac: [u8; 6],
     /// The flow into the relay (held), its entries, and their times.
     keys: FlowKeys,
     div_t: u64,
@@ -266,6 +284,8 @@ struct View {
     /// (`relay_share`).
     share: Option<u32>,
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
+    /// The server's answers are not looked at ([`NetInput::mac_check`]).
+    unchecked: bool,
 }
 
 /// A listener of the interception: its network VLAN (bridge, VLAN) and
@@ -434,6 +454,7 @@ impl Splitter {
             let mut v = lock(&self.view);
             v.own = input.map(|i| i.own);
             v.share = input.and_then(|i| i.share);
+            v.unchecked = input.is_some_and(|i| !i.mac_check);
             v.tunnels = input
                 .map(|i| {
                     i.peers
@@ -1067,6 +1088,7 @@ impl Splitter {
             vlan,
             device,
             server,
+            mac: inj.dst,
             keys,
             div_t: div.t,
             inj_t: inj.t,
@@ -1279,6 +1301,8 @@ impl Splitter {
             wlr: veth.wlr,
             rv_mac: veth.rv_mac,
             vx: tunnel.vx,
+            check: !lock(&self.view).unchecked,
+            other: false,
             t,
         };
         let inj = InjValue {
@@ -1303,6 +1327,7 @@ impl Splitter {
             vlan,
             device,
             server,
+            mac: header.device_mac,
             keys,
             div_t: t,
             inj_t: t,
@@ -1332,13 +1357,18 @@ impl Splitter {
             debug!("Lane relay: the MSS of {what}: {e}");
         }
         let socket = TcpSocket::from_std_stream(std::net::TcpStream::from(onward));
-        let connected = timeout(CONNECT_WAIT, socket.connect(server)).await;
-        let (status, icmp_type, icmp_code) = match &connected {
-            Ok(Ok(_)) => (Status::Ok, 0, 0),
-            Ok(Err(e)) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
-            Err(_) => relay::connect_status(None),
+        let connected = tokio::select! {
+            biased;
+            c = timeout(CONNECT_WAIT, socket.connect(server)) => Some(c),
+            () = self.other_mac(&keys) => None,
         };
-        let Ok(Ok(conn)) = connected else {
+        let (status, icmp_type, icmp_code) = match &connected {
+            Some(Ok(Ok(_))) => (Status::Ok, 0, 0),
+            Some(Ok(Err(e))) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
+            Some(Err(_)) => relay::connect_status(None),
+            None => (Status::OtherMac, 0, 0),
+        };
+        let Some(Ok(Ok(conn))) = connected else {
             // (The entries stay a while: a late SYN-ACK of the server gets
             // the relay's reset.)
             self.forget_after(&ctx, FAIL_LINGER);
@@ -1347,8 +1377,9 @@ impl Splitter {
                 "Lane relay: {what}: {} ({})",
                 status.as_str(),
                 match connected {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
+                    Some(Ok(Err(e))) => e.to_string(),
+                    Some(_) => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
+                    None => format!("than {}", mac_text(&ctx.mac)),
                 }
             );
             refuse(
@@ -1362,6 +1393,10 @@ impl Splitter {
             );
             return;
         };
+        // (Where that fails, its frames go on being checked.)
+        if let Err(e) = self.maps.opened(&keys, &div) {
+            debug!("Lane relay: {what}: its entry stays to be checked: {e}");
+        }
         if let Err(e) =
             sock::split_options(&stream, split_opts(SplitSocket::Leg, self.settings.nodelay))
         {
@@ -1407,6 +1442,71 @@ impl Splitter {
         );
         // (The split counts for the peer from now on.)
         drop(held);
+    }
+
+    /// Until the server answered the connection of `keys` at another MAC than
+    /// the device's: B1 says so in the entry.
+    async fn other_mac(&self, keys: &FlowKeys) {
+        let (mut wait, longest) = LOOK;
+        loop {
+            tokio::time::sleep(wait).await;
+            if let Ok(Some(div)) = self.maps.div_keys_of(keys)
+                && div.other
+            {
+                return;
+            }
+            wait = (wait * 2).min(longest);
+        }
+    }
+
+    /// The server of the split `ctx` of a device here answered to another
+    /// MAC than the one its SYN came from: the new connections from this MAC
+    /// in this VLAN go past the relay for [`PAST_FOR`].
+    fn go_past(&self, ctx: &Ctx) {
+        let (net, vlan) = match &ctx.keys {
+            FlowKeys::V4(d, _) => (d.net, d.vlan),
+            FlowKeys::V6(d, _) => (d.net, d.vlan),
+        };
+        let key = FdbKey {
+            net,
+            vlan,
+            mac: ctx.mac,
+        };
+        let until = now_ns().saturating_add(u64::try_from(PAST_FOR.as_nanos()).unwrap_or(u64::MAX));
+        match self.maps.set_past(key, until) {
+            Ok(true) => info!(
+                "Lane relay: {} answers {} at another MAC than {}, which it sends from in VLAN {vlan}: the connections from there go past the relay for {} h",
+                ctx.server.ip(),
+                ctx.device.ip(),
+                mac_text(&ctx.mac),
+                PAST_FOR.as_secs() / 3600
+            ),
+            Ok(false) => {}
+            Err(e) => debug!("Lane relay: {} not put past it: {e}", mac_text(&ctx.mac)),
+        }
+    }
+
+    /// The devices here whose new connections to `peer` go past the relay
+    /// (the status).
+    pub fn past(&self, peer: Ipv4Addr) -> Vec<String> {
+        let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
+        let Some(tunnel) = tunnel else {
+            return Vec::new();
+        };
+        let mut past: Vec<FdbKey> = self
+            .maps
+            .past()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, until)| {
+                k.net == tunnel.bridge && tunnel.vlans.contains(&k.vlan) && *until > now_ns()
+            })
+            .map(|(k, _)| k)
+            .collect();
+        past.sort_unstable();
+        past.iter()
+            .map(|k| format!("{} in VLAN {}", mac_text(&k.mac), k.vlan))
+            .collect()
     }
 
     /// The buffers of a new split's leg `leg` and its connection in the LAN:
@@ -1517,6 +1617,7 @@ impl Splitter {
         if ctx.side == Side::Device {
             // (The peer's own refusals count, not the server's answers.)
             match &end.how {
+                How::Refused(r) if r.status == Status::OtherMac => self.go_past(&ctx),
                 How::Refused(r) => self.refused(
                     ctx.peer,
                     !matches!(

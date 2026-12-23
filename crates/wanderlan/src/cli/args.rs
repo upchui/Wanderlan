@@ -1389,6 +1389,11 @@ pub enum SettingName {
     /// among the peers) or a number (16 to 1000000). The lower number of the
     /// two boxes counts. New ones beyond it go through the tunnel unsplit.
     RelayShare,
+    /// Whether the lane relay opens a connection to a server at this site
+    /// only where the server answers to the MAC of the device that asked:
+    /// on, or off (a device can use the address of another one of its VLAN;
+    /// for routers with a shared address that need the speed of all lanes).
+    RelayMacCheck,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
     Priority,

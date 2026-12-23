@@ -241,6 +241,9 @@ pub(super) const MAP_RL_FDB: i32 = 25;
 pub(super) const MAP_RL_DIV6: i32 = 34;
 pub(super) const MAP_RL_INJ6: i32 = 35;
 pub(super) const MAP_RL_READY6: i32 = 36;
+/// The devices whose connections go past the lane relay
+/// ([`super::relay_hook::PAST_MAP`]).
+pub(super) const MAP_RL_PAST: i32 = 56;
 /// The maps of the breakout check ([`super::fwcheck_hook`]): the gateways
 /// of the devices ([`crate::fwcheck::GW_MAP`]), the tests waiting for an
 /// answer ([`crate::fwcheck::PROBE_MAP`]) and how many wait

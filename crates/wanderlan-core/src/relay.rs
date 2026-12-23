@@ -948,6 +948,9 @@ pub enum Status {
     Policy,
     /// A header of another version (or none).
     Version,
+    /// The server answers to another MAC than the one the device's SYN came
+    /// from (1.5.2 on; an older box counts it as a refusal of the peer).
+    OtherMac,
     /// A status of a later version.
     Other(u8),
 }
@@ -964,6 +967,7 @@ impl Status {
             Self::Busy => 5,
             Self::Policy => 6,
             Self::Version => 7,
+            Self::OtherMac => 8,
             Self::Other(b) => b,
         }
     }
@@ -979,6 +983,7 @@ impl Status {
             5 => Self::Busy,
             6 => Self::Policy,
             7 => Self::Version,
+            8 => Self::OtherMac,
             b => Self::Other(b),
         }
     }
@@ -994,6 +999,7 @@ impl Status {
             Self::Busy => "busy",
             Self::Policy => "policy",
             Self::Version => "version",
+            Self::OtherMac => "the server answers to another MAC",
             Self::Other(_) => "unknown",
         }
     }

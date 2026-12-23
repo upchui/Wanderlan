@@ -609,6 +609,19 @@ devices' TCP connections through it:
   addresses of IPv6 in brackets (`split … [fd00::31]:40000 →
   [fd00::2]:443 (VLAN 20) over …`).
 
+* **`…; the plain way for 02:… in VLAN 10 (servers answer to another
+  MAC)`**: the new connections of this device pass unsplit, at the speed of
+  one lane, for 24 hours after a server at the other site answered it at
+  another MAC than the one it sends from; the log names the server (`Lane
+  relay: 192.0.2.5 answers 192.0.2.3 at another MAC than …`). Expected
+  behind a router with a shared address (VRRP, CARP) and with network cards
+  that share the load without LACP: with one MAC for both ways (LACP, or
+  active-backup) such a host is split again after a restart of the daemon.
+  Else another device has the same address: the MAC in the ARP table of the
+  server (`ip neigh`) is the one that has it there. The first connection is
+  reset; see [The server has to mean this
+  device](how-it-works.md#the-lane-relay). `wanderlan settings
+  relay-mac-check off` at the site of the servers turns the check off.
 * **`…; packets with the MPTCP option (…)`** at the end of `on`: the
   packets of the legs are whole, 28 bytes less of data in each, with why:
   `the peer does not take them: 1.3.31 or older, or off there` (update

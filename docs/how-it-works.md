@@ -1998,8 +1998,33 @@ their MACs and VLAN and hands them to the tunnel's way in); the server's
 answers to the device go into B's relay (B1 of B's tunnel). B tries for
 10 s (a lost SYN is sent again after 1, 3 and 7 s) and answers A with a
 status of 8 bytes before any byte of the server: OK, or refused,
-unreachable, timeout, busy or policy, on which A resets the device's
-connection.
+unreachable, timeout, busy, policy or another MAC (next), on which A resets
+the device's connection.
+
+**The server has to mean this device.** The relay gives a device nothing
+it would not get without it. Until the connection to the server is open, B1
+of B's tunnel takes an answer of the server only where it goes to the MAC
+the device's SYN came from. An answer to another MAC goes into the tunnel
+as without the relay, to whoever has the address there, B refuses the
+split, and A resets the device's connection. So a device that uses the
+address of another one opens no connection through the relay, as long as
+the server knows the right MAC of that address. This also meets devices
+that do nothing wrong but send from another MAC than they are answered at:
+a router with a shared address (VRRP, CARP, HSRP) whose frames carry the MAC
+of its port, a network with one gateway out and another one back, or a host
+with several ports that sends from one and receives at another (load
+balancing without LACP, as `balance-alb`). After the first refusal A
+therefore leaves the new connections of that MAC in that VLAN alone for 24
+hours: they work and pass unsplit, at the speed of one lane. The status
+names it (`the plain way for 02:00:5e:00:53:01 in VLAN 10 …`), and the log
+says which server answered it. A restart of the daemon forgets it: the next
+such connection is reset once again. Where such a device needs the speed of all
+lanes and every device of its VLAN is trusted, `relay_mac_check = "off"` at
+the site of the servers (`wanderlan settings relay-mac-check off`) takes
+every answer; restart the daemon at the device's site then, so that it
+forgets the refusal. An open connection is not looked at any more, so one that moves to another MAC goes on, and it costs its packets
+nothing. A MAC that moves to another port or site, and VLANs with another
+number at the other site, are no matter here.
 
 **IPv6.** A device's connection of IPv6 is split the same way, with
 maps of its own in the kernel (those of IPv4 are as before). The legs

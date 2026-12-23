@@ -14,8 +14,9 @@ use std::time::Duration;
 use super::{
     ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
     LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, PathGuard,
-    Priority, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm,
-    TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts,
+    Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error, family_name,
+    format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -69,6 +70,8 @@ pub enum Setting {
     PmtuGuard,
     /// How many connections the lane relay carries for one peer at most.
     RelayShare,
+    /// Whether the lane relay looks at the MAC a server here answers to.
+    RelayMacCheck,
     /// The classes of VLANs in the shaper.
     Priority,
     /// How a tunnel without a fixed number of WireGuard lanes finds its
@@ -80,7 +83,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -104,6 +107,7 @@ impl Setting {
         Self::UserGuard,
         Self::PmtuGuard,
         Self::RelayShare,
+        Self::RelayMacCheck,
         Self::Priority,
         Self::LaneCount,
         Self::Lanes(LaneKey::Min),
@@ -140,6 +144,7 @@ impl Setting {
             Self::UserGuard => "user_guard",
             Self::PmtuGuard => "pmtu_guard",
             Self::RelayShare => "relay_share",
+            Self::RelayMacCheck => "relay_mac_check",
             Self::Priority => "priority",
             Self::LaneCount => "lanes",
             Self::Lanes(key) => key.key(),
@@ -165,6 +170,7 @@ impl Setting {
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::RelayMacCheck => RelayMacCheck::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Lanes(LaneKey::Cpu) => vec!["on", "off"],
             _ => Vec::new(),
         }
@@ -222,6 +228,8 @@ pub enum Value {
     PmtuGuard(PathGuard),
     /// [`Setting::RelayShare`].
     RelayShare(RelayShare),
+    /// [`Setting::RelayMacCheck`].
+    RelayMacCheck(RelayMacCheck),
     /// [`Setting::Priority`]: all of them.
     Priority(BTreeMap<u16, Priority>),
     /// [`Setting::Lanes`]: its value as [`LaneSettings::set`] reads it.
@@ -282,6 +290,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::UserGuard => Value::UserGuard(choice(text, default)?),
         Setting::PmtuGuard => Value::PmtuGuard(choice(text, default)?),
         Setting::RelayShare => Value::RelayShare(choice(text, default)?),
+        Setting::RelayMacCheck => Value::RelayMacCheck(choice(text, default)?),
         Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
         Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
         Setting::LaneCount if default || text == "auto" => Value::LaneCount(None),
@@ -540,6 +549,18 @@ pub fn apply(
                 "The lane relay carries at most, for each peer: {}",
                 share.label()
             )
+        }
+        Value::RelayMacCheck(check) => {
+            local.relay_mac_check = check;
+            match check {
+                RelayMacCheck::On => {
+                    "The lane relay takes the answer of a server here only at the MAC of the device that asked"
+                }
+                RelayMacCheck::Off => {
+                    "The lane relay takes every answer of a server here: a device can use the address of another one of its VLAN"
+                }
+            }
+            .to_string()
         }
         Value::Priority(classes) => {
             local.priority = classes;
@@ -1389,6 +1410,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::RelayShare => marked(
             &local.relay_share.label(),
             local.relay_share == RelayShare::default(),
+        ),
+        Setting::RelayMacCheck => marked(
+            local.relay_mac_check.label(),
+            local.relay_mac_check == RelayMacCheck::default(),
         ),
         Setting::Priority => format!(
             "{}{}",

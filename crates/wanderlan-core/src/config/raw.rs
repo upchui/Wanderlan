@@ -31,7 +31,7 @@ use serde_spanned::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
-use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayShare, UserGuard};
+use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard};
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -292,6 +292,7 @@ struct RawLocal {
     user_guard: Option<Spanned<String>>,
     pmtu_guard: Option<Spanned<String>>,
     relay_share: Option<Spanned<RawLimit>>,
+    relay_mac_check: Option<Spanned<String>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
@@ -2315,6 +2316,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 .ok()
         })
         .unwrap_or_default();
+    let relay_mac_check: RelayMacCheck = choice(&mut lw, "relay_mac_check", raw.relay_mac_check);
     // The classes of VLANs in the shaper.
     let mut priority = std::collections::BTreeMap::new();
     if let Some(table) = raw.priority {
@@ -2400,6 +2402,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         user_guard,
         pmtu_guard,
         relay_share,
+        relay_mac_check,
         priority,
         interfaces,
         tunnel_interfaces,

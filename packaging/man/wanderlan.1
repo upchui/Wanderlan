@@ -777,6 +777,9 @@ Whether ICMP messages that a packet was too big are dropped where they would low
 \fBrelay\-share\fR
 How many connections the lane relay of this box carries for one peer at once at most: auto (what the open files of the box allow, shared among the peers) or a number (16 to 1000000). The lower number of the two boxes counts. New ones beyond it go through the tunnel unsplit.
 .TP
+\fBrelay\-mac\-check\fR
+Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: on, or off (a device can use the address of another one of its VLAN; for routers with a shared address that need the speed of all lanes).
+.TP
 \fBpriority\fR
 The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
 .TP
@@ -1510,10 +1513,13 @@ When a port the loop guard shut down comes up again on its own: \fB"auto"\fR aft
 Whether other users of this box are kept from the tunnels: \fB"on"\fR only root sends to the inner addresses (240.0.0.0/4) and to the peers of plain tunnels, and only root binds a port of wanderlan (needs cgroup programs in the kernel). \fB"off"\fR: every user can, for a program without root that has to reach the inner addresses. The box has one guard: with several networks it goes once each of them has "off". \fBwanderlan settings user\-guard\fR. Default: \fBon\fR.
 .TP
 \fBpmtu_guard\fR = \fI"on" or "off"\fR
-Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of the packets of wanderlan below what this box measured: \fB"on"\fR they are, and the paths are measured again; \fB"off"\fR: every such message counts, also a forged one. Older versions refuse a local.toml with this key or the one below. \fBwanderlan settings pmtu\-guard\fR. Default: \fBon\fR.
+Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of the packets of wanderlan below what this box measured: \fB"on"\fR they are, and the paths are measured again; \fB"off"\fR: every such message counts, also a forged one. Older versions refuse a local.toml with this key or the two below. \fBwanderlan settings pmtu\-guard\fR. Default: \fBon\fR.
 .TP
 \fBrelay_share\fR = \fI"auto", or connections (16 to 1000000)\fR
 How many connections the lane relay of this box carries for one peer at once at most: \fB"auto"\fR what the open files of the daemon leave room for, shared alike among the peers, at least 64; a number: that many for each peer. The lower number of the two boxes counts; new connections beyond it go through the tunnel unsplit. \fBwanderlan settings relay\-share\fR. Default: \fBauto\fR.
+.TP
+\fBrelay_mac_check\fR = \fI"on" or "off"\fR
+Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: \fB"on"\fR: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. \fB"off"\fR: every answer counts, only where every device of the VLANs is trusted. \fBwanderlan settings relay\-mac\-check\fR. Default: \fBon\fR.
 .TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.

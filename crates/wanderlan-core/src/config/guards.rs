@@ -1,5 +1,6 @@
 //! What the guards of this box do on their own, and how far (`loop_guard`,
-//! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`, only in
+//! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`,
+//! `relay_mac_check`, only in
 //! `local.toml`).
 
 use std::fmt;
@@ -306,6 +307,52 @@ impl FromStr for RelayShare {
     }
 }
 
+/// Whether the lane relay opens a connection to a server here only where the
+/// server answers to the MAC of the device that asked (`relay_mac_check`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RelayMacCheck {
+    /// It does: a device cannot use the address of another one.
+    #[default]
+    On,
+    /// It takes every answer: a device that sends from another MAC than it
+    /// is answered at keeps the speed of all lanes.
+    Off,
+}
+
+impl RelayMacCheck {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::On, Self::Off];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "on (a server has to answer to the MAC of the device that asked)",
+            Self::Off => "off (a device can use the address of another one)",
+        }
+    }
+}
+
+impl FromStr for RelayMacCheck {
+    type Err = String;
+
+    /// `on` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not on or off"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +404,11 @@ mod tests {
         ] {
             assert_eq!(share.to_string().parse(), Ok(share));
         }
+        for check in RelayMacCheck::ALL {
+            assert_eq!(check.as_str().parse(), Ok(check));
+            assert_eq!(check.label().parse(), Ok(check));
+        }
+        assert!("auto".parse::<RelayMacCheck>().is_err());
         for bad in ["", "0", "often", "-1", "100000001"] {
             assert!(bad.parse::<LoopLimit>().is_err(), "{bad}");
         }

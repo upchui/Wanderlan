@@ -1875,6 +1875,8 @@ pub struct Local {
     pub pmtu_guard: super::PathGuard,
     /// How many connections the lane relay carries for one peer at most.
     pub relay_share: super::RelayShare,
+    /// Whether the lane relay looks at the MAC a server here answers to.
+    pub relay_mac_check: super::RelayMacCheck,
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,

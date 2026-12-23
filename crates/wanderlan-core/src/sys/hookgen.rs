@@ -3512,7 +3512,7 @@ mod tests {
                         Some(Reg::Map(MAP_RL_INJ6)) => (48, 32),
                         Some(Reg::Map(MAP_RL_READY | MAP_RL_READY6 | MAP_RL_CNT)) => (4, 0),
                         Some(Reg::Map(MAP_RL_VETH)) => (8, 0),
-                        Some(Reg::Map(MAP_RL_FDB)) => (12, 0),
+                        Some(Reg::Map(MAP_RL_FDB | MAP_RL_PAST)) => (12, 0),
                         // (The breakout check's: the tests' values are
                         // the daemon's, the programs write into them.)
                         Some(Reg::Map(MAP_FW_GW)) => (

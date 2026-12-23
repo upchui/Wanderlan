@@ -2272,6 +2272,14 @@ pub struct RelayStatus {
     /// Of `splits`, those of IPv6.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
+    /// The devices here (`<MAC> in VLAN <n>`, by the MAC they send from)
+    /// whose new connections go the plain way: a server answered to another
+    /// MAC than that, so the other box refused a split of theirs. A router
+    /// with a shared address (VRRP, CARP), a host that sends from another
+    /// port than it receives at (teaming), or one with the address of
+    /// another device. For a day; none from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<String>,
     /// The packets of the legs go without the MPTCP option both ways, each
     /// with 28 bytes more of data (both boxes take them so), on every lane
     /// whose data gets answers; false: with it, or on some lane that carries
@@ -2427,6 +2435,12 @@ impl RelayStatus {
             (Some(false), Some(why)) => out.push_str(&format!("; IPv4 only ({why})")),
             (Some(false), None) => out.push_str("; IPv4 only"),
             (None, _) => {}
+        }
+        if !self.past.is_empty() {
+            out.push_str(&format!(
+                "; the plain way for {} (servers answer to another MAC)",
+                self.past.join(", ")
+            ));
         }
         match (self.short, &self.short_why) {
             (Some(true), Some(why)) => out.push_str(&format!(
@@ -5198,6 +5212,17 @@ mod tests {
             replaced.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
         );
+        // The devices that go past the relay.
+        let past = RelayStatus {
+            past: vec![
+                "02:00:5e:00:53:01 in VLAN 10".into(),
+                "02:00:5e:00:53:02 in VLAN 20".into(),
+            ],
+            ..on.clone()
+        };
+        assert!(past.text().ends_with(
+            "; the plain way for 02:00:5e:00:53:01 in VLAN 10, 02:00:5e:00:53:02 in VLAN 20 (servers answer to another MAC)"
+        ));
         // The box's TCP memory: said where new connections go the plain
         // way now or did.
         let mut memory = RelayMemory {

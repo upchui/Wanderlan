@@ -14,7 +14,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::box_interface::BoxInterfaces;
-use super::guards::{LoopLimit, LoopReturn, PathGuard, UserGuard};
+use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
@@ -503,6 +503,10 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     }
     if let Some(n) = local.relay_share.count() {
         let _ = writeln!(out, "relay_share = {n}");
+    }
+    if local.relay_mac_check != RelayMacCheck::default() {
+        let check = local.relay_mac_check.as_str();
+        let _ = writeln!(out, "relay_mac_check = \"{check}\"");
     }
     if let Some(n) = local.box_lanes {
         let _ = writeln!(out, "lanes = {n}");

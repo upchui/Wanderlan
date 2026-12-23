@@ -1064,6 +1064,7 @@ impl Controller {
             segments,
             unrelayed,
             share: cfg.local.relay_share.count(),
+            mac_check: cfg.local.relay_mac_check == config::RelayMacCheck::On,
         })
     }
 

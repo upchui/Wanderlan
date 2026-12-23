@@ -1075,6 +1075,12 @@ impl Form {
                 "connections the lane relay carries for one peer at most: auto (by the open files of the box) or a number",
                 l.relay_share.to_string(),
             ),
+            setting_choice(
+                Setting::RelayMacCheck,
+                "Relay MAC check",
+                "on: a server here has to answer to the MAC of the device that asked; off: every answer counts",
+                l.relay_mac_check.as_str(),
+            ),
             Field::text(
                 Setting::Priority.key(),
                 "Priority",
@@ -3794,6 +3800,7 @@ mod tests {
                 "user_guard",
                 "pmtu_guard",
                 "relay_share",
+                "relay_mac_check",
                 "priority",
                 "lanes",
                 "lanes_min",

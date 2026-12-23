@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 33] = [
+pub const ROWS: [SettingRow; 34] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -179,6 +179,12 @@ pub const ROWS: [SettingRow; 33] = [
         label: "Relay share",
         scope: Scope::Local,
         help: "How many connections the lane relay of this box carries for one peer at once at most. auto: what the open files the box allows leave room for, shared alike among the peers, at least 64. Or a number (16 to 1000000) for each peer. The lower number of the two boxes counts. New connections beyond it go through the tunnel unsplit, on one lane.",
+    },
+    SettingRow {
+        key: "relay_mac_check",
+        label: "Relay MAC check",
+        scope: Scope::Local,
+        help: "Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked. on: a device cannot connect with the address of another one of its VLAN. One that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) has a connection reset once, then its connections go past the relay for 24 hours, at the speed of one lane. off: every answer counts, and such a device keeps the speed of all lanes; only where every device of the VLANs is trusted.",
     },
     SettingRow {
         key: "priority",
