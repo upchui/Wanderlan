@@ -1104,7 +1104,7 @@ prev_strict=no
 if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
@@ -1165,19 +1165,23 @@ else
   nothing_out
 fi
 strict_again
-if [ "$prev_strict" = yes ] && prev_is lt 1.5.1~; then
-  # 1.5.0 does not know the settings of `lanes = auto`: with one of them it
-  # has no network either. (For a later version: a setting that came after it.)
-  check "beta sets the fewest lanes, which $prev_ver does not know" \
-    x beta "wanderlan settings lanes-min 3 --confirm"
+# A local setting that $prev_ver does not know yet: with it that version has
+# no network. (For a later version: a setting that came after it.)
+newer=""
+if [ "$prev_strict" = yes ]; then
+  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"; fi
+fi
+if [ -n "$newer" ]; then
+  newer_key=${newer% *}
+  check "beta sets $newer, which $prev_ver does not know" x beta "wanderlan settings $newer --confirm"
   cursor=$(journal_cursor beta)
   apt_get "beta: apt-get installs $prev_ver with that set" \
     beta install --allow-downgrades "$DEBS/prev.deb"
   wait_for 30 "beta ($prev_ver) names the setting" \
-    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .lanes_min"'
+    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .${newer_key//-/_}"'
   nothing_out
   strict_again
-  check "beta takes it back" x beta "wanderlan settings lanes-min default --confirm"
+  check "beta takes it back" x beta "wanderlan settings $newer_key default --confirm"
 fi
 check "beta gives the address up" x beta "wanderlan interface remove 20 --confirm"
 check "beta takes its own settings back" \
