@@ -1191,7 +1191,6 @@ pub async fn run(args: Args) -> Result<()> {
         crate::tuning::restore_all();
         crate::congestion::restore_all();
         crate::reasm::restore_all();
-        crate::reasm::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1214,6 +1213,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
     crate::tuning::restore_all();
     crate::congestion::restore_all();
+    crate::reasm::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();

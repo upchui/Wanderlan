@@ -121,6 +121,11 @@ All notable changes to wanderlan are documented in this file.
   `PREROUTING`, on the bridge) no longer see these downloads; the uploads
   from a tagged trunk they never saw. Rules for what the box routes hold as
   before, and without `br_netfilter` nothing changes.
+- A box puts the limits of its IPv4 reassembly (`net.ipv4.ipfrag_time`,
+  `ipfrag_high_thresh` and `ipfrag_max_dist`, widened for encrypted tunnels)
+  back itself when it stops. Since 1.3.30 only the cleanup after the service
+  (`wanderland --cleanup`) and the next start did: without systemd, in a
+  container for example, they stayed as wanderlan had set them.
 
 ## [1.5.0] - 2026-12-22
 
