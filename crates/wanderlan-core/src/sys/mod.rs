@@ -52,6 +52,7 @@ pub mod pace;
 pub mod pacer;
 pub mod pacer_fq;
 pub mod prio;
+pub mod record;
 pub mod rehash;
 pub mod relay_hook;
 pub mod relay_net;

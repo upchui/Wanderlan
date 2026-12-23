@@ -87,6 +87,12 @@ fn main() -> ExitCode {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
     }
+    // No program the daemon starts gets more than it has (as under the
+    // unit's NoNewPrivileges, also without it): before any other thread.
+    if let Err(e) = caps::no_new_privs() {
+        eprintln!("wanderland: {e}");
+        return ExitCode::FAILURE;
+    }
     // First of all: on a kernel too old nothing of the box is touched. (The
     // cleanup runs on any.)
     if !args.cleanup
@@ -315,13 +321,23 @@ const LOCK: &str = "/run/wanderlan/wanderland.lock";
 /// Takes the lock at `path` that makes sure only one daemon runs.
 fn lock(path: &Path) -> anyhow::Result<File> {
     use anyhow::Context as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let dir = path.parent().unwrap_or_else(|| Path::new("/run"));
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    // Only root: whoever can open the lock can hold it and keep the daemon
+    // from starting. Older versions left it writable by the group. (A
+    // symbolic link there is refused: the mode would go to its target.)
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
+        .and_then(|file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(file)
+        })
         .with_context(|| format!("cannot open {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -350,6 +366,38 @@ mod tests {
         let again = lock(&path);
         assert!(again.is_ok(), "the lock is free again");
         drop(again);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_root_may_open_the_lock_even_where_it_was_open_to_the_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wl-lock-mode-{}", std::process::id()));
+        let path = dir.join("wanderland.lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let held = lock(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symbolic_link_in_place_of_the_lock_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wl-lock-link-{}", std::process::id()));
+        let path = dir.join("wanderland.lock");
+        let target = dir.join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let e = lock(&path).unwrap_err();
+        assert!(format!("{e:#}").contains("cannot open"), "{e:#}");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the target stays as it was");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

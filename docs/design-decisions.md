@@ -285,10 +285,13 @@
   veth pair per VLAN. Making it (`unshare(CLONE_NEWNET)`) needs
   `CAP_SYS_ADMIN`, and under the unit's read-only `/proc/sys`
   (`ProtectKernelTunables=yes`, which stays) its settings need a `proc`
-  of its own in a mount namespace of its own. So the unit grants
+  of its own in a mount namespace of its own. Once they are made, that
+  `proc` is made read-only (or taken away where a remount is refused;
+  where neither works, the relay stays off): every thread of the daemon
+  reaches the mounts of that thread. So the unit grants
   `CAP_SYS_ADMIN` beside `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_BPF`,
-  allows those two namespaces (`RestrictNamespaces=net mnt`) and the call
-  `mount`; the daemon makes the namespace first of all, in a thread of its
+  allows those two namespaces (`RestrictNamespaces=net mnt`) and the calls
+  `mount` and `umount2`; the daemon makes the namespace first of all, in a thread of its
   own, before any other thread, and then that thread and the main one
   drop the capability for good (effective, permitted, inheritable, and so
   ambient); every thread made afterwards has none of it. It drops it also

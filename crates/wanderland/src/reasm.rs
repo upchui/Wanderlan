@@ -49,7 +49,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::logging::log_change;
 
@@ -94,6 +94,17 @@ struct Limits {
     /// [`DIST`], fragments (`None`: not read, or a record of 1.3.30).
     #[serde(default)]
     dist: Option<u64>,
+}
+
+impl Limits {
+    /// True if the limits are within what a box plausibly has. The record
+    /// is not trusted beyond that: older versions wrote it writable by the
+    /// group.
+    fn plausible(&self) -> bool {
+        (1..=3600).contains(&self.time)
+            && (1..=1 << 30).contains(&self.high)
+            && self.dist.is_none_or(|d| d <= 1 << 16)
+    }
 }
 
 /// The limits of the box: the sysctls, or a test's.
@@ -396,12 +407,9 @@ fn save(path: &Path, record: Option<&Record>) -> std::io::Result<()> {
             _ => Ok(()),
         };
     };
-    let tmp = path.with_extension("new");
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| serde_json::to_string_pretty(record).map_err(std::io::Error::other))
-        .and_then(|text| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, path))
+    serde_json::to_string_pretty(record)
+        .map_err(std::io::Error::other)
+        .and_then(|text| wanderlan_core::sys::record::write(path, text.as_bytes()))
 }
 
 /// What an earlier run wrote down and could not put back itself, put back
@@ -412,6 +420,11 @@ fn restore_from(knob: &impl Knob, path: &Path) -> (Option<String>, Option<Record
         return (None, None);
     };
     match serde_json::from_str::<Record>(&text) {
+        Ok(r) if !r.before.plausible() || !r.set.plausible() => {
+            warn!("{}: not a record of wanderlan, ignored", path.display());
+            let _ = save(path, None);
+            (None, None)
+        }
         Ok(r) if r.boot_id == crate::tuning::boot_id() && r.netns == netns() => {
             let (said, done) = put_back(knob, &r, true);
             if !done {
@@ -699,6 +712,22 @@ mod tests {
         };
         assert!(put_back(&knob, &record, true).1);
         assert_eq!(knob.now(), limits(30, MIB4, 64));
+    }
+
+    #[test]
+    fn a_record_of_the_reassembly_with_implausible_limits_is_not_put_back() {
+        let record = record_path("implausible");
+        let knob = Fake::new(1, HIGH_MAX);
+        let r = Record {
+            boot_id: crate::tuning::boot_id(),
+            netns: netns(),
+            before: limits(30, u64::MAX, 64),
+            set: knob.now(),
+        };
+        save(&record, Some(&r)).unwrap();
+        assert_eq!(restore_from(&knob, &record), (None, None));
+        assert_eq!(knob.now().high, HIGH_MAX);
+        assert!(!record.exists());
     }
 
     /// What an earlier run left goes back at the next start where the

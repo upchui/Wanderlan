@@ -220,13 +220,18 @@ fn sysctls() -> (Vec<String>, Vec<String>) {
     let read_only = failed
         .iter()
         .any(|(_, e)| e.raw_os_error() == Some(libc::EROFS));
-    if read_only {
-        match own_proc() {
-            Ok(()) => failed = write_sysctls(Path::new("/proc/sys")),
-            Err(e) => failed.push(("(a proc of its own)".into(), e)),
-        }
-    }
-    let (missing, failed): (Vec<_>, Vec<_>) =
+    let own = read_only
+        && match own_proc() {
+            Ok(()) => {
+                failed = write_sysctls(Path::new("/proc/sys"));
+                true
+            }
+            Err(e) => {
+                failed.push(("(a proc of its own)".into(), e));
+                false
+            }
+        };
+    let (missing, mut failed): (Vec<_>, Vec<_>) =
         failed.into_iter().partition(|(name, e)| may_miss(name, e));
     // (A namespace without all of IPv6's settings has no IPv6: the relay
     // splits IPv4 only there.)
@@ -240,6 +245,11 @@ fn sysctls() -> (Vec<String>, Vec<String>) {
         ] {
             let _ = std::fs::write(Path::new("/proc/sys").join(name), "1");
         }
+    }
+    // The thread lives as long as the daemon, and every thread of the
+    // daemon reaches its mounts: its own proc does not stay writable.
+    if own && let Err(e) = seal_proc() {
+        failed.push(("(its own proc read-only)".into(), e));
     }
     let said = |v: Vec<(String, io::Error)>| -> Vec<String> {
         v.into_iter()
@@ -288,6 +298,37 @@ pub(crate) fn own_proc() -> io::Result<()> {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             std::ptr::null(),
         ))
+    }
+}
+
+/// Makes this thread's own `proc` ([`own_proc`]) read-only, or takes it
+/// away where a remount is refused.
+#[allow(unsafe_code)]
+fn seal_proc() -> io::Result<()> {
+    let flags = libc::MS_REMOUNT
+        | libc::MS_BIND
+        | libc::MS_RDONLY
+        | libc::MS_NOSUID
+        | libc::MS_NODEV
+        | libc::MS_NOEXEC;
+    // SAFETY: plain system calls with a constant C string; they change this
+    // thread's mounts only.
+    unsafe {
+        if libc::mount(
+            std::ptr::null(),
+            c"/proc".as_ptr(),
+            std::ptr::null(),
+            flags,
+            std::ptr::null(),
+        ) == 0
+        {
+            return Ok(());
+        }
+        let remount = io::Error::last_os_error();
+        if libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH) == 0 {
+            return Ok(());
+        }
+        Err(remount)
     }
 }
 
@@ -829,4 +870,38 @@ pub fn attach_assign(ns: &RelayNs, rv: u32, prog: &OwnedFd) -> Result<OwnedFd, S
         .map_err(|e| format!("the relay's program: {e}"))?;
     ns.run(move || tcx::link_create(rv, Direction::Ingress, prog.as_fd(), None))?
         .map_err(|e| format!("attach the relay's program to rv #{rv}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    mod in_kernel {
+        use super::super::*;
+
+        /// The relay's thread lives as long as the daemon, and every thread
+        /// of the daemon reaches its mounts through `/proc/self/task`: a proc
+        /// of its own is read-only once its settings are made.
+        #[test]
+        #[ignore = "needs CAP_SYS_ADMIN"]
+        fn the_relay_thread_keeps_no_writable_proc() {
+            let ns = RelayNs::spawn().expect("the relay's namespace (CAP_SYS_ADMIN)");
+            let task = ns
+                .run(|| std::fs::read_link("/proc/thread-self"))
+                .unwrap()
+                .unwrap();
+            let tid = task.file_name().unwrap().to_string_lossy().into_owned();
+            let own_mounts = std::fs::read_link(format!("/proc/self/task/{tid}/ns/mnt")).unwrap()
+                != std::fs::read_link("/proc/self/ns/mnt").unwrap();
+            if !own_mounts {
+                eprintln!("/proc/sys is writable here: the relay keeps no proc of its own");
+                return;
+            }
+            let path = format!("/proc/self/task/{tid}/root/proc/sys/net/ipv4/ip_forward");
+            let opened = std::fs::OpenOptions::new().write(true).open(&path);
+            assert_eq!(
+                opened.err().and_then(|e| e.raw_os_error()),
+                Some(libc::EROFS),
+                "{path}"
+            );
+        }
+    }
 }

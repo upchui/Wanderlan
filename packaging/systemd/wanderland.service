@@ -136,8 +136,9 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=bpf
-# The proc of the lane relay's namespace (see CAP_SYS_ADMIN above).
-SystemCallFilter=mount
+# The proc of the lane relay's namespace (see CAP_SYS_ADMIN above): it is
+# mounted, then made read-only, or taken away where that is refused.
+SystemCallFilter=mount umount2
 # The pacer waits for the programs that may still read a control before
 # it writes the next one (an RCU grace period).
 SystemCallFilter=membarrier

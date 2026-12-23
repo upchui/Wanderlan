@@ -356,7 +356,7 @@ fn start_waits(state_dir: &std::path::Path) -> bool {
         return true;
     }
     // (Not noted: the next start waits, this one as well.)
-    std::fs::write(&path, boot).is_err()
+    wanderlan_core::sys::record::write(&path, boot.as_bytes()).is_err()
 }
 
 #[cfg(test)]
@@ -379,7 +379,8 @@ mod tests {
         std::fs::write(dir.join(MARKER), "another boot").unwrap();
         assert!(!start_waits(&dir));
         assert!(start_waits(&dir));
-        assert!(start_waits(&dir.join("not there")));
+        // A state directory that cannot be one: nothing noted, it waits.
+        assert!(start_waits(&dir.join(MARKER)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
