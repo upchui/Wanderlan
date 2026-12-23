@@ -674,6 +674,11 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
+    /// When the ports the loop guard shut down come up again.
+    loop_retries: fdb_guard::Retries,
+    /// The frames with a VLAN tag inside the trunk ports dropped, as the
+    /// rounds read them.
+    hops: crate::storm::HopWatch,
     /// The ICMP messages the guard of the path MTU dropped, as the rounds
     /// read them ([`Self::watch_pmtu`]).
     pmtu: PmtuWatch,
@@ -1500,6 +1505,8 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
+            loop_retries: fdb_guard::Retries::default(),
+            hops: crate::storm::HopWatch::default(),
             pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
@@ -3978,15 +3985,29 @@ impl Controller {
                     let to = peer
                         .as_deref()
                         .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
-                    let hint = format!(
-                        "{}{to}: the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)",
-                        report.hint
-                    );
+                    let why = if report.loop_found && report.storm.is_none() {
+                        "several addresses move, but the broadcasts through the port could not be counted; it stays up"
+                    } else if report.loop_found {
+                        "several addresses move, but no storm of broadcasts comes with them (forged ones?); the port is blocked once one does"
+                    } else {
+                        "the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)"
+                    };
+                    let hint = format!("{}{to}: {why}", report.hint);
                     self.suspects.insert((report.mac, report.vlan), (now, hint));
                     self.events
                         .emit(Level::Warn, peer.as_deref(), report.message);
                 } else if self.runtime.blocked.insert(report.port.clone()) {
-                    // How to take it up again once the loop is fixed.
+                    // When it comes up on its own, and how at once once the
+                    // loop is fixed.
+                    let (after, count) = self
+                        .loop_retries
+                        .block(&report.port, std::time::Instant::now());
+                    let again = api::BlockedRetry {
+                        port: report.port.clone(),
+                        seconds: after.as_secs(),
+                        count,
+                    }
+                    .again();
                     let net = if self.network == api::DEFAULT_NETWORK {
                         String::new()
                     } else {
@@ -3994,7 +4015,7 @@ impl Controller {
                     };
                     let what = peer.as_deref().unwrap_or(report.port.as_str());
                     let text = format!(
-                        "{}; once the loop is fixed: `wanderlan {net}unblock {what}` (or confirm a change)",
+                        "{}; up {again}, at once with `wanderlan {net}unblock {what}` once the loop is fixed (or confirm a change)",
                         report.message
                     );
                     self.events.emit(Level::Warn, peer.as_deref(), text);
@@ -4455,6 +4476,26 @@ impl Controller {
         self.tell_lanes(Instant::now());
         // A client tells its server what its breakouts do.
         self.report_breakouts().await;
+        // The ports the loop guard shut down come up again on their own
+        // (it shuts them down again, for longer, while the loop is there).
+        let mut released = false;
+        for (port, count) in self.loop_retries.due(std::time::Instant::now()) {
+            if self.runtime.blocked.remove(&port) {
+                let n = api::BlockedRetry {
+                    port: port.clone(),
+                    seconds: 0,
+                    count,
+                }
+                .ordinal();
+                self.events.info(format!(
+                    "{port} is up again after its {n} shutdown by the loop guard"
+                ));
+                released = true;
+            }
+        }
+        if released {
+            self.reconcile().await;
+        }
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
         // The shapers lifted for a measurement come back.
@@ -4824,6 +4865,7 @@ impl Controller {
         self.tell_bundles();
         self.watch_storms().await;
         self.watch_pmtu().await;
+        self.watch_hops().await;
         self.watch_guard();
         if let Err(e) = result {
             let msg = e.to_string();
@@ -6358,6 +6400,37 @@ impl Controller {
         }
     }
 
+    /// The frames the trunk ports of this network dropped as they would have
+    /// left untagged with a VLAN tag inside: an event per port at most once
+    /// an hour ([`crate::storm::HopWatch`]).
+    async fn watch_hops(&mut self) {
+        let Ok(counts) = self.sys.hook_counts().await else {
+            return;
+        };
+        let due = self.hops.feed(&counts, std::time::Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let trunks: Vec<String> = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.local.trunk.clone())
+            .unwrap_or_default();
+        let links = self.links(Duration::from_secs(5)).await.unwrap_or_default();
+        for (index, dropped) in due {
+            let Some(link) = links.iter().find(|l| l.index == index) else {
+                continue;
+            };
+            if trunks.contains(&link.name) {
+                self.events.warn(format!(
+                    "Trunk {}: {dropped} frame{} with a VLAN tag inside dropped as they would have left untagged (a sender in the untagged VLAN tried to reach a tagged one)",
+                    link.name,
+                    if dropped == 1 { "" } else { "s" }
+                ));
+            }
+        }
+    }
+
     /// The ICMP messages that would have lowered the path MTU of the box's
     /// ports below the floor ([`wanderlan_core::sys::nft_ip::PmtuGuard`]):
     /// where more were dropped, the paths to the peers are measured again
@@ -6373,7 +6446,8 @@ impl Controller {
         };
         if let Some(n) = self.pmtu.feed(drops, std::time::Instant::now()) {
             info!(
-                "{n} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again"
+                "Dropped {n} ICMP message{} that would lower the path MTU below the measured paths; measuring the paths again",
+                if n == 1 { "" } else { "s" }
             );
             self.generation += 1;
             self.publish();

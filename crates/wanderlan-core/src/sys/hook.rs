@@ -111,6 +111,11 @@ pub struct HookSpec {
     /// Limit the broadcast and multicast frames per VLAN (outgoing frames
     /// of a tunnel, [`super::storm`]).
     pub storm: Option<super::storm::StormLimits>,
+    /// Drop the frames the bridge forwards out untagged that carry a tag
+    /// of 802.1Q (or 0x9100) inside, and count those with one of 802.1ad
+    /// (outgoing frames of a trunk port that carries tagged VLANs beside
+    /// its untagged one, [`super::vlan::emit_hops`]).
+    pub hops: bool,
     /// The classes of VLANs in the shaper, sorted by VLAN: every frame gets
     /// the priority of its class, the others best effort (outgoing frames
     /// of a tunnel with a shaper, [`super::prio`]). Empty: none.
@@ -557,8 +562,9 @@ pub struct Divert {
     pub router_addr: bool,
     /// The breakout check is on ([`crate::fwcheck`]): a frame that goes to
     /// the router leaves the gateway it was sent to (its destination MAC)
-    /// in [`crate::fwcheck::GW_MAP`], by its source MAC
-    /// ([`super::fwcheck_hook::learn_gateway`]). Off: no code for it.
+    /// in [`crate::fwcheck::GW_MAP`], by its source MAC, where that has no
+    /// other one it uses ([`super::fwcheck_hook::learn_gateway`]). Off: no
+    /// code for it.
     pub check: bool,
 }
 
@@ -582,12 +588,23 @@ pub struct ToPort {
 /// half of [`ROUTERS6_TIMEOUT_SECS`]); an entry counts for
 /// [`ROUTERS6_TIMEOUT_SECS`] from then. (The dynamic sets `gw6_<id>` of
 /// 1.1.x added it and never renewed it: a router that kept advertising
-/// dropped out every two hours until its next advertisement.)
+/// dropped out every two hours until its next advertisement.) Under the
+/// broadcast MAC (no router's) the share of the VLAN: when its time began
+/// in the upper bits, the count of the new routers since in the lower 16
+/// ([`ROUTERS6_PER_VLAN`]).
 pub const ROUTERS6_MAP: &str = "wl_rtr6";
 /// Entries of the map.
 pub const ROUTERS6_MAP_SIZE: u32 = 1024;
 /// How long a learned router counts.
 pub const ROUTERS6_TIMEOUT_SECS: u64 = 7200;
+/// The new routers a VLAN learns at most in half of
+/// [`ROUTERS6_TIMEOUT_SECS`] (those it has are renewed all the same): the
+/// devices of one VLAN push the routers of the others out of the map no
+/// more.
+pub const ROUTERS6_PER_VLAN: u16 = 16;
+/// The MAC of a [`super::breakout::Router6`] that stands for the share of
+/// its VLAN used up ([`ROUTERS6_PER_VLAN`]): no router has it.
+pub const ROUTERS6_FULL: [u8; 6] = [0xff; 6];
 
 /// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
 /// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,
@@ -702,6 +719,17 @@ pub enum Count {
     /// One whose headers were rewritten only halfway, dropped (outgoing
     /// frames of a WireGuard device, [`super::headers`]).
     HeadersFailed,
+    /// A forwarded frame that would have left untagged with a tag of
+    /// 802.1Q (or 0x9100) inside, dropped: another switch would take it
+    /// into that VLAN (outgoing frames of a trunk port,
+    /// [`super::vlan::emit_hops`]).
+    HopDrop,
+    /// One that left untagged with a tag of 802.1ad inside (counted only).
+    HopSeen,
+    /// A broadcast or multicast frame that came in (incoming frames of a
+    /// trunk port or a tunnel, [`super::neigh`]): the loop guard shuts a
+    /// port down only while a storm of them comes in there.
+    Flood,
 }
 
 impl Count {
@@ -723,6 +751,9 @@ impl Count {
             Self::BundleLost => 12,
             Self::HeadersRefused => 13,
             Self::HeadersFailed => 14,
+            Self::Flood => 15,
+            Self::HopDrop => 16,
+            Self::HopSeen => 17,
         }
     }
 
@@ -745,6 +776,9 @@ impl Count {
             Self::BundleLost,
             Self::HeadersRefused,
             Self::HeadersFailed,
+            Self::Flood,
+            Self::HopDrop,
+            Self::HopSeen,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -880,6 +914,7 @@ impl HookSpec {
             detour: None,
             cut_later: false,
             storm: None,
+            hops: false,
             prio: Vec::new(),
             count: false,
             access: Access::Helper,
@@ -926,6 +961,7 @@ impl HookSpec {
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
             && self.storm.is_none()
+            && !self.hops
             && self.prio.is_empty()
             && self.neigh.is_none()
             && !self.pacer
@@ -1101,6 +1137,9 @@ impl HookSpec {
         if let Some(storm) = &self.storm {
             rest.push(storm.token());
         }
+        if self.hops {
+            rest.push("hops".into());
+        }
         if !self.prio.is_empty() {
             rest.push(super::prio::token(&self.prio));
         }
@@ -1260,6 +1299,12 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        if self.hops {
+            parts.push(
+                "forwarded frames that would leave untagged with a VLAN tag inside are dropped"
+                    .into(),
+            );
+        }
         for d in &self.breakout.divert {
             parts.push(format!(
                 "frames of VLAN {} to the internet go to its router (local breakout)",

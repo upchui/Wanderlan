@@ -1094,12 +1094,15 @@ async fn removing_the_mapping_removes_rules_and_qdisc() {
         [(31, TcAction::Translate(131))]
     );
 
-    // Only the native mapping left: only its drop rule, no egress filter.
+    // Only the native mapping left: only its drop rule, no egress rules
+    // (the guard against VLAN hopping stays: the trunk carries tagged
+    // VLANs beside the untagged one).
     let network = NETWORK.replace("[[map]]\nsite = \"haus3\"\nlocal = 130\nshared = 30\n", "");
     let d = derive(&config_from(&network, "haus3"), &Runtime::default());
     run(&net, &d).await;
     assert_eq!(rules(&net, Direction::Ingress), [(20, TcAction::Drop)]);
-    assert!(!net.tc("ens19").hooks.contains_key(&Direction::Egress));
+    let egress = net.hook("ens19", Direction::Egress).unwrap();
+    assert!(egress.vlan.is_empty() && egress.hops, "{egress:?}");
     // No mapping at all: nothing left.
     let network = network.replace(
         "[[map]]\nsite = \"haus3\"\nlocal = \"native\"\nshared = 20\n",
@@ -1190,13 +1193,16 @@ async fn only_a_clsact_qdisc_wanderlan_added_goes_with_its_programs() {
 }
 
 /// The program of a trunk port in a direction with these rules, in place
-/// of the VLAN filter of an older version with the same rules.
+/// of the VLAN filter of an older version with the same rules (on its
+/// egress the guard against VLAN hopping: it carries tagged VLANs beside
+/// the untagged one).
 fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
     Change::SetHook {
         dev: "ens19".into(),
         spec: HookSpec {
             vlan: vlan.to_vec(),
             count: true,
+            hops: direction == Direction::Egress,
             ..HookSpec::new(direction)
         },
         old: Some(HookName {

@@ -401,7 +401,7 @@ fn quiet(dev: &str) {
 
 /// A socket for the ioctls of ethtool.
 #[allow(unsafe_code)]
-fn ethtool_socket() -> std::io::Result<OwnedFd> {
+pub(super) fn ethtool_socket() -> std::io::Result<OwnedFd> {
     // SAFETY: a plain socket call; its result checked.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -414,7 +414,12 @@ fn ethtool_socket() -> std::io::Result<OwnedFd> {
 /// `SIOCETHTOOL` with a `struct ethtool_value` (`cmd`, `data`) on device
 /// `dev`: the `data` the kernel answers.
 #[allow(unsafe_code)]
-fn ethtool_value(socket: &OwnedFd, dev: &str, cmd: u32, data: u32) -> std::io::Result<u32> {
+pub(super) fn ethtool_value(
+    socket: &OwnedFd,
+    dev: &str,
+    cmd: u32,
+    data: u32,
+) -> std::io::Result<u32> {
     /// `struct ifreq`: the name, then `ifr_data`; the rest of its union,
     /// generously.
     #[repr(C)]

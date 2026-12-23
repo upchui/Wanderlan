@@ -541,10 +541,10 @@ impl Taken {
         self.warned = Some(now);
         match std::mem::take(&mut self.refused) {
             1 => warn!(
-                "Closed a connection from {from} to the control port at once: too many at once from its network, or from everywhere"
+                "Closed a connection from {from} to the control port: too many at once from its network, or from everywhere"
             ),
             n => warn!(
-                "Closed {n} connections to the control port at once within a minute, the last from {from}: too many at once from their networks, or from everywhere"
+                "Closed {n} connections to the control port within a minute, the last from {from}: too many at once from their networks, or from everywhere"
             ),
         }
     }

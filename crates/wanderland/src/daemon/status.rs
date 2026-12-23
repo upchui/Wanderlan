@@ -252,6 +252,12 @@ impl Controller {
             first: p.previous.is_none(),
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
+        let blocked_retry: Vec<api::BlockedRetry> = self
+            .loop_retries
+            .waiting(std::time::Instant::now())
+            .into_iter()
+            .filter(|r| self.runtime.blocked.contains(&r.port))
+            .collect();
         let suspect_macs: Vec<String> = self
             .suspects
             .values()
@@ -280,6 +286,7 @@ impl Controller {
                 peers: Vec::new(),
                 sites: Vec::new(),
                 blocked,
+                blocked_retry,
                 suspect_macs,
                 invites: 0,
                 trunks: Vec::new(),
@@ -640,7 +647,15 @@ impl Controller {
                 })
                 .map(|(direction, what)| counted(l.index, direction, what))
                 .collect();
+                // What its guard against VLAN hopping saw, where it has one.
+                let hops = |what| {
+                    wanderlan_core::datapath::guards_hops(t)
+                        .then(|| counted(l.index, Direction::Egress, what))
+                        .flatten()
+                };
                 PortTraffic {
+                    hop_drops: hops(hook::Count::HopDrop),
+                    hop_seen: hops(hook::Count::HopSeen),
                     name: l.name.clone(),
                     rx_bps,
                     tx_bps,
@@ -716,6 +731,7 @@ impl Controller {
             peers,
             sites,
             blocked,
+            blocked_retry,
             suspect_macs,
             invites: self.invites.list().len(),
             trunks,
@@ -1241,9 +1257,15 @@ impl Controller {
             .map(|b| {
                 let runs = self.runs(b);
                 let router = links.iter().find(|l| runs && l.name == b.router);
+                let full = wanderlan_core::sys::hook::ROUTERS6_FULL;
                 let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
                     routers6.iter().filter(|r| runs && r.id == b.id).collect();
                 learned.sort_by_key(|r| r.age);
+                let routers6_full = learned
+                    .iter()
+                    .find(|r| r.mac == full)
+                    .map(|r| routers6_full_text(r.age));
+                learned.retain(|r| r.mac != full);
                 let rate = rates.get(&b.router).filter(|_| runs);
                 let (rx_bps, tx_bps) = rate.copied().unwrap_or_default();
                 BreakoutStatus {
@@ -1277,6 +1299,7 @@ impl Controller {
                             age_secs: r.age.as_secs(),
                         })
                         .collect(),
+                    routers6_full,
                     fastpath: Some(super::fastpath_status(
                         b.fastpath,
                         cfg.local.breakout_fastpath,
@@ -1491,7 +1514,7 @@ impl Controller {
     ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
         let counts = view.counts.clone();
         // Where something is counted: the tunnels that split, the trunk
-        // ports whose VLAN rules drop.
+        // ports whose VLAN rules drop or that guard against VLAN hopping.
         let places: BTreeSet<(&str, Direction)> = desired
             .frag
             .keys()
@@ -1501,6 +1524,13 @@ impl Controller {
                     .filter(|r| r.action == TcAction::Drop)
                     .map(|r| (t.name.as_str(), r.direction))
             }))
+            .chain(
+                desired
+                    .trunks
+                    .iter()
+                    .filter(|t| wanderlan_core::datapath::guards_hops(t))
+                    .map(|t| (t.name.as_str(), Direction::Egress)),
+            )
             .collect();
         let mut own = BTreeSet::new();
         for (name, direction) in places {
@@ -1596,6 +1626,18 @@ impl Controller {
             .map(|(key, state)| state.status(key, self.runtime.dhcp_broadcast.contains(key)))
             .collect()
     }
+}
+
+/// Why a VLAN learns no new IPv6 router for now, its share used up `since`
+/// ago ([`wanderlan_core::sys::hook::ROUTERS6_PER_VLAN`] in half of
+/// [`wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS`]).
+fn routers6_full_text(since: std::time::Duration) -> String {
+    let window = wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS / 2;
+    let left = window.saturating_sub(since.as_secs()).div_ceil(60);
+    format!(
+        "{} new IPv6 routers learned within the hour (forged advertisements?): no new one is learned for {left} more minutes",
+        wanderlan_core::sys::hook::ROUTERS6_PER_VLAN
+    )
 }
 
 #[cfg(test)]

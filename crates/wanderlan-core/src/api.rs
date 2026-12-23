@@ -1140,6 +1140,16 @@ pub struct PortTraffic {
     /// changes).
     #[serde(default)]
     pub mapped_drops: Option<u64>,
+    /// Frames the bridge would have forwarded out of it untagged with a
+    /// VLAN tag (802.1Q or 0x9100) inside, dropped (another switch would
+    /// take them into that VLAN), since this daemon put its program in
+    /// place. `None`: it carries no tagged VLAN beside its untagged one, or
+    /// a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_drops: Option<u64>,
+    /// The same with a tag of 802.1ad inside: passed, counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_seen: Option<u64>,
 }
 
 impl PortTraffic {
@@ -1150,6 +1160,26 @@ impl PortTraffic {
             "{n} frame{} tagged with a mapped source VLAN dropped",
             if n == 1 { "" } else { "s" }
         ))
+    }
+
+    /// The frames with a VLAN tag inside that would have left untagged,
+    /// where there were any.
+    pub fn hop_note(&self) -> Option<String> {
+        let plural = |n: u64| if n == 1 { "" } else { "s" };
+        let dropped = self.hop_drops.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with a VLAN tag inside dropped as they would have left untagged (VLAN hopping)",
+                plural(n)
+            )
+        });
+        let seen = self.hop_seen.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with an 802.1ad tag inside left untagged",
+                plural(n)
+            )
+        });
+        let notes: Vec<String> = dropped.into_iter().chain(seen).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 }
 
@@ -2452,6 +2482,56 @@ pub fn sentence(text: &str) -> String {
     })
 }
 
+/// A port the loop guard shut down that comes up again on its own: after
+/// 1 minute the first time, then twice as long each time, up to an hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedRetry {
+    /// The port (as in [`Status::blocked`]).
+    pub port: String,
+    /// Seconds until it comes up again.
+    pub seconds: u64,
+    /// How often the loop guard shut it down, the first time 1 (a day
+    /// without starts anew).
+    pub count: u32,
+}
+
+impl BlockedRetry {
+    /// When it comes up again, and the how-many-th time it was shut down:
+    /// "again in 4m (3rd)".
+    pub fn again(&self) -> String {
+        let when = if self.seconds < 60 {
+            format!("{}s", self.seconds)
+        } else {
+            format!("{}m", self.seconds.div_ceil(60))
+        };
+        format!("again in {when} ({})", self.ordinal())
+    }
+
+    /// The how-many-th time it was shut down: "3rd".
+    pub fn ordinal(&self) -> String {
+        let n = self.count;
+        let suffix = match (n % 10, n % 100) {
+            (_, 11..=13) => "th",
+            (1, _) => "st",
+            (2, _) => "nd",
+            (3, _) => "rd",
+            _ => "th",
+        };
+        format!("{n}{suffix}")
+    }
+}
+
+impl Status {
+    /// A port of [`Self::blocked`], with when it comes up again where it
+    /// does: "vx-lab, again in 4m (3rd)".
+    pub fn blocked_label(&self, port: &str) -> String {
+        match self.blocked_retry.iter().find(|r| r.port == port) {
+            Some(retry) => format!("{port}, {}", retry.again()),
+            None => port.to_string(),
+        }
+    }
+}
+
 /// The broadcasts and multicasts of one VLAN that the program of a tunnel
 /// dropped beyond its limit (`storm`, see [`crate::sys::storm`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3179,6 +3259,10 @@ pub struct Status {
     pub sites: Vec<SiteSummary>,
     /// Ports shut down by the loop guard.
     pub blocked: Vec<String>,
+    /// Those of [`Self::blocked`] that come up again on their own (all
+    /// but those a daemon before 1.4.1 shut down).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_retry: Vec<BlockedRetry>,
     /// Addresses the loop guard saw moving between a tunnel and the trunk
     /// (or two tunnels) in the last minutes while the others stayed put:
     /// most likely the same MAC address at two sites (no port is shut down
@@ -3614,6 +3698,11 @@ pub struct BreakoutStatus {
     /// out): IPv6 to them breaks out, the youngest first.
     #[serde(default)]
     pub routers6: Vec<Router6>,
+    /// Why the VLAN learns no new IPv6 router for now: it learned as many
+    /// new ones within the hour as a VLAN may (forged advertisements?);
+    /// missing where it learns them, and from a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routers6_full: Option<String>,
     /// Its fast path: "on" (established connections skip connection
     /// tracking, routing and the firewall of the box), or "off: <why>"
     /// (the setting, the kernel); `None` from an older daemon.
@@ -4837,6 +4926,8 @@ mod tests {
             tx_bps: 0,
             traffic: Traffic::default(),
             mapped_drops,
+            hop_drops: None,
+            hop_seen: None,
         };
         assert_eq!(trunk(None).mapped_drops_note(), None);
         assert_eq!(trunk(Some(0)).mapped_drops_note(), None);
@@ -4848,6 +4939,23 @@ mod tests {
             trunk(Some(7)).mapped_drops_note().as_deref(),
             Some("7 frames tagged with a mapped source VLAN dropped")
         );
+        // The guard against VLAN hopping: only what it saw, missing from a
+        // daemon before.
+        let hops = |hop_drops, hop_seen| PortTraffic {
+            hop_drops,
+            hop_seen,
+            ..trunk(None)
+        };
+        assert_eq!(hops(None, None).hop_note(), None);
+        assert_eq!(hops(Some(0), Some(0)).hop_note(), None);
+        assert_eq!(
+            hops(Some(2), Some(1)).hop_note().as_deref(),
+            Some(
+                "2 frames with a VLAN tag inside dropped as they would have left untagged (VLAN hopping); 1 frame with an 802.1ad tag inside left untagged"
+            )
+        );
+        let json = serde_json::to_string(&hops(None, None)).unwrap();
+        assert!(!json.contains("hop_"), "{json}");
     }
 
     /// The pacer in words: why it measures nothing, nothing to measure yet,
@@ -5303,6 +5411,24 @@ mod tests {
     /// Older clients reject a status that holds a variant they do not know,
     /// so new states go into new fields. Each match is exhaustive: a new
     /// variant fails to compile here.
+    #[test]
+    fn a_blocked_port_says_when_it_comes_up_again() {
+        let retry = |seconds, count| BlockedRetry {
+            port: "vx-lab".into(),
+            seconds,
+            count,
+        };
+        assert_eq!(retry(230, 3).again(), "again in 4m (3rd)");
+        assert_eq!(retry(45, 1).again(), "again in 45s (1st)");
+        assert_eq!(retry(3600, 12).again(), "again in 60m (12th)");
+        assert_eq!(retry(60, 22).again(), "again in 1m (22nd)");
+        let json = serde_json::to_value(retry(230, 3)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"port": "vx-lab", "seconds": 230, "count": 3})
+        );
+    }
+
     #[test]
     fn status_enums_keep_the_variants_older_clients_read() {
         macro_rules! pinned {

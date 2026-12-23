@@ -97,7 +97,9 @@
 //!
 //! The rare ways of the blocks count into a map of the daemon
 //! ([`HookSpec::count`], [`count`]): a frame split, a Packet Too Big sent,
-//! a frame the VLAN rules drop. The way of a frame that fits or that no rule
+//! a frame the VLAN rules drop, a broadcast or multicast frame that comes
+//! in through a trunk port or a tunnel (the loop guard's evidence of a
+//! storm). The way of a frame that fits or that no rule
 //! drops stays as it was; the count costs a lookup of the map and an add
 //! to the value it found (16 instructions, one helper call; the first of an
 //! interface and kind an update of the map too).
@@ -291,6 +293,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         split::emit(&mut a, spec.access, &spec.split, next, drop);
         a.bind(next);
     }
+    if spec.hops && spec.direction == Direction::Egress {
+        let next = a.label();
+        vlan::emit_hops(&mut a, counts(spec), next, drop);
+        a.bind(next);
+    }
     let next = a.label();
     breakout_hook::emit_egress(&mut a, spec.access, &spec.breakout, next, drop);
     a.bind(next);
@@ -356,7 +363,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     a.bind(next);
     if let Some(n) = &spec.neigh {
         let next = a.label();
-        neigh::emit(&mut a, spec.access, n, next);
+        neigh::emit(&mut a, spec.access, n, spec.count, next);
         a.bind(next);
     }
     // A packet is compressed after everything else looked at it.
@@ -427,11 +434,14 @@ const S_COUNT_VAL: i16 = -144;
 
 /// True if the program for `spec` counts something into the map of the
 /// counters ([`super::hook::COUNT_MAP`]): it counts, and splits packets,
-/// limits broadcasts or has VLAN rules that drop.
+/// limits broadcasts, learns the devices (and counts the broadcasts that
+/// come in) or has VLAN rules that drop.
 pub fn counts(spec: &HookSpec) -> bool {
     spec.count
         && (spec.frag.is_some()
             || spec.storm.is_some()
+            || spec.neigh.is_some()
+            || spec.hops
             || spec
                 .compress
                 .as_ref()
@@ -2158,12 +2168,17 @@ mod tests {
     /// and no longer in the pins, [`crate::sys::lanes`], 806 fewer: of 780
     /// programs the 70 with a steering changed, and no other; since the
     /// steering sends ARP round the lanes, 372 more, in the 10 of these
-    /// programs that have one.)
+    /// programs that have one; since the programs of the trunk ports and
+    /// tunnels count the broadcasts that come in, [`crate::sys::neigh`], six
+    /// programs and 14 873 instructions more; since a window scale of 255 is
+    /// read as 14, [`crate::sys::pace`], 1 092 fewer; since the IPv6 routers
+    /// are learned only from valid advertisements and within the share of
+    /// their VLAN, [`crate::sys::breakout_hook`], 2 550 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x7f6a_46a2, 496, 997_647));
+        assert_eq!(relay_off_digest(), (0x404a_ffa0, 502, 1_014_412));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2296,20 +2311,22 @@ mod tests {
     /// by its first bytes passes no gate, [`crate::sys::pace::not_tcp`];
     /// the outgoing ones with lanes since a pure ACK reads no pin; all
     /// since the scratch is in the value of the counters,
-    /// [`crate::sys::pace::scr`].)
+    /// [`crate::sys::pace::scr`]; the incoming ones since they count the
+    /// broadcasts that come in, [`crate::sys::neigh`]; all since a window
+    /// scale of 255 is read as 14, [`crate::sys::pace`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0x1fc6_3608,
-                0x4aef_b9e1,
-                0x5a07_b617,
-                0xb048_f985,
-                0x35dc_577e,
-                0x82e5_b1c6,
-                0x3c9f_b0ee,
-                0xbf29_eb61,
+                0x7690_239f,
+                0xfcc9_5983,
+                0x7c03_f23f,
+                0x8d53_8485,
+                0x627c_5cf6,
+                0x4671_bc98,
+                0xd835_60b5,
+                0x7381_967c,
             ]
         );
     }
@@ -4756,6 +4773,21 @@ mod tests {
                         ..egress
                     },
                 ),
+                (
+                    "devices (trunk or tunnel, in)",
+                    HookSpec {
+                        neigh: Some(Neigh { untagged_vid: None }),
+                        ..HookSpec::new(Direction::Ingress)
+                    },
+                ),
+                (
+                    "devices + broadcast count (trunk or tunnel, in)",
+                    HookSpec {
+                        neigh: Some(Neigh { untagged_vid: None }),
+                        count: true,
+                        ..HookSpec::new(Direction::Ingress)
+                    },
+                ),
             ]
         }
 
@@ -4811,15 +4843,34 @@ mod tests {
         #[test]
         #[ignore = "a measurement: scripts/bpf-cost.sh"]
         fn per_block() {
+            use crate::sys::hook::{
+                COUNT_MAP, COUNT_MAP_SIZE, DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE,
+                DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE,
+                NEIGH_VALUE_SIZE,
+            };
             let learn = learn_map();
             let routers =
                 restricted(|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap());
+            // The counters and the maps of the devices (their programs).
+            let (count, addresses, requests, scratch) = restricted(|| {
+                (
+                    Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap(),
+                    Map::lru_hash(NEIGH_MAP, NEIGH_KEY_SIZE, NEIGH_VALUE_SIZE, NEIGH_MAP_SIZE)
+                        .unwrap(),
+                    Map::lru_hash(DHCP_MAP, DHCP_KEY_SIZE, DHCP_VALUE_SIZE, DHCP_MAP_SIZE).unwrap(),
+                    Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1).unwrap(),
+                )
+            });
             let maps = Maps {
                 learn: Some(learn.fd()),
                 routers6: Some(routers.fd()),
-                count: None,
+                count: Some(count.fd()),
                 storm: None,
-                neigh: None,
+                neigh: Some(NeighMaps {
+                    addresses: addresses.fd(),
+                    requests: requests.fd(),
+                    scratch: scratch.fd(),
+                }),
                 pacer: None,
                 lanes: None,
                 reseq: None,

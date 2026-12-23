@@ -240,7 +240,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
     }
     // What the VLAN rules of a trunk dropped (only where they did).
     for t in &status.trunks {
-        if let Some(note) = t.mapped_drops_note() {
+        for note in t.mapped_drops_note().into_iter().chain(t.hop_note()) {
             lines.push(Line::styled(
                 format!(" Trunk {}: {note}", t.name),
                 theme::dim(),
@@ -304,10 +304,10 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         (trunks, "  (trunk port: U unblocks)"),
     ] {
         if !ports.is_empty() {
-            let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
+            let names: Vec<String> = ports.iter().map(|p| status.blocked_label(p)).collect();
             lines.push(Line::from(vec![
                 Span::styled(" Blocked by the loop guard: ", theme::bad()),
-                Span::styled(names.join(", "), theme::bad().patch(theme::bold())),
+                Span::styled(names.join("; "), theme::bad().patch(theme::bold())),
                 Span::styled(how, theme::dim()),
             ]));
         }

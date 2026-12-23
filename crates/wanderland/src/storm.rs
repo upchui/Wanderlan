@@ -89,6 +89,46 @@ impl StormWatch {
     }
 }
 
+/// The least time between two events of one trunk port about frames with a
+/// VLAN tag inside ([`HopWatch`]).
+pub const HOPS_EVERY: Duration = Duration::from_secs(3600);
+
+/// The frames with a VLAN tag inside that the trunk ports dropped as they
+/// would have left untagged ([`Count::HopDrop`]), by interface: an event
+/// per port at most once an hour while more come.
+#[derive(Debug, Default)]
+pub struct HopWatch {
+    /// The count at the last event and when it was, by interface.
+    told: BTreeMap<u32, (u64, Option<Instant>)>,
+}
+
+impl HopWatch {
+    /// The counters as read at `now`: the ports with an event due, with
+    /// the frames dropped since the event before (or since the start). A
+    /// count lower than before (the program is new) counts from 0.
+    pub fn feed(&mut self, counts: &BTreeMap<(u32, Count), u64>, now: Instant) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        let mut kept = BTreeMap::new();
+        for (&(index, what), &count) in counts {
+            if what != Count::HopDrop {
+                continue;
+            }
+            let (mut before, at) = self.told.get(&index).copied().unwrap_or((0, None));
+            if count < before {
+                before = 0;
+            }
+            if count > before && at.is_none_or(|at| now.duration_since(at) >= HOPS_EVERY) {
+                out.push((index, count - before));
+                kept.insert(index, (count, Some(now)));
+            } else {
+                kept.insert(index, (before, at));
+            }
+        }
+        self.told = kept;
+        out
+    }
+}
+
 /// The text of a warning: "VLAN 20: broadcast storm toward buero, 1520
 /// frames dropped (limit 50 frames/s)".
 pub fn warning(storm: &Storm, peer: &str, limit: Option<u32>) -> String {
@@ -101,6 +141,25 @@ pub fn warning(storm: &Storm, peer: &str, limit: Option<u32>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frames_with_a_tag_inside_are_told_once_an_hour() {
+        let start = Instant::now();
+        let mut watch = HopWatch::default();
+        let counts = |n| BTreeMap::from([((7, Count::HopDrop), n), ((7, Count::HopSeen), 50)]);
+        assert!(watch.feed(&counts(0), start).is_empty());
+        assert_eq!(watch.feed(&counts(3), start), [(7, 3)]);
+        let later = start + Duration::from_secs(1800);
+        assert!(watch.feed(&counts(9), later).is_empty(), "within the hour");
+        let hour = start + HOPS_EVERY;
+        assert_eq!(watch.feed(&counts(10), hour), [(7, 7)]);
+        assert!(
+            watch.feed(&counts(10), hour + HOPS_EVERY).is_empty(),
+            "no more"
+        );
+        // A new program counts from 0.
+        assert_eq!(watch.feed(&counts(2), hour + HOPS_EVERY), [(7, 2)]);
+    }
+
     use super::*;
 
     /// A warning when the drops start, then at most once a minute while

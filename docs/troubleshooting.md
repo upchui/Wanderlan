@@ -335,8 +335,11 @@
   invisible to wanderlan: there, requests may count as unanswered although
   they are not (no harm beyond the broadcast replies and the warning).
 * **A port is BLOCKED**: the loop guard found a loop through another layer-2
-  path between sites; remove it, then `wanderlan unblock <site>` (or the
-  port; `u` on the peer in the terminal UI, `U` for a trunk port).
+  path between sites, with a storm of broadcasts through the port; remove
+  it, then `wanderlan unblock <site>` (or the port; `u` on the peer in the
+  terminal UI, `U` for a trunk port). Without that the port comes up again
+  on its own (after a minute, then twice as long each time, up to an hour)
+  and is shut down again while the loop is there.
 * **"The same MAC address at two sites?"**: one address keeps moving
   between the trunk and a tunnel, the others stay put; usually two devices
   with the same MAC address (a cloned VM), one at each site. Give one of

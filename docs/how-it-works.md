@@ -315,7 +315,9 @@ What it does is constants in
   daemon builds the test: a frame of the device (its MAC and address) to
   the destination, to the MAC of its gateway (which the program of the
   trunk port writes into the map `wl_bo_gw` where it sends a frame of such
-  a VLAN to the router), tagged with the VLAN, with the TTL of the way,
+  a VLAN to the router; a device has two places there, and another
+  gateway takes the place of one only once the device has not sent
+  through it for 30 seconds), tagged with the VLAN, with the TTL of the way,
   without payload, and sends it into the tunnel to the server (marked
   `0x57480001`: the lane relay leaves it alone). The egress programs of the
   trunk ports catch the answer before it reaches the device (the map
@@ -3001,11 +3003,20 @@ the others stay put is most likely the same MAC address at two sites (a
 cloned VM, say): the guard only warns, in the log and in `wanderlan status`
 (once in 10 minutes per address). In a loop every address that sends a
 broadcast moves: if 3 addresses move 5 times each within 10 s, or all
-addresses together 1000 times, it shuts a port down: the
-tunnel; between trunk ports only the further one, never the main trunk
-port. It logs it with the command that takes the port up again and shows it
-in the TUI until `wanderlan unblock <site|port>` (`u` on the peer in the TUI;
-a blocked trunk port: `U`) or a confirmed change.
+addresses together 1000 times, it looks at the port it would shut down
+(the tunnel; between trunk ports only the further one, never the main
+trunk port). Only where at least 1000 broadcast and multicast frames come
+in there within a second (the program of every trunk port and tunnel
+counts them as they come in, whatever `storm` says) does it shut the port
+down: a loop sends the broadcasts round as fast as its slowest link takes
+them, and addresses that move without such a storm (forged ones can)
+only give a warning. A port it shut down comes up again on its own after
+a minute, after each further shutdown twice as long, up to an hour; a day
+without one starts at a minute again. While the loop is there the guard
+shuts it down again. It logs it with the command that takes the port up
+again at once and shows it in the TUI ("vx-lab, again in 4m (3rd)") until
+then, `wanderlan unblock <site|port>` (`u` on the peer in the TUI; a
+blocked trunk port: `U`) or a confirmed change.
 
 ## Operation
 

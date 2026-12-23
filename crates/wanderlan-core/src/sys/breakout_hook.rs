@@ -58,13 +58,18 @@
 //! * learning (`icmpv6 type nd-router-advert add @gw6_<id> { ether saddr
 //!   }`, the same for `nd-neighbor-advert @th,32,1 1`): IPv6 in a VLAN of
 //!   `learn6`, a router advertisement or a neighbour advertisement with the
-//!   router flag (the top bit of byte 4 of ICMPv6); its source MAC under
-//!   the number of the VLAN into [`super::hook::ROUTERS6_MAP`] with the
-//!   time, where it is not there or older than half of
-//!   [`super::hook::ROUTERS6_TIMEOUT_SECS`] (unlike `add` to a set with a
-//!   timeout, which left an element that counts as it was: a router that
-//!   keeps advertising never drops out). Not from a source MAC the bridge
-//!   drops before prerouting (multicast, zero);
+//!   router flag (the top bit of byte 4 of ICMPv6), valid as RFC 4861 wants
+//!   it (7.1.2, 6.1.2: a hop limit of 255, code 0, the length of its
+//!   fields; a router advertisement from a link-local address, a neighbour
+//!   advertisement to a group not solicited; the checksum, the options and
+//!   the target are not looked at); its source MAC under the number of the
+//!   VLAN into [`super::hook::ROUTERS6_MAP`] with the time, where it is not
+//!   there or older than half of [`super::hook::ROUTERS6_TIMEOUT_SECS`]
+//!   (unlike `add` to a set with a timeout, which left an element that
+//!   counts as it was: a router that keeps advertising never drops out), a
+//!   new one only within the share of its VLAN
+//!   ([`super::hook::ROUTERS6_PER_VLAN`] in half the timeout). Not from a
+//!   source MAC the bridge drops before prerouting (multicast, zero);
 //! * only unicast frames go on (`meta pkttype { broadcast, multicast }
 //!   accept`: `skb->pkt_type`, the same at tc ingress), and only of a trunk
 //!   port (`iifname != @trunks accept`: only its program diverts);
@@ -118,7 +123,10 @@
 //!
 //! Where it differs, harmless: the map holds
 //! [`super::hook::ROUTERS6_MAP_SIZE`] routers of all VLANs, the oldest go
-//! when it is full (the sets held 64 per VLAN, and took no more); IPv6 with
+//! when it is full (the sets held 64 per VLAN, and took no more), and a
+//! VLAN learns a few new ones in half the timeout (the devices of one VLAN
+//! push the routers of the others out no more); only an advertisement RFC
+//! 4861 takes teaches a router (the rules took any); IPv6 with
 //! more than 8 extension headers, IPv4 of a length 0 (BIG TCP) have no
 //! transport header here; the frames the box routes into the bridge keep
 //! the interface they came in on, so they count as forwarded; a router
@@ -153,7 +161,7 @@ use std::collections::BTreeMap;
 
 use super::bpf::*;
 use super::fwcheck_hook;
-use super::hook::{BreakoutHook, Divert, ROUTERS6_TIMEOUT_SECS, ToPort};
+use super::hook::{BreakoutHook, Divert, ROUTERS6_PER_VLAN, ROUTERS6_TIMEOUT_SECS, ToPort};
 use crate::breakout::ROUTER_ADDRESS;
 use crate::fwcheck::{FAMILY_V4, FAMILY_V6};
 use crate::upnp::{IGD_PORT, NATPMP_PORT, SSDP_PORT};
@@ -179,12 +187,22 @@ const DEST: i32 = 60;
 const EXT: [i32; 5] = [HOP, ROUTING, FRAGMENT, AUTH, DEST];
 /// At most this many extension headers before the transport header.
 const EXT_MAX: usize = 8;
-/// ICMPv6: router advertisement, neighbour solicitation and advertisement,
-/// the router flag (byte 4) of an advertisement.
-const ND_ROUTER_ADVERT: i32 = 134;
+/// ICMPv6: neighbour solicitation and advertisement, the router flag and
+/// the solicited flag (byte 4) of an advertisement.
 const ND_NEIGHBOR_SOLICIT: i32 = 135;
 const ND_NEIGHBOR_ADVERT: i32 = 136;
 const NA_ROUTER: i32 = 0x80;
+const NA_SOLICITED: i32 = 0x40;
+/// A router and a neighbour advertisement by their type and code (0) as
+/// they are on the wire, and the shortest of each (RFC 4861, 4.2 and 4.4).
+const RA_CODE_0: u16 = 134 << 8;
+const NA_CODE_0: u16 = 136 << 8;
+const RA_LEN: i32 = 16;
+const NA_LEN: i32 = 24;
+/// The MAC under which the map of the routers counts the share of a VLAN
+/// ([`share`]): broadcast, which no frame teaches and none goes to as to a
+/// router.
+const SHARE_MAC: u64 = 0xffff_ffff_ffff;
 /// The MAC address of the SSDP group (239.255.255.250).
 const SSDP_MAC: [u8; 6] = [0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa];
 
@@ -602,6 +620,68 @@ fn lookup(a: &mut Asm) {
     a.call(MAP_LOOKUP_ELEM);
 }
 
+/// The value on the stack under the key on the stack into the map of the
+/// routers.
+fn update(a: &mut Asm) {
+    a.ld_map_fd(R1, MAP_ROUTERS6);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_KEY));
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(S_VAL));
+    a.movi(R4, 0);
+    a.call(MAP_UPDATE_ELEM);
+}
+
+/// The share of the map of the routers of the VLAN in r7 (its number above
+/// bit 16), r9 now: on to `full` where it learned [`ROUTERS6_PER_VLAN`] new
+/// routers in half the timeout already, else one more is counted. The
+/// count is in the map too, under the number and [`SHARE_MAC`]: when its
+/// time began in the upper bits of the value, the count in the lower 16.
+/// Its key is on the stack after it.
+fn share(a: &mut Asm, full: Label) {
+    let anew = a.label();
+    let count = a.label();
+    a.mov(R2, R7);
+    a.alui(RSH, R2, 16);
+    a.alui(LSH, R2, 48);
+    a.ld_imm64(R3, SHARE_MAC);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_KEY, R2);
+    lookup(a);
+    a.jmpi(JEQ, R0, 0, anew);
+    a.ldx(Size::DW, R2, R0, 0);
+    a.mov(R3, R2);
+    a.alui(RSH, R3, 16);
+    a.alui(LSH, R3, 16);
+    a.mov(R4, R9);
+    a.alu(SUB, R4, R3);
+    a.jmp64(JGE, R4, TIMEOUT_NS / 2, R5, anew);
+    a.mov(R3, R2);
+    a.alui(AND, R3, 0xffff);
+    a.jmpi(JGE, R3, i32::from(ROUTERS6_PER_VLAN), full);
+    a.alui(ADD, R2, 1);
+    a.ja(count);
+    a.bind(anew);
+    a.mov(R2, R9);
+    a.alui(RSH, R2, 16);
+    a.alui(LSH, R2, 16);
+    a.alui(OR, R2, 1);
+    a.bind(count);
+    a.stx(Size::DW, R10, S_VAL, R2);
+    update(a);
+}
+
+/// On to `short` where the ICMPv6 message of a frame read (`h`, r9 where
+/// it starts) is shorter than `len` bytes, by the length of the payload.
+fn icmp_len(a: &mut Asm, h: Bytes, len: i32, short: Label) {
+    h.ldx(a, Size::H, R2, 18);
+    a.swap16(R2);
+    a.alui(ADD, R2, ETH + IP6);
+    a.mov(R3, R9);
+    a.alui(ADD, R3, len);
+    a.jmp(JGT, R3, R2, short);
+}
+
 /// Rewrites the destination MAC of the frame to `mac` and goes on to
 /// `next` (nftables: accept; where it cannot write, nothing else could):
 /// with the helper in both variants ([`write_mac`]).
@@ -765,6 +845,7 @@ pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next:
 /// either way.
 fn learn6(a: &mut Asm, h: Bytes, learn: &[(i32, u16)], next: Label) {
     let valid = a.label();
+    let ra = a.label();
     let router = a.label();
     // The number of the VLAN into r7, above bit 16.
     let leaves: Vec<(i32, i32, Label)> = learn.iter().map(|&(v, _)| (v, v, a.label())).collect();
@@ -799,36 +880,53 @@ fn learn6(a: &mut Asm, h: Bytes, learn: &[(i32, u16)], next: Label) {
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, next);
     // ICMPv6 (no later fragment): a router advertisement, a neighbour
-    // advertisement with the router flag.
+    // advertisement with the router flag, as RFC 4861 takes them (7.1.2,
+    // 6.1.2): sent on the link (a hop limit of 255), code 0, as long as its
+    // fields; one of a router from a link-local address, one of a
+    // neighbour to a group not solicited.
     l4(a, h, true, next);
     a.jmpi(JNE, R2, PROTO_ICMPV6, next);
-    th(a, h, true, 0, Size::B, R2, next);
-    a.jmpi(JEQ, R2, ND_ROUTER_ADVERT, router);
-    a.jmpi(JNE, R2, ND_NEIGHBOR_ADVERT, next);
+    h.ldx(a, Size::B, R2, 21);
+    a.jmpi(JNE, R2, 255, next);
+    th(a, h, true, 0, Size::H, R2, next);
+    a.jmpi(JEQ, R2, be16(RA_CODE_0), ra);
+    a.jmpi(JNE, R2, be16(NA_CODE_0), next);
+    icmp_len(a, h, NA_LEN, next);
     th(a, h, true, 4, Size::B, R2, next);
-    a.alui(AND, R2, NA_ROUTER);
-    a.jmpi(JEQ, R2, 0, next);
-    // Into the map, unless it is there and still counts.
+    a.mov(R3, R2);
+    a.alui(AND, R3, NA_ROUTER);
+    a.jmpi(JEQ, R3, 0, next);
+    a.alui(AND, R2, NA_SOLICITED);
+    a.jmpi(JEQ, R2, 0, router);
+    h.ldx(a, Size::B, R2, 38);
+    a.jmpi(JEQ, R2, 0xff, next);
+    a.ja(router);
+    a.bind(ra);
+    icmp_len(a, h, RA_LEN, next);
+    h.ldx(a, Size::H, R2, 22);
+    a.alui(AND, R2, be16(0xffc0));
+    a.jmpi(JNE, R2, be16(0xfe80), next);
+    // Into the map, unless it is there and still counts; a new one within
+    // the share of its VLAN.
     a.bind(router);
+    let new = a.label();
     let put = a.label();
     key(a, h, None, true);
     a.call(KTIME_GET_NS);
     a.mov(R9, R0);
     lookup(a);
-    a.jmpi(JEQ, R0, 0, put);
+    a.jmpi(JEQ, R0, 0, new);
     a.ldx(Size::DW, R2, R0, 0);
     a.mov(R3, R9);
     a.alu(SUB, R3, R2);
     a.jmp64(JLT, R3, TIMEOUT_NS / 2, R4, next);
+    a.ja(put);
+    a.bind(new);
+    share(a, next);
+    key(a, h, None, true);
     a.bind(put);
     a.stx(Size::DW, R10, S_VAL, R9);
-    a.ld_map_fd(R1, MAP_ROUTERS6);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_VAL));
-    a.movi(R4, 0);
-    a.call(MAP_UPDATE_ELEM);
+    update(a);
     a.ja(next);
 }
 
@@ -1320,8 +1418,8 @@ mod tests {
 
     use super::*;
     use crate::fwcheck::{
-        AnswerKind, GW_KEY_SIZE, GW_VALUE_SIZE, GwKey, PROBE_KEY_SIZE, PROBE_VALUE_SIZE,
-        ProbeAnswer, ProbeKey, gw_of,
+        AnswerKind, GW_HOLD_SECS, GW_KEY_SIZE, GW_VALUE_SIZE, GwKey, PROBE_KEY_SIZE,
+        PROBE_VALUE_SIZE, ProbeAnswer, ProbeKey, gw_of,
     };
     use crate::sys::hook::{BreakoutVlan, HookSpec, ToPort};
     use crate::sys::hookgen;
@@ -1883,14 +1981,28 @@ mod tests {
         ProbeAnswer::from_bytes(&maps[&(MAP_FW_PROBE, key.to_bytes().to_vec())])
     }
 
-    /// The gateway of the device in the map, of the family.
-    fn gateway_of(maps: &Others, family: u8) -> Option<[u8; 6]> {
+    /// The entry of the device in the map of the gateways, of the family.
+    fn gateways(maps: &Others, family: u8) -> Option<&Vec<u8>> {
         let key = GwKey {
             id: ID,
             family,
             device: DEVICE,
         };
-        gw_of(maps.get(&(MAP_FW_GW, key.to_bytes().to_vec()))?)
+        maps.get(&(MAP_FW_GW, key.to_bytes().to_vec()))
+    }
+
+    /// The gateway of the device in the map, of the family, at `now`.
+    fn gateway_of(maps: &Others, family: u8, now: u64) -> Option<[u8; 6]> {
+        gw_of(gateways(maps, family)?, now)
+    }
+
+    /// The gateways in the places of the device's entry, of the family.
+    fn places_of(maps: &Others, family: u8) -> Vec<[u8; 6]> {
+        let value = gateways(maps, family).cloned().unwrap_or_default();
+        (value.as_chunks::<16>().0.iter())
+            .map(|place| <[u8; 6]>::try_from(&place[..6]).unwrap())
+            .filter(|mac| *mac != [0; 6])
+            .collect()
     }
 
     /// A frame as a program sees it: the interface it came in on, the tag
@@ -2183,11 +2295,11 @@ mod tests {
     /// breakout one load of its headers, a forwarded one (where router MACs
     /// are dropped) one of its destination MAC; IPv6 to a public address
     /// the lookup of its router; nothing a second load on the way. The
-    /// breakout check: a frame to the router one lookup of its gateway more
-    /// (18 instructions; and an update where it is new); out of a trunk
-    /// port, a frame from elsewhere than the tunnel 2 instructions more, one
-    /// from the tunnel while no test waits one lookup of the array (12),
-    /// while one waits a load of its headers (up to three tries: the
+    /// breakout check: a frame to the router the time and one lookup of its
+    /// gateway more (25 instructions; and an update where it is new); out of
+    /// a trunk port, a frame from elsewhere than the tunnel 2 instructions
+    /// more, one from the tunnel while no test waits one lookup of the array
+    /// (12), while one waits a load of its headers (up to three tries: the
     /// longest first, a frame shorter than 70 bytes more) and one lookup of
     /// the tests.
     #[test]
@@ -2288,7 +2400,7 @@ mod tests {
                 80,
                 1,
             ),
-            ("an RA", &trunk_in, 0, q(30), &ra, pass, 86, 1),
+            ("an RA", &trunk_in, 0, q(30), &ra, pass, 97, 1),
             ("tunnel in, IPv4", &tunnel_in, 0, q(30), &public, pass, 3, 0),
             (
                 "IPv6 of another VLAN",
@@ -2362,7 +2474,7 @@ mod tests {
                 None,
                 &public,
                 pass,
-                66,
+                72,
                 1,
             ),
             (
@@ -2372,7 +2484,7 @@ mod tests {
                 None,
                 &public,
                 pass,
-                60,
+                67,
                 1,
             ),
             (
@@ -2382,7 +2494,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                104,
+                110,
                 1,
             ),
             (
@@ -2392,7 +2504,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                98,
+                105,
                 1,
             ),
             (
@@ -2487,44 +2599,69 @@ mod tests {
 
     /// The breakout check learns the gateway of a device where its frames
     /// go to the router for the breakout (not for UPnP, not kept in the
-    /// network), per family: once, and anew where it changed. Without the
-    /// check there is no code for it.
+    /// network), per family: once, another one besides it, and one in the
+    /// place of another only once the device did not send through that one
+    /// for [`GW_HOLD_SECS`]. Without the check there is no code for it.
     #[test]
-    fn the_check_learns_the_gateway_once_and_anew() {
+    fn the_check_learns_the_gateway_once_and_holds_it() {
         let now = 1 << 40;
+        let s = 1_000_000_000;
+        assert_eq!(GW_HOLD_SECS, 30);
         let mut routers = BTreeMap::from([(key(ID, ROUTER6), now - 1)]);
         let mut maps = check_maps(0, &[]);
         let insns = hookgen::program(&trunk_in_checked());
-        let mut send = |frame: &[u8], maps: &mut Others| {
+        let mut send = |frame: &[u8], maps: &mut Others, at: u64| {
             let skb = Skb {
                 came_in_on: 0,
                 tag: None,
                 frame: frame.to_vec(),
             };
-            let ran = run_maps(&insns, &skb, &mut routers, maps, now);
+            let ran = run_maps(&insns, &skb, &mut routers, maps, at);
             assert_eq!(ran.ret, TC_ACT_UNSPEC);
             (ran.frame[..6].try_into().unwrap(), ran.updates)
         };
         let private = v4(GATEWAY, [10, 1, 2, 3], 17, &[], 0, &udp(5000, 53));
-        assert_eq!(send(&private, &mut maps), (GATEWAY, 0), "kept");
+        assert_eq!(send(&private, &mut maps, now), (GATEWAY, 0), "kept");
         let upnp = v4(GATEWAY, [192, 0, 0, 8], 6, &[], 0, &tcp(5000, 2869));
-        assert_eq!(send(&upnp, &mut maps), (ROUTER, 0), "UPnP");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), None);
+        assert_eq!(send(&upnp, &mut maps, now), (ROUTER, 0), "UPnP");
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now), None);
         let public = v4(GATEWAY, PUBLIC4, 17, &[], 0, &udp(5000, 53));
-        assert_eq!(send(&public, &mut maps), (ROUTER, 1), "the first");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(GATEWAY));
-        assert_eq!(send(&public, &mut maps), (ROUTER, 0), "known");
-        let other = [2, 0, 0, 0, 0x9a, 2];
-        let mut moved = public.clone();
-        moved[..6].copy_from_slice(&other);
-        assert_eq!(send(&moved, &mut maps), (ROUTER, 1), "another gateway");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
-        assert_eq!(gateway_of(&maps, FAMILY_V6), None);
+        assert_eq!(send(&public, &mut maps, now), (ROUTER, 1), "the first");
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now), Some(GATEWAY));
+        assert_eq!(send(&public, &mut maps, now), (ROUTER, 0), "known");
+        let via = |gateway: [u8; 6]| {
+            let mut frame = public.clone();
+            frame[..6].copy_from_slice(&gateway);
+            frame
+        };
+        let (other, third) = ([2, 0, 0, 0, 0x9a, 2], [2, 0, 0, 0, 0x9a, 3]);
+        // Another one besides it; a third waits while the device uses both.
+        assert_eq!(send(&via(other), &mut maps, now + s), (ROUTER, 0));
+        assert_eq!(send(&via(third), &mut maps, now + 2 * s), (ROUTER, 0));
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, other]);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 2 * s), Some(GATEWAY));
+        // It keeps to the first: the third takes the place of the other
+        // once that one was not used for the hold.
+        send(&public, &mut maps, now + 20 * s);
+        send(&via(third), &mut maps, now + 30 * s);
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, other]);
+        send(&via(third), &mut maps, now + 32 * s);
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, third]);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 32 * s), Some(GATEWAY));
+        // It moved on to the third: that one is its gateway once it did
+        // not use the first for the hold.
+        send(&via(third), &mut maps, now + 49 * s);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 49 * s), Some(GATEWAY));
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 50 * s), Some(third));
+        // Neither used for the hold: anew.
+        assert_eq!(send(&via(other), &mut maps, now + 90 * s), (ROUTER, 1));
+        assert_eq!(places_of(&maps, FAMILY_V4), [other]);
+        assert_eq!(gateway_of(&maps, FAMILY_V6, now), None);
         let public6 = v6(ROUTER6, DEVICE, PUBLIC6, &[], 6, &tcp(5000, 443));
-        assert_eq!(send(&public6, &mut maps), (ROUTER, 1), "IPv6");
-        assert_eq!(send(&public6, &mut maps), (ROUTER, 0), "IPv6, known");
-        assert_eq!(gateway_of(&maps, FAMILY_V6), Some(ROUTER6));
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
+        assert_eq!(send(&public6, &mut maps, now), (ROUTER, 1), "IPv6");
+        assert_eq!(send(&public6, &mut maps, now), (ROUTER, 0), "IPv6, known");
+        assert_eq!(gateway_of(&maps, FAMILY_V6, now), Some(ROUTER6));
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 90 * s), Some(other));
 
         let uses = |spec: &HookSpec, map: i32| {
             hookgen::program(spec)
@@ -2679,6 +2816,119 @@ mod tests {
         }
     }
 
+    /// The routers in the map of the routers (not the shares of the VLANs).
+    fn learned_of(routers: &BTreeMap<u64, u64>) -> Vec<u64> {
+        (routers.keys().copied())
+            .filter(|k| k & SHARE_MAC != SHARE_MAC)
+            .collect()
+    }
+
+    /// A router is learned only from an advertisement RFC 4861 takes: sent
+    /// on the link (a hop limit of 255), code 0, as long as its fields; one
+    /// of a router from a link-local address, one of a neighbour to a group
+    /// not solicited.
+    #[test]
+    fn routers_are_learned_from_valid_advertisements_only() {
+        let now = 1 << 40;
+        let insns = hookgen::program(&trunk_in());
+        let learns = |frame: Vec<u8>| {
+            let mut routers = BTreeMap::new();
+            let skb = Skb {
+                came_in_on: 0,
+                tag: Some((0x8100, 30)),
+                frame,
+            };
+            run(&insns, &skb, &mut routers, now);
+            !learned_of(&routers).is_empty()
+        };
+        // (In the frame: the hop limit at 21, the source at 22, ICMPv6 at
+        // 54.)
+        let with = |mut frame: Vec<u8>, at: usize, bytes: &[u8]| {
+            frame[at..at + bytes.len()].copy_from_slice(bytes);
+            frame
+        };
+        let link_local = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let solicited = v6(DEVICE, ROUTER6, link_local, &[], 58, &icmp6(136, 0xe0));
+        for (what, frame) in [
+            ("a router", ra(ROUTER6, &[])),
+            ("a neighbour that routes", na(ROUTER6, 0xa0)),
+            ("solicited, to the device", solicited),
+        ] {
+            assert!(learns(frame), "{what}");
+        }
+        let routed = with(ra(ROUTER6, &[]), 21, &[64]);
+        let code = with(ra(ROUTER6, &[]), 55, &[1]);
+        let global = with(ra(ROUTER6, &[]), 22, &[0x20, 0x01, 0x0d, 0xb8]);
+        let short = v6(
+            ALL_NODES_MAC,
+            ROUTER6,
+            ALL_NODES,
+            &[],
+            58,
+            &icmp6(134, 0)[..8],
+        );
+        let na_routed = with(na(ROUTER6, 0x80), 21, &[64]);
+        let na_short = v6(
+            ALL_NODES_MAC,
+            ROUTER6,
+            ALL_NODES,
+            &[],
+            58,
+            &icmp6(136, 0x80)[..16],
+        );
+        for (what, frame) in [
+            ("routed", routed),
+            ("code 1", code),
+            ("from a global address", global),
+            ("short", short),
+            ("a neighbour, routed", na_routed),
+            ("a neighbour, short", na_short),
+            ("a neighbour, solicited to a group", na(ROUTER6, 0xe0)),
+        ] {
+            assert!(!learns(frame), "{what}");
+        }
+    }
+
+    /// A VLAN learns a few new routers in half the timeout: more of its
+    /// devices push no router of another VLAN out of the map. Those it has
+    /// are renewed all the same, and after that time it learns more.
+    #[test]
+    fn a_vlan_learns_a_few_new_routers_at_a_time() {
+        let now = 1 << 44;
+        let mut spec = trunk_in();
+        spec.breakout.learn6.push(BreakoutVlan { vid: 40, id: 4 });
+        let insns = hookgen::program(&spec);
+        let mut routers = BTreeMap::new();
+        let mut send = |vid: u16, mac: [u8; 6], at: u64| {
+            let skb = Skb {
+                came_in_on: 0,
+                tag: Some((0x8100, vid)),
+                frame: ra(mac, &[]),
+            };
+            run(&insns, &skb, &mut routers, at);
+            learned_of(&routers)
+        };
+        let m = |k: u16| {
+            let [hi, lo] = k.to_be_bytes();
+            [2, 0, 0, 0x96, hi, lo]
+        };
+        let of =
+            |learned: &[u64], id: u16| learned.iter().filter(|k| *k >> 48 == u64::from(id)).count();
+        let share = usize::from(ROUTERS6_PER_VLAN);
+        for k in 0..100 {
+            send(30, m(k), now);
+        }
+        let learned = send(40, m(500), now);
+        assert_eq!((of(&learned, ID), of(&learned, 4)), (share, 1));
+        // A router it has is renewed; after half the timeout it learns new
+        // ones again.
+        let half = TIMEOUT_NS / 2;
+        send(30, m(0), now + half);
+        let learned = send(30, m(200), now + half);
+        assert!(learned.contains(&key(ID, m(200))));
+        assert_eq!(of(&learned, ID), share + 1);
+    }
+
     /// The decisions that depend on how nftables read the tag in the
     /// metadata: a tag of 802.1ad makes the PVID for the jumps, but nothing
     /// for learning; a multicast ICMPv6 frame of a router leaves a trunk
@@ -2701,10 +2951,7 @@ mod tests {
         assert_eq!(ran.frame[..6], ROUTER, "802.1ad: the PVID");
         go(&trunk_in(), 0, ad(30), ra(ROUTER6, &[]), &mut routers);
         go(&trunk_in(), 0, None, ra(GATEWAY, &[]), &mut routers);
-        assert_eq!(
-            routers.keys().copied().collect::<Vec<u64>>(),
-            [key(ID, GATEWAY)]
-        );
+        assert_eq!(learned_of(&routers), [key(ID, GATEWAY)]);
         let mld = v6(
             [0x33, 0x33, 0, 0, 0, 0x16],
             ROUTER,
@@ -2814,9 +3061,10 @@ mod tests {
                 let prog = load_checked(&spec, &map, &check);
                 let mut moved = public.clone();
                 moved[..6].copy_from_slice(&other);
+                // (Another gateway besides the first: that one is held.)
                 for (frame, family, learned) in [
                     (&public, FAMILY_V4, GATEWAY),
-                    (&moved, FAMILY_V4, other),
+                    (&moved, FAMILY_V4, GATEWAY),
                     (&public6, FAMILY_V6, ROUTER6),
                 ] {
                     let (ret, out) = test_run_from(&prog, frame, 0).unwrap();
@@ -2878,6 +3126,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .map(|(k, v)| (word(k), word(v)))
+                .filter(|(k, _)| k & SHARE_MAC != SHARE_MAC)
                 .collect()
         }
 
@@ -3041,7 +3290,8 @@ mod tests {
             let start = now();
             for (tag, frame) in [
                 (q(30), na(m(1), 0x40)),
-                (q(30), na(m(2), 0xe0)),
+                (q(30), na(m(2), 0xa0)),
+                (q(30), na(m(9), 0xe0)),
                 (None, ra(m(3), &[])),
                 (q(40), ra(m(4), &[])),
                 (ad(30), ra(m(5), &[])),

@@ -35,6 +35,14 @@ pub const LOOP_MACS: usize = 3;
 /// network without a loop makes a few a minute and a broadcast that goes
 /// round makes dozens a second, more with each further broadcast.
 pub const STORM: usize = 1000;
+/// The broadcast and multicast frames per second that must come in through
+/// the port a loop is found at for the daemon to shut it down (counted by
+/// its program, [`crate::sys::hook::Count::Flood`]): a loop sends them round
+/// as fast as its slowest link takes them, thousands a second even over a
+/// tunnel of a few Mbit/s, where a LAN without one sends tens. Addresses
+/// that move without such a storm (forged ones move like that too) only
+/// give a warning.
+pub const STORM_RATE: u64 = 1000;
 /// After a loop was found, further findings are suppressed for this long so
 /// that the remaining frames of the loop do not shut down more ports.
 pub const HOLD_OFF: Duration = Duration::from_secs(30);
@@ -46,6 +54,12 @@ pub const SUSPECT_HOLD_OFF: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(600);
 /// How often the idle addresses are looked for.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
+/// The most addresses tracked per bridge: a flood of new (forged) source
+/// addresses would else grow the tracks without end. When it is reached,
+/// the eighth seen longest ago goes (an address of a loop is seen all the
+/// time); the count of the moves of all addresses ([`STORM`]) stays as it
+/// was.
+pub const MAX_TRACKS: usize = 1 << 16;
 
 /// One observed move of a MAC address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +185,9 @@ impl LoopGuard {
                 .retain(|_, at| now.duration_since(*at) <= window);
         }
         let key = (mac, vlan);
+        if self.macs.len() >= MAX_TRACKS && !self.macs.contains_key(&key) {
+            self.evict_oldest();
+        }
         let track = self.macs.entry(key).or_insert(Track {
             port,
             moves: VecDeque::new(),
@@ -249,6 +266,23 @@ impl LoopGuard {
             flapping,
             total,
         }))
+    }
+
+    /// Forgets the eighth of the tracked addresses seen longest ago (and
+    /// their flapping; the hold-off of the warnings stays).
+    fn evict_oldest(&mut self) {
+        let mut seen: Vec<Instant> = self.macs.values().map(|t| t.seen).collect();
+        let at = seen.len() / 8;
+        let (_, cut, _) = seen.select_nth_unstable(at);
+        let cut = *cut;
+        let mut evict = at + 1;
+        self.macs.retain(|_, track| {
+            let old = evict > 0 && track.seen <= cut;
+            evict -= usize::from(old);
+            !old
+        });
+        let macs = &self.macs;
+        self.flapping.retain(|key, _| macs.contains_key(key));
     }
 
     /// Forgets an address (it was deleted from the FDB).
@@ -396,6 +430,38 @@ mod tests {
             .unwrap();
         assert!(kept <= 5, "{kept} moves kept");
         assert!(g.recent.len() <= STORM);
+    }
+
+    #[test]
+    fn a_flood_of_addresses_keeps_the_tracks_capped_and_the_storm_counted() {
+        let mut g = LoopGuard::new(Duration::from_secs(10), 1000);
+        let t = Instant::now();
+        let mac = |i: u32| {
+            let b = i.to_be_bytes();
+            [2, 1, b[0], b[1], b[2], b[3]]
+        };
+        // Half a storm of moves: 500 addresses move once each.
+        for i in 0..500 {
+            assert!(g.learned(t, mac(i), Some(20), GT_A, tunnel).is_none());
+            assert!(g.learned(t, mac(i), Some(20), GT_B, tunnel).is_none());
+        }
+        // Then more new addresses than are tracked (forged ones, say).
+        for i in 0..(1 << 16) + 5000 {
+            g.learned(t, mac(1_000_000 + i), Some(20), TRUNK, tunnel);
+        }
+        assert!(g.macs.len() <= 1 << 16, "{} tracks", g.macs.len());
+        // The moves before still count: the other half makes a storm.
+        let found: Vec<Finding> = (0..500)
+            .flat_map(|i| {
+                let a = g.learned(t, mac(2000 + i), Some(20), GT_A, tunnel);
+                let b = g.learned(t, mac(2000 + i), Some(20), GT_B, tunnel);
+                a.into_iter().chain(b)
+            })
+            .collect();
+        assert!(
+            matches!(&found[..], [Finding::Loop(l)] if l.total == STORM),
+            "{found:?}"
+        );
     }
 
     #[test]

@@ -75,7 +75,8 @@ use super::hook::{
     self, COUNT_MAP, COUNT_MAP_SIZE, Count, DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE,
     DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_KEY_SIZE, LEARN_MAP,
     LEARN_MAP_SIZE, LearnKey, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE, NEIGH_TIMEOUT_SECS,
-    NEIGH_VALUE_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
+    NEIGH_VALUE_SIZE, ROUTERS6_FULL, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_PER_VLAN,
+    ROUTERS6_TIMEOUT_SECS,
 };
 use super::neigh::{Devices, DhcpRequest, Neighbour};
 use super::netlink::Netlink;
@@ -616,6 +617,18 @@ impl Programs {
             else {
                 continue;
             };
+            // The share of a VLAN, under the broadcast MAC: no router, but
+            // where it is used up, the VLAN takes no new one for now.
+            if mac[0] & 1 != 0 {
+                if let Some(age) = share_used_up(u64::from_ne_bytes(at), now, timeout) {
+                    out.push(Router6 {
+                        id,
+                        mac: ROUTERS6_FULL,
+                        age,
+                    });
+                }
+                continue;
+            }
             let age = Duration::from_nanos(now.saturating_sub(u64::from_ne_bytes(at)));
             if age < timeout {
                 out.push(Router6 { id, mac, age });
@@ -712,6 +725,15 @@ fn count_key(bytes: &[u8]) -> Option<(u32, Count)> {
     let key = u64::from_ne_bytes(bytes.try_into().ok()?);
     let index = u32::try_from(key & 0xffff_ffff).ok()?;
     Some((index, Count::from_u32(u32::try_from(key >> 32).ok()?)?))
+}
+
+/// How long ago the time of a share of a VLAN (`value`, see
+/// [`ROUTERS6_MAP`]) began, where the VLAN used it up within half of
+/// `timeout` (the time of a share), `now` the time of `CLOCK_MONOTONIC` in
+/// nanoseconds.
+fn share_used_up(value: u64, now: u64, timeout: Duration) -> Option<Duration> {
+    let began = Duration::from_nanos(now.saturating_sub(value & !0xffff));
+    (value & 0xffff >= u64::from(ROUTERS6_PER_VLAN) && began < timeout / 2).then_some(began)
 }
 
 /// The breakout and the MAC address of a key of the map of the IPv6 routers
@@ -1639,6 +1661,23 @@ mod tests {
     use super::*;
     use crate::sys::tc::TC_PRIO_BASE;
 
+    /// The share of a VLAN counts as used up while its time runs and it
+    /// learned as many new routers as a VLAN may.
+    #[test]
+    fn a_share_used_up_is_told() {
+        let timeout = Duration::from_secs(ROUTERS6_TIMEOUT_SECS);
+        let began = 1u64 << 44;
+        let full = began | u64::from(ROUTERS6_PER_VLAN);
+        let minute = 60_000_000_000;
+        assert_eq!(
+            share_used_up(full, began + minute, timeout),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(share_used_up(full - 1, began + minute, timeout), None);
+        let later = began + timeout.as_secs() / 2 * 1_000_000_000;
+        assert_eq!(share_used_up(full, later, timeout), None);
+    }
+
     #[test]
     fn filter_info_has_prio_and_protocol() {
         let i = info(0xC000 + 30);
@@ -1720,13 +1759,25 @@ mod tests {
             count_key(&((14_u64 << 32) | 7).to_ne_bytes()),
             Some((7, Count::HeadersFailed))
         );
-        assert_eq!(count_key(&((15_u64 << 32) | 7).to_ne_bytes()), None);
+        assert_eq!(
+            count_key(&((15_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::Flood))
+        );
+        assert_eq!(
+            count_key(&((16_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HopDrop))
+        );
+        assert_eq!(
+            count_key(&((17_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HopSeen))
+        );
+        assert_eq!(count_key(&((18_u64 << 32) | 7).to_ne_bytes()), None);
         // No two of them share a number.
         let all: BTreeSet<Count> = (0..256_u64)
             .filter_map(|n| count_key(&((n << 32) | 7).to_ne_bytes()))
             .map(|(_, count)| count)
             .collect();
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 17);
     }
 
     /// A reconcile reads the filters of every interface now and then, else

@@ -1933,12 +1933,12 @@ pub trait BreakoutOps: Send + Sync {
     /// [`super::hook::ROUTERS6_TIMEOUT_SECS`]).
     fn routers6(&self) -> impl Future<Output = SysResult<Vec<Router6>>> + Send;
 
-    /// The gateway the device of `key` sent its last frame to the router
-    /// of a breakout through (its destination MAC before the rewrite), as
-    /// the programs of the trunk ports learned it in a VLAN with the check
-    /// ([`crate::fwcheck::GW_MAP`]). `None`: none seen (also before a
-    /// program with the check made the map; an old entry may have gone
-    /// for a new one).
+    /// The gateway the device of `key` sends its frames to the router of a
+    /// breakout through (their destination MAC before the rewrite), as the
+    /// programs of the trunk ports learned it in a VLAN with the check
+    /// ([`crate::fwcheck::GW_MAP`], [`crate::fwcheck::gw_of`]). `None`:
+    /// none seen (also before a program with the check made the map; an old
+    /// entry may have gone for a new one).
     fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>>;
 
     /// A test of the breakout check waits for its answer: its entry in
@@ -1966,6 +1966,9 @@ pub trait BreakoutOps: Send + Sync {
 }
 
 /// An IPv6 router learned in the VLAN of a breakout: IPv6 to it breaks out.
+/// With the MAC [`super::hook::ROUTERS6_FULL`], the VLAN learned its share
+/// of new routers and takes no new one for now (`age`: since its time
+/// began).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Router6 {
     /// The number of the breakout ([`BreakoutSpec::id`]).
