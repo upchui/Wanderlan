@@ -10,6 +10,13 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# The programs the daemon and the commands below start by name (nft,
+# iptables, resolvectl, zcat) come from the packages of the distribution:
+# without this systemd looks into /usr/local/sbin and /usr/local/bin first,
+# which the group staff may write to where a Debian system has
+# /etc/staff-group-for-usr-local. For an nft of your own there:
+# systemctl edit wanderland.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # What an earlier run left behind if its ExecStopPost could not run (some
 # kernels also kill a process started into the unit's cgroup after
 # `systemctl kill`); usually nothing.

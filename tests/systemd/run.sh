@@ -294,6 +294,10 @@ for s in alpha beta; do
   wait_for 90 "$s booted" x "$s" "systemctl is-system-running | grep -qE '^(running|degraded)$'"
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
   check "$s is unconfigured" test "$(state "$s")" = unconfigured
+  # (The image has no program of its own there: what counts is where the
+  # daemon looks.)
+  check "$s: the daemon starts programs from the directories of the distribution only" \
+    x "$s" "tr '\\0' '\\n' </proc/\$(systemctl show -p MainPID --value wanderland)/environ | grep -qx 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'"
   # The kernel of the tests takes direct packet access without CAP_PERFMON,
   # which the daemon never has.
   check "$s: the BPF programs get at the frames directly" \
