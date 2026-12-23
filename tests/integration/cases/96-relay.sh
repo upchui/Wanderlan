@@ -477,6 +477,27 @@ relay_once96() {
   sleep 1
   [ "$(relay_count96 natc1 "Lane relay: split .* over $s2 ended")" -gt "$before" ]
 }
+# settled96: from here on every connection between the two clients is split.
+# A box makes its bridges forget what they learned at a change of the
+# topology (a start of its daemon too), and again 10 and 30 s later. The
+# first connection to a device after that passes unsplit to its end, by
+# design: only its answer tells the bridge where the device is
+# (docs/how-it-works.md, "The copy never has a MAC the bridge has
+# forgotten"). And while a transfer is split no frame of the far client
+# crosses the tunnel: with a flush during one transfer the next went
+# unsplit (the first run of 1.5.1 in the CI). So the last flush is waited
+# for, then a ping tells both bridges where the other client is.
+settled96() {
+  local s
+  for s in natc1 site2; do
+    wait_for 45 "$s: it flushes its bridges no more (32 s since the last change of the topology)" x "$s" \
+      "at=\$(sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log |
+          grep 'Flushing learned MAC addresses of .* because the topology changed' | tail -n 1 | cut -d' ' -f1)
+        [ -z \"\$at\" ] || [ \$((\$(date +%s) - \$(date -d \"\$at\" +%s))) -ge 32 ]"
+  done
+  wait_for 10 "VLAN 20: the clients reach each other (each bridge knows the other's)" \
+    x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+}
 for s in natc1 site2; do
   check "$s: it splits (its splice workers run)" \
     x "$s" "grep -q 'Lane relay: splits a device' /var/log/wanderland.log"
@@ -490,6 +511,7 @@ x c-site2 "head -c 64M /dev/urandom > /tmp/down96.bin"
 up_sum=$(x c-natc1 "sha256sum < /tmp/up96.bin | cut -c1-64")
 hc_sum=$(x c-natc1 "sha256sum < /tmp/hc96.bin | cut -c1-64")
 down_sum=$(x c-site2 "sha256sum < /tmp/down96.bin | cut -c1-64")
+settled96
 # The daemons under strace (all threads) while the bytes go: what they read
 # and write, and what they splice.
 for s in natc1 site2; do
@@ -777,6 +799,7 @@ wait_for 60 "natc1 splits a connection of IPv6 of its client to site2's" \
 # split by natc1 and connected on by site2.
 relay_v6pass96() {
   local tag=$1 port=$2 up down
+  settled96
   x c-natc1 "head -c 16M /dev/urandom > /tmp/v6up96.bin"
   x c-site2 "head -c 16M /dev/urandom > /tmp/v6down96.bin"
   up=$(x c-natc1 "sha256sum < /tmp/v6up96.bin | cut -c1-64")
@@ -935,6 +958,7 @@ check "they went without it (the large packets with it: 1 % at most)" \
   test "${short:-0}" -ge 500 -a "$((${whole:-9999} * 100))" -le "${short:-0}"
 # A device that takes the port of the relay's own listeners as its source
 # port (until 1.3.31 the other box reset its connection).
+settled96
 splits96=$(relay_st96 site2 natc1 '.splits') failed96=$(relay_st96 site2 natc1 '.failed')
 rc=0
 out=$(x c-natc1 "timeout 60 wl-xfer 10.20.0.2 5400 1000000 1 1 51830") || rc=$?
@@ -1073,6 +1097,7 @@ relay_fit96() {
     check "path $pmtu: $s: its legs' $n subflows run without TCP timestamps" \
       test "${n:-0}" -ge 8 -a "${none:-0}" = "${n:-0}" -a "${ts:-1}" = 0
   done
+  settled96
   x c-natc1 "head -c 16M /dev/urandom > /tmp/fit96.bin"
   x c-site2 "head -c 16M /dev/urandom > /tmp/fitb96.bin"
   up=$(x c-natc1 "sha256sum < /tmp/fit96.bin | cut -c1-64")
@@ -1383,6 +1408,11 @@ sizes96() {
     sed -n 's/.*Usable outer MTU to \"$2\" is \([0-9]*\) bytes.*/\1/p' | uniq | paste -sd' '"
 }
 marks96() { mark_natc1=$(log_lines96 natc1) mark_site2=$(log_lines96 site2); }
+# told96 <box> <peer> <lines>: the last size it told in these first lines
+told96() {
+  x "$1" "head -n $3 /var/log/wanderland.log | sed 's/\x1b\[[0-9;]*m//g' |
+    sed -n 's/.*Usable outer MTU to \"$2\" is \([0-9]*\) bytes.*/\1/p' | tail -n 1"
+}
 # early96: the MSS of the first connection between the clients (it keeps
 # it, whatever the tunnel finds later). Its SYN may be lost while the relay
 # is not up yet: it has some seconds for the next.
@@ -1400,9 +1430,11 @@ early96() {
 # once. From marks96 until 20 s after both are ready again no tunnel has
 # another size (a wrong one lasted for 14 to 20 s after the start), and
 # those that restarted say theirs. (Without a box: one was started before.)
-# grown96: what the size of a box that ran on may grow to meanwhile.
+# grown96: what the size of a box that ran on may grow to meanwhile. (It
+# tells a size when it changes: one it told before the mark is not said
+# again, and the one it grew to is all it says then.)
 restart96() {
-  local tag=$1 want=$2 least=$3 s peer mark sizes mss jobs=()
+  local tag=$1 want=$2 least=$3 s peer mark sizes told mss jobs=()
   shift 3
   for s in "$@"; do
     xp "$s" "$relay_env wl-daemon restart" &
@@ -1422,7 +1454,9 @@ restart96() {
     case " $* " in
       *" $s "*) check "$tag: $s began and stayed with $want (said ${sizes:-nothing})" test "$sizes" = "$want" ;;
       *)
-        check "$tag: $s had no size but $want${grown96:+, then $grown96} (said ${sizes:-nothing})" \
+        told=$(told96 "$s" "$peer" "${!mark}")
+        [ -n "${grown96:-}" ] && [ "$sizes" = "$grown96" ] && [ "$told" = "$want" ] && sizes="$told $sizes"
+        check "$tag: $s had no size but $want${grown96:+, then $grown96} (said ${sizes:-nothing}; before: ${told:-nothing})" \
           test "${sizes:-$want}" = "$want" -o "$sizes" = "$want ${grown96:-$want}"
         ;;
     esac
@@ -1464,12 +1498,20 @@ wait_for 90 "path 1500 since natc1's stop: site2's too" lane_mtus96 site2 "$n1" 
 # A crash leaves the tunnel there with the size of before. It keeps that on
 # the same path, and on one that is smaller now it goes down with the first
 # answer.
-crash96() { x natc1 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'; }
-crash96
+# kill96 <box>: its daemon is killed (its stop does not run, as in a crash).
+# The cleanup and a new daemon are refused while the lock of the daemon is
+# held: until the killed process is through its exit. (systemd starts the
+# next one after that only. Here a daemon that was started at once found
+# the lock held and ended, as it should: nothing ran at natc1 then.)
+kill96() {
+  x "$1" 'kill -KILL "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid
+    for i in $(seq 100); do flock -n /run/wanderlan/wanderland.lock true && break; sleep 0.1; done'
+}
+kill96 natc1
 marks96
 xp natc1 "$relay_env wl-daemon start"
 restart96 "path 1500, natc1 crashed" 1500 1334
-crash96
+kill96 natc1
 marks96
 path96 1492
 restart96 "path 1492 since natc1's crash" 1492 1318 natc1
@@ -1495,6 +1537,7 @@ begin "Lane relay: a lane that goes down, its subflows ride another"
 
 x c-natc1 "head -c 16M /dev/urandom > /tmp/ld96.bin"
 ld_sum=$(x c-natc1 "sha256sum < /tmp/ld96.bin | cut -c1-64")
+settled96
 # (The reconcile brings a device that went down up again within a second;
 # the loop holds it down until the transfer is through.)
 x natc1 "touch /tmp/ld96.hold; (while [ -e /tmp/ld96.hold ]; do ip link set wlgx2 down; sleep 0.05; done) >/dev/null 2>&1 &"
@@ -1526,6 +1569,7 @@ outage96() {
     nft add rule ip away96 f96 counter drop; sleep 4; nft delete table ip away96"
   wait "$client"
 }
+settled96
 before=$(relay_st96 natc1 site2 '.outages // 0')
 check "VLAN 20: a transfer from natc1's client survives 4 s without the path" outage96
 wait_for 5 "natc1: its log says that the waiting subflows went on at once" \
@@ -1863,13 +1907,6 @@ check "natc1 and site2: no packet failed to decode or compress" \
 
 begin "Lane relay: off where its namespace cannot be made, nothing relayed to a box without it"
 
-# kill96 <box>: its daemon is killed (its stop does not run, as in a crash).
-# (The cleanup is refused while the lock of the daemon is held: until the
-# killed process is through its exit.)
-kill96() {
-  x "$1" 'kill -KILL "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid
-    for i in $(seq 100); do flock -n /run/wanderlan/wanderland.lock true && break; sleep 0.1; done'
-}
 # site2 first: the lane server, whose kernel announces the ports of its lanes.
 kill96 site2
 check "site2: killed, the ports it announced are left" test "$(endpoints96 site2)" = 3
@@ -1878,7 +1915,11 @@ check "site2: the cleanup removed them" test "$(x site2 'ip mptcp endpoint show 
 xp site2 "$relay_env wl-daemon start"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
-check "site2: it announces them again" test "$(endpoints96 site2)" = 3
+# (Not always at once: a socket of the killed daemon in FIN_WAIT_2 can keep
+# its port for up to a minute, the daemon clears those in TIME_WAIT only.
+# Until then the kernel refuses the announcement of that lane, "Address in
+# use", and the daemon tries again every second. So it was in 1.5.0.)
+wait_eq 90 "site2: it announces them again" 3 endpoints96 site2
 # natc1's daemon is killed, the cleanup the unit runs before every start
 # removes what the relay left, and the daemon starts without CAP_SYS_ADMIN
 # (no namespace for the relay). (site2's stop below is the other way out.)
@@ -1907,6 +1948,31 @@ check "natc1: its log says why (no namespace)" \
   x natc1 "grep 'Lane relay: o[nf]' /var/log/wanderland.log | tail -n 1 | grep -q \"Lane relay: off on this box: the relay's network namespace cannot be made\""
 check "natc1: its status says it, with why, in the tunnel to site2" \
   test "$(relay_st96 natc1 site2 '"\(.on) \(.why | contains("namespace"))"')" = "false true"
+# The four lanes set at natc1 at the start of the case hold without the
+# relay too, and a connection stays on one of them, so its data comes in
+# order. (Whichever lane: the others carry what else there is.)
+wait_eq 60 "natc1 and site2 keep the four lanes set at natc1 (natc1 runs no relay)" 4 \
+  relay_peer96 natc1 site2 '.wireguard.lanes.agreed // 1'
+wait_eq 60 "natc1: its lanes 1 to 3 are up" "up up up" \
+  relay_peer96 natc1 site2 '[.wireguard.lanes.lanes[]?.state] | join(" ")'
+wait_eq 60 "site2: the relay of its tunnel to natc1 is not ready with four lanes either" false \
+  relay_st96 site2 natc1 '.ready'
+x c-natc1 "head -c 32M /dev/urandom > /tmp/nl96.bin"
+nl_sum=$(x c-natc1 "sha256sum < /tmp/nl96.bin | cut -c1-64")
+x c-site2 "rm -f /tmp/nl96.out; (timeout 60 nc -l 5287 > /tmp/nl96.out) >/dev/null 2>&1 & sleep 1"
+read -r -a lanes_before <<<"$(lanes96 natc1)"
+check "VLAN 20: 32 MiB from natc1's client to site2's over four lanes without natc1's relay" \
+  x c-natc1 "timeout 60 nc -N 10.20.0.2 5287 < /tmp/nl96.bin"
+wait_eq 30 "VLAN 20: they arrived byte-exact (sha256)" "$nl_sum" \
+  x c-site2 "sha256sum < /tmp/nl96.out | cut -c1-64"
+read -r -a lanes_after <<<"$(lanes96 natc1)"
+nl_mib=$(for i in 0 1 2 3; do echo $(((lanes_after[i] - lanes_before[i]) >> 20)); done | sort -n | paste -sd' ')
+info "natc1 sent by its four lanes meanwhile (MiB, sorted): $nl_mib"
+check "natc1: one lane carried the connection, the others none of it" \
+  awk -v n="$nl_mib" 'BEGIN { split(n, a, " "); exit !(a[4] >= 32 && a[1] + a[2] + a[3] <= 2) }'
+# With nothing set at either end it is one lane without the relay.
+check "natc1: the number of lanes to site2 is not set any more" \
+  x natc1 "wanderlan settings lanes site2 default --confirm"
 wait_eq 60 "natc1 and site2 agree on one lane (natc1 runs no relay)" 1 \
   relay_peer96 natc1 site2 '.wireguard.lanes.agreed // 1'
 check "natc1: still no MPTCP endpoints" \
