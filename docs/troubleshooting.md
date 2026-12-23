@@ -585,7 +585,9 @@ devices' TCP connections through it:
   yet` or `warm legs lack a lane's subflow` (a lane's join does not come
   through: its firewall drops TCP 51825 to 51827, or 51804 to 51815, on
   `wlg*`, or the lane is down), `the peer refused the last splits: none for a while` (three
-  in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+  in a row: 30 s unsplit), `as many connections with the peer as one may
+  have at once` (raise [`relay_share`](configuration.md) on the box that
+  has the lower number), `the tunnel's programs are not in place yet`.
   After a restart of one or both boxes this lasts some seconds (up to
   1.3.30 often 50 to 60 s); a connection opened meanwhile stays unsplit
   for as long as it lives.

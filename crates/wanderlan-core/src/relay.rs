@@ -1011,6 +1011,13 @@ pub const HELLO_IPV6: u8 = 1;
 /// of 1.3.31 and older never say so, and do not look at it.
 pub const HELLO_HEADERS: u8 = 2;
 
+/// The same byte from this bit on: how many splits the box runs with the
+/// other one at once ([`Takes::share`]; 0: nothing said, as boxes of 1.5.1
+/// and older, which do not look at it either).
+const HELLO_SHARE_SHIFT: u32 = 2;
+/// The highest code those bits hold.
+const HELLO_SHARE_MAX: u8 = u8::MAX >> HELLO_SHARE_SHIFT;
+
 /// What a box takes, as it says in its OK to a hello.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Takes {
@@ -1025,6 +1032,10 @@ pub struct Takes {
     /// nothing (they write 0 there): theirs is [`LEG_RCVBUF`], or what
     /// their environment sets.
     pub receive: Option<u32>,
+    /// The splits it runs with the other box at once (rounded down to one
+    /// of the steps [`share_of`] knows): beyond them the other one lets new
+    /// connections pass unsplit.
+    pub share: Option<u32>,
 }
 
 /// The send buffer of this box's legs to a peer whose legs receive with
@@ -1096,6 +1107,7 @@ impl Reply {
             if takes.headers {
                 said |= HELLO_HEADERS;
             }
+            said |= share_code(takes.share) << HELLO_SHARE_SHIFT;
             // (A power of two: its log2; one that is none says nothing.)
             receive = receive_byte(takes.receive);
         }
@@ -1122,6 +1134,9 @@ impl Reply {
             ipv6: says(HELLO_IPV6),
             headers: says(HELLO_HEADERS),
             receive: self.receive(),
+            share: (self.version == VERSION && self.status == Status::Ok)
+                .then(|| share_of(self.icmp_type >> HELLO_SHARE_SHIFT))
+                .flatten(),
         }
     }
 
@@ -1142,6 +1157,25 @@ impl Reply {
             .then(|| receive_of(self.icmp_code))
             .flatten()
     }
+}
+
+/// The code of [`Takes::share`]: that of the highest step within it; 0,
+/// which says nothing, for none and for less than the first step.
+fn share_code(share: Option<u32>) -> u8 {
+    share
+        .and_then(|n| {
+            (1..=HELLO_SHARE_MAX)
+                .rev()
+                .find(|c| share_of(*c).is_some_and(|s| s <= n))
+        })
+        .unwrap_or(0)
+}
+
+/// The splits the code `code` of [`Takes::share`] says: four steps to each
+/// power of two, 16, 20, 24, 28, 32, 40 and so on up to 786432.
+fn share_of(code: u8) -> Option<u32> {
+    let step = u32::from(code.checked_sub(1)?);
+    Some((4 + step % 4) << (step / 4 + 2))
 }
 
 /// The byte that says a receive buffer of a leg (`SO_RCVBUF` as set): its
@@ -1957,7 +1991,7 @@ mod tests {
         let both = Takes {
             ipv6: true,
             headers: true,
-            receive: None,
+            ..Takes::default()
         };
         let said = Reply::hello(Status::Ok, h.split_id, v6);
         assert_eq!(said.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
@@ -1995,6 +2029,36 @@ mod tests {
         // (Beyond what a leg's buffer may be: nothing said.)
         for code in [1, 15, 29, 31, 200] {
             assert_eq!(Reply::decode(&[1, 0, 3, code, 5, 6, 7, 8]).takes(), both);
+        }
+        // The splits it runs with the other box: four steps to each power of
+        // two above the flags, rounded down; none for less than the first.
+        for (share, code, said) in [
+            (16, 1, Some(16)),
+            (19, 1, Some(16)),
+            (20, 2, Some(20)),
+            (64, 9, Some(64)),
+            (873, 23, Some(768)),
+            (87_338, 50, Some(81_920)),
+            (1_000_000, 63, Some(786_432)),
+            (15, 0, None),
+        ] {
+            let ok = Reply::hello(
+                Status::Ok,
+                h.split_id,
+                Takes {
+                    share: Some(share),
+                    ..both
+                },
+            );
+            assert_eq!(ok.encode()[2], 3 | (code << 2), "{share}");
+            assert_eq!(
+                ok.takes(),
+                Takes {
+                    share: said,
+                    ..both
+                },
+                "{share}"
+            );
         }
         // The OK to a split says the receive buffer of its leg so too.
         let ok = Reply::split_ok(h.split_id, Some(256 << 10));

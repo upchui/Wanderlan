@@ -638,10 +638,10 @@ type = "\"auto\", or connections (16 to 1000000)"
 default = "auto"
 meaning = """
 How many connections the lane relay of this box carries for one peer at \
-once at most, with those it keeps ready: `"auto"` what the open files of \
-the daemon leave room for, shared alike among the peers, at least 64; a \
-number: that many for each peer. New connections beyond it go through the \
-tunnel unsplit. `wanderlan settings relay-share`."""
+once at most: `"auto"` what the open files of the daemon leave room for, \
+shared alike among the peers, at least 64; a number: that many for each \
+peer. The lower number of the two boxes counts; new connections beyond it \
+go through the tunnel unsplit. `wanderlan settings relay-share`."""
 
 [[table.key]]
 key = "priority"

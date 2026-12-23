@@ -242,13 +242,14 @@ impl FromStr for PathGuard {
     }
 }
 
-/// The fewest and the most of [`RelayShare::Count`]. (A peer keeps up to 8
-/// connections ready; the descriptors of the box bound the rest.)
+/// The fewest and the most of [`RelayShare::Count`]. (The first and beyond
+/// the last step a box tells the other one, [`crate::relay::Takes::share`];
+/// the descriptors of the box bound the rest.)
 const SHARE_MIN: u32 = 16;
 const SHARE_MAX: u32 = 1_000_000;
 
 /// How many connections the lane relay of this box carries for one peer at
-/// once at most, with those kept ready (`relay_share`).
+/// once at most (`relay_share`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RelayShare {
     /// What the open files the box allows leave room for, shared alike

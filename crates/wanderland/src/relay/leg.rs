@@ -18,7 +18,9 @@
 //!   ([`super::split::Splitter::leg_cap`]: those of both ends, and the
 //!   warm legs to it) has the legs it opens beyond them reset at once; the
 //!   status counts them. Its legs count from the accept until their split
-//!   runs or they go ([`Held`]).
+//!   runs or they go ([`Held`]). The OK to a hello tells the peer how many
+//!   splits it may have ([`Takes::share`], fewer than that), so that it
+//!   lets new connections pass unsplit before a leg is reset.
 //! - The pool keeps warm legs to every peer: as many as the environment
 //!   sets ([`super::Settings::pool`]), else as many as splits to the peer
 //!   began within a second at most over the last [`relay::POOL_HOLD`]
@@ -140,7 +142,7 @@ use wanderlan_core::relay::{
     self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, Takes, network_id,
 };
 
-use super::split::{LEGS_MIN, Splitter};
+use super::split::{BEYOND_MIN, SHARE_MIN, Splitter};
 use super::{NetInput, Settings, sock};
 
 /// How long a header (and its reply) may take.
@@ -1377,6 +1379,13 @@ impl Legs {
         self.takes(peer).map(|t| t.receive.is_some())
     }
 
+    /// How many splits the peer runs with this box at once, as its last OK
+    /// to a hello said (`None`: none came yet; one of 1.5.1 or older does
+    /// not say it).
+    pub fn share(&self, peer: Ipv4Addr) -> Option<u32> {
+        self.takes(peer).and_then(|t| t.share)
+    }
+
     fn takes(&self, peer: Ipv4Addr) -> Option<Takes> {
         self.lock().pools.get(&peer).and_then(|p| p.takes)
     }
@@ -1417,11 +1426,6 @@ impl Legs {
             .map(Pool::legs)
             .chain(s.held.values().copied())
             .sum()
-    }
-
-    /// Of [`Self::held`], those with `peer`.
-    pub fn held_with(&self, peer: Ipv4Addr) -> usize {
-        held_with(&self.lock(), peer)
     }
 
     /// The peer has a warm leg with its subflows, or a fallback of a
@@ -1625,8 +1629,8 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The legs with `peer` that this box holds outside the splits
-/// ([`Legs::held_with`]).
+/// Of the legs this box holds outside the splits ([`Legs::held`]), those
+/// with `peer`.
 fn held_with(s: &State, peer: Ipv4Addr) -> usize {
     s.pools.get(&peer).map_or(0, Pool::legs) + s.held.get(&peer).copied().unwrap_or(0)
 }
@@ -1711,6 +1715,14 @@ async fn dial(
                     } else {
                         "does not take"
                     }
+                );
+            }
+            if pool.takes.and_then(|t| t.share) != takes.share {
+                debug!(
+                    "Lane relay: {peer} runs {} splits with this box at once at most",
+                    takes
+                        .share
+                        .map_or_else(|| "any number of".into(), |n| n.to_string())
                 );
             }
             pool.takes = Some(takes);
@@ -1879,7 +1891,9 @@ fn accept(
             sock::reset_on_close(&stream);
             continue;
         }
-        let (cap, splits) = splitter.map_or((LEGS_MIN, 0), |s| (s.leg_cap(), s.splits_with(peer)));
+        let (cap, splits) = splitter.map_or((SHARE_MIN + BEYOND_MIN, 0), |s| {
+            (s.leg_cap(), s.splits_with(peer))
+        });
         if held + splits >= cap {
             let first = {
                 let mut s = lock(state);
@@ -1970,11 +1984,13 @@ async fn serve(
         pool.heard(Instant::now());
     }
     let status = hello(state, peer);
+    let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade);
     // (What this box takes: in its OK.)
     let takes = Takes {
         ipv6: super::splits_ipv6(),
         headers: wanderlan_core::sys::headers::missing().is_none(),
         receive: Some(own_receive()),
+        share: splitter.map(|s| s.share()),
     };
     let reply = Reply::hello(status, header.split_id, takes);
     if status != Status::Ok {
@@ -2790,6 +2806,7 @@ mod tests {
     /// them went, its next leg is taken again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_legs_a_peer_opens_beyond_its_cap_are_reset() {
+        const MOST: usize = SHARE_MIN + BEYOND_MIN;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let at = listener.local_addr().unwrap();
@@ -2804,14 +2821,14 @@ mod tests {
         };
         let held = || held_with(&lock(&state), own);
         let mut legs = Vec::new();
-        for _ in 0..LEGS_MIN {
+        for _ in 0..MOST {
             legs.push(TcpStream::connect(at).await.unwrap());
         }
         let until = Instant::now() + Duration::from_secs(2);
-        while held() < LEGS_MIN && Instant::now() < until {
+        while held() < MOST && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(held(), LEGS_MIN);
+        assert_eq!(held(), MOST);
         // (A reset reads as an error, or as the end; on a busy box the
         // connect may see it already.)
         let reset = |s: std::io::Result<TcpStream>| async move {
@@ -2824,13 +2841,13 @@ mod tests {
         let over = TcpStream::connect(at).await;
         assert!(reset(over).await, "the leg beyond the cap is reset");
         assert_eq!(lock(&state).capped.get(&own), Some(&1));
-        assert_eq!(held(), LEGS_MIN, "a reset one does not count");
+        assert_eq!(held(), MOST, "a reset one does not count");
         drop(legs.pop());
         let until = Instant::now() + Duration::from_secs(2);
-        while held() == LEGS_MIN && Instant::now() < until {
+        while held() == MOST && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(held(), LEGS_MIN - 1, "a leg that went counts no more");
+        assert_eq!(held(), MOST - 1, "a leg that went counts no more");
         let next = TcpStream::connect(at).await;
         assert!(next.is_ok() && !reset(next).await, "the next leg is taken");
         drop(legs);

@@ -2222,9 +2222,8 @@ pub struct RelayStatus {
     pub replaced: u64,
     /// The legs the peer opened that this box reset since the start
     /// because it had as many splits and legs with this box as one peer
-    /// may (this box's descriptors shared among the peers it serves, 64 at
-    /// least); while it has that many, new connections to it pass
-    /// unsplit. None from a daemon before 1.5.2.
+    /// may (its share of the splits, `relay_share`, and a quarter of it
+    /// beyond, 64 at least). None from a daemon before 1.5.2.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub capped: u64,
     /// The send buffers of this box's legs to the peer together (bytes as

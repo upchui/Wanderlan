@@ -40,11 +40,15 @@
 //!   or out of them (an accept that failed for it within [`FD_HOLD`]) is
 //!   ready for no peer ([`Splitter::short_of_fds`]): new connections pass
 //!   unsplit; the log says so once a minute at most.
-//! - Each peer has a share of the descriptors ([`Splitter::leg_cap`]): its
-//!   splits and its legs here together, [`LEGS_MIN`] at least. A peer
-//!   with that many is not ready ([`Splitter::full`]): new connections to
-//!   it pass unsplit; a leg it opens beyond them is reset at once
-//!   ([`leg`]).
+//! - Each peer has a share of the descriptors ([`limits`]): so many splits
+//!   (of devices here and there), [`SHARE_MIN`] at least. Each box tells its
+//!   share in the OK to a hello ([`relay::Takes::share`]), and at the lower
+//!   of the two a peer is not ready ([`Splitter::full`]), from the split on
+//!   that reaches it: new connections to it pass unsplit. What the kernel
+//!   accepted by then still becomes a split, and the warm legs stay: the
+//!   peer may have [`BEYOND_MIN`] splits and legs here beyond the share at
+//!   least ([`Splitter::leg_cap`]). A leg it opens beyond those is reset at
+//!   once ([`leg`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
@@ -109,9 +113,15 @@ const FDS_PER_SPLIT: u64 = 6;
 /// The descriptors kept free for the rest of the daemon: a box with fewer
 /// left takes no new splits.
 const FDS_SPARE: u64 = 256;
-/// The splits and legs each peer may have with this box at least, however
-/// many peers share its descriptors ([`leg_cap`]).
-pub const LEGS_MIN: usize = 64;
+/// The splits each peer may have with this box at least, however many peers
+/// share its descriptors ([`limits`]).
+pub const SHARE_MIN: usize = 64;
+/// The splits and legs a peer may have here beyond its share at least, a
+/// quarter of it where that is more: the warm legs of both boxes
+/// ([`relay::POOL_MAX`] each), and the connections the kernel accepted
+/// before the interception knew that the share is reached.
+pub const BEYOND_MIN: usize = 64;
+const _: () = assert!(BEYOND_MIN >= 4 * relay::POOL_MAX);
 /// How long a box whose accept ran out of descriptors takes no new splits.
 const FD_HOLD: Duration = Duration::from_secs(10);
 /// How often the log says that an accept fails (at most).
@@ -146,6 +156,55 @@ struct Ctx {
     began: Instant,
     /// What it moved so far (its worker counts).
     counts: Arc<Counts>,
+}
+
+/// The splits with each peer, from their start to their end.
+type Loads = Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>;
+
+/// One of them: it counts until this drops.
+#[derive(Debug)]
+struct Load {
+    loads: Loads,
+    peer: Ipv4Addr,
+}
+
+impl Load {
+    fn new(loads: &Loads, peer: Ipv4Addr) -> Self {
+        *lock(loads).entry(peer).or_default() += 1;
+        Self {
+            loads: loads.clone(),
+            peer,
+        }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        let mut loads = lock(&self.loads);
+        if let Some(n) = loads.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                loads.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// A split the workers have.
+#[derive(Debug)]
+struct Running {
+    ctx: Ctx,
+    /// (Counts it for its peer as long as it is here.)
+    _load: Load,
+}
+
+/// How many splits a peer may have ([`limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    /// The splits at which new connections pass unsplit.
+    share: usize,
+    /// The splits and legs beyond which its legs are reset.
+    legs: usize,
 }
 
 impl Ctx {
@@ -203,7 +262,7 @@ struct Counted {
 #[derive(Debug, Default)]
 struct View {
     own: Option<Ipv4Addr>,
-    /// The splits and legs each peer may have, where the box sets it
+    /// The splits each peer may have, where the box sets it
     /// (`relay_share`).
     share: Option<u32>,
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
@@ -236,7 +295,9 @@ pub struct Splitter {
     settings: Settings,
     engine: Engine,
     view: Mutex<View>,
-    splits: Mutex<HashMap<u64, Ctx>>,
+    splits: Mutex<HashMap<u64, Running>>,
+    /// How many splits begin or run with each peer.
+    loads: Loads,
     /// Per peer: the splits begun and failed, the bytes of those ended.
     /// Locked before [`Self::splits`] where both are (an ended split
     /// moves its bytes from the one to the other at once).
@@ -326,6 +387,7 @@ impl Splitter {
             engine,
             view: Mutex::default(),
             splits: Mutex::default(),
+            loads: Loads::default(),
             counted: Mutex::default(),
             accepts: Mutex::default(),
             refusals: Mutex::default(),
@@ -475,7 +537,7 @@ impl Splitter {
         };
         let gone: BTreeSet<u64> = lock(&self.splits)
             .iter()
-            .filter(|(_, c)| !keep.contains(&c.peer))
+            .filter(|(_, r)| !keep.contains(&r.ctx.peer))
             .map(|(id, _)| *id)
             .collect();
         if gone.is_empty() {
@@ -542,7 +604,7 @@ impl Splitter {
     fn running(&self) -> Vec<cap::Leg> {
         lock(&self.splits)
             .iter()
-            .map(|(id, c)| (*id, c.peer, c.counts.clone()))
+            .map(|(id, r)| (*id, r.ctx.peer, r.ctx.counts.clone()))
             .collect()
     }
 
@@ -767,28 +829,50 @@ impl Splitter {
             || lock(&self.fds_out).is_some_and(|at| at.elapsed() < FD_HOLD)
     }
 
-    /// The splits and legs each peer may have with this box ([`leg_cap`]
-    /// of the peers it serves now).
-    pub fn leg_cap(&self) -> usize {
+    /// What each peer may have with this box ([`limits`] of the peers it
+    /// serves now).
+    fn limits(&self) -> Limits {
         let view = lock(&self.view);
-        leg_cap(self.nofile, view.tunnels.len(), view.share)
+        limits(self.nofile, view.tunnels.len(), view.share)
     }
 
-    /// The splits with `peer` that run now (of devices here and there).
+    /// The splits and legs each peer may have with this box: its legs beyond
+    /// them are reset.
+    pub fn leg_cap(&self) -> usize {
+        self.limits().legs
+    }
+
+    /// The splits each peer may have with this box, as the OK to a hello
+    /// tells it ([`relay::Takes::share`]).
+    pub fn share(&self) -> u32 {
+        u32::try_from(self.limits().share).unwrap_or(u32::MAX)
+    }
+
+    /// The splits with `peer` that run now or begin (of devices here and
+    /// there).
     pub fn splits_with(&self, peer: Ipv4Addr) -> usize {
-        lock(&self.splits)
-            .values()
-            .filter(|c| c.peer == peer)
-            .count()
+        lock(&self.loads).get(&peer).copied().unwrap_or(0)
     }
 
-    /// `peer` has as many splits and legs with this box as it may
-    /// ([`Self::leg_cap`]): it is not ready, new connections to it pass
-    /// unsplit.
+    /// `peer` has as many splits with this box as it may, here or there
+    /// ([`Self::share`], what the peer told): it is not ready, new
+    /// connections to it pass unsplit.
     pub fn full(&self, peer: Ipv4Addr) -> bool {
-        self.splits_with(peer)
-            .saturating_add(self.legs.held_with(peer))
-            >= self.leg_cap()
+        let there = self
+            .legs
+            .share(peer)
+            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        self.splits_with(peer) >= self.limits().share.min(there)
+    }
+
+    /// Where `peer` is [`Self::full`] now: the interception lets new
+    /// connections to it pass at once, not only from the next tick on (which
+    /// makes it ready again once a split ended).
+    fn stop_where_full(&self, peer: Ipv4Addr) {
+        if self.full(peer) {
+            let _ = self.maps.clear_ready(peer);
+            let _ = self.maps.clear_ready6(peer);
+        }
     }
 
     /// An accept on the listener of VLAN `vlan` failed with `e`: said once
@@ -861,7 +945,8 @@ impl Splitter {
     pub fn count(&self, peer: Ipv4Addr) -> Count {
         let counted = lock(&self.counted);
         let mut c = counted.peers.get(&peer).copied().unwrap_or_default();
-        for ctx in lock(&self.splits).values().filter(|c| c.peer == peer) {
+        let splits = lock(&self.splits);
+        for ctx in splits.values().map(|r| &r.ctx).filter(|c| c.peer == peer) {
             c.active += 1;
             c.out += ctx.counts.out.load(Ordering::Relaxed);
             c.back += ctx.counts.back.load(Ordering::Relaxed);
@@ -988,6 +1073,8 @@ impl Splitter {
             began: Instant::now(),
             counts: Arc::default(),
         };
+        let load = Load::new(&self.loads, ctx.peer);
+        self.stop_where_full(ctx.peer);
         self.counted(ctx.peer, |c| {
             c.begun += 1;
             c.v6 += u64::from(device.is_ipv6());
@@ -1077,6 +1164,7 @@ impl Splitter {
         };
         self.run(
             ctx,
+            load,
             Job {
                 id,
                 lan: OwnedFd::from(conn),
@@ -1300,8 +1388,10 @@ impl Splitter {
             }
         };
         let id = self.next_id();
+        let load = Load::new(&self.loads, peer);
         self.run(
             ctx,
+            load,
             Job {
                 id,
                 lan,
@@ -1372,8 +1462,9 @@ impl Splitter {
         }
     }
 
-    /// Hands a split to the workers.
-    fn run(&self, ctx: Ctx, mut job: Job) {
+    /// Hands a split to the workers; it counts for its peer (`load`) until
+    /// it ends.
+    fn run(&self, ctx: Ctx, load: Load, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
         let floor = lock(&self.floors).get(&ctx.peer).copied();
@@ -1393,11 +1484,11 @@ impl Splitter {
             };
         }
         debug!("Lane relay: {} begins", ctx.name());
-        lock(&self.splits).insert(id, ctx);
+        lock(&self.splits).insert(id, Running { ctx, _load: load });
         if let Err(job) = self.engine.add(job) {
             // (Not under the lock of the splits: the failure is counted,
             // whose lock comes first.)
-            let ctx = lock(&self.splits).remove(&id);
+            let ctx = lock(&self.splits).remove(&id).map(|r| r.ctx);
             if let Some(ctx) = ctx {
                 self.fail(&ctx, "no splice worker");
             }
@@ -1411,7 +1502,7 @@ impl Splitter {
         // Its bytes go over to those ended at once (see `count`).
         let ctx = {
             let mut counted = lock(&self.counted);
-            let Some(ctx) = lock(&self.splits).remove(&end.id) else {
+            let Some(ctx) = lock(&self.splits).remove(&end.id).map(|r| r.ctx) else {
                 return;
             };
             let c = counted.peers.entry(ctx.peer).or_default();
@@ -1634,18 +1725,29 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
     (rc == 0).then_some(b)
 }
 
-/// The splits and legs each of `peers` may have with a box whose process
-/// may open `nofile` descriptors: the `share` set, else the splits those
-/// leave room for beside the spare ones, shared alike, [`LEGS_MIN`] at
-/// least. (Whatever is set, no new split begins once the descriptors run
-/// short: [`Splitter::short_of_fds`].)
-fn leg_cap(nofile: u64, peers: usize, share: Option<u32>) -> usize {
+/// What each of `peers` may have with a box whose process may open `nofile`
+/// descriptors: the splits those leave room for beside the spare ones,
+/// shared alike, are its splits and legs, four fifths of them its splits
+/// ([`SHARE_MIN`] at least, [`BEYOND_MIN`] fewer); or the `share` set, and a
+/// quarter of it ([`BEYOND_MIN`] at least) beyond. (Whatever is set, no new
+/// split begins once the descriptors run short: [`Splitter::short_of_fds`].)
+fn limits(nofile: u64, peers: usize, share: Option<u32>) -> Limits {
     if let Some(n) = share {
-        return usize::try_from(n).unwrap_or(usize::MAX);
+        let share = usize::try_from(n).unwrap_or(usize::MAX);
+        return Limits {
+            share,
+            legs: share.saturating_add((share / 4).max(BEYOND_MIN)),
+        };
     }
     let splits = nofile.saturating_sub(FDS_SPARE) / FDS_PER_SPLIT;
-    let share = splits / u64::try_from(peers.max(1)).unwrap_or(u64::MAX);
-    usize::try_from(share).unwrap_or(usize::MAX).max(LEGS_MIN)
+    let each = splits / u64::try_from(peers.max(1)).unwrap_or(u64::MAX);
+    let legs = usize::try_from(each)
+        .unwrap_or(usize::MAX)
+        .max(SHARE_MIN + BEYOND_MIN);
+    Limits {
+        share: legs - (legs / 5).max(BEYOND_MIN),
+        legs,
+    }
 }
 
 /// The descriptors this process may open: as many as the box lets it (6
@@ -1685,21 +1787,52 @@ mod tests {
     }
 
     /// The descriptors beside the spare ones, by the splits they make,
-    /// shared alike among the peers; 64 each at least.
+    /// shared alike among the peers; 64 splits each at least, and room
+    /// beyond them for the warm legs and for what comes at once.
     #[test]
     fn each_peer_has_its_share_of_the_descriptors() {
         let nofile = 1 << 20;
-        let splits = (nofile - FDS_SPARE) / FDS_PER_SPLIT;
-        let auto = |nofile, peers| leg_cap(nofile, peers, None);
-        assert_eq!(auto(nofile, 1), usize::try_from(splits).unwrap());
-        assert_eq!(auto(nofile, 4), usize::try_from(splits / 4).unwrap());
+        let splits = usize::try_from((nofile - FDS_SPARE) / FDS_PER_SPLIT).unwrap();
+        let auto = |nofile, peers| limits(nofile, peers, None);
+        assert_eq!(auto(nofile, 1).legs, splits);
+        assert_eq!(auto(nofile, 1).share, splits - splits / 5);
+        assert_eq!(auto(nofile, 4).legs, splits / 4);
         assert_eq!(auto(nofile, 0), auto(nofile, 1));
-        assert_eq!(auto(1024, 1), 128);
-        assert_eq!(auto(1024, 3), LEGS_MIN);
-        assert_eq!(auto(100, 1), LEGS_MIN, "fewer than the spare ones");
+        let least = Limits {
+            share: SHARE_MIN,
+            legs: SHARE_MIN + BEYOND_MIN,
+        };
+        assert_eq!(auto(1024, 1), least);
+        assert_eq!(auto(1024, 3), least);
+        assert_eq!(auto(100, 1), least, "fewer than the spare ones");
         // A number of the user's holds for each peer, however many there are.
-        assert_eq!(leg_cap(nofile, 4, Some(20)), 20);
-        assert_eq!(leg_cap(1024, 3, Some(500)), 500);
+        let set = |share, legs| Limits { share, legs };
+        assert_eq!(limits(nofile, 4, Some(16)), set(16, 80));
+        assert_eq!(limits(1024, 3, Some(500)), set(500, 625));
+        // The warm legs alone never fill it, nor do they and a share of
+        // splits, whatever the numbers.
+        for (nofile, peers, n) in [(1024, 9, None), (1 << 19, 64, None), (1024, 1, Some(16))] {
+            let l = limits(nofile, peers, n);
+            assert!(l.share + 2 * relay::POOL_MAX + 40 <= l.legs, "{l:?}");
+        }
+    }
+
+    /// A split counts for its peer from its start until it ends, however it
+    /// ends.
+    #[test]
+    fn the_splits_with_a_peer_count_until_they_end() {
+        let loads = Loads::default();
+        let [a, b] = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+        let with = |peer| lock(&loads).get(&peer).copied().unwrap_or(0);
+        let first = Load::new(&loads, a);
+        let second = Load::new(&loads, a);
+        let other = Load::new(&loads, b);
+        assert_eq!((with(a), with(b)), (2, 1));
+        drop(first);
+        drop(other);
+        assert_eq!((with(a), with(b)), (1, 0));
+        drop(second);
+        assert!(lock(&loads).is_empty());
     }
 
     /// The accept of a listener that goes (dropped) ends its task.

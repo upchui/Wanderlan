@@ -178,7 +178,7 @@ pub const ROWS: [SettingRow; 33] = [
         key: "relay_share",
         label: "Relay share",
         scope: Scope::Local,
-        help: "How many connections the lane relay of this box carries for one peer at once at most, with those it keeps ready. auto: what the open files the box allows leave room for, shared alike among the peers, at least 64. Or a number (16 to 1000000) for each peer. New connections beyond it go through the tunnel unsplit, on one lane.",
+        help: "How many connections the lane relay of this box carries for one peer at once at most. auto: what the open files the box allows leave room for, shared alike among the peers, at least 64. Or a number (16 to 1000000) for each peer. The lower number of the two boxes counts. New connections beyond it go through the tunnel unsplit, on one lane.",
     },
     SettingRow {
         key: "priority",

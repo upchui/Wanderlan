@@ -249,9 +249,10 @@ signing key.
   uplink moves the address of the peer; only a move of lane 0 to or from the
   address of a lane counts.
 - The lane relay limits each peer to its share of the file descriptors of
-  the box (at least 64 splits and legs). Legs beyond the share are reset and
-  counted in the new status field `relay.capped`; while a peer is at its
-  share, new connections to it pass unsplit. The new setting `relay_share`
+  the box (at least 64 connections at once). Each box tells the other its
+  number; at the lower one, new connections to the peer pass unsplit. Legs
+  far beyond the share (a quarter of it, at least 64) are reset and counted
+  in the new status field `relay.capped`. The new setting `relay_share`
   sets a number for each peer instead. A split header must arrive completely
   within 5 seconds.
 - The lane relay no longer lets a split overwrite the relay entries of the

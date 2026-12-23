@@ -1385,9 +1385,9 @@ pub enum SettingName {
     /// measured: on, or off (every such message counts, also a forged one).
     PmtuGuard,
     /// How many connections the lane relay of this box carries for one peer
-    /// at once at most, with those it keeps ready: auto (what the open files
-    /// of the box allow, shared among the peers) or a number (16 to 1000000).
-    /// New ones beyond it go through the tunnel unsplit.
+    /// at once at most: auto (what the open files of the box allow, shared
+    /// among the peers) or a number (16 to 1000000). The lower number of the
+    /// two boxes counts. New ones beyond it go through the tunnel unsplit.
     RelayShare,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).

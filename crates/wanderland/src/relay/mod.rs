@@ -1048,11 +1048,11 @@ impl Relay {
             Some("this box does not split (see its log)".to_string())
         } else {
             Some(match pool.failed {
-                _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 _ if full => {
-                    "as many splits and legs with the peer as one may have (relay_share): new connections pass unsplit"
+                    "as many connections with the peer as one may have at once (relay_share, here or there): new ones pass unsplit"
                         .to_string()
                 }
+                _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
                 _ if pool.lacking > 0 && pool.settled == 0 && !degraded => format!(
                     "warm legs lack a lane's subflow ({} in a row){}",

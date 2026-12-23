@@ -2022,7 +2022,12 @@ host that does not answer after 10 s), and the ICMP of the server's side
 does not come back (a smaller MTU there, or an unreachable host, shows
 as a timeout). A peer that refuses three splits in a row (busy, policy,
 no reply: not the server's answers) gets no new splits for 30 s; the
-devices' connections pass unsplit meanwhile.
+devices' connections pass unsplit meanwhile. So do new connections while
+as many are split with the peer as one of the two boxes allows
+(`relay_share`; from 1.5.2 on each tells the other its number in the
+answer to the hello). Those a box accepted just before are still split:
+it takes a quarter of the number beyond it, 64 at least, with the warm
+legs, and resets the legs that come beyond these.
 
 **The payload stays in the kernel.** Each split joins its two sockets
 with `splice(2)` through a pipe (1 MiB), both ways, each pipe taken while
@@ -2581,7 +2586,9 @@ relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
 both ends reset the tunnel's splits, and its new connections pass
 unsplit. A box splits toward a peer only while the peer
 answered a hello with OK, the relay's blocks are
-in the programs of the tunnel both ways, a warm leg is there, and the
+in the programs of the tunnel both ways, a warm leg is there, fewer
+connections are split with the peer than `relay_share` allows here and
+there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.
 
