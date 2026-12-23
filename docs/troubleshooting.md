@@ -240,7 +240,7 @@
   it with the identity `wanderlan status` shows on that box, then
   `wanderlan online <site> --identity <key>` (or `o` on it in Sites). A
   key that differs is another box at its address. **"is online without a
-  confirmed identity"**: a site added by hand before 1.5.1; its tunnels
+  confirmed identity"**: a site added by hand before 1.5.2; its tunnels
   come up once its key is confirmed the same way.
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or

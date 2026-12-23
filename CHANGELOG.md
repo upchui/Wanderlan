@@ -30,10 +30,12 @@ signing key.
   the box and from the start of the daemon; another user gets "operation not
   permitted", or "address in use" for a port. Sockets of other users that
   reached the tunnels before are closed. A monitoring agent that probes the
-  inner addresses has to run as root. Where the kernel has no cgroup
-  programs or no cgroup v2 hierarchy is mounted, `wanderlan status` and
-  `wanderlan check` warn, as they do where the guard covers only the cgroup
-  of a container. The unit loads `udp_diag` for this.
+  inner addresses has to run as root. What a program sends to another site
+  through a [box interface](docs/box-interfaces.md) passes for every user, as
+  before. Where the kernel has no cgroup programs or no cgroup v2 hierarchy
+  is mounted, **nothing keeps other users from the tunnels**, and
+  `wanderlan status` and `wanderlan check` warn, as they do where the guard
+  covers only the cgroup of a container. The unit loads `udp_diag` for this.
 - When a socket of another user holds a port of wanderlan,
   `wanderlan status` names its protocol, port, uid and socket inode;
   wanderlan cannot take the port back, so close that socket. A sweep that
@@ -42,14 +44,13 @@ signing key.
   are missing.
 - New chains in the nftables tables `ip wanderlan` and `ip6 wanderlan` drop
   what the box would forward into a WireGuard device of wanderlan, what it
-  sends to an inner address with IP options or from a socket of another user
-  than root, and what it sends to itself at the port of a plain tunnel.
-  Containers and hosts the box routes for no longer reach the inner
-  addresses, and nothing the box forwards or masquerades, and nothing
-  another user sends, reaches a plain tunnel's peer at its tunnel port. The
-  chains are written in a transaction of their own: where nftables refuses
-  them, the rest of the tables stays in place and the reconcile reports the
-  error. A downgrade removes them when the daemon stops cleanly; after a
+  sends with IP options to an inner address or to a plain tunnel's peer, and
+  what it sends to itself at the port of a plain tunnel. Containers and hosts
+  the box routes for no longer reach the inner addresses, and nothing the box
+  forwards or masquerades reaches a plain tunnel's peer at its tunnel port.
+  The chains are written in a transaction of their own: where nftables
+  refuses them, the rest of the tables stays in place and the reconcile
+  reports the error. A downgrade removes them when the daemon stops cleanly; after a
   crash or a kill, run `wanderland --cleanup` before the older version
   starts.
 - The ports of wanderlan are reserved while the daemon runs
@@ -198,9 +199,11 @@ signing key.
   the same and the reconcile reports the error.
 - ICMP "fragmentation needed" and "packet too big" messages that report a
   path MTU more than 80 bytes below the narrowest measured path to a peer
-  are dropped where they quote a UDP packet of a port of wanderlan, or a
-  packet that is neither TCP nor UDP or carries options. Before, a forged
-  message from anywhere lowered the path MTU towards a peer for ten minutes.
+  are dropped where they quote a UDP packet of a port of wanderlan, a ping of
+  the box, or a UDP packet with IP options or extension headers. Before, a
+  forged message from anywhere lowered the path MTU towards a peer for ten
+  minutes. Messages for other tunnels of the box (IPsec, GRE, 6in4), for TCP
+  and for other UDP ports pass.
   The floor is never above the measured path, and a peer without a
   measurement keeps the default (1280 bytes, 1281 over IPv6). The rules are
   in a chain of their own, `wl-pmtu`, written in a transaction of their own.
