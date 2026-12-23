@@ -1,7 +1,7 @@
 //! Unix socket server for the TUI and CLI (JSON lines).
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -235,6 +235,10 @@ pub fn spawn(path: PathBuf, registry: Arc<Registry>) -> Result<JoinHandle<()>> {
 }
 
 /// Creates the socket file (replacing a stale one) with its permissions.
+/// What is done here by name is safe because only root writes to the
+/// directory: the group may enter and read it (0750, from the unit, or from
+/// the start where it is made here). A link in place of the socket would go
+/// itself, never what it names.
 fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
     // Its directory only where it is wanderlan's own: the default, or one
     // made here (not /tmp or /run of a socket given by hand).
@@ -242,7 +246,11 @@ fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
     if let Some(dir) = path.parent() {
         own_dir =
             !dir.exists() || Path::new(wanderlan_core::api::SOCKET_PATH).parent() == Some(dir);
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
     }
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -1048,6 +1056,34 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(again.expect("an answer")["id"], 1);
+    }
+
+    /// A link where the socket goes is replaced, what it names stays as it
+    /// was; a directory made for the socket is never the group's to write to.
+    #[tokio::test]
+    async fn the_socket_takes_the_place_of_a_link_only() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let base = std::env::temp_dir().join(format!("wl-socket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let other = base.join("other");
+        std::fs::write(&other, "kept").unwrap();
+        let before = std::fs::metadata(&other).unwrap().mode();
+        let dir = base.join("run");
+        let socket = dir.join("a.sock");
+        let (first, id) = bind(&socket).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o750);
+        drop(first);
+        std::fs::remove_file(&socket).unwrap();
+        std::os::unix::fs::symlink(&other, &socket).unwrap();
+        let (_second, again) = bind(&socket).unwrap();
+        let made = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(made.file_type().is_socket());
+        assert_eq!(made.mode() & 0o777, 0o660);
+        assert_eq!(file_id(&socket), Some(again), "its own, not {id:?}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "kept");
+        assert_eq!(std::fs::metadata(&other).unwrap().mode(), before);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// What another site sent (here the reason of a refused change, the

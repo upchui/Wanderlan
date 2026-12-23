@@ -447,6 +447,10 @@ out=$(x alpha "script -qec 'timeout 10 wanderland' /dev/null; echo exit=\$?" 2>&
 expect_output "in a terminal it only explains what it is" 'The user interface is `wanderlan`' "$out"
 expect_output "and exits with 2" 'exit=2' "$out"
 check "the socket is still there" x alpha "test -S /run/wanderlan/wanderlan.sock"
+# (So nobody but root puts anything in the place of the socket.)
+check "the group wanderlan uses the socket, but neither removes it nor makes a file beside it" \
+  x alpha "as() { setpriv --reuid nobody --regid wanderlan --clear-groups \"\$@\"; }
+    as wanderlan status --json >/dev/null && ! as rm -f /run/wanderlan/wanderlan.sock && ! as ln -s /etc/shadow /run/wanderlan/x && test -S /run/wanderlan/wanderlan.sock"
 check "the tunnel is still there" x alpha "[ -n \"\$(tun beta)\" ]"
 check "the unit left the kernel check for the daemon (it sees no /lib/modules)" \
   x alpha "jq -e '.release != \"\" and (.functions | length > 0)' /run/wanderlan/kernel.json"
