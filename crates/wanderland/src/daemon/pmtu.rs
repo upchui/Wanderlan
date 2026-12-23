@@ -747,7 +747,11 @@ mod tests {
         state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, now);
         assert_eq!(floor(&runtime), Some(1280), "no search yet");
         state.measured(target(1), now, 1500);
-        assert!(state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, at(1)).0);
+        assert!(
+            state
+                .apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, at(1))
+                .0
+        );
         assert_eq!(floor(&runtime), Some(1420));
         for (s, forged) in [(2, 1420), (3, 1340)] {
             state.apply(&mut runtime, peer, routes(1, &[forged; 4]), V4, at(s));

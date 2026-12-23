@@ -1427,9 +1427,9 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let floors: Vec<Option<u16>> = tunnels
         .iter()
         .map(|t| match cfg.mss() {
-            Some(mss) => Some(
-                pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)),
-            ),
+            Some(mss) => {
+                Some(pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)))
+            }
             None => runtime.df_pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)),
         })
         .collect();
