@@ -1915,7 +1915,11 @@ check "site2: the cleanup removed them" test "$(x site2 'ip mptcp endpoint show 
 xp site2 "$relay_env wl-daemon start"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
-check "site2: it announces them again" test "$(endpoints96 site2)" = 3
+# (Not always at once: a socket of the killed daemon in FIN_WAIT_2 can keep
+# its port for up to a minute, the daemon clears those in TIME_WAIT only.
+# Until then the kernel refuses the announcement of that lane, "Address in
+# use", and the daemon tries again every second. So it was in 1.5.0.)
+wait_eq 90 "site2: it announces them again" 3 endpoints96 site2
 # natc1's daemon is killed, the cleanup the unit runs before every start
 # removes what the relay left, and the daemon starts without CAP_SYS_ADMIN
 # (no namespace for the relay). (site2's stop below is the other way out.)
