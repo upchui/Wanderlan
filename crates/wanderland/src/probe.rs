@@ -765,8 +765,8 @@ fn lane(seq: u32) -> usize {
 /// (a challenge, see [`challenge`]), its answer carries the tag of its run
 /// ([`wire::run_tag`]): from then on only requests of a run with that tag
 /// count, at once, and a run with another one is replaced
-/// ([`Fresh::confirm`]). What is left open: an old run with the same tag
-/// (one in 15); a run counter under the tag of a request would close that.
+/// ([`Fresh::confirm`]). An old run with the same tag (one in 15) still
+/// counts; a run counter under the tag of a request would rule that out.
 #[derive(Default)]
 struct Fresh {
     run: Option<Run>,

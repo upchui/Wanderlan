@@ -2511,7 +2511,7 @@ pub struct BlockedRetry {
     /// Seconds until it comes up again.
     pub seconds: u64,
     /// How often the loop guard shut it down, the first time 1 (a day
-    /// without starts anew).
+    /// without a shutdown starts the count anew).
     pub count: u32,
 }
 

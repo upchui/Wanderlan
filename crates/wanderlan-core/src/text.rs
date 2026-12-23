@@ -229,7 +229,7 @@ mod tests {
     /// (shown as nothing) are not shown either, but a variation selector
     /// or a zero width joiner within an emoji sequence is.
     #[test]
-    fn nothing_ignorable_but_what_makes_an_emoji() {
+    fn ignorable_characters_are_shown_only_where_they_make_an_emoji() {
         // Soft hyphen, Arabic number sign, Mongolian vowel separator,
         // Hangul filler, variation selector 1, interlinear annotation,
         // shorthand format, language tag, variation selector 17.

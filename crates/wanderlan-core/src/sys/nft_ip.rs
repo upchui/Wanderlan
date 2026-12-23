@@ -374,9 +374,9 @@ impl Senders {
 /// (ICMP), and UDP behind IP options or extension headers, where the rule
 /// would not find the port. What quotes anything else passes: other tunnels
 /// of the box (ESP, AH, GRE, 6in4, IP in IP), TCP, other UDP ports. The
-/// kernel keeps the path MTU
-/// per destination: a forged message from anywhere lowered it towards a
-/// peer for every tunnel there for ten minutes. Each dropped message is
+/// kernel keeps the path MTU per destination: a forged message from
+/// anywhere would lower it towards a peer for every tunnel there for ten
+/// minutes. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
 /// dropped too, so the daemon measures the paths again (at most once in a
 /// few minutes).
