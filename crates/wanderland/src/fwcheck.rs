@@ -22,11 +22,12 @@
 //! ([`crate::probe::Asker`]): where it does not, the test says nothing and
 //! the connection passes (unchecked). The same where nothing came through
 //! the tunnel from it yet: the server answers beside it, and after a start
-//! before it carries. That something came does not say that the answers of
-//! the firewall do (after a start the server may send them for some seconds
-//! in the short form of the compression, for the run before): so no answer
-//! counts only from the first test that passed on, or [`PROOF`] after the
-//! tunnel carried first ([`Proof`]).
+//! before it carries. That something came does not say that every answer of
+//! the firewall does: a server that did not start anew itself spreads them
+//! over the WireGuard lanes of the run before, which this box makes again
+//! up to 10 s after the first. So no answer counts only from [`SETTLE`]
+//! after the tunnel carried first ([`Carries`]). A test that passed before
+//! proves nothing for another device: its answers may take another lane.
 //!
 //! A TCP connection that ran already when it came here (it began in the
 //! tunnel) may get no answer because the firewall knows it
@@ -97,44 +98,58 @@ const SERVER_SILENT: &str = "the server does not answer";
 /// The same after a start, before the tunnel carries.
 const TUNNEL_SILENT: &str = "nothing came through the tunnel from the server yet";
 
-/// The same a little longer: it carries, but no test passed yet.
-const UNPROVEN: &str = "no test through the tunnel to the server was answered yet";
+/// The same a little longer ([`SETTLE`]).
+const UNSETTLED: &str = "the tunnel to the server came up a moment ago";
 
 /// Whether `paused` is one of these three.
 fn is_silence(paused: Option<&str>) -> bool {
-    paused.is_some_and(|why| [SERVER_SILENT, TUNNEL_SILENT, UNPROVEN].contains(&why))
+    paused.is_some_and(|why| [SERVER_SILENT, TUNNEL_SILENT, UNSETTLED].contains(&why))
 }
 
 /// How long after a tunnel carried first (or again, after its server was
-/// silent) no answer to a test counts even if none passed: a firewall that
-/// lets nothing out has no longer.
-const PROOF: Duration = Duration::from_secs(10);
+/// silent) no answer to a test says nothing. The server takes the new run
+/// of this box, and with it its lanes, up to 10 s after the start
+/// (`NONCE_SWITCH` of [`crate::probe`]); the first lane may carry at once.
+const SETTLE: Duration = Duration::from_secs(15);
 
-/// From when on a test without an answer says something, by the server at
-/// the other end of its tunnel.
-#[derive(Debug, Default)]
-struct Proof(HashMap<SiteId, Instant>);
+/// Since when the tunnels to the servers carry, for tests without an answer
+/// ([`SETTLE`]).
+#[derive(Debug)]
+struct Carries {
+    /// When this check began (the start of the daemon).
+    began: Instant,
+    /// `None`: it did not when it was looked at last.
+    since: HashMap<SiteId, Option<Instant>>,
+}
 
-impl Proof {
-    /// A test through the tunnel to `server` passed. (One that was refused
-    /// says less: a TCP reset comes where an ICMP message does not.)
-    fn passed(&mut self, server: SiteId, now: Instant) {
-        let from = self.0.entry(server).or_insert(now);
-        *from = now.min(*from);
+impl Carries {
+    fn new(began: Instant) -> Self {
+        let since = HashMap::new();
+        Self { began, since }
     }
 
     /// `server` was asked and its tunnel looked at ([`answers`]).
     fn asked(&mut self, server: SiteId, answer: Answered, now: Instant) {
-        if answer.is_ok() {
-            self.0.entry(server).or_insert(now + PROOF);
-        } else {
-            self.0.remove(&server);
-        }
+        let since = match (answer, self.since.get(&server)) {
+            (Err(_), _) => None,
+            (Ok(_), Some(Some(since))) => Some(*since),
+            (Ok(_), Some(None)) => Some(now),
+            // Looked at for the first time (the check may be new, the
+            // tunnel is not): since the start at the earliest.
+            (Ok(_), None) => Some(self.began),
+        };
+        self.since.insert(server, since);
+    }
+
+    /// Whether the tunnel to `server` carried when it was looked at last.
+    fn known(&self, server: SiteId) -> bool {
+        self.since.get(&server).is_some_and(Option::is_some)
     }
 
     /// Whether no answer to a test that began at `began` says something.
     fn counts(&self, server: SiteId, began: Instant) -> bool {
-        self.0.get(&server).is_some_and(|from| began >= *from)
+        let since = self.since.get(&server).copied().flatten();
+        since.is_some_and(|since| began >= since + SETTLE)
     }
 }
 
@@ -711,7 +726,7 @@ struct Check {
     heard: mpsc::UnboundedSender<Heard>,
     /// The servers asked whether they answer, and when.
     asking: HashMap<SiteId, Instant>,
-    proof: Proof,
+    carries: Carries,
     targets: Vec<Target>,
     /// The routers of the table as written, with their `check_remember`.
     written: Option<Vec<(String, u32)>>,
@@ -754,7 +769,7 @@ impl Check {
             asker,
             heard,
             asking: HashMap::new(),
-            proof: Proof::default(),
+            carries: Carries::new(Instant::now()),
             targets: Vec::new(),
             written: None,
             table: Leftover::new(Table::Fast, wanted),
@@ -867,17 +882,17 @@ impl Check {
             let list = self.targets.clone();
             self.update(Targets { list }).await;
         }
-        self.prove();
+        self.ask_new();
     }
 
     /// Asks the servers whose tunnel is not known to carry: the time until
-    /// no answer counts ([`PROOF`]) does not wait for the first test that
+    /// no answer counts ([`SETTLE`]) does not wait for the first test that
     /// gets none.
-    fn prove(&mut self) {
+    fn ask_new(&mut self) {
         let ways = self.targets.iter().filter_map(|t| t.way.as_ref());
         let servers: BTreeSet<SiteId> = ways
             .map(|w| w.server)
-            .filter(|s| !self.proof.0.contains_key(s))
+            .filter(|s| !self.carries.known(*s))
             .collect();
         for server in servers {
             self.ask(server);
@@ -923,7 +938,7 @@ impl Check {
             }
         }
         self.targets = list;
-        self.prove();
+        self.ask_new();
         self.follow_gateways();
         self.routers.clear();
         for t in &self.targets {
@@ -1324,11 +1339,7 @@ impl Check {
             let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
                 Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
-                    let verdict = fwcheck::verdict(p.mode, &p.key, &answer);
-                    if verdict == Verdict::Passed {
-                        self.proof.passed(p.way.server, now);
-                    }
-                    done.push((vk, verdict));
+                    done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
                 }
                 // Not to this test: it waits on, its entry anew (the
@@ -1375,9 +1386,9 @@ impl Check {
             }
             if verdict == Verdict::Unanswered
                 && p.silent == CheckSilent::Block
-                && !self.proof.counts(p.way.server, p.began)
+                && !self.carries.counts(p.way.server, p.began)
             {
-                p.unchecked(UNPROVEN);
+                p.unchecked(UNSETTLED);
                 continue;
             }
             if p.mode == CheckMode::Destination && p.key.proto == fwcheck::PROTO_TCP {
@@ -1496,7 +1507,7 @@ impl Check {
             return;
         };
         let now = Instant::now();
-        self.proof.asked(server, rtt, now);
+        self.carries.asked(server, rtt, now);
         let mut silent = Vec::new();
         let mut more = false;
         for (vk, p) in &mut self.pending {
@@ -1944,34 +1955,35 @@ mod tests {
     }
 
     #[test]
-    fn no_answer_counts_once_a_test_passed_or_the_tunnel_carries_for_a_while() {
+    fn no_answer_counts_a_while_after_the_tunnel_carried_first() {
         let start = Instant::now();
         let later = |ms| start + Duration::from_millis(ms);
         let (server, other) = (SiteId::from_bytes([1; 32]), SiteId::from_bytes([2; 32]));
-        let mut proof = Proof::default();
+        let mut carries = Carries::new(start);
         let rtt = Ok(Duration::from_millis(20));
-        assert!(!proof.counts(server, later(0)), "never heard of");
-        proof.asked(server, Err(TUNNEL_SILENT), later(0));
-        assert!(!proof.counts(server, later(60_000)));
+        assert!(!carries.counts(server, later(0)), "never heard of");
+        carries.asked(server, Err(TUNNEL_SILENT), later(0));
+        assert!(!carries.counts(server, later(60_000)));
         // It carries: a while after that, however often it is asked.
-        proof.asked(server, rtt, later(1000));
-        proof.asked(server, rtt, later(9000));
-        assert!(!proof.counts(server, later(10_999)));
-        assert!(proof.counts(server, later(11_000)));
-        assert!(!proof.counts(other, later(11_000)));
-        // A test passed: those that begin from then on, not one before (its
-        // answer went the way of the others).
-        proof.passed(server, later(3000));
-        assert!(!proof.counts(server, later(2999)));
-        assert!(proof.counts(server, later(3000)));
-        proof.passed(server, later(5000));
-        assert!(proof.counts(server, later(3000)), "it counted already");
+        carries.asked(server, rtt, later(1000));
+        carries.asked(server, rtt, later(9000));
+        assert!(!carries.counts(server, later(15_999)));
+        assert!(carries.counts(server, later(16_000)));
+        assert!(!carries.counts(other, later(16_000)));
         // The server is silent (it starts anew): from the beginning.
-        proof.asked(server, Err(SERVER_SILENT), later(20_000));
-        assert!(!proof.counts(server, later(25_000)));
-        proof.asked(server, rtt, later(26_000));
-        assert!(!proof.counts(server, later(35_999)));
-        assert!(proof.counts(server, later(36_000)));
+        carries.asked(server, Err(SERVER_SILENT), later(20_000));
+        assert!(!carries.counts(server, later(25_000)));
+        carries.asked(server, rtt, later(26_000));
+        assert!(!carries.counts(server, later(40_999)));
+        assert!(carries.counts(server, later(41_000)));
+        // It carries when it is looked at for the first time: since the
+        // start at the earliest, however late the check was set.
+        carries.asked(other, rtt, later(500));
+        assert!(!carries.counts(other, later(14_999)));
+        assert!(carries.counts(other, later(15_000)));
+        let third = SiteId::from_bytes([3; 32]);
+        carries.asked(third, rtt, later(60_000));
+        assert!(carries.counts(third, later(60_000)));
     }
 
     #[test]

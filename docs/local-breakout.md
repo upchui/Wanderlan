@@ -302,7 +302,7 @@ anything else is passed over, and the test waits on):
 | TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
 | ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
 | SYN-ACK, echo reply, a UDP answer | passed |
-| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds until a first test passed, for 10 s at most after the tunnel carried again |
+| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was silent |
 
 A TCP connection that began in the tunnel (before the breakout was in place)
 is tested as well when it comes to the breakout. The firewall may know it and
