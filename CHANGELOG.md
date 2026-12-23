@@ -91,6 +91,16 @@ All notable changes to wanderlan are documented in this file.
   beside the relay to its end, the next ones go through it.
   `relay-destinations.json` in `/var/lib/wanderlan` is not used any more and
   goes at the start.
+- Downloads of a [local breakout](docs/local-breakout.md) are faster on a box
+  with `br_netfilter` (`net.bridge.bridge-nf-call-iptables = 1`, as Docker
+  sets it): about 15 % in the lab, where the processor is the limit. Their
+  packets passed connection tracking and all prerouting chains of the box
+  once more on their way into the bridge, also those on the fast path; in
+  [strict mode](docs/local-breakout.md#strict-mode), which has more such
+  chains, that cost another 4 %. Rules of your own for bridged packets (in
+  `PREROUTING`, on the bridge) no longer see these downloads; the uploads
+  from a tagged trunk they never saw. Rules for what the box routes hold as
+  before, and without `br_netfilter` nothing changes.
 
 ## [1.5.0] - 2026-12-22
 

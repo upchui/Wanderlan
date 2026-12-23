@@ -13,7 +13,8 @@ once more before every start in case that could not run):
   off, no default VLAN and no netfilter calls of its own (if
   `br_netfilter` is loaded, e.g. by Docker,
   with `net.bridge.bridge-nf-call-iptables = 1`, untagged frames still pass
-  iptables; the daemon warns about it), counting the traffic per VLAN and port
+  iptables; the daemon warns about it, and the downloads of a local breakout
+  are kept out of it, see below), counting the traffic per VLAN and port
   (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
   counters only from a new bridge, so a bridge of an older version is built
   anew once (a short interruption); on a kernel without them the bridge
@@ -222,7 +223,13 @@ What it does is constants in
   discovery (and SSDP of its own UPnP) reach the trunk ports, and hide the
   SSDP of the gateway of the network from a VLAN with UPnP of its own; that
   of `wlbp<vid>` lets only the frames from a trunk port to its router
-  through. The table `inet wanderlan-breakout` marks their connections,
+  through. Where `br_netfilter` hands bridged frames to iptables, a second
+  program there, for the frames the router sends, gives them the tag of
+  their VLAN (`botag=44`), which the bridge would give them a moment later:
+  tagged frames are left alone, so a download on the fast path does not pass
+  conntrack and every prerouting chain of the box once more. Each reconcile
+  looks at the switch; without it the program is not there. The table
+  `inet wanderlan-breakout` marks their connections,
   clamps the MSS and masquerades them; the table `bridge
   wanderlan-breakout` of 1.1.x goes with the next reconcile, once the
   programs are in place. The answers find
