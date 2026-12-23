@@ -27,9 +27,11 @@ sleep 6
 # The programs that learn the devices and those that measure the TCP of the
 # tunnels for the pacer write into maps of the daemon, which makes them anew
 # when it starts: a new daemon replaces those programs its predecessor left
-# (in place, at once). Nothing else changes.
+# (in place, at once). The floor of the path MTU guard follows what a daemon
+# has measured: the default first, then the size of the paths again. Nothing
+# else changes.
 expect_no_changes site4 "$mark" "the restarted daemon changed nothing" \
-  "the IP addresses and DHCP names of the devices are learned|is measured for its pacer"
+  "the IP addresses and DHCP names of the devices are learned|is measured for its pacer|Dropping ICMP that would lower the path MTU"
 expect_ping c-site4 10.20.0.13 "VLAN 20: site4 reaches site5"
 
 begin "Upgrade from an older build: its configuration file is moved and converted"
