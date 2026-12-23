@@ -391,12 +391,20 @@ if [ "$RELAY" = 1 ]; then
   echo "  info  what of the lane relay is on alpha (and $(grep -c '^link wlr' <<<"$relay_out") veths wlr<k>):"
   grep -v '^link wlr' <<<"$relay_out" | sed 's/^/          /'
   # (Two servers: the one with the smaller identity is the lane client, and
-  # announces nothing.)
+  # announces nothing.) The lane server has one for each subflow but the
+  # first that a leg of this box can have, however many lanes there are: 8
+  # subflows, 16 from Linux 7.2 on (docs/how-it-works.md, The lane relay).
   relay_role=$(x alpha "wanderlan status --json" | jq -r '.peers[] | select(.name == "beta") | .wireguard.lanes.role')
-  relay_ends=0
-  [ "$relay_role" = server ] && relay_ends=3
-  check "alpha: $relay_ends signal endpoints (it is beta's lane $relay_role; wl-state sees them)" \
-    test "$(grep -c 'relay mptcp endpoint' <<<"$relay_out")" = "$relay_ends"
+  relay_ports=""
+  if [ "$relay_role" = server ]; then
+    relay_last=51807
+    if [ "$(printf '7.2\n%s\n' "$(x alpha "uname -r" | cut -d. -f1,2)" | sort -V | head -n 1)" = 7.2 ]; then relay_last=51815; fi
+    relay_ports=$(seq 51804 "$relay_last"; seq 51825 51827)
+  fi
+  check "alpha: $(grep -c . <<<"$relay_ports") signal endpoints, at the ports of its subflows (it is beta's lane $relay_role; wl-state sees them)" \
+    test "$(sed -n 's/^relay mptcp endpoint .* port \([0-9]*\) signal *$/\1/p' <<<"$relay_out" | sort -n)" = "$relay_ports"
+  check "alpha: and no other endpoint" \
+    test "$(grep -c 'relay mptcp endpoint' <<<"$relay_out")" = "$(grep -c . <<<"$relay_ports")"
   check "alpha: its rules by port (proto 88) and its record" \
     eval 'grep -q "^relay rule -4 " <<<"$relay_out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$relay_out"'
   check "alpha: the kernel's detection of MPTCP blackholes is off (the unit lets it write blackhole_timeout)" \
@@ -1083,17 +1091,45 @@ check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on
 wait_for 60 "beta ($new_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
 wait_for 30 "beta took alpha's network over (confirmed)" synced
 
-# $prev_ver does not read the settings of the strict breakout check, nor
-# the box interfaces. A box that goes back with them has no network, so
-# nothing breaks out unchecked, and its journal names the settings. Once they
-# are taken back (what docs/installation.md says to do before a downgrade)
-# the files have none of them. Beta has both in one VLAN meanwhile.
+# Versions before 1.5.0 do not read the settings of the strict breakout
+# check, nor the box interfaces. A box that goes back to one with them has no
+# network, so nothing breaks out unchecked, and its journal names the
+# settings. From 1.5.0 on a version reads both: a box that goes back to it
+# runs the check strict and keeps its address. Once they are taken back (what
+# docs/installation.md says to do before a downgrade to 1.4.0 or older) the
+# files have none of them. Beta has both in one VLAN meanwhile.
+prev_is() { x beta "dpkg --compare-versions '$prev_ver' $1 $2"; }
+prev_strict=no
+if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
+# beta_open: beta's strict check is ready, its gateway answers, and it is not
+# closed for new connections. (Without the gateway: for some seconds after a
+# start it is not closed whether one answers or not.)
+beta_open() { x beta "wanderlan status --json | jq -e '.breakout[0] | .ready and .check.check_mode == \"strict\" and .check.gateways[0].mac != null and .check.closed == null'"; }
+# beta_check: the mode, the outage and the gateways of beta's check.
+beta_check() { x beta "wanderlan status --json" | jq -c '.breakout[0].check | [.check_mode, .outage_secs, .gateways]'; }
+# nothing_out: beta, whose $prev_ver takes no network with a setting it does
+# not know, breaks out nothing unchecked.
+nothing_out() {
+  wait_for 30 "beta ($prev_ver) has no network" eval '[ "$(state beta)" = unconfigured ]'
+  check "beta ($prev_ver) breaks out nothing" \
+    x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null"
+  check "and nothing of the box interface or of strict mode is left" \
+    x beta "! ip link show wlh20 2>/dev/null && ! nft list tables | grep -Eq 'wanderlan-(box|strict)' && ! ip rule show | grep -Eq 'proto (87|89)'"
+}
+# strict_again: beta is updated, with the strict check and the box interface.
+strict_again() {
+  apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
+  wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
+  wait_for 60 "beta ($new_ver) runs it strict again" paced strict
+  wait_for 30 "and has its address again" beta_there
+  check "with the MAC it had ($box_was)" test "$(beta_20)" = "$box_was"
+}
 check "alpha sets the breakout check of beta to strict" strict
 wait_for 60 "beta runs it strict" paced strict
 check "beta sets it for itself too" \
@@ -1104,22 +1140,44 @@ wait_for 30 "the client behind beta reaches it there, beside the strict check" b
 check "the breakout is still strict and open" \
   x beta "wanderlan status --json | jq -e '.breakout[0].check | .check_mode == \"strict\" and .closed == null'"
 box_was=$(beta_20)
+wait_for 30 "beta knows the gateway that decides" beta_open
+check_was=$(beta_check)
 wait_for 30 "beta has alpha's network in effect" synced
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get installs $prev_ver with the strict check and a box interface set" \
   beta install --allow-downgrades "$DEBS/prev.deb"
-wait_for 30 "beta ($prev_ver) names a setting it does not know" \
-  eval 'journal_since beta "$cursor" | grep -Eq "network.toml.*unknown field .check_(mode|gateway|outage)"'
-check "and one of its own ($(journal_since beta "$cursor" | grep -Eo 'local.toml.*unknown field [^,]*' | head -n 1))" \
-  eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .(breakout_check_mode|breakout_check_outage|interfaces)"'
-check "beta ($prev_ver) breaks out nothing" \
-  x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null"
-check "and nothing of the box interface or of strict mode is left" \
-  x beta "! ip link show wlh20 2>/dev/null && ! nft list tables | grep -Eq 'wanderlan-(box|strict)' && ! ip rule show | grep -Eq 'proto (87|89)'"
-apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
-wait_for 60 "beta ($new_ver) runs it strict again" paced strict
-wait_for 30 "and has its address again" beta_there
-check "with the MAC it had ($box_was)" test "$(beta_20)" = "$box_was"
+if [ "$prev_strict" = yes ]; then
+  wait_for 30 "beta runs $prev_ver with them" runs beta "$prev_ver"
+  wait_for 60 "beta ($prev_ver) runs the check strict, and the breakout is open" beta_open
+  check "the breakout and strict mode are in place" \
+    x beta "ip link show wlbo20 && nft list table inet wanderlan-breakout && nft list tables | grep -q wanderlan-strict"
+  wait_for 30 "the client behind beta reaches it at its address in VLAN 20" beta_there
+  check "with the MAC it had under $new_ver ($box_was)" test "$(beta_20)" = "$box_was"
+  wait_for 30 "and the check as it was ($check_was)" eval '[ "$(beta_check)" = "$check_was" ]'
+  check "beta ($prev_ver) names no setting it does not know" \
+    eval 'said=$(journal_since beta "$cursor") && [ -n "$said" ] && ! grep "unknown field" <<<"$said"'
+else
+  wait_for 30 "beta ($prev_ver) names a setting it does not know" \
+    eval 'journal_since beta "$cursor" | grep -Eq "network.toml.*unknown field .check_(mode|gateway|outage)"'
+  check "and one of its own ($(journal_since beta "$cursor" | grep -Eo 'local.toml.*unknown field [^,]*' | head -n 1))" \
+    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .(breakout_check_mode|breakout_check_outage|interfaces)"'
+  nothing_out
+fi
+strict_again
+if [ "$prev_strict" = yes ] && prev_is lt 1.5.1~; then
+  # 1.5.0 does not know the settings of `lanes = auto`: with one of them it
+  # has no network either. (For a later version: a setting that came after it.)
+  check "beta sets the fewest lanes, which $prev_ver does not know" \
+    x beta "wanderlan settings lanes-min 3 --confirm"
+  cursor=$(journal_cursor beta)
+  apt_get "beta: apt-get installs $prev_ver with that set" \
+    beta install --allow-downgrades "$DEBS/prev.deb"
+  wait_for 30 "beta ($prev_ver) names the setting" \
+    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .lanes_min"'
+  nothing_out
+  strict_again
+  check "beta takes it back" x beta "wanderlan settings lanes-min default --confirm"
+fi
 check "beta gives the address up" x beta "wanderlan interface remove 20 --confirm"
 check "beta takes its own settings back" \
   x beta "wanderlan settings breakout-check-mode default --confirm && wanderlan settings breakout-check-outage default --confirm"
@@ -1128,23 +1186,36 @@ check "alpha takes the check back" \
 wait_for 30 "beta took that over (confirmed)" synced
 check "no file of the two has a setting of these any more" eval '! new_keys alpha && ! new_keys beta'
 
-# A client of the previous version: its server does not set strict for it.
+# A client of a version before 1.5.0: its server does not set strict for it.
 # Where a file says it all the same, the client goes on with the network it
-# has, and the server says that it runs without the check.
+# has, and the server says that it runs without the check. A client of 1.5.0
+# or later runs it strict.
 apt_get "beta: apt-get installs the previous version $prev_ver over $new_ver" \
   beta install --allow-downgrades "$DEBS/prev.deb"
 wait_for 30 "beta runs $prev_ver" runs beta "$prev_ver"
 wait_for 60 "alpha knows that beta runs $prev_ver" \
   x alpha "wanderlan status --json | jq -e '.peers[] | select(.name == \"beta\") | .version | startswith(\"$prev_ver\")'"
-check "alpha does not set strict for it and says why" \
-  eval '! out=$(strict) && grep -q "beta runs $prev_ver" <<<"$out"'
-x alpha "sed -i 's/^breakout = { 20 = {.*} }\$/breakout = { 20 = { check = \"firewall\", check_mode = \"strict\", check_gateway = \"10.20.0.1\" } }/' /etc/wanderlan/network.toml
+outage=""
+if [ "$prev_strict" = yes ]; then
+  outage="--check-outage default"
+  check "alpha sets strict for it" strict
+  wait_for 60 "beta took alpha's network over (confirmed)" synced
+  wait_for 60 "beta ($prev_ver) runs it strict, and the breakout is open" beta_open
+  # (Beta tells alpha what its breakouts do every 10 s.)
+  wait_for 60 "alpha shows it strict, and does not say that beta runs without the check" \
+    x alpha "wanderlan status --json | jq -e '.client_breakouts[] | select(.site == \"beta\") | .breakouts[0] | .check.check_mode == \"strict\" and ((.notes // []) | any(contains(\"without the check\")) | not)'"
+  wait_for 30 "beta ($prev_ver): the mapping, the split and the breakout are in place" features
+else
+  check "alpha does not set strict for it and says why" \
+    eval '! out=$(strict) && grep -q "beta runs $prev_ver" <<<"$out"'
+  x alpha "sed -i 's/^breakout = { 20 = {.*} }\$/breakout = { 20 = { check = \"firewall\", check_mode = \"strict\", check_gateway = \"10.20.0.1\" } }/' /etc/wanderlan/network.toml
          grep -q check_mode /etc/wanderlan/network.toml && systemctl reload wanderland"
-wait_for 90 "a file of alpha says strict: alpha says that beta runs without the check" \
-  x alpha "wanderlan breakout | grep -q 'runs without the check: $prev_ver does not know strict'"
+  wait_for 90 "a file of alpha says strict: alpha says that beta runs without the check" \
+    x alpha "wanderlan breakout | grep -q 'runs without the check: $prev_ver does not know strict'"
+fi
 check "beta goes on with the breakout it has" features
 check "alpha takes it back" \
-  x alpha "wanderlan breakout beta 20 on --check off --check-mode fast --check-gateway none --confirm"
+  x alpha "wanderlan breakout beta 20 on --check off --check-mode fast --check-gateway none $outage --confirm"
 wait_for 60 "beta took alpha's network over (confirmed)" synced
 apt_get "alpha: apt-get installs the previous version $prev_ver over $new_ver" \
   alpha install --allow-downgrades "$DEBS/prev.deb"
