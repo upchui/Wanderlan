@@ -193,7 +193,7 @@ was not restarted in between.
 | `interfaces.<VLAN>.ipv4` (local) | `"dhcp"` | `"dhcp"`, an address with the prefix of its subnet (`"192.0.2.57/24"`) or `"off"`. |
 | `interfaces.<VLAN>.gateway` (local) | what DHCP names | The VLAN gateway for replies beyond the subnet and for outgoing routes. |
 | `interfaces.<VLAN>.ipv6` (local) | `"off"` | `"off"`, `"slaac"` (the prefix a router of the VLAN advertises) or an address with its prefix (`"2001:db8::57/64"`). |
-| `interfaces.<VLAN>.gateway6` (local) | the router that advertises itself | As `gateway`, for IPv6; may be link-local. |
+| `interfaces.<VLAN>.gateway6` (local) | with `"slaac"` the router that advertises itself | As `gateway`, for IPv6; may be link-local. |
 | `interfaces.<VLAN>.routes` (local) | none | Additional networks for new connections from the box through the gateway, e.g. `["198.51.100.0/24"]`. Replies need no entry. |
 | `interfaces.<VLAN>.default_route` (local) | `false` | `true`: new connections of the box to everywhere else leave here too, while a tunnel with the VLAN is up; the tunnels and what wanderlan itself sends stay on the uplink. One interface of the box can have it. |
 | `interfaces.<VLAN>.dns` (local) | what DHCP names | DNS servers for `dns_domains`. |
