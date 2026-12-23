@@ -5220,4 +5220,40 @@ mod tests {
             "; packets with the MPTCP option (no leg yet)"
         );
     }
+
+    /// Older clients reject a status that holds a variant they do not know,
+    /// so new states go into new fields. Each match is exhaustive: a new
+    /// variant fails to compile here.
+    #[test]
+    fn status_enums_keep_the_variants_older_clients_read() {
+        macro_rules! pinned {
+            ($ty:ident { $($variant:ident => $name:literal),+ $(,)? }) => {{
+                let name = |v: $ty| match v {
+                    $($ty::$variant => $name),+
+                };
+                for v in [$($ty::$variant),+] {
+                    assert_eq!(serde_json::to_value(v).unwrap(), name(v));
+                }
+            }};
+        }
+        pinned!(SiteState { Unconfigured => "unconfigured", Running => "running", Error => "error" });
+        pinned!(PortState {
+            Up => "up",
+            Down => "down",
+            Blocked => "blocked",
+            Missing => "missing",
+            Offline => "offline",
+        });
+        pinned!(IdentityState { Waiting => "waiting", Confirmed => "confirmed", WrongKey => "wrong_key" });
+        pinned!(TuningState {
+            Running => "running",
+            Done => "done",
+            Failed => "failed",
+            Unchangeable => "unchangeable",
+        });
+        pinned!(FindingLevel { Problem => "problem", Hint => "hint", Ok => "ok" });
+        pinned!(Level { Info => "info", Warn => "warn", Error => "error" });
+        pinned!(BpfWay { Direct => "direct", Helper => "helper" });
+        pinned!(ChangeKind { Local => "local", Sync => "sync", Join => "join", Files => "files" });
+    }
 }

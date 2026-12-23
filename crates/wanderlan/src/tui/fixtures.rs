@@ -582,3 +582,18 @@ pub fn history() -> History {
         trunks: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wanderlan_core::api::Status;
+
+    /// A status as a 1.4.0 daemon sends it still reads, and reads back
+    /// unchanged: new fields need a default and stay out while unset.
+    #[test]
+    fn a_status_of_version_1_4_0_still_reads() {
+        let frozen: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/status-1.4.0.json")).unwrap();
+        let status: Status = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&status).unwrap(), frozen);
+    }
+}

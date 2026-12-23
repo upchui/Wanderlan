@@ -7,7 +7,9 @@
 # CAP_SYS_ADMIN (the lane relay's namespace, as the daemon makes it at its
 # start; every other test drops to the service's capabilities), with a
 # BPF file system of its own at /sys/fs/bpf (a Docker volume of type bpf:
-# a fresh instance per run, for the pins of the TCX links). Builds
+# a fresh instance per run, for the pins of the TCX links), without an
+# AppArmor profile (Docker's default one denies directories in the BPF file
+# system on hosts that enforce it, such as Ubuntu). Builds
 # into the Docker volume wanderlan-kernel-target, so that no files of root
 # land in the repository (one volume per checkout: cargo goes by the times
 # of the files, and a worktree's newer outputs would pass for this one's).
@@ -30,6 +32,7 @@ bpffs="wanderlan-bpffs-$(pwd | sha256sum | cut -c1-8)"
 docker volume create --driver local --opt type=bpf --opt device=bpf "$bpffs" >/dev/null
 # What cargo adds to the registry as root goes back to the caller.
 docker run --rm -t --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
+  --security-opt apparmor=unconfined \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_TERM_COLOR=always \
   -e OWNER="$(id -u):$(id -g)" \
   -v wanderlan-cargo-registry:/cargo -v "$volume":/target -v "$bpffs":/sys/fs/bpf \
