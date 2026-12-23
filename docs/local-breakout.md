@@ -291,7 +291,9 @@ Which way:
 uses. With `check_gateway` the network says which one: the tests of every
 device go to the first gateway named there, and only those named answer. An
 address is enough (the client asks for its MAC address through the tunnel,
-every 30 seconds); a MAC address needs no question. Two firewalls that share an
+every 30 seconds); a MAC address needs no question. A gateway counts as gone
+after three questions in a row without an answer, unless it answered a test
+in the meantime. Two firewalls that share an
 address (CARP, VRRP) answer with the addresses of their own: name the shared one
 first, then both, e.g. `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. One address
 serves IPv4 and IPv6. The status shows the MAC address of each; while none
@@ -307,7 +309,11 @@ anything else is passed over, and the test waits on):
 | TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
 | ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
 | SYN-ACK, echo reply, a UDP answer | passed |
-| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was silent |
+| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more (in fast mode) and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was away. [Strict mode](#strict-mode) refuses the connection in all these cases, and remembers nothing |
+
+A test without an answer goes out again after 0.3 s and then every 0.175 s, five
+times in all within the default `check_wait`: a full line loses two in a row
+now and then.
 
 A TCP connection that began in the tunnel (before the breakout was in place)
 is tested as well when it comes to the breakout. The firewall may know it and

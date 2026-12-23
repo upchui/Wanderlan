@@ -311,6 +311,24 @@ signing key.
   and keeps at most 16 waiting requests per client.
 - At most 8192 device names are kept; a known name never gives way to a new
   one, and a new name comes only where there is room.
+- The breakout check in [strict mode](docs/local-breakout.md#strict-mode) no
+  longer refuses an allowed target for 10 s because its test got lost. In the
+  first 15 s after the tunnel carried first (or again, after the server was
+  away) no answer refuses only the connection that waits, and nothing is
+  remembered: right after a restart of the box answers to some devices are
+  still lost. Nothing leaves untested, as before.
+- On a line that loses packets the breakout check finds its verdicts more
+  surely, in both modes. A test without an answer goes out five times within
+  the default `check_wait`, not twice, so an allowed connection is cut or
+  refused less often. And one lost question to the server no longer counts as
+  an outage: fast mode let targets the firewall drops in silence pass for
+  15 s after each. A firewall that drops in silence is noticed after the same
+  time; it sees more tests of such a connection.
+- The breakout check no longer takes a gateway of `check_gateway` for gone that
+  still answers the tests. On a line that loses packets three questions for
+  its MAC address in a row got lost now and then, and until the next one was
+  answered strict mode refused everything without a verdict, and fast mode let
+  new connections pass untested.
 
 ### The API
 

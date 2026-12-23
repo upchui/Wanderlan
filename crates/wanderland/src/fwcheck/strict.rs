@@ -38,8 +38,8 @@ use wanderlan_core::sys::nfqueue::{Held, Judge, Queue, Verdict as Give, taken as
 
 use super::hold::{Arrived, Due, Hold, TOTAL_PACKETS, Times};
 use super::{
-    Answered, Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway, index_of,
-    recv_found, set_share, sleep_until, statuses, with_status,
+    Answered, Carries, Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway,
+    index_of, recv_found, set_share, sleep_until, statuses, with_status,
 };
 use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
@@ -412,6 +412,9 @@ pub(super) struct Strict {
     away: HashMap<SiteId, &'static str>,
     asking: HashMap<SiteId, Instant>,
     asked: HashMap<SiteId, Instant>,
+    /// Since when their tunnels carry: no answer to a test counts only a
+    /// while after that ([`super::SETTLE`]).
+    carries: Carries,
     /// When they were heard of last: an answer of their own, or one to a
     /// test that came through the tunnel to them.
     spoke: HashMap<SiteId, Instant>,
@@ -472,6 +475,7 @@ impl Strict {
             away: HashMap::new(),
             asking: HashMap::new(),
             asked: HashMap::new(),
+            carries: Carries::new(now),
             spoke: HashMap::new(),
             tunnel_down: HashMap::new(),
             gateways: HashMap::new(),
@@ -1049,14 +1053,18 @@ impl Strict {
         let now = Instant::now();
         let mut done: Vec<(To, Verdict)> = Vec::new();
         let mut spoke: BTreeMap<SiteId, Instant> = BTreeMap::new();
+        let mut gateways = Vec::new();
         for (to, w) in self.hold.awaited() {
             let Some(sent) = self.sent.get(to) else {
                 continue;
             };
             match self.sys.check_probe_answer(&w.flow.key) {
                 Ok(Some(answer)) => {
-                    let verdict = self
-                        .is_answer(to, &w.flow, sent, &answer)
+                    let ours = self.is_answer(to, &w.flow, sent, &answer);
+                    if ours {
+                        gateways.push((to.id, answer.mac));
+                    }
+                    let verdict = ours
                         .then(|| fwcheck::strict_verdict(sent.mode, &w.flow.key, &answer))
                         .flatten();
                     match verdict {
@@ -1084,6 +1092,14 @@ impl Strict {
         }
         for (server, at) in spoke {
             self.spoke(server, Some(at));
+        }
+        for (id, mac) in gateways {
+            let router = self.target(id).map(|t| t.router.clone());
+            if let Some(router) = router
+                && let Some(g) = self.gateways.get_mut(&router)
+            {
+                g.spoke(mac);
+            }
         }
         let mut puts = Vec::new();
         for (to, verdict) in done {
@@ -1172,6 +1188,14 @@ impl Strict {
                 })
             }
             Verdict::Unanswered if !w.server_there => Some("server_away"),
+            // The answers to some devices may still be lost on the way: it
+            // is refused, but that says nothing about the target.
+            Verdict::Unanswered
+                if !(sent.as_ref().zip(w.sent))
+                    .is_some_and(|(sent, at)| self.carries.counts(sent.way.server, at)) =>
+            {
+                Some("unsettled")
+            }
             _ => None,
         };
         let made = match &verdict {
@@ -1231,6 +1255,7 @@ impl Strict {
             Verdict::Refused(what) => Some(what.clone()),
             Verdict::Unanswered => Some(match without {
                 Some("server_away") => "the server does not answer".to_string(),
+                Some("unsettled") => super::UNSETTLED.to_string(),
                 Some("no_gateway") => "no gateway to ask".to_string(),
                 Some("not_ready") => "the check does not run".to_string(),
                 Some(_) => "too many at once".to_string(),
@@ -1303,6 +1328,8 @@ impl Strict {
         let Some(asked) = self.asking.remove(&server) else {
             return;
         };
+        let reachable = super::reachable(&self.probes, server);
+        self.carries.asked(server, rtt, reachable, Instant::now());
         match rtt {
             Ok(_) => {
                 self.spoke(server, Some(asked));
@@ -1422,18 +1449,16 @@ impl Strict {
             .filter_map(|t| Some(t.way.as_ref()?.server))
             .collect();
         for server in servers {
-            let silent = self
-                .probes
-                .read()
-                .ok()
-                .and_then(|p| p.get(&server).map(|p| !p.reachable))
-                .unwrap_or(true);
+            let silent = !super::reachable(&self.probes, server);
             // (The probes take a while to see that it is back.)
             let lately = self
                 .asked
                 .get(&server)
                 .is_some_and(|at| now < *at + Duration::from_secs(5));
-            if self.away.contains_key(&server) || (silent && !lately) {
+            // (Also where it is not known yet to carry: the time until no
+            // answer counts does not wait for the first test without one.)
+            let unsure = silent || !self.carries.known(server);
+            if self.away.contains_key(&server) || (unsure && !lately) {
                 self.ask(server);
             }
         }
@@ -1514,7 +1539,7 @@ impl Strict {
         };
         let own = |why: &str| tally.refused.get(why).copied().unwrap_or(0);
         let refused = CheckRefused {
-            server_away: own("server_away") + own("not_ready"),
+            server_away: own("server_away") + own("unsettled") + own("not_ready"),
             no_gateway: own("no_gateway"),
             too_many: kernel(Counted::TooMany) + own("too_many"),
             protocol: kernel(Counted::Protocol) + own("protocol"),

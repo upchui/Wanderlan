@@ -27,8 +27,8 @@ pub const SOON: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_millis(600);
 /// How long after the last address answered another answer is waited for.
 const MORE: Duration = Duration::from_millis(100);
-/// An address keeps the MAC address it had for so many questions without an
-/// answer.
+/// An address keeps the MAC address it had for so many questions in a row
+/// without an answer, to them or to a test ([`Gateways::spoke`]).
 const KEPT: u32 = 3;
 
 /// The MAC address of one address.
@@ -143,6 +143,22 @@ impl Gateways {
         if self.next.is_some_and(|at| at > soon) {
             self.next = Some(soon);
         }
+    }
+
+    /// A test got an answer from `mac`: that gateway is there, whatever
+    /// became of the questions to it, and keeps its MAC address for
+    /// [`KEPT`] of them again. (One that was forgotten, or whose address
+    /// two devices have, has to answer a question first.) Whether it is one
+    /// of them.
+    pub fn spoke(&mut self, mac: [u8; 6]) -> bool {
+        for found in self.found.values_mut() {
+            if let Found::Mac(of, missed) = found
+                && *of == mac
+            {
+                *missed = 0;
+            }
+        }
+        self.is_one(mac)
     }
 
     /// The addresses to ask for; [`Self::heard`] follows.
@@ -321,6 +337,51 @@ mod tests {
         // A test without an answer brings the next question forward.
         g.doubt(now);
         assert_eq!(g.next(now), Some(now + SOON));
+    }
+
+    /// On a line that loses packets three questions in a row get lost now
+    /// and then: the answers to the tests show that the gateway is there.
+    /// One that is gone answers neither.
+    #[test]
+    fn an_answer_to_a_test_keeps_its_gateway() {
+        let now = Instant::now();
+        let mut g = gateways("10.20.0.1, 10.20.0.2");
+        let lost = |g: &mut Gateways| {
+            g.ask();
+            g.heard(Some(&said(&[])), now);
+        };
+        g.ask();
+        let both = said(&[("10.20.0.1", &[A]), ("10.20.0.2", &[B])]);
+        g.heard(Some(&both), now);
+        for _ in 0..3 * KEPT {
+            lost(&mut g);
+            assert!(g.spoke(A));
+        }
+        // It says nothing about the other one.
+        assert!(!g.is_one(B));
+        // It is still asked for soon, until it answers a question.
+        lost(&mut g);
+        assert_eq!(g.next(now), Some(now + SOON));
+
+        // It goes: as soon forgotten as without the tests before.
+        g.spoke(A);
+        for _ in 1..KEPT {
+            lost(&mut g);
+            assert!(!g.spoke(C) && g.is_one(A));
+        }
+        lost(&mut g);
+        assert!(!g.is_one(A) && g.missing().is_some());
+        // Forgotten is forgotten until it answers a question.
+        assert!(!g.spoke(A) && g.missing().is_some());
+
+        // Another device has the address now: at once, whatever the one
+        // before it answers.
+        g.ask();
+        g.heard(Some(&said(&[("10.20.0.1", &[A])])), now);
+        g.spoke(A);
+        g.ask();
+        g.heard(Some(&said(&[("10.20.0.1", &[C])])), now);
+        assert!(!g.spoke(A) && g.spoke(C));
     }
 
     #[test]
