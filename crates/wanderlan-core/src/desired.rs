@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::boxif::IpNet;
 use crate::config::{
-    Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
-    SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
+    Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, PathGuard,
+    SHAPE_AUTO_PERCENT, SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
 };
 use crate::forwarding;
 use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
@@ -1451,7 +1451,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .filter(|t| !t.encap.wireguard)
         .filter_map(|t| t.remote)
         .collect();
-    let pmtu = (!tunnels.is_empty()).then_some(PmtuGuard { ports, floor });
+    let guarded = !tunnels.is_empty() && cfg.local.pmtu_guard == PathGuard::On;
+    let pmtu = guarded.then_some(PmtuGuard { ports, floor });
     let (pmtu, pmtu6) = if family.is_v6() {
         (None, pmtu)
     } else {
@@ -3182,6 +3183,11 @@ mod tests {
             let shield = derive(&fixed, &measured).learn.shield;
             assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(floor), "{mss}");
         }
+        // Turned off, every message counts.
+        let mut off = config("heim");
+        off.local.pmtu_guard = PathGuard::Off;
+        let shield = derive(&off, &measured).learn.shield;
+        assert_eq!((shield.pmtu, shield.pmtu6), (None, None));
         // With encrypted tunnels the WireGuard port too.
         let mut cfg = config("heim");
         cfg.network

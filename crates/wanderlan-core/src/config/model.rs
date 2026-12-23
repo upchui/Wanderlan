@@ -1871,6 +1871,10 @@ pub struct Local {
     pub loop_guard_return: super::LoopReturn,
     /// Whether other users of the box are kept from the tunnels.
     pub user_guard: super::UserGuard,
+    /// Whether ICMP may lower the path MTU below the measured one.
+    pub pmtu_guard: super::PathGuard,
+    /// How many connections the lane relay carries for one peer at most.
+    pub relay_share: super::RelayShare,
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,

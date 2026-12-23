@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
-    LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority,
-    RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin,
-    UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, PathGuard,
+    Priority, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm,
+    TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -65,6 +65,10 @@ pub enum Setting {
     LoopGuardReturn,
     /// Whether other users of the box are kept from the tunnels.
     UserGuard,
+    /// Whether ICMP may lower the path MTU below the measured one.
+    PmtuGuard,
+    /// How many connections the lane relay carries for one peer at most.
+    RelayShare,
     /// The classes of VLANs in the shaper.
     Priority,
     /// How a tunnel without a fixed number of WireGuard lanes finds its
@@ -76,7 +80,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -98,6 +102,8 @@ impl Setting {
         Self::LoopGuard,
         Self::LoopGuardReturn,
         Self::UserGuard,
+        Self::PmtuGuard,
+        Self::RelayShare,
         Self::Priority,
         Self::LaneCount,
         Self::Lanes(LaneKey::Min),
@@ -132,6 +138,8 @@ impl Setting {
             Self::LoopGuard => "loop_guard",
             Self::LoopGuardReturn => "loop_guard_return",
             Self::UserGuard => "user_guard",
+            Self::PmtuGuard => "pmtu_guard",
+            Self::RelayShare => "relay_share",
             Self::Priority => "priority",
             Self::LaneCount => "lanes",
             Self::Lanes(key) => key.key(),
@@ -156,6 +164,7 @@ impl Setting {
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Lanes(LaneKey::Cpu) => vec!["on", "off"],
             _ => Vec::new(),
         }
@@ -209,6 +218,10 @@ pub enum Value {
     LoopGuardReturn(LoopReturn),
     /// [`Setting::UserGuard`].
     UserGuard(UserGuard),
+    /// [`Setting::PmtuGuard`].
+    PmtuGuard(PathGuard),
+    /// [`Setting::RelayShare`].
+    RelayShare(RelayShare),
     /// [`Setting::Priority`]: all of them.
     Priority(BTreeMap<u16, Priority>),
     /// [`Setting::Lanes`]: its value as [`LaneSettings::set`] reads it.
@@ -267,6 +280,8 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::LoopGuard => Value::LoopGuard(choice(text, default)?),
         Setting::LoopGuardReturn => Value::LoopGuardReturn(choice(text, default)?),
         Setting::UserGuard => Value::UserGuard(choice(text, default)?),
+        Setting::PmtuGuard => Value::PmtuGuard(choice(text, default)?),
+        Setting::RelayShare => Value::RelayShare(choice(text, default)?),
         Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
         Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
         Setting::LaneCount if default || text == "auto" => Value::LaneCount(None),
@@ -505,6 +520,26 @@ pub fn apply(
                 }
                 UserGuard::Off => "Other users of this box are not kept from the tunnels (with several networks once each of them has off)".to_string(),
             }
+        }
+        Value::PmtuGuard(guard) => {
+            local.pmtu_guard = guard;
+            match guard {
+                PathGuard::On => {
+                    "ICMP messages no longer lower the path MTU below what this box measured"
+                        .to_string()
+                }
+                PathGuard::Off => {
+                    "Every ICMP message that a packet was too big counts, also a forged one"
+                        .to_string()
+                }
+            }
+        }
+        Value::RelayShare(share) => {
+            local.relay_share = share;
+            format!(
+                "The lane relay carries at most, for each peer: {}",
+                share.label()
+            )
         }
         Value::Priority(classes) => {
             local.priority = classes;
@@ -1346,6 +1381,14 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::UserGuard => marked(
             local.user_guard.label(),
             local.user_guard == UserGuard::default(),
+        ),
+        Setting::PmtuGuard => marked(
+            local.pmtu_guard.label(),
+            local.pmtu_guard == PathGuard::default(),
+        ),
+        Setting::RelayShare => marked(
+            &local.relay_share.label(),
+            local.relay_share == RelayShare::default(),
         ),
         Setting::Priority => format!(
             "{}{}",

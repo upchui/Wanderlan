@@ -22,7 +22,7 @@ mod vlan;
 pub use box_interface::*;
 pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
-pub use guards::{LoopLimit, LoopReturn, UserGuard};
+pub use guards::{LoopLimit, LoopReturn, PathGuard, RelayShare, UserGuard};
 pub use lanes::{
     LANE_GAIN, LANE_GAIN_MAX, LANE_GAIN_MIN, LaneAuto, LaneFrom, LaneKey, LaneRetest, LaneSettings,
     LaneStart,

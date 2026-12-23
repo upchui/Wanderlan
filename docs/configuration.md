@@ -194,6 +194,8 @@ was not restarted in between.
 | `loop_guard` (local) | `"auto"` | From how many broadcast and multicast frames a second that come in through a port the [loop guard](how-it-works.md#loops) shuts it down, while addresses keep moving there. `"auto"`: 1000, at a tunnel half the `storm` limit of the VLAN where that is less. `"off"`: it only warns. A number: from that many, whatever the limit is. |
 | `loop_guard_return` (local) | `"auto"` | When a port the loop guard shut down comes up again on its own. `"auto"`: after a minute, then twice as long each time, up to an hour. `"never"`: only with `wanderlan unblock` or a confirmed change. A time from `"10s"` to `"7days"`: always after it. |
 | `user_guard` (local) | `"on"` | Whether other users of this box are kept from the tunnels. `"on"`: only root sends to the inner addresses (`240.0.0.0/4`) and to the peers of plain tunnels, and only root binds a port of wanderlan; where the kernel has no cgroup programs, `wanderlan status` says that nobody is kept. `"off"`: every user can, e.g. for a monitoring agent without root. The box has one guard: with several networks it goes once each of them has `"off"`. |
+| `pmtu_guard` (local) | `"on"` | Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. `"on"`: they are, so a forged one cannot slow the tunnels down; where one is dropped, the paths are measured again (at most once in 5 minutes). `"off"`: every such message counts, for a path whose MTU often changes. Other tunnels of the box (IPsec, GRE, 6in4) are never affected. |
+| `relay_share` (local) | `"auto"` | How many connections the [lane relay](how-it-works.md#the-lane-relay) of this box carries for one peer at once at most, with those it keeps ready. `"auto"`: what the open files of the daemon leave room for (6 per connection; `LimitNOFILE` of the unit allows 524288 of them), shared alike among the peers, at least 64. A number (`16` to `1000000`): that many for each peer. New connections beyond it go through the tunnel unsplit, on one lane, and `wanderlan status` says so. |
 | `[priority]` (local) | none | The class of VLANs in the shaper of the tunnels (only with `shape`): `<VLAN> = "voice"`, `"video"` or `"bulk"`, e.g. `20 = "voice"`; every other VLAN is best effort. `wanderlan settings priority <vlan> <voice\|video\|bulk\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). See [Performance](performance.md). |
 | `[interfaces.<VLAN>]` (local) | none | An address of this box itself in a VLAN of the network (its ID, or `native`): a [box interface](box-interfaces.md), one table per VLAN with the keys below, e.g. `[interfaces.10]` with `ipv4 = "dhcp"`. `wanderlan interface add\|set\|remove`, or `b` in the VLANs of the terminal UI. Older versions refuse a `local.toml` with it: remove the interfaces before a downgrade. |
 | `[tunnels."<identity>".interfaces.<VLAN>]` (local) | none | The same in a VLAN of the trunk of its own of the tunnel to that site (only with `trunk` above). |
@@ -265,3 +267,31 @@ normally (a few hundred frames per second are a lot for most VLANs). The
 CPUs of the box count without locks, so the limit is a rate, not an exact
 number. A program the kernel refuses for a tunnel with the split horizon
 is loaded without the limit (see `wanderlan status`).
+
+## Limits without a setting
+
+These hold on every box and have no key: a switch would help whoever floods
+the box more than its owner. The log names refused connections to the control
+port and to the API (at most once a minute) and refused joins; what is held
+back at the probes shows nowhere.
+
+| What | Limit |
+|------|-------|
+| Connections to the control port at once | 64, of them 16 only for addresses of known peers; 8 per source (an IPv4 address, an IPv6 /64), 32 per IPv6 /48 |
+| Time from such a connection to its request | 5 s; 60 s for the whole connection |
+| Attempts to join | 5 a minute per source, 20 per IPv6 /48, 120 in all |
+| Key derivations for boxes not known yet | 8 a second per IPv4 /24 or IPv6 /64, 64 in all |
+| Answers to probes that prove nothing | 4 a second per IPv4 /24, IPv6 /64 and /48, 256 in all |
+| Answers to probes of a known peer that do not count (copies, a box that just started) | 64 a second per IPv4 /24, IPv6 /64 and /48, 256 in all |
+| Challenges to a new address of a client | 1 a second per source, 4 per client |
+| A client ahead of its server | 64 revisions; beyond that it takes the state of the server |
+| A step of the revision of the network | 2^20 |
+| Lists and tables inside each other in a message | 32 |
+| Addresses the loop guard tracks | 65536 per bridge; those seen longest ago go first |
+| Floor of the path MTU under `pmtu_guard` | 80 bytes below the lowest measured path; 1280 (IPv6: 1281) before a measurement |
+| Verdicts of the breakout check | one line a second per router; a gateway stays for 30 s after its last sign |
+| New IPv6 routers in a VLAN | 16 an hour |
+| UPnP at a breakout | 16 connections per gateway, 4 per device; names of 8192 devices |
+| Connections to the API | 64, 16 per user, 4 more for root |
+| What waits for a client of the API | 8 MiB or 1024 messages, 30 s unread; a request line 4 MiB, its end within 10 s |
+| Entries in an answer to `mac_table` | 16384, the newest; `mac_table_total` has the number of all |

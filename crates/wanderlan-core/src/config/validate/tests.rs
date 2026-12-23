@@ -98,7 +98,8 @@ fn render_roundtrip_is_identical() {
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     use crate::config::{
-        ConntrackSkip, LoopLimit, LoopReturn, Priority, RpsMode, Shape, Storm, UserGuard,
+        ConntrackSkip, LoopLimit, LoopReturn, PathGuard, Priority, RelayShare, RpsMode, Shape,
+        Storm, UserGuard,
     };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
@@ -112,6 +113,8 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "shape",
         "loop_guard",
         "user_guard",
+        "pmtu_guard",
+        "relay_share",
     ] {
         assert!(!text.contains(key), "{key} in {text}");
     }
@@ -136,6 +139,8 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.loop_guard = LoopLimit::Rate(300);
     local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
     local.user_guard = UserGuard::Off;
+    local.pmtu_guard = PathGuard::Off;
+    local.relay_share = RelayShare::Count(4000);
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
@@ -149,6 +154,8 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "loop_guard = 300\n",
         "loop_guard_return = \"1h30m\"\n",
         "user_guard = \"off\"\n",
+        "pmtu_guard = \"off\"\n",
+        "relay_share = 4000\n",
         "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
@@ -198,6 +205,14 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         (
             "user_guard = \"auto\"",
             "user_guard: \"auto\" is not on or off",
+        ),
+        (
+            "pmtu_guard = \"1280\"",
+            "pmtu_guard: \"1280\" is not on or off",
+        ),
+        (
+            "relay_share = 0",
+            "relay_share: \"0\" is not auto or connections",
         ),
         ("storm = 0", "storm must be between 1 and 100000000, got 0"),
         (

@@ -1063,6 +1063,7 @@ impl Controller {
             peers,
             segments,
             unrelayed,
+            share: cfg.local.relay_share.count(),
         })
     }
 

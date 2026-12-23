@@ -327,6 +327,8 @@ impl Draft {
                 loop_guard: local_setting!(loop_guard),
                 loop_guard_return: local_setting!(loop_guard_return),
                 user_guard: local_setting!(user_guard),
+                pmtu_guard: local_setting!(pmtu_guard),
+                relay_share: local_setting!(relay_share),
                 priority: local_setting!(priority),
                 interfaces: local_setting!(interfaces),
                 tunnel_interfaces: local_setting!(tunnel_interfaces),
@@ -508,6 +510,8 @@ impl Draft {
                 + usize::from(l.loop_guard != self.local.loop_guard)
                 + usize::from(l.loop_guard_return != self.local.loop_guard_return)
                 + usize::from(l.user_guard != self.local.user_guard)
+                + usize::from(l.pmtu_guard != self.local.pmtu_guard)
+                + usize::from(l.relay_share != self.local.relay_share)
                 + usize::from(l.priority != self.local.priority)
                 + usize::from(l.box_lanes != self.local.box_lanes)
                 + LaneKey::ALL

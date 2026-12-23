@@ -203,6 +203,9 @@ struct Counted {
 #[derive(Debug, Default)]
 struct View {
     own: Option<Ipv4Addr>,
+    /// The splits and legs each peer may have, where the box sets it
+    /// (`relay_share`).
+    share: Option<u32>,
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
 }
 
@@ -368,6 +371,7 @@ impl Splitter {
         {
             let mut v = lock(&self.view);
             v.own = input.map(|i| i.own);
+            v.share = input.and_then(|i| i.share);
             v.tunnels = input
                 .map(|i| {
                     i.peers
@@ -766,7 +770,8 @@ impl Splitter {
     /// The splits and legs each peer may have with this box ([`leg_cap`]
     /// of the peers it serves now).
     pub fn leg_cap(&self) -> usize {
-        leg_cap(self.nofile, lock(&self.view).tunnels.len())
+        let view = lock(&self.view);
+        leg_cap(self.nofile, view.tunnels.len(), view.share)
     }
 
     /// The splits with `peer` that run now (of devices here and there).
@@ -1630,9 +1635,14 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
 }
 
 /// The splits and legs each of `peers` may have with a box whose process
-/// may open `nofile` descriptors: the splits those leave room for beside
-/// the spare ones, shared alike, [`LEGS_MIN`] at least.
-fn leg_cap(nofile: u64, peers: usize) -> usize {
+/// may open `nofile` descriptors: the `share` set, else the splits those
+/// leave room for beside the spare ones, shared alike, [`LEGS_MIN`] at
+/// least. (Whatever is set, no new split begins once the descriptors run
+/// short: [`Splitter::short_of_fds`].)
+fn leg_cap(nofile: u64, peers: usize, share: Option<u32>) -> usize {
+    if let Some(n) = share {
+        return usize::try_from(n).unwrap_or(usize::MAX);
+    }
     let splits = nofile.saturating_sub(FDS_SPARE) / FDS_PER_SPLIT;
     let share = splits / u64::try_from(peers.max(1)).unwrap_or(u64::MAX);
     usize::try_from(share).unwrap_or(usize::MAX).max(LEGS_MIN)
@@ -1680,12 +1690,16 @@ mod tests {
     fn each_peer_has_its_share_of_the_descriptors() {
         let nofile = 1 << 20;
         let splits = (nofile - FDS_SPARE) / FDS_PER_SPLIT;
-        assert_eq!(leg_cap(nofile, 1), usize::try_from(splits).unwrap());
-        assert_eq!(leg_cap(nofile, 4), usize::try_from(splits / 4).unwrap());
-        assert_eq!(leg_cap(nofile, 0), leg_cap(nofile, 1));
-        assert_eq!(leg_cap(1024, 1), 128);
-        assert_eq!(leg_cap(1024, 3), LEGS_MIN);
-        assert_eq!(leg_cap(100, 1), LEGS_MIN, "fewer than the spare ones");
+        let auto = |nofile, peers| leg_cap(nofile, peers, None);
+        assert_eq!(auto(nofile, 1), usize::try_from(splits).unwrap());
+        assert_eq!(auto(nofile, 4), usize::try_from(splits / 4).unwrap());
+        assert_eq!(auto(nofile, 0), auto(nofile, 1));
+        assert_eq!(auto(1024, 1), 128);
+        assert_eq!(auto(1024, 3), LEGS_MIN);
+        assert_eq!(auto(100, 1), LEGS_MIN, "fewer than the spare ones");
+        // A number of the user's holds for each peer, however many there are.
+        assert_eq!(leg_cap(nofile, 4, Some(20)), 20);
+        assert_eq!(leg_cap(1024, 3, Some(500)), 500);
     }
 
     /// The accept of a listener that goes (dropped) ends its task.

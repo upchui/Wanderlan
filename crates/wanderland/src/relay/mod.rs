@@ -193,6 +193,9 @@ pub struct NetInput {
     /// The tunnels with lanes that do not (by the inner address of the
     /// peer), and why: lanes set at an end stay without the relay.
     pub unrelayed: BTreeMap<Ipv4Addr, String>,
+    /// The splits and legs each peer may have here (`relay_share` in
+    /// `local.toml`); `None`: as many as the descriptors leave room for.
+    pub share: Option<u32>,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -1047,7 +1050,7 @@ impl Relay {
             Some(match pool.failed {
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 _ if full => {
-                    "as many splits and legs with the peer as one may have: new connections pass unsplit"
+                    "as many splits and legs with the peer as one may have (relay_share): new connections pass unsplit"
                         .to_string()
                 }
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
@@ -1619,6 +1622,7 @@ mod tests {
                 .collect(),
             segments: BTreeMap::new(),
             unrelayed: BTreeMap::new(),
+            share: None,
         }
     }
 

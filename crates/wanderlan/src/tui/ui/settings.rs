@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 31] = [
+pub const ROWS: [SettingRow; 33] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -167,6 +167,18 @@ pub const ROWS: [SettingRow; 31] = [
         label: "User guard",
         scope: Scope::Local,
         help: "Whether other users of this box are kept from the tunnels. on: only root sends to the inner addresses (240.0.0.0/4) and to the peers of plain tunnels, and only root binds a port of wanderlan; needs cgroup programs in the kernel, else the status says so. off: for a box where a program without root has to reach the inner addresses, such as a monitoring agent. The box has one guard: with several networks it goes once each of them has off.",
+    },
+    SettingRow {
+        key: "pmtu_guard",
+        label: "Path MTU guard",
+        scope: Scope::Local,
+        help: "Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. on: they are, so a forged one cannot slow the tunnels down; where one is dropped the paths are measured again. off: every such message counts, for a path whose MTU often changes. Other tunnels of the box (IPsec, GRE, 6in4) are never affected.",
+    },
+    SettingRow {
+        key: "relay_share",
+        label: "Relay share",
+        scope: Scope::Local,
+        help: "How many connections the lane relay of this box carries for one peer at once at most, with those it keeps ready. auto: what the open files the box allows leave room for, shared alike among the peers, at least 64. Or a number (16 to 1000000) for each peer. New connections beyond it go through the tunnel unsplit, on one lane.",
     },
     SettingRow {
         key: "priority",

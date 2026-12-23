@@ -33,8 +33,9 @@ signing key.
   members of the group `wanderlan`**: they control the daemon through its API.
 - **Check the APT keyring** of boxes set up with the earlier installation
   commands (see the entry under Installation and releases).
-- **Before you go back to 1.5.1**, reset `loop_guard`, `loop_guard_return` and
-  `user_guard` where you set them: that version refuses them (see [Versions and
+- **Before you go back to 1.5.1**, reset `loop_guard`, `loop_guard_return`,
+  `user_guard`, `pmtu_guard` and `relay_share` where you set them: that version
+  refuses them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
 
 ### Other users of the box
@@ -230,7 +231,8 @@ signing key.
   in a chain of their own, `wl-pmtu`, written in a transaction of their own.
   When such a message is dropped, the paths are measured again, at most once
   in five minutes. A message that quotes the port of another service on the
-  box is not covered.
+  box is not covered. The new setting `pmtu_guard = "off"` turns this off for
+  a path whose MTU often changes.
 - A copied old message of the compression table or of the send limit no
   longer disturbs the current one.
 - With `shape = "auto"`, what one tunnel lends another of its send limit for
@@ -249,8 +251,9 @@ signing key.
 - The lane relay limits each peer to its share of the file descriptors of
   the box (at least 64 splits and legs). Legs beyond the share are reset and
   counted in the new status field `relay.capped`; while a peer is at its
-  share, new connections to it pass unsplit. A split header must arrive
-  completely within 5 seconds.
+  share, new connections to it pass unsplit. The new setting `relay_share`
+  sets a number for each peer instead. A split header must arrive completely
+  within 5 seconds.
 - The lane relay no longer lets a split overwrite the relay entries of the
   flow of another peer or of the connection of a local device.
 - The accept tasks and the splice workers of the lane relay end with their

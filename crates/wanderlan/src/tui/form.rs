@@ -1063,6 +1063,18 @@ impl Form {
                 "on: only root of this box reaches the tunnels; off: every user does",
                 l.user_guard.as_str(),
             ),
+            setting_choice(
+                Setting::PmtuGuard,
+                "Path MTU guard",
+                "on: no ICMP lowers the path MTU below the measured one; off: every such message counts",
+                l.pmtu_guard.as_str(),
+            ),
+            Field::text(
+                Setting::RelayShare.key(),
+                "Relay share",
+                "connections the lane relay carries for one peer at most: auto (by the open files of the box) or a number",
+                l.relay_share.to_string(),
+            ),
             Field::text(
                 Setting::Priority.key(),
                 "Priority",
@@ -3780,6 +3792,8 @@ mod tests {
                 "loop_guard",
                 "loop_guard_return",
                 "user_guard",
+                "pmtu_guard",
+                "relay_share",
                 "priority",
                 "lanes",
                 "lanes_min",

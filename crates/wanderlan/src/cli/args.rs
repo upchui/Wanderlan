@@ -1380,6 +1380,15 @@ pub enum SettingName {
     /// root sends to the inner addresses and binds a port of wanderlan) or
     /// off (with several networks once each of them has off).
     UserGuard,
+    /// Whether ICMP messages that a packet was too big are dropped where they
+    /// would lower the path MTU of wanderlan's packets below what this box
+    /// measured: on, or off (every such message counts, also a forged one).
+    PmtuGuard,
+    /// How many connections the lane relay of this box carries for one peer
+    /// at once at most, with those it keeps ready: auto (what the open files
+    /// of the box allow, shared among the peers) or a number (16 to 1000000).
+    /// New ones beyond it go through the tunnel unsplit.
+    RelayShare,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
     Priority,

@@ -275,6 +275,8 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::LoopGuard => Setting::LoopGuard,
         SettingName::LoopGuardReturn => Setting::LoopGuardReturn,
         SettingName::UserGuard => Setting::UserGuard,
+        SettingName::PmtuGuard => Setting::PmtuGuard,
+        SettingName::RelayShare => Setting::RelayShare,
         SettingName::Priority => Setting::Priority,
         SettingName::Lanes => Setting::LaneCount,
         SettingName::LanesMin => Setting::Lanes(LaneKey::Min),

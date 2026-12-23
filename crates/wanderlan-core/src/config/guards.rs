@@ -1,5 +1,6 @@
 //! What the guards of this box do on their own, and how far (`loop_guard`,
-//! `loop_guard_return`, `user_guard`, only in `local.toml`).
+//! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`, only in
+//! `local.toml`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -194,6 +195,116 @@ impl FromStr for UserGuard {
     }
 }
 
+/// Whether ICMP messages that say a packet was too big are dropped where
+/// they would lower the path MTU of wanderlan's own packets below what the
+/// box measured (`pmtu_guard`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PathGuard {
+    /// They are, for the ports of the network. The floor follows the
+    /// measurement; it is no setting.
+    #[default]
+    On,
+    /// Every such message counts, also a forged one.
+    Off,
+}
+
+impl PathGuard {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::On, Self::Off];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "on (no ICMP lowers the path MTU below the measured one)",
+            Self::Off => "off (every ICMP \"packet too big\" counts)",
+        }
+    }
+}
+
+impl FromStr for PathGuard {
+    type Err = String;
+
+    /// `on` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not on or off"))
+    }
+}
+
+/// The fewest and the most of [`RelayShare::Count`]. (A peer keeps up to 8
+/// connections ready; the descriptors of the box bound the rest.)
+const SHARE_MIN: u32 = 16;
+const SHARE_MAX: u32 = 1_000_000;
+
+/// How many connections the lane relay of this box carries for one peer at
+/// once at most, with those kept ready (`relay_share`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RelayShare {
+    /// What the open files the box allows leave room for, shared alike
+    /// among the peers.
+    #[default]
+    Auto,
+    /// This many for each peer.
+    Count(u32),
+}
+
+impl RelayShare {
+    /// The number set, if one is.
+    pub fn count(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Count(n) => Some(n),
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto (by the open files of the box, shared among the peers)".into(),
+            Self::Count(n) => format!("{n} connections for each peer"),
+        }
+    }
+}
+
+impl fmt::Display for RelayShare {
+    /// Its value as written: `auto` or the number.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Count(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for RelayShare {
+    type Err = String;
+
+    /// `auto` or connections.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text == "auto" {
+            return Ok(Self::Auto);
+        }
+        match text.parse::<u32>() {
+            Ok(n) if (SHARE_MIN..=SHARE_MAX).contains(&n) => Ok(Self::Count(n)),
+            _ => Err(format!(
+                "\"{text}\" is not auto or connections ({SHARE_MIN} to {SHARE_MAX})"
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +345,17 @@ mod tests {
             assert_eq!(guard.as_str().parse(), Ok(guard));
             assert_eq!(guard.label().parse(), Ok(guard));
         }
+        for guard in PathGuard::ALL {
+            assert_eq!(guard.as_str().parse(), Ok(guard));
+            assert_eq!(guard.label().parse(), Ok(guard));
+        }
+        for share in [
+            RelayShare::Auto,
+            RelayShare::Count(SHARE_MIN),
+            RelayShare::Count(SHARE_MAX),
+        ] {
+            assert_eq!(share.to_string().parse(), Ok(share));
+        }
         for bad in ["", "0", "often", "-1", "100000001"] {
             assert!(bad.parse::<LoopLimit>().is_err(), "{bad}");
         }
@@ -241,5 +363,9 @@ mod tests {
             assert!(bad.parse::<LoopReturn>().is_err(), "{bad}");
         }
         assert!("auto".parse::<UserGuard>().is_err());
+        assert!("auto".parse::<PathGuard>().is_err());
+        for bad in ["", "0", "15", "off", "1000001"] {
+            assert!(bad.parse::<RelayShare>().is_err(), "{bad}");
+        }
     }
 }

@@ -31,7 +31,7 @@ use serde_spanned::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
-use super::guards::{LoopLimit, LoopReturn, UserGuard};
+use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayShare, UserGuard};
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -290,6 +290,8 @@ struct RawLocal {
     loop_guard: Option<Spanned<RawLimit>>,
     loop_guard_return: Option<Spanned<String>>,
     user_guard: Option<Spanned<String>>,
+    pmtu_guard: Option<Spanned<String>>,
+    relay_share: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
@@ -2299,6 +2301,20 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .unwrap_or_default();
     let loop_guard_return: LoopReturn = choice(&mut lw, "loop_guard_return", raw.loop_guard_return);
     let user_guard: UserGuard = choice(&mut lw, "user_guard", raw.user_guard);
+    let pmtu_guard: PathGuard = choice(&mut lw, "pmtu_guard", raw.pmtu_guard);
+    let path = FieldPath::local("relay_share");
+    let relay_share = lw
+        .take(&path, raw.relay_share)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<RelayShare>()
+                .map_err(|e| lw.error(path, format!("relay_share: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
     // The classes of VLANs in the shaper.
     let mut priority = std::collections::BTreeMap::new();
     if let Some(table) = raw.priority {
@@ -2382,6 +2398,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         loop_guard,
         loop_guard_return,
         user_guard,
+        pmtu_guard,
+        relay_share,
         priority,
         interfaces,
         tunnel_interfaces,
