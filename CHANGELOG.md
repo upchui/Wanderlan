@@ -2,133 +2,149 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [Unreleased]
+## [1.5.1] - 2026-12-23
 
-- **Upgrading to 1.5.1 changes access to existing box interfaces.** With a
-  VLAN gateway, SSH and ping are now reachable by default from all networks
-  routed to the VLAN. Existing `allow` and `allow_from` restrictions still
-  apply. To keep access local, set `allow_from = ["192.0.2.0/24"]` with
-  your VLAN subnet before upgrading. Include any networks previously
-  allowed through `routes` too. See [Who reaches the box](docs/box-interfaces.md#who-reaches-the-box).
-- A box interface with `ipv6 = "slaac"` takes the prefix that is in use where
-  the router advertises the one before it too, and keeps its address where
-  two routers of the VLAN advertise a prefix each. It took the first prefix
-  of every advertisement: none with an old one at the front, and with two
-  routers another address each time one of them spoke.
+### Before you upgrade from 1.5.0
+
+- **More networks reach a [box interface](docs/box-interfaces.md#who-reaches-the-box).**
+  With a VLAN gateway, SSH and ping (or what `allow` names) are now open to
+  every network that is routed to the VLAN, not to its subnet and `routes`
+  only. Existing `allow` and `allow_from` still hold. To keep access as it
+  was, set `allow_from` before the update: the subnet of the VLAN, e.g.
+  `["192.0.2.0/24"]`, and the networks you let in by `routes`, for IPv4 and
+  IPv6.
+- **Receive steering is on `"auto"`** where `rps_transport`, `rps_trunk` and
+  `rps_tunnel` are not set; before, that meant `"off"`. Set them to `"off"`
+  to keep it that way.
+- **An encrypted tunnel without a fixed number of lanes finds its own**, 2 to
+  16, once both boxes run 1.5.1. It starts with as many as the box with fewer
+  cores has, up to eight, so not always with the four of 1.5.0. To keep four,
+  set them at one end with `wanderlan settings lanes <site> 4` (1.5.0 has this
+  setting too): a number holds for both directions and switches `auto` off at
+  the other end. With a box of 1.5.0 or older there are four lanes at most and
+  no test, as before.
+- **A firewall of your own on the box** has to let in UDP 61004 to 61015 (the
+  lanes from the fifth on, for the default network) and, inside the tunnel,
+  TCP 51804 to 51815 (the lane relay), if it names the ports of wanderlan.
+  Nothing more is forwarded at the router.
+- **Rules of your own for bridged packets** (iptables `PREROUTING` on the
+  bridge, with `br_netfilter`) no longer see the downloads of a local
+  breakout. The uploads from a tagged trunk they never saw. Rules for what the
+  box routes hold as before.
+- In the JSON of the status, `relay.short` stays `true` while a single lane is
+  out, and `short_why` names the lane; before it was `false` then. New are
+  `short` per lane under `relay.lanes` and what `auto` found about the lanes.
+- **Before you go back to 1.5.0**, reset the new settings of the lanes and an
+  explicit `rps_trunk = "auto"`: that version refuses them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
+
+### New
+
+- [`lanes = auto`](docs/how-it-works.md#lanes-auto) finds how many lanes bring
+  something on the line, each box for what it sends. It compares two numbers in
+  turns in the traffic that runs, without a speed test, and looks at
+  throughput, ping and the load of the cores. It needs a transfer through the
+  lane relay that fills the line, and has a first result after two to six
+  minutes of it. After a clear result it compares again after 30 minutes, then
+  less and less often, up to every 8 hours, or when the line changes. The send
+  limit holds meanwhile.
+- `wanderlan status`, the JSON and the terminal UI say whose number of lanes
+  holds, what `auto` found and why, and what the next test waits for. The least
+  and the most lanes, the start, the rule of the cores, the time between tests
+  and the gain it asks for can be set, for the box or for one tunnel
+  (`wanderlan settings lanes-min`, `lanes-max`, `lanes-start`, `lanes-cpu`,
+  `lanes-retest`, `lanes-gain`).
+- A tunnel has up to 16 lanes instead of four. One connection of the lane relay
+  goes over up to 16 of them with Linux 7.2 or later at both ends, over 8 else.
+  A site with more than 50 encrypted tunnels has fewer for each.
 - [Automatic receive steering](docs/performance.md#automatic-receive-steering)
-  is the default for transport, trunk and tunnel interfaces. It follows
-  local traffic and CPU load and waits for a quiet interval to switch.
-  Bringing up a tunnel no longer starts a full-load test. Use
-  `wanderlan tune <site>` to request one.
-- On upgrade from 1.5.0, omitted `rps_transport`, `rps_trunk` and
-  `rps_tunnel` settings now mean `"auto"`. Set any of them to `"off"`
-  to retain the old default. Fixed choices remain available in
-  `local.toml`, `wanderlan settings` and the terminal UI.
-- A tunnel begins with the packet size its path takes at that moment: it
-  is measured at the first contact with the other box, before the tunnel is
-  built. Connections opened right after a restart no longer keep smaller
-  packets, nor larger ones than the path takes, and a peer that restarts, a
-  new lane or another port of a NAT leaves the size of a running tunnel
-  alone.
-- A local breakout that is in place keeps the traffic of its devices while
-  something else changes on the box. Every new network interface (those the
-  lane relay makes in the first seconds after a start, that of a container),
-  IPv6 that comes to the uplink later than IPv4, and a new port forward sent
-  the traffic of all breakouts through the tunnel for 0.1 to 0.7 s before.
-  Connections opened in such a moment broke when the breakout came back.
-- The [breakout check](docs/local-breakout.md#breakout-check) in fast mode no
-  longer blocks a destination for a minute because of a TCP connection that
-  began in the tunnel and gets no answer to its test: the firewall at the
-  server site may know that connection and drops the test. Only this
-  connection is reset, as strict mode does with it, and the next one is
-  tested like any other. And no answer is no refusal, in both modes, while
-  nothing came through the encrypted tunnel from the server yet, in fast mode
-  until 15 s after something did.
-- An encrypted tunnel without a fixed number of lanes (`lanes = auto`, the
-  default) finds by itself how many bring something on its line, where both
-  boxes run the lane relay: 2 to 16, each box for what it sends. It compares
-  two numbers in turns in the traffic that runs, without a speed test, starts
-  from the smaller usable CPU count up to eight, and checks CPU headroom,
-  throughput and ping before stepping up to 16. Comparisons pause while
-  the relay is limited by its memory allowance, and take turns with the
-  relay's own caps and `shape = auto`, so that a line under load has a result
-  within minutes (see [`lanes = auto`](docs/how-it-works.md#lanes-auto)). The
-  send limit holds meanwhile, so a comparison loses no more packets than the
-  tunnel does otherwise. After a clear result it compares again after 30
-  minutes, then less and less often, or when the line changes.
-- A tunnel has up to 16 lanes instead of 4. The lanes from the fifth on take
-  UDP 61004 to 61015 on the box itself (for the default network); nothing
-  more is forwarded at the router. One connection of the lane relay goes over
-  up to 16 of them with Linux 7.2 or later at both ends, over 8 else, and
-  takes TCP 51804 to 51815 inside the tunnel for those beyond the fourth: a
-  firewall on the box that names the relay's ports has to let them in.
-- A number set at one end holds for both directions, as before, and switches
-  `auto` off at the other end too; `wanderlan status`, the JSON and the
-  terminal UI say whose number holds, what `auto` found, why, and what the
-  next test waits for.
-- `auto` can be set in every part, for the box or for one tunnel: the least
-  and the most lanes, the start, the rule of the cores, when it tests again
-  and the gain it asks for (`wanderlan settings lanes-min`, `lanes-max`,
-  `lanes-start`, `lanes-cpu`, `lanes-retest`, `lanes-gain`, and the terminal
-  UI). Before a downgrade reset them to `default` along with the box-wide
-  lane count and any explicit tunnel `auto` or count above four.
-- A box of 1.5.0 or older at the other end keeps what it had: four lanes at
-  most, and no test.
+  for transport, trunk and tunnel interfaces follows the traffic and the load
+  of the cores on this box, and waits for a quiet moment to switch. It sends
+  nothing of its own: with `"auto"`, a tunnel that comes up no longer starts a
+  test at full load. `wanderlan tune <site>` runs one on request. A box of
+  1.5.0 or older at the other end that is set to `"auto"` can still start one.
+- A box interface answers through the gateway of its own VLAN, so other
+  networks reach it without an entry in `routes` and without NAT. It never
+  answers through the uplink instead.
+
+### Faster
+
+- Downloads of a [local breakout](docs/local-breakout.md) on a box with
+  `br_netfilter` (`net.bridge.bridge-nf-call-iptables = 1`, as Docker sets it):
+  about 15 % in the lab, where the processor is the limit, and another 4 % in
+  [strict mode](docs/local-breakout.md#strict-mode). Their packets passed
+  connection tracking and the prerouting chains of the box once more. Without
+  `br_netfilter` nothing changes.
+- A request or an answer that a program writes in two or more small pieces no
+  longer waits in the lane relay for the delayed ACK of the other end (40 ms on
+  Linux): the relay sends to devices and servers at once. A UDP test with
+  `iperf3 -R` no longer loses its first datagrams in its own receive buffer.
+  `WANDERLAN_LANE_RELAY_NODELAY=none` brings back the way before.
+- The lane relay takes new connections to a device about a millisecond after
+  the bridge learned its MAC behind the tunnel (0.1 s where many are learned at
+  once), not up to a second later. In the first half minute after a tunnel came
+  up, the first connection back to a device could stay outside the relay to its
+  end.
+
+### Fixed
+
+- **Local breakout**: a breakout that is in place keeps the traffic of its
+  devices while something else changes on the box. A new network interface
+  (those of the lane relay after a start, that of a container), IPv6 that came
+  to the uplink later than IPv4 and a new port forward sent the traffic of all
+  breakouts through the tunnel for 0.1 to 0.7 s, and connections opened in such
+  a moment broke afterwards.
+- **[Breakout check](docs/local-breakout.md#breakout-check)**: a TCP connection
+  that began in the tunnel and gets no answer to its test no longer blocks its
+  destination for a minute in fast mode. Only this connection is reset, as in
+  strict mode, and the next one is tested like any other.
+- No answer to a test is no refusal while nothing came through the encrypted
+  tunnel from the server yet, in fast mode until 15 s after something did
+  (after a start, and after the server was silent). What a firewall drops
+  silently goes out untested in that time; [strict
+  mode](docs/local-breakout.md#strict-mode) lets nothing out without an answer
+  of the firewall.
+- **Packet size**: a tunnel begins with the size its path takes at that moment,
+  measured at the first contact with the other box. Until the first measurement
+  was over it went by the box's own interface, and connections opened right
+  after a restart could keep packets too large for the path. After a narrower
+  path a tunnel sends larger packets again only once the kernel does too: the
+  kernel keeps the smaller size for up to 10 minutes and cut the packets in two
+  meanwhile, which a path that loses fragments did not let through.
+- **One lane that is out** no longer costs the others: only the lane whose data
+  gets no answer sends packets with their MPTCP option (28 bytes) again, not
+  all lanes for half a minute at least. It carries data again within some
+  seconds after it is back, where that took up to two minutes
+  (`WANDERLAN_LANE_RELAY_RESUME=0` turns this off with the rest). ARP takes the
+  live lanes in turn, so a lane that lost one direction no longer swallows an
+  answer and all its retries.
+- A few bytes that wait for their answer on a full line no longer bring that
+  option back on all lanes for half a minute.
+- The lane relay judges a connection by what arrived where other traffic, such
+  as a video, fills the send limit beside it. Its congestion control could
+  start anew there, and a comparison made while the number of busy connections
+  changed no longer counts.
+- A device that moves from one site to another no longer gets its connections
+  answered twice, by itself and by the lane relay, which broke them. The first
+  connection to a device the bridge has forgotten now passes beside the relay,
+  the next ones go through it. `relay-destinations.json` in
+  `/var/lib/wanderlan` is not used any more and goes at the start.
+- A box interface with `ipv6 = "slaac"` takes the prefix that is in use where
+  the router still advertises the one before it, and keeps its address where
+  two routers of the VLAN advertise a prefix each. Its address can change once
+  with the update because of that.
 - With more than about 110 encrypted tunnels of four lanes, Linux 6.12 and
   later refused the program that sends their packets, and wanderlan took that
-  for a lack of memory that passes. The program loads now, up to 16 lanes each
-  for 50 tunnels and 8 for 85.
-- One lane that is out no longer takes the room of 28 bytes per packet from
-  the legs on the other lanes, for half a minute at least: only the lane
-  whose data gets no answer sends whole packets, until the peer acknowledges
-  data on it again. In the status `relay.short` stays `true` meanwhile and
-  `short_why` names the lane; before it was `false` then. New: `short` per
-  lane under `relay.lanes`. Many connections waiting on such a lane no
-  longer count as large packets that left with the MPTCP option, which took
-  the room away for ten minutes.
-- A few bytes that wait for their answer on a full line with many losses no
-  longer take the room from the legs: they fit with the option too. One such
-  connection beside a UDP flow larger than the upload was enough before, for
-  half a minute.
-- A lane that was out carries data again within some seconds after it is
-  back. Its subflows waited for their retransmission timers before, up to two
-  minutes. `WANDERLAN_LANE_RELAY_RESUME=0` turns this off with the rest.
-- A request or an answer that a program writes in two or more small
-  pieces no longer stalls in the lane relay for the other end's delayed
-  ACK (40 ms on Linux): the relay sends what it has for a device or a
-  server at once (`TCP_NODELAY`). `WANDERLAN_LANE_RELAY_NODELAY=none`
-  brings back the way before. No configuration changes. A UDP test with
-  `iperf3 -R` begins to read 40 ms earlier and no longer loses its first
-  datagrams in its own receive buffer.
-- The lane relay takes new connections to a device about a millisecond after
-  the bridge learned its MAC behind the tunnel (0.1 s where many are learned
-  at once), not up to a second later. In the first half minute after a tunnel
-  came up or the topology changed, the first connection back to a device
-  could stay outside the relay to its end.
-- A device that moves from one site to another no longer gets its
-  connections answered twice, by itself and by the lane relay, which broke
-  them. That happened where the bridge had forgotten its MAC (a change of
-  the topology, 5 min of silence) and the relay had not. The relay now takes
-  a connection only to a MAC the bridge has behind the tunnel then. The
-  first connection to a device the bridge has forgotten therefore passes
-  beside the relay to its end, the next ones go through it.
-  `relay-destinations.json` in `/var/lib/wanderlan` is not used any more and
-  goes at the start.
-- Downloads of a [local breakout](docs/local-breakout.md) are faster on a box
-  with `br_netfilter` (`net.bridge.bridge-nf-call-iptables = 1`, as Docker
-  sets it): about 15 % in the lab, where the processor is the limit. Their
-  packets passed connection tracking and all prerouting chains of the box
-  once more on their way into the bridge, also those on the fast path; in
-  [strict mode](docs/local-breakout.md#strict-mode), which has more such
-  chains, that cost another 4 %. Rules of your own for bridged packets (in
-  `PREROUTING`, on the bridge) no longer see these downloads; the uploads
-  from a tagged trunk they never saw. Rules for what the box routes hold as
-  before, and without `br_netfilter` nothing changes.
+  for a lack of memory that passes. The program loads now.
+- `wanderlan perf` and receive steering find the network card of the transport
+  behind an IPv4 NAT too, where the address of the site belongs to the router.
+- Where the rest of a frame travels in the packet of the next one, a congestion
+  mark (ECN) of the later packet no longer lands on the earlier frame too.
 - A box puts the limits of its IPv4 reassembly (`net.ipv4.ipfrag_time`,
   `ipfrag_high_thresh` and `ipfrag_max_dist`, widened for encrypted tunnels)
   back itself when it stops. Since 1.3.30 only the cleanup after the service
-  (`wanderland --cleanup`) and the next start did: without systemd, in a
-  container for example, they stayed as wanderlan had set them.
+  and the next start did: without systemd, in a container for example, they
+  stayed as wanderlan had set them.
 
 ## [1.5.0] - 2026-12-22
 
