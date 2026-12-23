@@ -402,6 +402,12 @@ impl Paths {
         self.state_dir.join("server-ports.json")
     }
 
+    /// The largest packets that arrive in order at each peer, where not all
+    /// do (see `crate::probe::load_sizes`), for the next start.
+    pub fn packet_order(&self) -> PathBuf {
+        self.state_dir.join("packet-order.json")
+    }
+
     /// The names the devices gave in their DHCP requests (see
     /// `crate::devices`), for the next start.
     pub fn names(&self) -> PathBuf {

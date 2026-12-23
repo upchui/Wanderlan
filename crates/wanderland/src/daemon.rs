@@ -1450,10 +1450,11 @@ impl Controller {
         let upnp_saved = crate::upnp::load(&paths.upnp());
         let names = crate::devices::load(&paths.names());
         // What was measured before the restart: `shape = "auto"` has its
-        // rate at once.
+        // rate at once, and `split_size = "auto"` its size.
         let runtime = Runtime {
             measured_up: crate::shaping::load(&paths.measured()),
             server_ports: crate::former::load(&paths.server_ports()),
+            in_order: probe::load_sizes(&paths.packet_order()),
             hardware: wanderlan_core::boxif::hardware::Hardware::read(std::path::Path::new("/")),
             ..runtime()
         };
@@ -3794,6 +3795,15 @@ impl Controller {
                     .config
                     .as_ref()
                     .is_some_and(|c| c.local.split_size(peer) == config::SplitSize::Auto);
+                if size != before {
+                    let path = self.paths.packet_order();
+                    if let Err(e) = probe::save_sizes(&path, &self.runtime.in_order) {
+                        self.error_once(format!(
+                            "Cannot keep the sizes that arrive in order for the next start in {}: {e:#}",
+                            path.display()
+                        ));
+                    }
+                }
                 if auto && size != before {
                     self.reconcile().await;
                 }

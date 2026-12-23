@@ -391,6 +391,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         if let Some(note) = p.size_note() {
             println!("  {note}");
         }
+        if let Some(order) = &p.order {
+            println!("  order of the packets to it: {}", order.text());
+        }
         if let Some(note) = p.fragments_note() {
             println!("  {note}");
         }

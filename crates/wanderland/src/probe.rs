@@ -114,6 +114,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
+use wanderlan_core::api::OrderStatus;
 use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
 use wanderlan_core::lanes::LaneOffer;
 use wanderlan_core::mtu::{self, wire};
@@ -121,7 +122,8 @@ use wanderlan_core::nat;
 
 mod order;
 
-pub use order::Kept;
+use order::Told;
+pub use order::{Kept, load as load_sizes, save as save_sizes};
 
 use crate::former::Formers;
 use crate::net::Prefix;
@@ -497,10 +499,10 @@ pub struct PeerProbe {
     /// Fragmented packets do not reach the peer (`None`: not tested, or a
     /// full frame fits the path).
     pub fragments_lost: Option<bool>,
-    /// Up to which size the packets to it keep their order (`None`: not
-    /// measured yet).
+    /// The measurement up to which size the packets to it keep their order
+    /// (`None`: they are not measured).
     #[serde(skip)]
-    pub kept: Option<Kept>,
+    pub order: Option<OrderStatus>,
     /// What the peer announced last.
     #[serde(skip)]
     pub announce: Option<wire::Announce>,
@@ -3613,8 +3615,14 @@ async fn probe_peer(
         {
             let encap = encap_to(&shared, name, target);
             let now = Instant::now();
-            order.path(target.ip(), pmtu, encap, now);
-            if let Some(size) = order.next(now) {
+            if order.path(target.ip(), pmtu, encap, now) {
+                info!(
+                    "Measuring up to which size the packets to \"{}\" arrive in order (the path takes {pmtu} bytes)",
+                    label(&shared, name)
+                );
+            }
+            note_order(&table, name, Some(order.status(now)));
+            if let Some((size, before)) = order.next(now) {
                 let sizer = Sizer {
                     shared: &shared,
                     name,
@@ -3622,35 +3630,78 @@ async fn probe_peer(
                     timeout: mtu_timeout(rtt),
                     flags,
                 };
-                let said = sizer.order(size).await;
-                debug!(
-                    "Packets of {size} bytes to \"{}\": {said:?}",
-                    label(&shared, name)
-                );
-                if let Some(kept) = order.tell(size, said, Instant::now()) {
-                    note_kept(&shared, name, pmtu, kept);
-                    if let Ok(mut t) = table.write() {
-                        t.entry(name).or_default().kept = Some(kept);
+                let turn = sizer.order(size, before).await;
+                let now = Instant::now();
+                let told = order.tell(size, turn, now);
+                note_order(&table, name, Some(order.status(now)));
+                if let Some(told) = told {
+                    note_told(&label(&shared, name), pmtu, size, told);
+                    if let Told::Found {
+                        kept, new: true, ..
+                    } = told
+                    {
+                        let _ = events.send(ProbeEvent::Order { peer: name, kept }).await;
                     }
-                    let _ = events.send(ProbeEvent::Order { peer: name, kept }).await;
                 }
             }
+        } else if !shared.config.borrow().order.contains(&name) {
+            note_order(&table, name, None);
         }
         pause(&shared, wake).await;
     }
 }
 
-/// Logs up to which size the packets to `name` keep their order (nothing
-/// where all of a path of `pmtu` bytes do).
-fn note_kept(shared: &Shared, name: SiteId, pmtu: u16, kept: Kept) {
-    let who = label(shared, name);
-    match kept {
-        Kept::All => debug!("Packets to \"{who}\" keep their order up to {pmtu} bytes"),
-        Kept::UpTo(size) => info!(
-            "Packets of more than {size} bytes to \"{who}\" arrive out of order (the path takes {pmtu}): something on the way cuts them"
+/// Puts the state of the measurement of the order into the table (only for a
+/// peer that has an entry).
+fn note_order(table: &ProbeTable, name: SiteId, status: Option<OrderStatus>) {
+    if let Ok(mut t) = table.write()
+        && let Some(entry) = t.get_mut(&name)
+        && entry.order != status
+    {
+        entry.order = status;
+    }
+}
+
+/// Logs what a turn of probes of `size` bytes to `who` led to, on a path of
+/// `pmtu` bytes.
+fn note_told(who: &str, pmtu: u16, size: u16, told: Told) {
+    let seen = |count: order::Count| {
+        let lost = count.sent - count.came;
+        let lost = if lost > 0 {
+            format!(", {lost} lost")
+        } else {
+            String::new()
+        };
+        format!("{} of {} came late{lost}", count.late, count.came)
+    };
+    match told {
+        Told::Next { mixes, count } => debug!(
+            "Packets of {size} bytes to \"{who}\" arrive {}: {}",
+            if mixes { "out of order" } else { "in order" },
+            seen(count)
         ),
-        Kept::None => {
-            info!("Packets to \"{who}\" arrive out of order, whatever their size");
+        Told::Unclear { count, pause } => info!(
+            "Not clear yet whether packets of {size} bytes to \"{who}\" arrive in order: {}; it goes on {}",
+            seen(count),
+            if pause.is_zero() {
+                "at once".to_string()
+            } else {
+                format!("in {} s", pause.as_secs())
+            }
+        ),
+        Told::Found { kept, count, .. } => {
+            let seen = seen(count);
+            match kept {
+                Kept::All => info!(
+                    "Packets to \"{who}\" arrive in order, also those as large as the path takes ({pmtu} bytes): {seen}"
+                ),
+                Kept::UpTo(kept) => info!(
+                    "Packets of more than {kept} bytes to \"{who}\" arrive out of order (the path takes {pmtu}): something on the way cuts them"
+                ),
+                Kept::None => {
+                    info!("Packets to \"{who}\" arrive out of order, whatever their size: {seen}");
+                }
+            }
         }
     }
 }
@@ -4203,6 +4254,7 @@ fn update_reachability(table: &ProbeTable, name: SiteId, who: &str, rtt: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wanderlan_core::api::OrderFound;
 
     #[test]
     fn round_trip_statistics() {
@@ -6019,7 +6071,13 @@ mod tests {
             .await
             .expect("no order found");
             prober.abort();
-            assert_eq!(table.read().unwrap()[&OTHER].kept, Some(heard));
+            let status = table.read().unwrap()[&OTHER].order.clone();
+            let found = match heard {
+                Kept::All => OrderFound::All,
+                Kept::UpTo(_) => OrderFound::UpTo,
+                Kept::None => OrderFound::None,
+            };
+            assert_eq!(status.and_then(|s| s.found), Some(found));
             heard
         };
         let found = tokio::join!(one(1500), one(1460), one(0));

@@ -1237,6 +1237,12 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll:
             Span::styled(note, theme::dim()),
         ]));
     }
+    if let Some(order) = &peer.order {
+        lines.push(Line::from(vec![
+            label("Order"),
+            Span::styled(order.text(), theme::dim()),
+        ]));
+    }
     if let Some(note) = peer.fragments_note() {
         let style = if peer.split_above.is_some() {
             theme::dim()

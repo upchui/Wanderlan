@@ -405,6 +405,11 @@ a tunnel](#the-steering-of-a-tunnel)).
   What does not fit the path whole goes in packets that arrive in order
   (`split_size`, see [MTU and MSS](how-it-works.md#mtu-and-mss)); the other
   packets of more than that size may still come mixed.
+* **`order of the packets to it: measuring 1500 bytes: 3 of 84 came late,
+  12 lost, on in 20 s`** (the status and the peer details): the box still
+  measures whether they arrive in order. Losses come from a full line; the
+  measurement goes on by itself, and what an earlier one found stays in use
+  meanwhile. `wanderlan probe` begins it anew.
 * **Many `first sightings`**: segments the box saw for the first time
   only after a gap in their connection: lost or reordered before the box,
   in the LAN or a WiFi of this site, or in a device itself. They never

@@ -1189,6 +1189,80 @@ impl PortTraffic {
     }
 }
 
+/// What a measurement of the order of the packets to a peer found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderFound {
+    /// All arrive in order, also the largest the path takes.
+    All,
+    /// Those up to a size do ([`PeerStatus::in_order`]).
+    UpTo,
+    /// None do, whatever their size.
+    None,
+}
+
+/// The measurement of the order of the packets to a peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderStatus {
+    /// What the last one since the start of the daemon found, and how long
+    /// ago (seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<OrderFound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_secs: Option<u64>,
+    /// The size a running one tests now (IP packets on the path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing: Option<u16>,
+    /// Its probes of that size: how many were answered, how many of those
+    /// came after one sent later, and how many were lost.
+    #[serde(default)]
+    pub answers: u32,
+    #[serde(default)]
+    pub late: u32,
+    #[serde(default)]
+    pub lost: u32,
+    /// In how many seconds it goes on, after many were lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_secs: Option<u64>,
+}
+
+impl OrderStatus {
+    /// "all arrive in order, measured 3 min ago; measuring 1500 bytes: 3 of
+    /// 96 came late, 12 lost, on in 20 s".
+    pub fn text(&self) -> String {
+        let found = self.found.map(|found| {
+            let what = match found {
+                OrderFound::All => "all arrive in order",
+                OrderFound::UpTo => "the larger ones arrive out of order",
+                OrderFound::None => "they arrive out of order, whatever their size",
+            };
+            let ago = self.found_secs.map_or_else(String::new, |s| {
+                format!(", measured {} ago", duration_words(s))
+            });
+            format!("{what}{ago}")
+        });
+        let testing = self.testing.map(|size| {
+            let mut out = format!("measuring {size} bytes");
+            if self.answers + self.lost > 0 {
+                out.push_str(&format!(": {} of {} came late", self.late, self.answers));
+            }
+            if self.lost > 0 {
+                out.push_str(&format!(", {} lost", self.lost));
+            }
+            if let Some(secs) = self.next_secs {
+                out.push_str(&format!(", on in {}", duration_words(secs)));
+            }
+            out
+        });
+        match (found, testing) {
+            (Some(found), Some(testing)) => format!("{found}; {testing}"),
+            (found, testing) => found
+                .or(testing)
+                .unwrap_or_else(|| "not measured yet".into()),
+        }
+    }
+}
+
 /// Status of one direct peer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerStatus {
@@ -1238,9 +1312,15 @@ pub struct PeerStatus {
     pub fragments_lost: Option<bool>,
     /// The largest packets that arrive in order at the peer, where those of
     /// the path MTU do not (IP packets on the path; `None`: all do, no size
-    /// does, or not measured yet, and from a daemon before 1.5.3).
+    /// does, or not measured yet, and from a daemon before 1.5.3). After a
+    /// start what the run before found, until this one has measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_order: Option<u16>,
+    /// The measurement of that order (`None`: not measured, since the tunnel
+    /// cuts no frames that way or its `split_size` is not `auto`; not begun
+    /// yet; and from a daemon before 1.5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<OrderStatus>,
     /// How large the packets are into which this box cuts what does not fit
     /// the path, where that is less than the path MTU (`split_size`; `None`
     /// from a daemon before 1.5.3).
@@ -4935,6 +5015,29 @@ mod tests {
             size(r#","pmtu":1500,"split_size":1400"#).as_deref(),
             Some("what does not fit the path goes in packets of 1400 bytes at most")
         );
+        // Its measurement: found, running, both, neither.
+        let order = |text: &str| {
+            let more = format!(r#","order":{text}"#);
+            peer(&more).order.unwrap().text()
+        };
+        assert_eq!(order("{}"), "not measured yet");
+        assert_eq!(
+            order(r#"{"found":"all","found_secs":200}"#),
+            "all arrive in order, measured 3 min ago"
+        );
+        assert_eq!(order(r#"{"testing":1500}"#), "measuring 1500 bytes");
+        assert_eq!(
+            order(
+                r#"{"found":"up_to","found_secs":7200,"testing":1500,"answers":84,"late":3,"lost":12,"next_secs":20}"#
+            ),
+            "the larger ones arrive out of order, measured 2 h ago; measuring 1500 bytes: 3 of 84 came late, 12 lost, on in 20 s"
+        );
+        assert_eq!(
+            order(r#"{"found":"none","found_secs":5}"#),
+            "they arrive out of order, whatever their size, measured 5 s ago"
+        );
+        assert_eq!(peer("").order, None);
+
         let counted = peer(r#","split_above":1446,"split_frames":12,"ptb_sent":3"#);
         assert_eq!(
             counted.split_counts().as_deref(),

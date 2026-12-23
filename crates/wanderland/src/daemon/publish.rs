@@ -866,6 +866,36 @@ mod tests {
         }
     }
 
+    /// The size up to which the packets to a peer arrive in order is in use
+    /// from the start on, as the run before found it, until this one finds
+    /// another.
+    #[tokio::test]
+    async fn the_size_that_keeps_the_order_outlives_a_start() {
+        let this = TestBox::new("sizes");
+        let mut cfg = this.config(51821, false);
+        cfg.network.set_tunnel_encrypted(this.a, this.b, true);
+        let peer = this.b;
+        let sizes = |ctl: &Controller| ctl.runtime.in_order.clone();
+        let mut ctl = this.start(&cfg);
+        assert!(sizes(&ctl).is_empty());
+        for (kept, size) in [
+            (probe::Kept::UpTo(1452), Some(1452)),
+            (probe::Kept::UpTo(1436), Some(1436)),
+            (probe::Kept::All, None),
+            (probe::Kept::UpTo(1452), Some(1452)),
+            (probe::Kept::None, None),
+        ] {
+            ctl.handle(Input::Probe(ProbeEvent::Order { peer, kept }))
+                .await;
+            let now: BTreeMap<SiteId, u16> = size.map(|n| (peer, n)).into_iter().collect();
+            assert_eq!(sizes(&ctl), now, "{kept:?}");
+            drop(ctl);
+            ctl = this.start(&cfg);
+            assert_eq!(sizes(&ctl), now, "{kept:?} after a start");
+        }
+        assert!(!this.paths.packet_order().exists());
+    }
+
     /// A client asks its silent server at the other ports where it may be:
     /// those of its entry too, once it said it uses others. No other site
     /// does.
