@@ -177,9 +177,12 @@ signing key.
   join attempts right now; try again in a minute".
 - A site derives the keys of identities claimed in probes at most 8 times a
   second per IPv4 /24 or IPv6 /64, and 64 times a second in all.
-- A site answers hellos, probes that do not open, copies of probes and
-  probes of peers whose identity it does not know at most 4 times a second
-  per IPv4 /24, IPv6 /64 and /48, and 256 times a second in all. The
+- A site answers hellos, probes that do not open and probes of peers whose
+  identity it does not know at most 4 times a second per IPv4 /24, IPv6 /64
+  and /48, and 256 times a second in all. Probes of a known peer that do not
+  count, copies and those of a box that just started again, get at most 64
+  answers a second per network, so that box still knows the size of its path
+  before its tunnels come up. The
   identity that answered this site's hello at a peer's address keeps its
   answers whatever others claim from there. Hosts behind NAT64 or Teredo
   count by their own IPv4 address.

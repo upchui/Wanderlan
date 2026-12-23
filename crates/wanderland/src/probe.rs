@@ -168,12 +168,19 @@ const CLAIMED_ALL: Rate = Rate::per_second(64);
 /// Networks whose derivations are counted at most.
 const CLAIMED_SOURCES: usize = 4096;
 /// Answers per second at most to what proves nothing of its source (a
-/// hello, a request that does not open, a copy, a request of a peer whose
-/// identity is not known, anything at a former control port) for one
+/// hello, a request that does not open, one of a peer whose identity is
+/// not known, a hello at a former control port) for one
 /// network of the source ([`Prefix::NETWORK`], and an IPv6 /48), and in
 /// all: no box gets a flood of answers to what others sent in its name.
 const ANSWERS_PER_NETWORK: Rate = Rate::per_second(4);
 const ANSWERS_ALL: Rate = Rate::per_second(256);
+/// The same of requests that open with the key of a known peer and do not
+/// count: copies, but also what a box asks right after a start, for up to
+/// [`NONCE_SWITCH`]. That is the first contact, which asks for all sizes at
+/// once ([`FIRST_SIZES`]), and several boxes behind one address start
+/// together after a power cut: held to a few, the tunnel would begin
+/// without the size of its path. (No answer is larger than its request.)
+const OPENED_PER_NETWORK: Rate = Rate::per_second(64);
 /// Networks whose answers are counted at most.
 const ANSWER_SOURCES: usize = 4096;
 /// How long a client listens for the test frame of its server.
@@ -968,6 +975,9 @@ struct Shared {
     /// shared with the sockets of the former control ports
     /// ([`ANSWERS_PER_NETWORK`], [`ANSWERS_ALL`]).
     answers: Answers,
+    /// The same of requests that open with the key of a known peer
+    /// ([`OPENED_PER_NETWORK`], [`ANSWERS_ALL`]).
+    opened: Mutex<SourceLimits>,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
     /// Where a passive peer was that does not answer any more, and since
@@ -1061,6 +1071,14 @@ impl Shared {
     /// Whether an answer to what proves nothing of `from` may go.
     fn may_answer(&self, from: IpAddr) -> bool {
         may_answer(&self.answers, from)
+    }
+
+    /// Whether an answer to a request of a known peer from `from` that does
+    /// not count may go.
+    fn may_answer_known(&self, from: IpAddr) -> bool {
+        self.opened
+            .lock()
+            .is_ok_and(|mut a| a.take(from, Instant::now()))
     }
 
     /// The run of `peer`'s daemon with `tag` answered a probe
@@ -1410,6 +1428,7 @@ async fn run(
             derivations: Mutex::new(derivation_limits()),
             named: Mutex::new(HashMap::new()),
             answers: answers.clone(),
+            opened: Mutex::new(answers_at(OPENED_PER_NETWORK)),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -1872,14 +1891,16 @@ type Answers = Arc<Mutex<SourceLimits>>;
 
 /// The limits of the answers ([`ANSWERS_PER_NETWORK`], [`ANSWERS_ALL`]).
 fn answer_limits() -> Answers {
-    Arc::new(Mutex::new(SourceLimits::new(
-        &[
-            (Prefix::NETWORK, ANSWERS_PER_NETWORK),
-            (Prefix::SITE, ANSWERS_PER_NETWORK),
-        ],
+    Arc::new(Mutex::new(answers_at(ANSWERS_PER_NETWORK)))
+}
+
+/// Limits of answers with `rate` for one network of the source.
+fn answers_at(rate: Rate) -> SourceLimits {
+    SourceLimits::new(
+        &[(Prefix::NETWORK, rate), (Prefix::SITE, rate)],
         Some(ANSWERS_ALL),
         ANSWER_SOURCES,
-    )))
+    )
 }
 
 /// Whether an answer to what proves nothing of `from` may go: takes one.
@@ -2207,10 +2228,18 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // (The answer to a request that counts is not limited: a copy of
         // one never counts. Nor that to the identity that answered this
         // site's hello at the peer's address: no larger than the request,
-        // and back there.)
+        // and back there. Of a known peer more go than of anyone else: its
+        // daemon may just have started.)
         let named = !keyed && shared.named(peer, request.sender);
+        let may = |from| {
+            if keyed {
+                shared.may_answer_known(from)
+            } else {
+                shared.may_answer(from)
+            }
+        };
         if let Some(reply) = reply
-            && (fresh || named || shared.may_answer(from.ip()))
+            && (fresh || named || may(from.ip()))
             && let Err(e) = shared.socket.send_to(&reply, from).await
         {
             debug!("cannot answer probe from {from}: {e}");
@@ -4174,6 +4203,7 @@ mod tests {
             derivations: Mutex::new(derivation_limits()),
             named: Mutex::new(HashMap::new()),
             answers: answer_limits(),
+            opened: Mutex::new(answers_at(OPENED_PER_NETWORK)),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -5379,6 +5409,43 @@ mod tests {
             answers += 1;
         }
         assert_eq!(answers, 4);
+    }
+
+    /// Requests of a known peer that do not count are answered too, enough
+    /// for the first contacts of several boxes behind one address that
+    /// start together, but not without end: anyone may send copies.
+    #[tokio::test]
+    async fn requests_of_a_run_that_does_not_count_yet_are_answered_up_to_a_limit() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, _) = service(&a, Some(b.id())).await;
+        let keys = b.pair(&a.id()).unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The run before counts, the new one not yet.
+        let (before, mut new) = (new_nonce(), new_nonce());
+        new[0] = before[0].wrapping_add(1);
+        let answered = async |run: wire::Nonce, many: u32| {
+            for seq in 1..=many {
+                let ask = own_request(seq, 0, wire::Announce::default(), &b, run, None);
+                let packet = request_packet(&ask, RTT_SIZE, &keys).unwrap();
+                asker.send_to(&packet, port(&sa)).await.unwrap();
+            }
+            let (mut n, mut buf) = (0, [0u8; 2048]);
+            let wait = Duration::from_millis(300);
+            while tokio::time::timeout(wait, asker.recv_from(&mut buf))
+                .await
+                .is_ok()
+            {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(answered(before, 1).await, 1);
+        // The first contacts of four boxes: a small probe and six sizes.
+        assert_eq!(answered(new, 4 * 7).await, 4 * 7);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let many = answered(new, 200).await;
+        assert!((64..100).contains(&many), "{many}");
     }
 
     #[tokio::test]
