@@ -827,7 +827,7 @@ impl fmt::Display for Change {
                 }
                 if shield.pmtu.is_some() || shield.pmtu6.is_some() {
                     parts.push(format!(
-                        "dropping ICMP that would lower the path MTU of its ports below {}",
+                        "dropping ICMP that would lower the path MTU of its ports and to its peers below {}",
                         pmtu_floors(shield)
                     ));
                 }
@@ -862,11 +862,18 @@ impl fmt::Display for Change {
                 } else {
                     "table ip wanderlan"
                 };
-                write!(
-                    f,
-                    "Dropping ICMP that would lower the path MTU of its ports below {} ({tables})",
-                    pmtu_floors(&table.shield)
-                )
+                let floors = pmtu_floors(&table.shield);
+                if floors.is_empty() {
+                    write!(
+                        f,
+                        "No longer dropping ICMP that would lower the path MTU of its ports and to its peers ({tables})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Dropping ICMP that would lower the path MTU of its ports and to its peers below {floors} ({tables})"
+                    )
+                }
             }
             Self::DeleteLearn => write!(f, "Deleting nftables table ip wanderlan"),
             Self::CreateVeth { router, port, .. } => write!(

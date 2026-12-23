@@ -1607,10 +1607,21 @@ async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
         "{text:#?}"
     );
     assert!(
-        text[0].contains("path MTU of its ports below 1320 bytes"),
+        text[0].contains("path MTU of its ports and to its peers below 1320 bytes"),
         "{text:#?}"
     );
     assert!(tables(run(&net, &all(1400)).await).is_empty());
+    // Switched off, the log says that they go.
+    let mut off = config_from(NETWORK, "heim");
+    off.local.pmtu_guard = crate::config::PathGuard::Off;
+    let changes = tables(run(&net, &derive(&off, &Runtime::default())).await);
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        text,
+        [
+            "No longer dropping ICMP that would lower the path MTU of its ports and to its peers (table ip wanderlan)"
+        ]
+    );
 }
 
 #[tokio::test]
