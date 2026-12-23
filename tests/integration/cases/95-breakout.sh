@@ -473,8 +473,8 @@ check "the tunnel to the server gone for a moment cuts no connection ($before, t
 x router "nft 'add rule inet bo in udp dport 8085 counter comment \"late\"'"
 x c-site2 "nft add rule ip pf pre udp dport 8085 drop"
 x c-site3 "(for i in \$(seq 150); do echo late >/dev/udp/203.0.113.1/8085; sleep 0.3; done) >/dev/null 2>&1 &"
-# (No answer counts 10 s after the server is back, where no test passes.)
-wait_eq 25 "UDP 8085 is dropped by the firewall: it is blocked" "203.0.113.1:8085" \
+# (No answer counts only 15 s after the server is back.)
+wait_eq 30 "UDP 8085 is dropped by the firewall: it is blocked" "203.0.113.1:8085" \
   jqs site3 '.breakout[0].check.recent[0].destination'
 sleep 1
 before=$(seen late)
