@@ -47,7 +47,8 @@ says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
 only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
-three signal endpoints on a server, \fBnet.mptcp.add_addr_timeout\fR 1 s,
+a signal endpoint on a server for each subflow but the first that a leg can
+have, seven or from Linux 7.2 on fifteen, \fBnet.mptcp.add_addr_timeout\fR 1 s,
 \fBnet.mptcp.blackhole_timeout\fR 0: a peer away for a few seconds no
 longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.

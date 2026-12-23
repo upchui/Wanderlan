@@ -2652,10 +2652,13 @@ in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
 **What it changes on the box**, while a network has tunnels with lanes:
-the MPTCP path manager's three signal endpoints (only while the box is
-the lane server of a peer), which it announces on every MPTCP connection
-of the box, those of other programs too; its limits, raised to 6 subflows and 3 accepted announcements per connection
-(never lowered); `net.mptcp.add_addr_timeout` at 1 s;
+the MPTCP path manager's signal endpoints, one for each subflow but the
+first that a leg of this box can have: seven, or fifteen from Linux 7.2 on
+(only while the box is the lane server of a peer), which it announces on
+every MPTCP connection of the box, those of other programs too; its limits
+per connection, raised to 6 subflows and 3 accepted announcements with legs of
+four subflows, 8 and 7 with eight, 30 and 15 with sixteen (never lowered);
+`net.mptcp.add_addr_timeout` at 1 s;
 `net.mptcp.blackhole_timeout` at 0 (the detection of MPTCP blackholes
 off, for the box's other programs too: one that dials MPTCP over a path
 that really drops it waits about 3 s for each connection, which then
