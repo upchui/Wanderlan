@@ -14,8 +14,9 @@ use tracing::debug;
 const SYSCTL: &str = "/proc/sys/net/ipv4/ip_local_reserved_ports";
 /// The value before and wanderlan's own, in the state directory.
 const RECORD: &str = "reserved-ports-before";
-/// The longest value taken from a record.
-const MAX_LEN: usize = 1 << 16;
+/// The longest value taken from the kernel or a record: no list of ports is
+/// longer (ranges of two ports with one between them, 254 KB).
+const MAX_LEN: usize = 1 << 18;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Record {
@@ -34,7 +35,30 @@ fn netns() -> Option<u64> {
 }
 
 fn read() -> std::io::Result<String> {
-    Ok(std::fs::read_to_string(SYSCTL)?.trim().to_string())
+    use std::os::unix::fs::FileExt as _;
+    let file = std::fs::File::open(SYSCTL)?;
+    let list = whole(|buf| file.read_at(buf, 0))?;
+    Ok(list.trim().to_string())
+}
+
+/// The list from reads that begin at its start each. The kernel gives it in
+/// the first read only, as much as there is room for, and says that it ends
+/// there: `read_to_string`, which begins with 32 bytes, gets these alone. So
+/// the room grows until some is left.
+fn whole(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let mut buf = vec![0; 4096];
+    loop {
+        let len = read(&mut buf)?;
+        if len < buf.len() {
+            buf.truncate(len);
+            return String::from_utf8(buf).map_err(|e| Error::new(InvalidData, e));
+        }
+        if len >= MAX_LEN {
+            return Err(Error::new(InvalidData, "longer than any list of ports"));
+        }
+        buf.resize(2 * len, 0);
+    }
 }
 
 fn write(value: &str) -> std::io::Result<()> {
@@ -184,6 +208,71 @@ mod tests {
         assert_eq!(parse("").unwrap(), BTreeSet::new());
         assert_eq!(render(&BTreeSet::new()), "");
         assert_eq!(render(&[65534, 65535].into()), "65534-65535");
+    }
+
+    /// Every third port is free: the longest list there is.
+    fn longest() -> BTreeSet<u16> {
+        (1..=u16::MAX).filter(|p| p % 3 != 0).collect()
+    }
+
+    /// The kernel gives a list in one read from its start, cut to the
+    /// buffer.
+    #[test]
+    fn a_list_of_any_length_is_read_whole() {
+        let odd = |to: u16| (1..to).step_by(2).collect::<BTreeSet<u16>>();
+        // (The list of the lab that came with 32 bytes of it.)
+        let lab = "51804-51815,51821-51827,61004-61010,61020".to_string();
+        let filled = format!("{}10", "1,".repeat(2047));
+        assert_eq!(filled.len(), 4096, "as long as the first buffer");
+        let lists = [
+            (String::new(), 1),
+            ("8080".into(), 1),
+            (lab, 1),
+            (render(&odd(1999)), 2),
+            (filled, 2),
+            (render(&odd(9999)), 4),
+            (render(&longest()), 7),
+        ];
+        for (list, reads) in lists {
+            let mut made = 0;
+            let read = whole(|buf| {
+                made += 1;
+                let len = buf.len().min(list.len());
+                buf[..len].copy_from_slice(&list.as_bytes()[..len]);
+                Ok(len)
+            });
+            assert_eq!(read.unwrap(), list);
+            assert_eq!(made, reads, "{} bytes", list.len());
+            assert!(parse(&list).is_some(), "{} bytes", list.len());
+        }
+        let endless = whole(|buf| Ok(buf.len())).unwrap_err();
+        assert_eq!(endless.kind(), std::io::ErrorKind::InvalidData);
+        assert!(whole(|_| Err(std::io::ErrorKind::NotFound.into())).is_err());
+    }
+
+    /// The same with the kernel, which takes a long list in parts as well.
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN, for a network namespace of its own"]
+    #[allow(unsafe_code)]
+    fn the_kernel_gives_back_a_list_of_any_length() {
+        let unshared = std::thread::spawn(|| {
+            // SAFETY: takes a flag, no memory; this thread alone, which ends
+            // with the test, gets another network namespace.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+            assert_eq!(read().unwrap(), "", "a namespace of its own");
+            for ports in [
+                parse("51804-51815,51821-51827,61004-61010").unwrap(),
+                (1..2999).step_by(2).collect(),
+                longest(),
+                BTreeSet::new(),
+            ] {
+                let list = render(&ports);
+                write(&list).unwrap();
+                let got = read().unwrap();
+                assert!(got == list, "{} of {} bytes", got.len(), list.len());
+            }
+        });
+        unshared.join().unwrap();
     }
 
     #[test]
