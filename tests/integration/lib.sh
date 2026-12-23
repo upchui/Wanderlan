@@ -493,9 +493,12 @@ takes_boxes() {
 # a box interface serves the programs of every user of the box. The tunnel
 # packets around what they send still have their socket, so nothing that
 # keeps other users from the tunnels may take them for packets sent to a
-# tunnel. (Root's own passed anyway.)
+# tunnel. (Root's own passed anyway.) With br_netfilter the bridge takes the
+# socket off first, which would hide such a mistake: off meanwhile.
 box_users() {
-  local site=$1 at=$2 client=$3 to=$4 nobody="setpriv --reuid 65534 --regid 65534 --clear-groups"
+  local site=$1 at=$2 client=$3 to=$4 nobody="setpriv --reuid 65534 --regid 65534 --clear-groups" nf
+  nf=$(bridge_nf "$site" 0 0)
+  [[ $nf =~ ^([01]\ [01])?$ ]] || fail "$site: br_netfilter off for its bridge ($nf)"
   x "$client" "(setsid nc -lk 7070 >/dev/null 2>&1 </dev/null &)"
   x "$site" "(setsid $nobody nc -lk 7071 >/dev/null 2>&1 </dev/null &)"
   wait_for 10 "$site: a service of uid 65534 listens" \
@@ -508,6 +511,16 @@ box_users() {
     x "$site" "$nobody bash -c 'set -o pipefail; head -c 1000000 /dev/zero | nc -N -w 5 -s $at $to 7070'"
   x "$site" "pkill -f 'nc -lk 7071'; true"
   x "$client" "pkill -f 'nc -lk 7070'; true"
+  if [[ $nf == [01]\ [01] ]]; then bridge_nf "$site" $nf >/dev/null; fi
+}
+
+# bridge_nf <site> <0|1> <0|1>: whether the bridges of <site> give frames to
+# iptables and ip6tables (/proc/sys has to be writable: takes_boxes). Prints
+# what was set before, nothing without br_netfilter.
+bridge_nf() {
+  xp "$1" "cd /proc/sys/net/bridge 2>/dev/null || exit 0
+    echo \$(cat bridge-nf-call-iptables bridge-nf-call-ip6tables)
+    { echo $2 >bridge-nf-call-iptables && echo $3 >bridge-nf-call-ip6tables; } 2>&1"
 }
 
 dump_logs() {
