@@ -1135,11 +1135,20 @@ impl Tunnel {
                 self.floor = None;
                 self.restart(now);
             } else if s.sent - last.sent > GAP {
-                let state = self.state;
+                let (state, limit) = (self.state, self.limit);
                 self.restart(now.min(s.sent));
-                // A check goes on with what comes now.
-                if let State::Check { .. } = state {
-                    self.state = state;
+                match state {
+                    // A check goes on with what comes now.
+                    State::Check { .. } => self.state = state,
+                    // (The steps of a try before the last one arrived whole: they
+                    // hold, as where it ends for want of traffic.)
+                    State::Probe { from, .. } => {
+                        self.limit = limit;
+                        if let Some(limit) = limit.filter(|l| *l > from * 1.03) {
+                            self.said.push(Said::Raised { from, limit });
+                        }
+                    }
+                    State::Hold => {}
                 }
             }
         }

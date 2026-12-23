@@ -812,7 +812,8 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   where that much more comes out at the other end at once: a deep buffer on the
   line takes far more than the line carries for a while. So it follows a line
   that gets faster. One that gets slower drops, and the limit follows within a
-  second or two.
+  second or two. Where the traffic pauses during a try, the steps that arrived
+  whole before hold.
 * A rate that it found twice at about the same place (within 6 %) it trusts.
   Where the delay did not show that edge, only a loss, a deep buffer hides a
   step that is too large until much is lost. There the next tries go over the

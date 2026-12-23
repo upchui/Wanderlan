@@ -1723,6 +1723,36 @@ fn traffic_that_grows_slowly_ends_no_try() {
     assert!(took.iter().all(|t| *t < 14.0), "{took:.1?}");
 }
 
+/// The steps of a try that arrived whole hold where the traffic pauses in it.
+/// (A line carried 62 Mbit/s for two seconds. Transfers of 8 s with 2 s between
+/// them then each began at that again, for half a minute.)
+#[test]
+fn a_pause_keeps_the_steps_of_a_try_that_arrived_whole() {
+    let mut p = Path::new(100.0, 600e3, 0.0)
+        .with(1, Wants::Steady(84.0), Some(62.0))
+        .delayed(Delays {
+            sway: 0.02,
+            lanes: 0.004,
+            passes: true,
+        });
+    let reached = loop {
+        p.step();
+        let t = &p.law.tunnels[&1];
+        if let (State::Probe { from, .. }, Some(limit)) = (t.state, t.limit)
+            && limit > from * 1.1
+        {
+            break limit;
+        }
+        assert!(p.now < 30.0, "no try gets that far: {:?}", p.said);
+    };
+    p.begin(1, Wants::Steady(0.0));
+    p.run(2.2);
+    p.begin(1, Wants::Steady(84.0));
+    p.run(1.0);
+    let limit = p.law.tunnels[&1].limit.unwrap();
+    assert!(limit > reached * 0.99, "{limit} {reached} {:?}", p.said);
+}
+
 /// A line that gets faster is used soon, however long it was the same.
 #[test]
 fn a_line_that_gets_faster_is_used_within_seconds() {
