@@ -77,9 +77,9 @@ const KEEP_EVERY: f64 = 60.0;
 pub const FILE: &str = "send-limits.json";
 /// Which way to learn the kept rates come from: those of another are not
 /// used. (1 and 2, test builds only: took packets that came late for lost, and
-/// a pause of the connections for the rate of the path. Their rates may be far
-/// too low.)
-const WAY: u32 = 3;
+/// a pause of the connections for the rate of the path. 3, up to 1.5.2: took what
+/// arrived of the ACKs of an upload for that. Their rates may be far too low.)
+const WAY: u32 = 4;
 
 // --- The messages ---------------------------------------------------------------
 
@@ -1451,7 +1451,8 @@ mod tests {
         };
         let text = serde_json::to_string(&now).unwrap();
         assert_eq!(kept(&text), now.tunnels);
-        assert!(kept(&text.replace("\"way\":3", "\"way\":2")).is_empty());
+        assert!(text.contains("\"way\":4"));
+        assert!(kept(&text.replace("\"way\":4", "\"way\":3")).is_empty());
         assert!(kept("").is_empty());
     }
 

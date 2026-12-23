@@ -204,6 +204,10 @@ struct Path {
     bursts: (f64, f64),
     /// The packets are that much longer on the way than a question, always (s).
     longer: f64,
+    /// What every tunnel gets from its peer besides the answers (bytes/s), and
+    /// what it got of that.
+    gets: f64,
+    came: f64,
     /// A round trip of the senders (s), and a limit that is not learned.
     trip: f64,
     fixed: Option<f64>,
@@ -246,6 +250,8 @@ impl Path {
             stuck: 0.0,
             bursts: (0.0, 1.0),
             longer: 0.0,
+            gets: 0.0,
+            came: 0.0,
             trip: 0.05,
             fixed: None,
             queue: 0.0,
@@ -472,6 +478,9 @@ impl Path {
             0.0
         };
         let is_dead = self.now < self.dead;
+        if !is_dead {
+            self.came += self.gets * DT;
+        }
         let in_burst = self.now % self.bursts.1 < 0.1;
         self.sways();
         let (_, number) = self.round();
@@ -558,7 +567,7 @@ impl Path {
                 let dead = self.chance() < over || is_dead || self.now < self.silent;
                 let t = self.law.tunnels.get_mut(k).unwrap();
                 if self.senders[k].now >= 30_000.0 || t.unanswered(self.now) {
-                    t.asked(self.senders[k].got, self.now);
+                    t.asked(self.senders[k].got + self.came, self.now);
                 }
                 let off = (self.chance() - 0.5) * 0.002;
                 let (told, untold) = if self.chance() < 0.3 {
@@ -1102,6 +1111,233 @@ fn a_dead_path_says_nothing() {
     let after = p.limit(1).unwrap();
     println!("{before} {after} {:?}", p.said);
     assert!((after / before - 1.0).abs() < 0.04);
+}
+
+/// The ACKs of an upload the other way are far less than the path carries: what
+/// a mobile cell loses of them for a moment, however much, is no limit, and the
+/// next transfer has its rate at once.
+#[test]
+fn what_is_lost_far_below_the_known_rate_is_no_limit() {
+    for (rate, share, secs) in [
+        (2.2, 0.53, 1.0),
+        (4.0, 0.3, 0.6),
+        (5.0, 0.14, 2.0),
+        (5.0, 0.6, 4.0),
+        (20.0, 0.1, 1.5),
+        (40.0, 0.05, 3.0),
+    ] {
+        for learned in [None, Some(98.0)] {
+            // (Nothing learned: a transfer before it found the limit.)
+            let begins = Wants::Steady(if learned.is_some() { rate } else { 150.0 });
+            let mut p = Path::new(100.0, 100e3, 0.0).with(1, begins, learned);
+            p.run(20.0);
+            p.begin(1, Wants::Steady(rate));
+            p.run(10.0);
+            let before = p.limit(1).unwrap();
+            for _ in 0..3 {
+                p.random = share;
+                p.run(secs);
+                p.random = 0.0;
+                p.run(7.0);
+                let after = p.limit(1).unwrap();
+                let what = format!("{rate} {share} {secs} {learned:?}: {before} {after}");
+                assert!(after > before * 0.97, "{what}: {:?}", p.said);
+            }
+            p.begin(1, Wants::Relay(4));
+            p.run(2.0);
+            p.reset();
+            p.run(5.0);
+            assert!(p.rate() > 90.0, "{rate} {share} {secs}: {}", p.rate());
+        }
+    }
+}
+
+/// Nothing is known yet, and the first traffic is an upload the other way: what
+/// is lost of its ACKs, or an outage, makes no first limit, and the first
+/// transfer this way finds it as ever.
+#[test]
+fn the_acks_of_an_upload_make_no_first_limit() {
+    for (rate, share, secs) in [(2.2, 0.53, 1.0), (4.0, 0.3, 0.6), (4.0, 0.14, 3.0)] {
+        for outage in [false, true] {
+            let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(rate), None);
+            p.gets = 60.0 * MBIT;
+            p.run(10.0);
+            for _ in 0..3 {
+                p.random = share;
+                p.run(secs);
+                p.random = 0.0;
+                if outage {
+                    p.dead = p.now + 2.0;
+                }
+                p.run(9.0);
+                assert_eq!(p.limit(1), None, "{rate} {share} {secs}: {:?}", p.said);
+            }
+            p.gets = 0.0;
+            p.begin(1, Wants::Relay(4));
+            p.run(10.0);
+            p.reset();
+            p.run(10.0);
+            let limit = p.limit(1);
+            assert!(
+                p.rate() > 90.0,
+                "{rate} {share} {secs}: {} {limit:?}",
+                p.rate()
+            );
+        }
+    }
+}
+
+/// The same where a cell loses of the ACKs again and again, with little time in
+/// between.
+#[test]
+fn acks_that_are_lost_again_and_again_make_no_limit() {
+    for (rate, share, secs, every) in [
+        (2.2, 0.53, 0.8, 2.5),
+        (2.2, 0.3, 0.4, 1.2),
+        (4.0, 0.14, 1.0, 3.0),
+    ] {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(rate), Some(98.0));
+        p.gets = 60.0 * MBIT;
+        p.run(10.0);
+        for _ in 0..20 {
+            p.random = share;
+            p.run(secs);
+            p.random = 0.0;
+            p.run(every - secs);
+            let limit = p.limit(1).unwrap();
+            assert!(limit > 95.0, "{rate} {share} {secs}: {limit} {:?}", p.said);
+        }
+    }
+}
+
+/// Nor where it loses of a call or a stream, again and again.
+#[test]
+fn bursts_of_loss_far_below_the_known_rate_make_no_limit() {
+    for (rate, share, secs, every) in [
+        (4.0, 0.3, 0.8, 2.5),
+        (4.0, 0.53, 1.0, 3.0),
+        (15.0, 0.14, 0.4, 1.2),
+        (30.0, 0.3, 2.0, 10.0),
+    ] {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(rate), Some(98.0));
+        p.run(10.0);
+        for _ in 0..20 {
+            p.random = share;
+            p.run(secs);
+            p.random = 0.0;
+            p.run(every - secs);
+            let limit = p.limit(1).unwrap();
+            assert!(limit > 95.0, "{rate} {share} {secs}: {limit} {:?}", p.said);
+        }
+    }
+}
+
+/// Many connections on a path that carries next to nothing by now lose most of
+/// what they send: its queue says that it is full, long before the loss lasted.
+#[test]
+fn a_full_path_that_carries_far_less_is_found_at_once() {
+    let mut lost = 0.0;
+    for seed in 1..=3 {
+        let mut p = Path::new(100.0, 400e3, 0.0).with(1, Wants::Steady(2.0), Some(98.0));
+        p.seed = seed * 77;
+        #[allow(clippy::cast_precision_loss)]
+        p.run(10.0 + seed as f64 * 0.37);
+        p.rate = 5.0 * MBIT;
+        p.run(5.0);
+        p.begin(1, Wants::Relay(16));
+        p.reset();
+        p.run(60.0);
+        println!("{seed}: {} {:?}", p.loss(), p.said);
+        lost += p.loss() / 3.0;
+    }
+    assert!(lost < 0.15, "{lost}");
+}
+
+/// The same with a deep buffer, which takes most of what is too much: the loss
+/// comes in waves some seconds apart, and the queue stands between them.
+#[test]
+fn a_path_that_carries_less_by_now_is_found_by_loss_in_waves_too() {
+    for seed in 1..=3 {
+        let mut p = Path::new(100.0, 400e3, 0.0).with(1, Wants::Steady(2.0), Some(98.0));
+        p.seed = seed * 77;
+        #[allow(clippy::cast_precision_loss)]
+        p.run(10.0 + seed as f64 * 0.37);
+        p.rate = 45.0 * MBIT;
+        p.run(5.0);
+        p.begin(1, Wants::Relay(4));
+        p.run(60.0);
+        let limit = p.limit(1).unwrap();
+        assert!(
+            (40.0..49.5).contains(&limit),
+            "{seed}: {limit} {:?}",
+            p.said
+        );
+    }
+}
+
+/// A line that stands for two seconds again and again: the loss is known when
+/// the transfer is on its way up already, and counts by what was sent until it.
+/// Judged by what is sent since, the cut came late and deep.
+#[test]
+fn a_transfer_is_soon_back_after_a_line_that_stood() {
+    let mut rate = 0.0;
+    for seed in 1..=4 {
+        let mut p = Path::new(100.0, 600e3, 0.0)
+            .with(1, Wants::Tcp, Some(98.0))
+            .delayed(Delays {
+                sway: 0.02,
+                lanes: 0.004,
+                passes: true,
+            });
+        p.seed = seed * 77;
+        p.run(15.0);
+        p.reset();
+        for _ in 0..6 {
+            p.rate = 3.0 * MBIT;
+            p.run(2.0);
+            p.rate = 100.0 * MBIT;
+            p.run(13.0);
+        }
+        println!("{seed}: {} with {} lost, {:?}", p.rate(), p.loss(), p.said);
+        rate += p.rate() / 4.0;
+    }
+    assert!(rate > 26.0, "{rate}");
+}
+
+/// Where the path does carry far less by now, a loss far below the known rate
+/// goes on, and says so after some seconds.
+#[test]
+fn a_path_that_carries_far_less_by_now_is_found_with_little_traffic_too() {
+    // (The connections of a relay find most of what the path carries by
+    // themselves, and lose now and then only.)
+    for (rate, wants, secs) in [
+        (30.0, Wants::Steady(45.0), 6.0),
+        (10.0, Wants::Steady(20.0), 6.0),
+        (10.0, Wants::Tcp, 6.0),
+        (10.0, Wants::Relay(4), 25.0),
+    ] {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(2.0), Some(98.0));
+        p.gets = 60.0 * MBIT;
+        p.run(10.0);
+        p.rate = rate * MBIT;
+        p.run(5.0);
+        p.begin(1, wants);
+        p.run(LASTS + secs);
+        let limit = p.limit(1).unwrap();
+        p.reset();
+        p.run(5.0);
+        println!(
+            "{rate} {wants:?}: {limit}, {} with {} lost, {:?}",
+            p.rate(),
+            p.loss(),
+            p.said
+        );
+        assert!(
+            (rate * 0.8..rate * 1.1).contains(&limit),
+            "{rate} {wants:?}: {limit}"
+        );
+        assert!(p.rate() > rate * 0.9, "{rate} {wants:?}: {}", p.rate());
+    }
 }
 
 /// A box that is held up between its counters and the question is not a

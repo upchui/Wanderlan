@@ -29,6 +29,12 @@
 //!   does not come from the rate (a mobile cell): the limit goes back to
 //!   what it was, and that loss counts as the path's own from then on.
 //!   Where most of it stays, the path carries still less: once more.
+//! * **Far below** what the path is known to carry a loss is none of the rate:
+//!   where the tunnel sent less than half of that for some seconds (the ACKs
+//!   of an upload the other way), nothing is cut for it. Where no limit is known
+//!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
+//!   where the loss goes on for [`LASTS`] the path may carry so much less by now
+//!   ([`Tunnel::not_of_rate`]).
 //! * **Loss that comes and goes** ends by itself, and a cut made for it seems
 //!   to have helped. So nothing is cut for a loss that ended while the
 //!   tunnel sent as much as before ([`Tunnel::goes_on`]), and where it comes
@@ -148,6 +154,16 @@ const EVEN: f64 = 5.0;
 const SENT_LEAST: f64 = 0.7;
 /// Loss in so many rounds one after the other goes on ([`Tunnel::goes_on`]).
 const GOES_ON: usize = 3;
+/// Below this share of what the path is known to carry a loss does not come of
+/// the rate, unless it goes on for this long (s): a mobile cell loses for a
+/// second or two whatever is sent. (The ACKs of an upload lost 53 % for a
+/// moment. The limit went from 101.6 to 2.2 Mbit/s and dropped ACKs itself from
+/// then on, and the upload got 44 instead of 60 Mbit/s.)
+const LITTLE: f64 = 0.5;
+const LASTS: f64 = 5.0;
+/// A tunnel that gets more than so many times what it sends sends little but the
+/// ACKs of that (one of some 100 bytes for two full packets, or for more).
+const ACKS: f64 = 10.0;
 /// So many cuts that seemed to help, with the loss back within this time
 /// (s), say that the loss is the path's own. Where the path then showed at
 /// once that it is not ([`REFUTED`], s), twice as many the next time, at
@@ -654,9 +670,14 @@ pub struct Tunnel {
     /// What WireGuard here had from the peer, and when that last was more.
     came: f64,
     heard: f64,
+    /// ... and by the last questions (when, bytes).
+    gets: VecDeque<(f64, f64)>,
     outage: Option<Outage>,
     /// When the last outage began.
     fell: Option<f64>,
+    /// The round in which a loss far below the known rate first showed
+    /// ([`Tunnel::not_of_rate`]).
+    little: Option<u64>,
     /// When the limit was last seen to hold.
     seen: f64,
     said: Vec<Said>,
@@ -728,8 +749,10 @@ impl Tunnel {
             trip: 0.0,
             came: 0.0,
             heard: now,
+            gets: VecDeque::new(),
             outage: None,
             fell: None,
+            little: None,
             seen: now,
             said: Vec::new(),
             held: None,
@@ -812,6 +835,7 @@ impl Tunnel {
         self.trip = old.trip;
         self.came = old.came;
         self.heard = old.heard;
+        self.gets = old.gets;
         self.outage = old.outage;
         self.fell = old.fell;
         self.waits = old.waits;
@@ -941,6 +965,14 @@ impl Tunnel {
 
     /// A question went out; `came`: what WireGuard here had from the peer.
     pub fn asked(&mut self, came: f64, now: f64) {
+        if came < self.came {
+            // (A device made anew.)
+            self.gets.clear();
+        }
+        self.gets.push_back((now, came));
+        while self.gets.front().is_some_and(|f| now - f.0 > KEEP) {
+            self.gets.pop_front();
+        }
         if came != self.came {
             self.came = came;
             self.heard = now;
@@ -990,7 +1022,7 @@ impl Tunnel {
         let known = self.learned();
         let limit = match known {
             Some(l) if sent >= l * LOADED => Some(l * AFTER),
-            None if of_rate && arrived > LEAST => Some(arrived * BELOW),
+            None if of_rate && arrived > LEAST && !self.only_acks(sent) => Some(arrived * BELOW),
             l => l,
         };
         self.new |= known.is_none();
@@ -1020,7 +1052,13 @@ impl Tunnel {
     /// The most that was sent and that arrived per second over half a
     /// second of the last ones.
     fn busiest(&self) -> (f64, f64) {
-        let rounds: Vec<Round> = self.rounds.iter().copied().collect();
+        self.busiest_until(u64::MAX)
+    }
+
+    /// The same of the rounds until number `last`.
+    fn busiest_until(&self, last: u64) -> (f64, f64) {
+        let until = self.rounds.iter().filter(|r| r.n <= last);
+        let rounds: Vec<Round> = until.copied().collect();
         let newest = rounds.last().map_or(0, |r| r.n);
         let mut most = (0.0_f64, 0.0_f64);
         for w in rounds
@@ -1066,6 +1104,7 @@ impl Tunnel {
 
     /// What was counted so far says nothing about what is counted next.
     fn forget(&mut self) {
+        self.little = None;
         self.samples.clear();
         self.behind.clear();
         self.rounds.clear();
@@ -1354,6 +1393,55 @@ impl Tunnel {
             }
             _ => Some(false),
         }
+    }
+
+    /// The loss that goes on does not come of the rate: the tunnel, and the
+    /// others that send `others` now, sent far less than the path is known to
+    /// carry, or little but ACKs where nothing is known. Where it lasts, or a
+    /// queue stands beside it, it may all the same, as the path carries less by
+    /// now: then a cut and its check say so.
+    fn not_of_rate(&mut self, others: f64, now: f64) -> bool {
+        let Some(last) = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n) else {
+            return false;
+        };
+        // (What was sent until then: a loss is known late, and after a line that
+        // stood the transfer is on its way up again by then.)
+        let sent = self.busiest_until(last).0 + others;
+        let little = match self.limit {
+            Some(limit) => sent < limit * LITTLE,
+            None => sent < self.shown * LITTLE || self.only_acks(sent),
+        };
+        // (With a queue beside the loss the path is full. That of the ACKs of an
+        // upload may be of the upload.)
+        let full =
+            !self.only_acks(self.busiest().0) && self.over(now, QUEUE_STANDS.max(self.noise()));
+        if !little || full {
+            self.little = None;
+            return false;
+        }
+        let first = *self.little.get_or_insert(last);
+        (last.saturating_sub(first) as f64) * ROUND < LASTS
+    }
+
+    /// The loss far below what the path is known to carry only pauses: a
+    /// transfer that finds its rate loses in waves, and its queue stands in
+    /// between. (That of the ACKs of an upload may be of the upload.)
+    fn in_waves(&self, now: f64) -> bool {
+        self.little.is_some() && !self.only_acks(self.busiest().0) && self.over(now, self.noise())
+    }
+
+    /// The queue of the last second is longer than `least` (s).
+    fn over(&self, now: f64, least: f64) -> bool {
+        self.queue(now - 1.0, now).is_some_and(|q| q > least)
+    }
+
+    /// What it sends (`sent` per second) is little but the ACKs of what it got
+    /// from the peer over the last seconds.
+    fn only_acks(&self, sent: f64) -> bool {
+        let (Some(a), Some(b)) = (self.gets.front(), self.gets.back()) else {
+            return false;
+        };
+        b.0 - a.0 >= STEP_SPAN && b.1 - a.1 > sent * ACKS * (b.0 - a.0)
     }
 
     /// What the path carried while it dropped: the most that arrived per
@@ -2370,6 +2458,11 @@ impl<K: Ord + Clone> Law<K> {
         let alone = others < t.sending(now) * ALONE;
         if t.checking() {
             if t.check(now) {
+                // (A transfer that loses sends far less at once: what follows a
+                // cut soon is of the rate as that was.)
+                if now - t.cut_at >= LASTS && t.not_of_rate(others, now) {
+                    return;
+                }
                 // (Most of it went, the rest is a check of its own.)
                 let rest = matches!(t.state, State::Check { cuts: 0, .. });
                 if rest && self.keep_lent(key) {
@@ -2398,6 +2491,7 @@ impl<K: Ord + Clone> Law<K> {
         if t.overload(&lost, 1.0).is_some() {
             match t.goes_on(&lost) {
                 Some(true) if alone && t.too_early(&lost) => {}
+                Some(true) if t.not_of_rate(others, now) => {}
                 Some(true) => {
                     // (Without a limit the rate says it by itself at times.)
                     if alone
@@ -2411,10 +2505,17 @@ impl<K: Ord + Clone> Law<K> {
                     }
                     self.share(key, now);
                 }
-                Some(false) => t.ended(&lost, now),
+                Some(false) if t.in_waves(now) => {}
+                Some(false) => {
+                    t.little = None;
+                    t.ended(&lost, now);
+                }
                 None => {}
             }
             return;
+        }
+        if !t.in_waves(now) {
+            t.little = None;
         }
         t.settle_base(&lost, now);
         if t.let_go_queue(now) {
