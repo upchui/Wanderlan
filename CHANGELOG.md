@@ -33,9 +33,15 @@ signing key.
   members of the group `wanderlan`**: they control the daemon through its API.
 - **Check the APT keyring** of boxes set up with the earlier installation
   commands (see the entry under Installation and releases).
+- **Check the names of your interfaces**: a configuration that names one with
+  other characters than letters, digits, `.`, `-`, `_` and `@` is refused
+  (see the entry under Box interfaces and the firewall of the box). Linux
+  and its tools give no such names on their own.
+- **An `nft` or `iptables` of your own under `/usr/local`** is no longer the
+  one the daemon starts (see the same section).
 - **Before you go back to 1.5.1**, reset `loop_guard`, `loop_guard_return`,
-  `user_guard`, `pmtu_guard` and `relay_share` where you set them: that version
-  refuses them (see [Versions and
+  `user_guard`, `pmtu_guard`, `relay_share` and `relay_mac_check` where you set
+  them: that version refuses them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
 
 ### Other users of the box
@@ -160,6 +166,34 @@ signing key.
   refused before it is read; such a text from another site could end the
   daemon. Valid configurations are not affected.
 
+### Box interfaces and the firewall of the box
+
+- An interface of the box in a VLAN takes no address from DHCP that the box
+  has or needs elsewhere: one of another interface, the inner or tunnel
+  address of a site, the address of a gateway. A DHCP server in the VLAN
+  could give the box the address of its uplink before, and the box lost its
+  internet and its tunnels. An address that comes to another interface later
+  goes from the box interface at once. The status says which address was
+  refused and why. A DHCP server that takes an address back (NAK) is heard
+  only where the box asked it, and only the server that gave the address.
+- What another program takes out of wanderlan's nftables tables (`nft flush
+  ruleset`, a restart of `nftables.service`, a single rule) comes back at
+  once, for every table and also without box interfaces; before, the guard of
+  the inner tunnel ports was missing for up to 30 seconds, and a table that
+  lost only some of its rules never got them back. The log names the
+  program. One that does so all the time gets them back every 5 seconds, and
+  `wanderlan status` names it (`firewall_problem` in `--json`).
+- Names of interfaces in the configuration have letters, digits, `.`, `-`,
+  `_` and `@` only. Quotes, semicolons and braces, which mean something to
+  nftables, are refused.
+- The daemon starts `nft`, `iptables`, `resolvectl` and `zcat` from
+  `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` only (`PATH` in the unit), no
+  longer from `/usr/local`, which the group `staff` may write to on some
+  systems. For one of your own there, set `Environment=PATH=…` with
+  `systemctl edit wanderland`.
+- The directory of the API socket is writable by root only from its first
+  moment, also where the daemon makes it itself.
+
 ### The control port, probes and joins
 
 - The control port serves 64 connections at once, together with the former
@@ -259,6 +293,16 @@ signing key.
   flow of another peer or of the connection of a local device.
 - The accept tasks and the splice workers of the lane relay end with their
   listener and engine.
+- The lane relay takes the answer of a server only where it goes to the MAC
+  address of the device that asked. Before, a device could open connections
+  through the relay with the IP address of another device of its VLAN, whose
+  answers it never sees without the relay. Both ends need this version. A
+  device that sends from another MAC address than the one it is reached at
+  (a router with VRRP, CARP or HSRP, some bonded network cards) has its first
+  connection reset; its next ones go past the relay, over one lane, for 24
+  hours. `wanderlan status` names it (`relay.past` in `--json`). The new
+  setting `relay_mac_check = "off"` at the site of the servers takes every
+  answer again.
 
 ### The loop guard and the trunks
 
@@ -401,6 +445,10 @@ signing key.
   in docs/development.md. Dependabot proposes new versions of the actions
   and the crates every week, and a daily audit with cargo-deny (deny.toml)
   checks the crates for advisories, yanked versions, licenses and sources.
+- Both jobs that sign the APT repository name the GitHub environment `apt`,
+  where a maintainer may ask for an approval before each publication
+  (docs/releases.md). Without its settings nothing changes.
+- SECURITY.md says how to report a vulnerability in private.
 
 ### Crates
 

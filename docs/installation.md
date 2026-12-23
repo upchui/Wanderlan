@@ -244,10 +244,10 @@ run as root from then on.
 
 **Back to 1.5.1 or older**. Before downgrading, reset the settings of the
 guards on each box that has them: `wanderlan settings loop-guard default
---confirm`, and the same for `loop-guard-return`, `user-guard`, `pmtu-guard`
-and `relay-share`. Older versions reject the new keys. A daemon that stops cleanly takes its new nftables chains with it;
-after a crash or a kill, run `wanderland --cleanup` before the older version
-starts.
+--confirm`, and the same for `loop-guard-return`, `user-guard`, `pmtu-guard`,
+`relay-share` and `relay-mac-check`. Older versions reject the new keys. A
+daemon that stops cleanly takes its new nftables chains with it; after a crash
+or a kill, run `wanderland --cleanup` before the older version starts.
 
 **Back to 1.5.0 or older**. Before downgrading, remove the box-wide
 `lanes` entry with `wanderlan settings lanes default --confirm`. For each
