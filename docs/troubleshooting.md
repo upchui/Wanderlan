@@ -472,6 +472,11 @@ lanes](how-it-works.md#wireguard-lanes)):
   tunnel keeps four lanes then, or one without the relay.
 * **`lanes = auto: …; the next test waits for a transfer …`**: nothing has
   filled the line for 20 s yet. That is no fault.
+* **`lanes = auto: …; compares 2 and 4 lanes right now (compared 5 times so
+  far)`**: a test takes 4 to 24 comparisons of 10 s each, and two tests have
+  to agree before the number changes. In between it says that it tests again
+  in some seconds, or waits for another measurement: the relay's connections
+  and `shape = auto` have their turn then.
 * **`UDP … belongs to network …`**, **`the tunnel port … leaves no port
   for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5, from the fifth lane on 61004 to 61015) is taken by
   something else, or its device could not be made; the lanes from there

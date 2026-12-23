@@ -66,7 +66,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use tracing::warn;
+use tracing::{trace, warn};
 use wanderlan_core::relay::{self, REPLY_LEN, Reply};
 
 use super::memory::{self, TcpMemory};
@@ -150,8 +150,10 @@ pub struct Counts {
     /// the legs, [`wanderlan_core::relay::leg_buffers`]). Its worker puts
     /// it on the leg.
     pub cap: AtomicU32,
-    /// The local grant or the remote window, rather than the requested
-    /// cap, restricted this leg since the last relay tick.
+    /// How much of that the leg has to have room for (0: all of it), else
+    /// it is marked: the local grant or the remote window, rather than the
+    /// cap, restricted it since the last relay tick.
+    pub needs: AtomicU32,
     pub memory_bound: AtomicBool,
     /// Where this changes, the congestion control of the leg begins anew
     /// ([`super::sock::begin_cc`]).
@@ -178,9 +180,16 @@ impl Counts {
     }
 }
 
-/// An uncapped leg can still be limited by its grant or the peer's window.
-fn memory_bound(send: u32, want: u32, maximum: u32) -> bool {
-    send < maximum && (want == 0 || send < want)
+/// Whether a leg that may send with `send` (its grant, the peer's window) has
+/// less room than it is to have: its cap `want`, or what it `needs` of that
+/// (0: all of it), or without a cap `unbound`, what its rate takes.
+fn memory_bound(send: u32, (want, needs): (u32, u32), unbound: u32, maximum: u32) -> bool {
+    let room = match (want, needs) {
+        (0, _) => unbound,
+        (want, 0) => want,
+        (want, needs) => needs.min(want),
+    };
+    send < room.min(maximum)
 }
 
 /// The time in `us` (µs; 0: none).
@@ -1006,11 +1015,26 @@ impl Split {
         }
         let want = self.counts.cap.load(Ordering::Relaxed);
         // Sticky until the relay samples this interval. Avoid a write for
-        // every splice event on a continuously limited leg.
-        if memory_bound(self.send, want, relay::leg_buffers().0)
-            && !self.counts.memory_bound.load(Ordering::Relaxed)
+        // every splice event on a continuously limited leg. (Without a cap
+        // the largest buffer there is was asked for, which no leg of a line
+        // of 100 Mbit/s gets: it sends with twice what it has on the way
+        // and room to grow, three quarters of that hold it back in nothing.)
+        let needs = self.counts.needs.load(Ordering::Relaxed);
+        let most = relay::leg_buffers().0;
+        let unbound = || memory::send_need_of(self.got.rate, self.rtt, most) / 4 * 3;
+        if !self.counts.memory_bound.load(Ordering::Relaxed)
+            && memory_bound(
+                self.send,
+                (want, needs),
+                if want == 0 { unbound() } else { 0 },
+                most,
+            )
         {
             self.counts.memory_bound.store(true, Ordering::Relaxed);
+            trace!(
+                "Lane relay: split {} may send with {} bytes, its cap is {want}",
+                self.id, self.send
+            );
         }
         let bytes = if want == 0 {
             self.send
@@ -2047,11 +2071,16 @@ mod tests {
 
     #[test]
     fn only_a_binding_grant_or_window_invalidates_lane_measurements() {
-        assert!(memory_bound(64, 128, 256));
-        assert!(memory_bound(64, 0, 256));
-        assert!(!memory_bound(64, 32, 256));
-        assert!(!memory_bound(64, 64, 256));
-        assert!(!memory_bound(256, 0, 256));
+        assert!(memory_bound(64, (128, 0), 0, 256));
+        assert!(!memory_bound(64, (32, 0), 0, 256));
+        assert!(!memory_bound(64, (64, 0), 0, 256));
+        // A test of more lanes asks for twice as much, and half more does.
+        assert!(memory_bound(64, (128, 96), 0, 256));
+        assert!(!memory_bound(96, (128, 96), 0, 256));
+        // Without a cap: what its rate takes, the largest buffer at most.
+        assert!(memory_bound(64, (0, 0), 96, 256));
+        assert!(!memory_bound(64, (0, 0), 48, 256));
+        assert!(!memory_bound(256, (0, 0), 512, 256));
     }
 
     #[test]

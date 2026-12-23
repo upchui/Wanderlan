@@ -210,9 +210,9 @@ pub struct PeerInput {
     /// [`relay::lane_for`]): a change moves the subflows of running legs to
     /// other lanes.
     pub active: u8,
-    /// Two numbers of lanes are compared on its legs right now
-    /// ([`cap::Caps::set_trials`]).
-    pub trial: bool,
+    /// What a test of the number of lanes needs of its legs now
+    /// ([`cap::Caps::set_lanes`]).
+    pub test: Option<crate::lanes::auto::Needs>,
     /// The lanes (beyond 0) that are live.
     pub live: BTreeSet<u8>,
     /// The MTU of the leg's routes ([`relay::leg_mtu`]), and that of each of
@@ -249,8 +249,10 @@ pub struct PeerInput {
 pub struct LaneLoad {
     /// When the tick looked.
     pub at: std::time::Instant,
-    /// The bytes their subflows sent that the other box acknowledged.
+    /// The bytes their subflows sent that the other box acknowledged, and
+    /// those they sent once more.
     pub bytes: u64,
+    pub again: u64,
     /// The fewest subflows of a connection that sent much of those of the
     /// last tick ([`subflows::Moved::spread`]).
     pub spread: u8,
@@ -808,10 +810,11 @@ impl Relay {
         v.loads = carried
             .into_iter()
             .map(|(peer, moved)| {
-                let bytes = before.get(&peer).map_or(0, |l| l.bytes);
+                let (bytes, again) = before.get(&peer).map_or((0, 0), |l| (l.bytes, l.again));
                 let load = LaneLoad {
                     at,
                     bytes: bytes.saturating_add(moved.bytes[0]),
+                    again: again.saturating_add(moved.again),
                     spread: moved.spread,
                     worked: splitter.map(|s| s.worked(peer)).unwrap_or_default(),
                 };
@@ -1596,7 +1599,7 @@ mod tests {
                     role: if i == 0 { Role::Client } else { Role::Server },
                     subflows: 3,
                     active: 3,
-                    trial: false,
+                    test: None,
                     live: [1].into(),
                     mtu: 1420,
                     mtus: [1420; 4],

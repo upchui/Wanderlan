@@ -1032,7 +1032,7 @@ impl Controller {
                     role: t.role,
                     subflows: self.leg_subflows(t.peer, t.lanes),
                     active: self.relay_active(t.peer, t.lanes),
-                    trial: self.lane_trial(t.peer),
+                    test: self.lane_needs(t.peer),
                     live: t.live.clone(),
                     mtu,
                     mtus: [mtu; wanderlan_core::relay::SUBFLOWS_OLD as usize],
@@ -1042,7 +1042,7 @@ impl Controller {
                     // A suspended learned rate must not survive as a
                     // second ceiling on the leg buffers, nor its counters
                     // as a top of their window. Fixed rates stay.
-                    limit: if self.lane_trial(t.peer)
+                    limit: if self.lane_lifted.contains(&t.peer)
                         && cfg.local.shape_of(t.peer) == wanderlan_core::config::Shape::Auto
                     {
                         None

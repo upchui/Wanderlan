@@ -1536,18 +1536,40 @@ its own for it.
   Two tests in a row have to agree before the number changes. Each
   pair also compares median round trips from fresh relay probe replies
   after the first two seconds of each block. A missing block result or a
-  median increase above 5 ms vetoes the change. A binding relay buffer
-  budget or concurrent CPU tuning interrupts the pair.
+  median increase above 5 ms vetoes the change (where that may be chance, more
+  pairs tell); more lanes may take as long as
+  the caps of the relay's connections aim at, as they fill a line that fewer
+  did not. A binding relay buffer
+  budget (of connections that carry a tenth of the traffic or more: a console
+  beside an upload does not count) or concurrent CPU tuning interrupts the
+  pair. Fewer lanes that clearly carry less are given up after three pairs.
 * It needs a transfer through the relay that fills the line for 20 s; without
-  one nothing is tested, and the number stays. While it compares, the caps of
-  the relay's connections and a `shape = auto` step aside, and the round trip
-  may be longer.
+  one nothing is tested, and the number stays. The first result takes two to
+  six minutes of such traffic, a change about twice that: the more the line
+  varies by itself, the more pairs it takes. Pairs before a break count for
+  half an hour.
+* The caps of the relay's connections and a `shape = auto` try something on
+  the line all the time too, so they take turns with it. Where a test is due
+  they are asked to hold still: the caps begin nothing that can wait, and what
+  `shape = auto` found steps aside. After three pairs, or where they have to do
+  something for the ping, they have the line for 10 s. Where they do not hold
+  still for 20 s, they are left alone for 30 s, twice as long each time, up to
+  5 minutes.
+* The window of the relay's connections stays as it is on the lanes there are
+  and on fewer. On more lanes it follows the round trip the caps aim at, from
+  half to twice as large, as they may carry more. The test gives
+  way, and the caps see to the line, where the round trip gets long for a few
+  seconds: by a quarter over what it was before the test on the lanes it had
+  then, or by more than twice on any number.
 * Where another's upload fills the line beside the relay's connections, it
   tests nothing until that is over: more lanes would carry more there, but
   only what they take from the other.
 * More lanes stay from a gain of 10 % on (`lanes_gain`). The next test comes
   after 5 minutes, then twice as long each time, up to an hour
   (`lanes_retest`); at once where the line became another one.
+* More lanes than the relay's running connections have subflows for are tested
+  with the next ones: from the first test on that kept the number, the next
+  larger one is set up ahead, and connections that begin then can use it.
 * More lanes than cores are tried only while no core of either box is nearly
   full (70 %). Where one is full with network work (85 % for 8 of 10 s), the
   smaller number is tested at once, and the lanes above the cores go unless

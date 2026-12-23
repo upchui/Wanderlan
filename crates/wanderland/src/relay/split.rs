@@ -376,8 +376,8 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.queue_ms?)))
                     .collect(),
             );
-            let trials = peers.iter().filter(|p| p.trial);
-            caps.set_trials(&trials.map(|p| p.inner).collect());
+            let lanes = peers.iter().map(|p| (p.inner, (p.active, p.test)));
+            caps.set_lanes(&lanes.collect());
             caps.set_limits(
                 peers
                     .iter()

@@ -105,12 +105,14 @@ impl Line {
             receiver: false,
             memory_bound: false,
             ping_us: Some(30_000),
+            aim_us: None,
             shaped: false,
             spread: self.spread,
             there: 16,
             full: false,
             room: true,
             free: true,
+            tries: false,
         }
     }
 }
@@ -225,14 +227,24 @@ fn last_step() -> Limits {
 
 #[test]
 fn sixteen_needs_two_gains_and_a_stable_ping_even_after_a_restart() {
-    for (ping, expected) in [(Some(35_000), 16), (Some(35_001), 8), (None, 8)] {
+    // (A line that sixteen fill takes what the caps aim at.)
+    for (ping, aim, expected) in [
+        (Some(35_000), None, 16),
+        (Some(35_001), None, 8),
+        (None, None, 8),
+        (Some(45_000), Some(40_000), 16),
+        (Some(45_001), Some(40_000), 8),
+        (Some(35_000), Some(20_000), 16),
+        (Some(35_001), Some(20_000), 8),
+    ] {
         let mut law = Law::new(last_step(), Some(16), 0.0, 7);
         let mut line = Line::new(1);
         assert_eq!(law.active(), 8);
-        for t in 1..=140 {
+        for t in 1..=200 {
             let n = law.lanes();
             let mut s = line.second(n);
             s.backlog = 1.0;
+            s.aim_us = aim;
             s.bytes = if n == 16 { 15_000_000 } else { 10_000_000 };
             if n == 16 {
                 s.ping_us = ping;
@@ -244,8 +256,37 @@ fn sixteen_needs_two_gains_and_a_stable_ping_even_after_a_restart() {
         }
         assert_eq!(law.active(), expected);
         if expected == 8 {
-            assert_eq!(law.test(140.0), Test::Ping);
+            assert_eq!(law.test(200.0), Test::Ping);
         }
+    }
+}
+
+#[test]
+fn a_round_trip_that_is_longer_by_chance_does_not_keep_the_number() {
+    // Replies 8 ms apart, as on a real line under load: two lanes that take
+    // no longer than four stay, and those that take 12 ms longer never do.
+    for (longer, least, most) in [(0.0, 38, 40), (12_000.0, 0, 0)] {
+        let (mut went, mut said) = (0, 0);
+        for seed in 1..=40 {
+            let mut t = Tunnel::new(limits(), Line::new(seed));
+            let mut chance = Chance(seed + 1000);
+            for s in 1..=900 {
+                let lanes = t.law.lanes();
+                let mut second = t.line.second(lanes);
+                let ping = 60_000.0 + chance.normal(8_000.0);
+                second.ping_us = Some((ping + if lanes == 2 { longer } else { 0.0 }) as u32);
+                t.now += 1.0;
+                t.changes.extend(t.law.tick(t.now, &second));
+                said += u32::from(s == 300 && t.law.kept > 0);
+            }
+            went += u32::from(t.went() == [2]);
+            if longer > 0.0 {
+                let text = t.law.why_text();
+                assert!(text.contains("found no better number"), "{seed}: {text}");
+            }
+        }
+        assert!((least..=most).contains(&went), "{longer}: {went}");
+        assert!(longer == 0.0 || said >= 36, "{said} within 5 minutes");
     }
 }
 
@@ -451,13 +492,13 @@ fn a_trial_waits_for_the_next_transfer() {
     // The next one goes on with the pairs there are.
     t.run(600);
     t.line.runs = true;
-    t.run(5);
+    t.run(8);
     assert_eq!(t.law.test(t.now), Test::Running { low, high, pairs });
     // After half an hour they count no more.
     t.line.runs = false;
     t.run(2000);
     t.line.runs = true;
-    t.run(15);
+    t.run(20);
     assert_eq!(
         t.law.test(t.now),
         Test::Running {
@@ -687,4 +728,233 @@ fn it_starts_with_what_it_found_unless_a_start_is_set() {
     let start = set(|s| s.start = Some(LaneStart::Lanes(6)));
     let law = Law::new(start, Some(8), 0.0, 1);
     assert_eq!((law.active(), law.last().why), (6, Why::Start));
+}
+
+/// What four connections got of a real line together in each second (Mbit/s),
+/// down and up, with four lanes and nothing compared.
+const DOWN: [u8; 96] = [
+    82, 106, 89, 96, 91, 83, 93, 77, 87, 76, 92, 80, 81, 86, 85, 86, 83, 81, 71, 85, 84, 79, 84,
+    86, 81, 89, 92, 94, 76, 94, 92, 86, 83, 91, 90, 85, 85, 91, 68, 88, 88, 86, 89, 90, 93, 94, 93,
+    84, 79, 81, 86, 84, 90, 92, 100, 85, 90, 97, 81, 79, 90, 86, 87, 94, 92, 91, 91, 89, 89, 70,
+    91, 88, 85, 85, 87, 94, 91, 85, 87, 79, 95, 85, 88, 90, 72, 90, 70, 63, 82, 83, 83, 87, 80, 85,
+    76, 83,
+];
+const UP: [u8; 96] = [
+    37, 44, 48, 47, 40, 47, 43, 46, 64, 45, 24, 36, 40, 33, 33, 41, 35, 38, 42, 44, 53, 53, 7, 34,
+    36, 35, 31, 34, 36, 41, 39, 39, 42, 42, 42, 42, 34, 41, 43, 38, 39, 40, 37, 33, 38, 43, 43, 40,
+    35, 43, 44, 38, 38, 43, 37, 42, 39, 37, 39, 42, 43, 46, 41, 37, 43, 42, 44, 46, 35, 47, 42, 37,
+    37, 35, 43, 43, 42, 40, 40, 29, 48, 48, 41, 41, 38, 37, 38, 34, 42, 40, 36, 40, 44, 43, 43, 45,
+];
+
+/// The caps and the send limit of a tunnel beside its law, as they were on
+/// that line: they try something most of the time, unless they are asked to
+/// hold still. Then what runs ends first.
+struct Others {
+    /// They do hold still when asked.
+    yields: bool,
+    /// How long what they do takes, and how long they rest after it (s).
+    takes: u32,
+    rests: u32,
+    at: u32,
+    /// Seconds in which they could do as they like, and the longest time
+    /// they could not.
+    theirs: u32,
+    waited: u32,
+    longest: u32,
+}
+
+impl Others {
+    fn new(yields: bool) -> Self {
+        Self {
+            yields,
+            takes: 6,
+            rests: 3,
+            at: 0,
+            theirs: 0,
+            waited: 0,
+            longest: 0,
+        }
+    }
+
+    /// Whether they try something in this second.
+    fn second(&mut self, needs: Option<Needs>) -> bool {
+        if needs.is_none() {
+            self.theirs += 1;
+            self.waited = 0;
+        } else {
+            self.waited += 1;
+            self.longest = self.longest.max(self.waited);
+        }
+        let at = self.at % (self.takes + self.rests);
+        if at < self.takes || needs.is_none() || !self.yields {
+            self.at += 1;
+        }
+        at < self.takes
+    }
+}
+
+/// `secs` of the seconds `rates` of a line, of which one lane carries
+/// `per_lane` at most, from `from` on, with `others` beside the law. When each
+/// trial ended.
+fn recorded(
+    law: &mut Law,
+    rates: &[u8],
+    per_lane: f64,
+    (from, secs): (usize, usize),
+    others: &mut Others,
+) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut before = false;
+    for t in 1..=secs {
+        let carries = per_lane * f64::from(law.lanes());
+        let tries = others.second(law.needs());
+        let s = Second {
+            bytes: (f64::from(rates[(from + t) % rates.len()]).min(carries) * MBIT) as u64,
+            tries,
+            ..Line::new(1).second(4)
+        };
+        let _ = law.tick(t as f64, &s);
+        if before && !law.trying() {
+            ends.push(t);
+        }
+        before = law.trying();
+    }
+    ends
+}
+
+#[test]
+fn on_a_real_line_a_result_is_there_within_minutes() {
+    // (Before, no pair of these was ever finished: the caps and the send
+    // limit tried something in two of three seconds.)
+    for (rates, name) in [(&DOWN, "down"), (&UP, "up")] {
+        let mut first = Vec::new();
+        for seed in 0..20_u64 {
+            let mut law = Law::new(limits(), None, 0.0, seed);
+            let mut others = Others::new(true);
+            let from = seed as usize * 7;
+            let ends = recorded(&mut law, rates, f64::INFINITY, (from, 420), &mut others);
+            assert!(!ends.is_empty(), "{name} {seed}: {:?}", law.test(420.0));
+            first.push(ends[0]);
+            assert!([2, 4].contains(&law.active()), "{name} {seed}");
+            // The others have their turn all the time.
+            assert!(others.longest <= 40, "{name} {seed}: {}", others.longest);
+            assert!(others.theirs >= 60, "{name} {seed}: {}", others.theirs);
+        }
+        first.sort_unstable();
+        assert!(first[10] <= 300 && first[19] <= 400, "{name}: {first:?}");
+    }
+}
+
+#[test]
+fn a_limit_per_lane_on_a_real_line_is_found_within_minutes() {
+    // 60 of 86 and 30 of 41 Mbit/s with four lanes.
+    for (rates, per_lane, name) in [(&DOWN, 15.0, "down"), (&UP, 7.5, "up")] {
+        for seed in 0..20_u64 {
+            // (Twice what is expected at most, for the noise of the line.)
+            let found = [420, 600, 900].into_iter().find(|secs| {
+                let mut law = Law::new(limits(), None, 0.0, seed);
+                let at = (seed as usize * 7, *secs);
+                recorded(&mut law, rates, per_lane, at, &mut Others::new(true));
+                law.active() == 8
+            });
+            assert!(found.is_some(), "{name} {seed}");
+        }
+    }
+}
+
+#[test]
+fn others_that_do_not_hold_still_are_asked_less_and_less() {
+    let mut law = Law::new(limits(), None, 0.0, 1);
+    let mut others = Others::new(false);
+    (others.takes, others.rests) = (1, 0);
+    let ends = recorded(&mut law, &DOWN, f64::INFINITY, (0, 3600), &mut others);
+    assert!(ends.is_empty() && !law.trying());
+    // 20 s, then alone for 30, 60, 120, 240, and 300 each time.
+    assert!(others.longest <= 21, "{}", others.longest);
+    assert!(others.theirs >= 3600 * 9 / 10, "{}", others.theirs);
+}
+
+#[test]
+fn what_the_others_have_to_do_ends_a_pair_and_they_get_the_line() {
+    let mut t = Tunnel::new(limits(), Line::new(5));
+    t.run(19);
+    assert_eq!(t.law.needs(), None);
+    // (The transfer takes some seconds until it fills the line.)
+    t.run(6);
+    assert_eq!(
+        (t.law.needs(), t.law.running()),
+        (Some(Needs::Quiet), false)
+    );
+    assert_eq!(t.law.test(t.now), Test::Other);
+    t.run_to_a_trial();
+    assert_eq!(t.law.needs(), Some(Needs::Fewer));
+    t.with = |s| s.tries = true;
+    t.run(1);
+    t.with = |_| {};
+    assert_eq!((t.law.lanes(), t.law.needs()), (4, None));
+    assert_eq!(t.law.test(t.now), Test::Waiting(TURN));
+    t.run(9);
+    assert_eq!(t.law.needs(), None);
+    t.run(1);
+    assert_eq!(t.law.needs(), Some(Needs::Quiet));
+    t.run(5);
+    assert!(t.law.running());
+    // More lanes are due next here: that needs a larger window.
+    let mut t = Tunnel::new(last_step(), Line::new(6));
+    t.run_to_a_trial();
+    assert_eq!(t.law.needs(), Some(Needs::More));
+}
+
+#[test]
+fn after_three_pairs_the_others_have_their_turn() {
+    // (A line that lies between the bounds: the trial goes on for long.)
+    let line = Line {
+        more: 0.03,
+        ..Line::new(7)
+    };
+    let mut t = Tunnel::new(limits(), line);
+    let (mut row, mut longest, mut turns) = (0, 0, 0);
+    for _ in 0..300 {
+        t.run(1);
+        if t.law.needs().is_some() {
+            row += 1;
+            longest = longest.max(row);
+        } else if row > 0 {
+            row = 0;
+            turns += 1;
+        }
+    }
+    assert!((30..=40).contains(&longest), "{longest}");
+    assert!(turns >= 5, "{turns}");
+}
+
+#[test]
+fn a_loss_that_is_clear_after_three_pairs_ends_the_test_of_fewer() {
+    let bounds = Bounds::of(2, 0.1);
+    let half = [0.69, 0.66, 0.72];
+    assert!(!bounds.loses(&half[..2]) && bounds.loses(&half));
+    // A few percent, or pairs that lie apart, need all of them.
+    assert!(!bounds.loses(&[0.06, 0.05, 0.07]));
+    assert!(!bounds.loses(&[0.69, 0.1, 1.3]));
+    let line = Line {
+        per_flow: 12.0,
+        ..Line::new(8)
+    };
+    let mut t = Tunnel::new(limits(), line);
+    t.run(60);
+    assert_eq!((t.tried, t.law.trying()), (15, false));
+    assert_eq!(t.law.active(), 4);
+}
+
+#[test]
+fn a_tick_that_was_missed_drops_no_pair() {
+    let mut t = Tunnel::new(limits(), Line::new(9));
+    t.run_to_a_trial();
+    t.with = |s| (s.span, s.bytes) = (2.0015, s.bytes * 2);
+    t.run(1);
+    t.with = |_| {};
+    assert!(t.law.running());
+    t.with = |s| (s.span, s.bytes) = (2.6, s.bytes * 2);
+    t.run(1);
+    assert!(!t.law.running());
 }
