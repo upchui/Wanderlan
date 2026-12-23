@@ -366,12 +366,15 @@ impl Senders {
 }
 
 /// The guard of the path MTU of the box's sockets (table of the family,
-/// chain [`INPUT_CHAIN`]): an ICMP "fragmentation needed" (ICMPv6 "packet
+/// chain [`PMTU_CHAIN`]): an ICMP "fragmentation needed" (ICMPv6 "packet
 /// too big") to the box that reports a path MTU below the floor is dropped
-/// where it quotes a UDP packet from one of `ports`, or one the box's
-/// sockets of wanderlan never send: neither TCP nor UDP, or with IP options
-/// or extension headers (where the rule would not find the port, and the
-/// kernel lowers the path MTU all the same). The kernel keeps the path MTU
+/// where it quotes a UDP packet from one of `ports`. So is one that quotes
+/// what anyone can make up to the same end, since the kernel takes it
+/// without a look at a socket's sequence numbers or keys: a ping of the box
+/// (ICMP), and UDP behind IP options or extension headers, where the rule
+/// would not find the port. What quotes anything else passes: other tunnels
+/// of the box (ESP, AH, GRE, 6in4, IP in IP), TCP, other UDP ports. The
+/// kernel keeps the path MTU
 /// per destination: a forged message from anywhere lowered it towards a
 /// peer for every tunnel there for ten minutes. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
@@ -382,9 +385,10 @@ pub struct PmtuGuard {
     /// The UDP ports of the box's sockets of wanderlan: the control, tunnel,
     /// WireGuard and lane ports of each network.
     pub ports: BTreeSet<u16>,
-    /// The floor from the smallest path MTU measured to a peer
-    /// ([`pmtu_floor`]); `None` before one is measured (1280 bytes, 1281
-    /// over IPv6).
+    /// The floor from the smallest path MTU the DF probes found to a peer
+    /// ([`pmtu_floor`]); `None` before they found one (1280 bytes, 1281
+    /// over IPv6). Never from what the kernel keeps for a route: a message
+    /// that passed would lower the floor for the next one.
     pub floor: Option<u16>,
 }
 
@@ -394,22 +398,41 @@ impl PmtuGuard {
         self.floor.unwrap_or(if v6 { 1281 } else { 1280 })
     }
 
-    /// The rules (after `add rule <table> wl-input`): what quotes a packet
-    /// the box's sockets of wanderlan never send, then what quotes their
-    /// ports. In the message: the reported MTU, then the quoted IP header
-    /// at byte 8 (version and length, protocol at byte 17, the next header
-    /// at byte 14 over IPv6), its UDP source port at byte 28 (48).
-    fn rules(&self, v6: bool) -> [String; 2] {
+    /// The rules (after `add rule <table> wl-pmtu`): what quotes a ping or
+    /// UDP with options, then what quotes the ports. In the message: the
+    /// reported MTU, then the quoted IP header at byte 8 (version and
+    /// length, protocol at byte 17, the next header at byte 14 over IPv6),
+    /// its UDP source port at byte 28 (48; behind a fragment header, whose
+    /// next header is at byte 48, 56).
+    fn rules(&self, v6: bool) -> Vec<String> {
         let floor = self.floor(v6);
         let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
         let ports = ports.join(", ");
         let comment = |kind: &str| format!("counter drop comment \"{PMTU_PREFIX}{floor} {kind}\"");
         if v6 {
             let head = format!("icmpv6 type packet-too-big icmpv6 mtu < {floor}");
-            [
-                format!("{head} @th,112,8 != {{ 6, 17 }} {}", comment("other")),
+            // Hop-by-hop options, a routing header and destination options,
+            // with UDP or ICMPv6 or another extension header after them; a
+            // fragment header with all of these but UDP.
+            let behind: Vec<String> = [0u8, 43, 44, 60]
+                .iter()
+                .flat_map(|first| [0u8, 17, 43, 44, 58, 60].map(|next| (*first, next)))
+                .filter(|pair| *pair != (44, 17))
+                .map(|(first, next)| format!("{first} . {next}"))
+                .collect();
+            vec![
+                format!("{head} @th,112,8 58 {}", comment("other")),
+                format!(
+                    "{head} @th,112,8 . @th,384,8 {{ {} }} {}",
+                    behind.join(", "),
+                    comment("other")
+                ),
                 format!(
                     "{head} @th,112,8 17 @th,384,16 {{ {ports} }} {}",
+                    comment("ports")
+                ),
+                format!(
+                    "{head} @th,112,8 44 @th,384,8 17 @th,448,16 {{ {ports} }} {}",
                     comment("ports")
                 ),
             ]
@@ -417,9 +440,17 @@ impl PmtuGuard {
             let head = format!(
                 "icmp type destination-unreachable icmp code frag-needed icmp mtu < {floor}"
             );
-            [
+            // The first byte of an IPv4 header: 0x45 without options, up to
+            // 0x4f with the most.
+            let quoted: Vec<String> = (0x45..=0x4fu8)
+                .flat_map(|first| [(first, 1u8), (first, 17)])
+                .filter(|pair| *pair != (0x45, 17))
+                .map(|(first, protocol)| format!("{first} . {protocol}"))
+                .collect();
+            vec![
                 format!(
-                    "{head} @th,64,8 . @th,136,8 != {{ 69 . 6, 69 . 17 }} {}",
+                    "{head} @th,64,8 . @th,136,8 {{ {} }} {}",
+                    quoted.join(", "),
                     comment("other")
                 ),
                 format!(
@@ -1896,7 +1927,7 @@ mod tests {
              add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
              add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
              flush chain ip wanderlan wl-pmtu\n\
-             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 { 69 . 1, 70 . 1, 70 . 17, 71 . 1, 71 . 17, 72 . 1, 72 . 17, 73 . 1, 73 . 17, 74 . 1, 74 . 17, 75 . 1, 75 . 17, 76 . 1, 76 . 17, 77 . 1, 77 . 17, 78 . 1, 78 . 17, 79 . 1, 79 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
              add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
@@ -1909,8 +1940,10 @@ mod tests {
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
              add chain ip6 wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
              flush chain ip6 wanderlan wl-pmtu\n\
-             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
-             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 58 counter drop comment \"wl pmtu 1281 other\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 . @th,384,8 { 0 . 0, 0 . 17, 0 . 43, 0 . 44, 0 . 58, 0 . 60, 43 . 0, 43 . 17, 43 . 43, 43 . 44, 43 . 58, 43 . 60, 44 . 0, 44 . 43, 44 . 44, 44 . 58, 44 . 60, 60 . 0, 60 . 17, 60 . 43, 60 . 44, 60 . 58, 60 . 60 } counter drop comment \"wl pmtu 1281 other\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 44 @th,384,8 17 @th,448,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
         );
         // No rule asks for the user of a socket: the tunnel packets have
         // that of the packet inside them.

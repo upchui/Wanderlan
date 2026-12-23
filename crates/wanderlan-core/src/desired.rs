@@ -527,6 +527,11 @@ pub struct Runtime {
     /// A smaller local limit still applies, even if the DF probes or
     /// the test of fragments would allow larger packets.
     pub mtu_held: BTreeSet<SiteId>,
+    /// What the last DF search towards the present address of a peer found,
+    /// whatever the kernel keeps for the route there (`pmtu` is the smaller
+    /// of the two): the floor below which no ICMP message lowers the latter
+    /// comes from this alone.
+    pub df_pmtu: BTreeMap<SiteId, u16>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
@@ -1416,11 +1421,17 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     // ICMP that would lower the path MTU of the box's sockets below what
     // the paths to the peers take: the lowest floor of the peers, for the
     // ports of the network; a peer not measured yet counts with the
-    // default (none at all: the default).
+    // default (none at all: the default). A fixed MSS turns the probes off:
+    // the path it is for counts where that is below the default.
     let v6 = family.is_v6();
     let floors: Vec<Option<u16>> = tunnels
         .iter()
-        .map(|t| runtime.pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)))
+        .map(|t| match cfg.mss() {
+            Some(mss) => Some(
+                pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)),
+            ),
+            None => runtime.df_pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)),
+        })
         .collect();
     let floor = floors.iter().any(Option::is_some).then(|| {
         floors
@@ -3148,7 +3159,7 @@ mod tests {
         // 80 bytes below the narrowest path measured to a peer (each one
         // measured).
         let measured = Runtime {
-            pmtu: [
+            df_pmtu: [
                 ("buero".into(), 1500),
                 ("haus2".into(), 1400),
                 ("haus3".into(), 1500),
@@ -3158,6 +3169,19 @@ mod tests {
         };
         let shield = derive(&config("heim"), &measured).learn.shield;
         assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // What the kernel keeps for a route does not count.
+        let mut held = measured.clone();
+        held.pmtu = [("haus2".into(), 1200)].into();
+        let shield = derive(&config("heim"), &held).learn.shield;
+        assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // A fixed MSS measures nothing: the default, or the path it is for
+        // where that is less (1100 + 94 bytes in the clear).
+        let mut fixed = config("heim");
+        for (mss, floor) in [(1300, 1280), (1100, 1114)] {
+            fixed.local.mss = Some(mss);
+            let shield = derive(&fixed, &measured).learn.shield;
+            assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(floor), "{mss}");
+        }
         // With encrypted tunnels the WireGuard port too.
         let mut cfg = config("heim");
         cfg.network
@@ -3174,7 +3198,7 @@ mod tests {
         // buero measured at 9000, haus2 not yet: haus2's genuine messages
         // (its path may be 1280) pass, the floor is the default.
         let one = Runtime {
-            pmtu: [("buero".into(), 9000)].into(),
+            df_pmtu: [("buero".into(), 9000)].into(),
             ..Runtime::default()
         };
         let shield = derive(&config("heim"), &one).learn.shield;

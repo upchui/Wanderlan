@@ -212,6 +212,13 @@ impl Recovery {
         changed || self.confirm_after.is_some()
     }
 
+    /// The last search, where it went to the address the probes go to now.
+    /// (The port may be another one: a NAT gave it anew.)
+    fn sample_of(&self, routes: &Routes) -> Option<(SocketAddr, Instant, u16)> {
+        self.sample
+            .filter(|(to, _, _)| routes.target.is_some_and(|t| t.ip() == to.ip()))
+    }
+
     /// The kernel sets the lifetime of an exception. When its ceiling
     /// rises, require a search begun after that observation before growing.
     /// So too after the route changed.
@@ -227,10 +234,7 @@ impl Recovery {
         let initial = relay::leg_mtu(None, family.is_v6()) + family.ip_udp() + mtu::WIREGUARD;
         let old = current.unwrap_or(initial);
         let way = routes.way();
-        // (The port may be another one: a NAT gave it anew.)
-        let sample = self
-            .sample
-            .filter(|(to, _, _)| routes.target.is_some_and(|t| t.ip() == to.ip()));
+        let sample = self.sample_of(routes);
 
         let before = self.hop;
         let mut moved = false;
@@ -353,7 +357,12 @@ impl Recovery {
                 runtime.provisional_pmtu.remove(&peer);
             }
         }
-        (changed, v.again)
+        // The floor of the guard of the path MTU follows the search alone.
+        let found = match self.sample_of(&routes) {
+            Some((_, _, size)) => runtime.df_pmtu.insert(peer, size) != Some(size),
+            None => runtime.df_pmtu.remove(&peer).is_some(),
+        };
+        (changed || found, v.again)
     }
 }
 
@@ -720,6 +729,38 @@ mod tests {
         let d = derive(&cfg, &runtime);
         assert_eq!(d.frag[&d.tunnels[0].name], 1386);
         assert!(d.mss.iter().any(|r| !r.ipv6 && r.mss == 1346));
+    }
+
+    /// The kernel keeps what an ICMP message says for the route, and the
+    /// usable size follows that. Would the floor follow it too, each forged
+    /// message just above it would make room for the next, 80 bytes lower.
+    #[test]
+    fn what_the_kernel_keeps_for_a_route_does_not_lower_the_floor() {
+        let (cfg, mut runtime, peer) = encrypted_tunnel();
+        let floor = |runtime: &Runtime| {
+            let pmtu = derive(&cfg, runtime).learn.shield.pmtu;
+            pmtu.map(|guard| guard.floor(false))
+        };
+        let mut state = Recovery::default();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, now);
+        assert_eq!(floor(&runtime), Some(1280), "no search yet");
+        state.measured(target(1), now, 1500);
+        assert!(state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, at(1)).0);
+        assert_eq!(floor(&runtime), Some(1420));
+        for (s, forged) in [(2, 1420), (3, 1340)] {
+            state.apply(&mut runtime, peer, routes(1, &[forged; 4]), V4, at(s));
+            assert_eq!(runtime.pmtu[&peer], forged);
+            assert_eq!(floor(&runtime), Some(1420), "after {forged}");
+        }
+        // The path itself got narrower, and a search says so.
+        state.measured(target(1), at(4), 1400);
+        state.apply(&mut runtime, peer, routes(1, &[1400; 4]), V4, at(5));
+        assert_eq!(floor(&runtime), Some(1320));
+        // Another address: what was found towards the one before is over.
+        state.apply(&mut runtime, peer, routes(2, &[1500; 4]), V4, at(6));
+        assert_eq!(floor(&runtime), Some(1280));
     }
 
     #[test]

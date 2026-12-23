@@ -863,19 +863,24 @@ box sends (the size above the result left the box and was lost on the
 way) is measured again after 30 s, then at twice the pause each time up
 to `mtu_probe_interval`, so that a value lowered by losses that were not
 the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
-"packet too big") to the box that reports less than 80 bytes below the
-narrowest path measured (at least 553 bytes, over IPv6 1281, never above
-the path itself; 1280 before a measurement) is dropped in the chain `wl-pmtu` (comments `wl pmtu
+"packet too big") to the box that reports more than 80 bytes below the
+narrowest path the probes measured (at least 553 bytes, over IPv6 1281,
+never above the path itself; 1280 before a measurement, and with a fixed
+`mss` at most that) is dropped in the chain `wl-pmtu` (comments `wl pmtu
 <floor> ports` and `wl pmtu <floor> other`; a new floor writes this chain
 alone, in a transaction of its own) where it quotes a UDP packet
-from a port of wanderlan (control, tunnel, WireGuard, lanes), or a packet
-that is neither TCP nor UDP or carries IP options or extension headers:
+from a port of wanderlan (control, tunnel, WireGuard, lanes), a ping of
+the box, or UDP behind IP options or extension headers:
 the kernel keeps the path MTU per destination, and such a message from
-anywhere would lower it towards a peer for ten minutes. The floor moves
+anywhere would lower it towards a peer for ten minutes. (So `ping -M do`
+on the box gets no answer instead of the size where a path takes less than
+the floor.) What the kernel keeps for a route does not lower the floor.
+It moves
 only by 8 bytes or more. Where the rules drop one, the daemon measures
 the paths again (at most once in 5 minutes): a path that really got
-narrower is found that way. A message that quotes another service's UDP
-port on the box is not dropped. TCP SYNs (and SYN-ACKs)
+narrower is found that way. Messages about other tunnels of the box
+(IPsec, GRE, 6in4), about TCP and about other UDP ports pass. TCP SYNs
+(and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
