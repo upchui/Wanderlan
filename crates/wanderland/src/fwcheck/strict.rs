@@ -283,6 +283,32 @@ async fn writer(mut writes: mpsc::UnboundedReceiver<Write>, lost: mpsc::Unbounde
     }
 }
 
+/// When the closed routers are written again.
+#[derive(Debug, Default)]
+struct Renewal {
+    last: Option<Instant>,
+    next: Option<Instant>,
+}
+
+impl Renewal {
+    /// True where they are due at `now`: they are written.
+    fn fire(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.last = Some(now);
+        self.next = Some(now + Duration::from_secs(u64::from(strict::CLOSED_RENEW_SECS)));
+        true
+    }
+
+    /// The sets are empty, that of the closed routers too: they are due, but
+    /// [`TICK`] after the last time at the earliest. (While another program
+    /// keeps the table away every write fails, and each failure comes here.)
+    fn lost(&mut self) {
+        self.next = self.last.map(|at| at + TICK);
+    }
+}
+
 /// The thread that reads the queue.
 struct Reader {
     stop: Arc<AtomicBool>,
@@ -406,7 +432,7 @@ pub(super) struct Strict {
     remembered: Remembered,
     /// The closed breakouts: why, and since when.
     shut: HashMap<u16, (Shut, Instant, u64)>,
-    renewed: Option<Instant>,
+    renewal: Renewal,
     /// Servers that did not answer a question, or whose tunnel does not
     /// carry yet (why); those being asked, since when.
     away: HashMap<SiteId, &'static str>,
@@ -471,7 +497,7 @@ impl Strict {
             released: HashMap::new(),
             remembered: Remembered::default(),
             shut: HashMap::new(),
-            renewed: None,
+            renewal: Renewal::default(),
             away: HashMap::new(),
             asking: HashMap::new(),
             asked: HashMap::new(),
@@ -554,7 +580,7 @@ impl Strict {
                     // (The sets are empty; the closed routers are in one
                     // too.)
                     self.remembered = Remembered::default();
-                    self.renewed = None;
+                    self.renewal.lost();
                     self.renew_closed();
                 }
                 Some(what) = forget.recv() => self.forget(&what).await,
@@ -1423,12 +1449,9 @@ impl Strict {
 
     /// The closed ones stay so only while the daemon says it again.
     fn renew_closed(&mut self) {
-        let now = Instant::now();
-        let every = Duration::from_secs(u64::from(strict::CLOSED_RENEW_SECS));
-        if self.shut.is_empty() || self.renewed.is_some_and(|at| now < at + every) {
+        if self.shut.is_empty() || !self.renewal.fire(Instant::now()) {
             return;
         }
-        self.renewed = Some(now);
         let script: String = self
             .targets
             .iter()
@@ -1697,6 +1720,29 @@ mod tests {
             assert_eq!(left, expected);
             assert_eq!(r.outlast(30, later(10)), (0, 0), "another breakout");
         }
+    }
+
+    /// Without the table each write of the closed routers fails some ms
+    /// later and asks for the next one: `nft` ran without a pause until the
+    /// table was back.
+    #[test]
+    fn closed_routers_are_not_written_in_a_loop_while_the_table_is_gone() {
+        let at = Instant::now();
+        let mut renewal = Renewal::default();
+        assert!(renewal.fire(at));
+        assert!(!renewal.fire(at + TICK), "they are in the set");
+        // Lost later: at once.
+        let later = at + 5 * TICK;
+        renewal.lost();
+        assert!(renewal.fire(later));
+        let written = (0..10_000)
+            .step_by(5)
+            .filter(|ms| {
+                renewal.lost();
+                renewal.fire(later + Duration::from_millis(*ms))
+            })
+            .count();
+        assert_eq!(written, 9, "in ten seconds");
     }
 
     /// A refusal counts the same way whether the server is there or not.

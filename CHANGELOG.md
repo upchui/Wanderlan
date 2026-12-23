@@ -183,6 +183,9 @@ signing key.
   lost only some of its rules never got them back. The log names the
   program. One that does so all the time gets them back every 5 seconds, and
   `wanderlan status` names it (`firewall_problem` in `--json`).
+- While another program keeps the table of the strict breakout check away, the
+  daemon tries to write the closed breakouts once a second, no longer without
+  a pause, which took most of a CPU core.
 - Names of interfaces in the configuration have letters, digits, `.`, `-`,
   `_` and `@` only. Quotes, semicolons and braces, which mean something to
   nftables, are refused.
