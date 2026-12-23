@@ -32,8 +32,9 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       commit: ${{ steps.v.outputs.commit }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0   # the history and the tags apt/* (scripts/version.sh)
       - id: v
         name: Version of this build
@@ -51,10 +52,12 @@ jobs:
     name: fmt, clippy, tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build check stage
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -85,17 +88,19 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Load kernel modules
         run: scripts/load-modules.sh
       - name: The .deb of this run
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-amd64
           path: dist
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build testnode image (installs the .deb)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -121,19 +126,23 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0   # its version comes from the history and the tags apt/*
       - id: v
         name: Sources and version of the previous version
         env:
           VERSION: ${{ needs.version.outputs.version }}
           BEFORE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
+          # (Only a push gets the token: a pull request runs its own scripts.)
+          ORIGIN_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: |
+          . scripts/origin.sh
           # After a force push the commit before is in no branch any more:
           # fetched by its hash where GitHub still has it.
           if [ -n "${BEFORE//0/}" ] && ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            git fetch --quiet --no-tags origin "$BEFORE" \
+            origin_git fetch --quiet --no-tags origin "$BEFORE" \
               || echo "::warning::cannot fetch $BEFORE, the commit before this push"
           fi
           ref=$(scripts/previous.sh "$VERSION" "$BEFORE" published HEAD~1 origin/main line-before)
@@ -144,9 +153,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "### previous version $version ($commit), update to $VERSION and downgrade back" >> "$GITHUB_STEP_SUMMARY"
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build its .deb
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ runner.temp }}/previous
           file: ${{ runner.temp }}/previous/docker/Dockerfile
@@ -159,7 +168,7 @@ jobs:
           # (Often there: the build of that commit, at least its
           # dependencies.)
           cache-from: type=gha,scope=build-amd64
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: previous-amd64
           path: previous/*.deb
@@ -171,24 +180,26 @@ jobs:
     needs: [version, build, previous]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Load kernel modules
         run: scripts/load-modules.sh
       - name: The .deb of this run
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-amd64
           path: dist
       - name: The .deb of the previous version
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: previous-amd64
           path: previous
       - name: PREV_DEB for the test
         run: echo "PREV_DEB=$(ls "$PWD"/previous/wanderlan_*.deb)" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build systemdnode image (systemd as PID 1, installs the .deb)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile

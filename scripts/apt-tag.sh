@@ -13,6 +13,8 @@
 # Usage: scripts/apt-tag.sh check|push <version> <commit>
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/origin.sh
+. scripts/origin.sh
 if [ $# -ne 3 ] || { [ "$1" != check ] && [ "$1" != push ]; }; then
   echo "usage: scripts/apt-tag.sh check|push <version> <commit>" >&2
   exit 2
@@ -32,7 +34,7 @@ tag="refs/tags/apt/$version"
 # tag by the commit it tags, the line ^{}).
 at_origin() {
   local out rc=0
-  out=$(git ls-remote --exit-code origin "$tag" "$tag^{}") || rc=$?
+  out=$(origin_git ls-remote --exit-code origin "$tag" "$tag^{}") || rc=$?
   case $rc in
     0) awk -v t="$tag" '$2 == t {d = $1} $2 == t "^{}" {p = $1} END {print (p != "" ? p : d)}' <<<"$out" ;;
     2) ;;
@@ -60,7 +62,7 @@ for attempt in 1 2 3; do
     exit 0
   fi
   [ -z "$there" ] || taken "$there"
-  if git push --quiet origin "$commit:$tag"; then
+  if origin_git push --quiet origin "$commit:$tag"; then
     echo "tagged ${commit:0:7} apt/$version"
     exit 0
   fi

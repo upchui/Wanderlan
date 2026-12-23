@@ -9,6 +9,8 @@ rust-version = "1.99"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/upchui/Wanderlan"
 authors = ["wanderlan contributors"]
+# Not on crates.io: the .deb and the binaries are the releases.
+publish = false
 
 [workspace.dependencies]
 wanderlan-core = { path = "crates/wanderlan-core" }
@@ -34,8 +36,8 @@ netlink-packet-generic = "0.5.0"
 netlink-packet-wireguard = "0.5.1"
 # (The rows a wrapped text takes: Paragraph::line_count.)
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_spanned = "1.1.3"
 # zeroize: the states of the HMACs and of HKDF are keys of their own, wiped
 # when they are dropped.

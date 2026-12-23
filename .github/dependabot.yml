@@ -1,0 +1,27 @@
+# Proposes new versions once a week (docs/development.md): the actions of
+# the workflows, pinned to commits, in one pull request, and the crates of
+# Cargo.lock, every compatible update in one pull request and each
+# incompatible one in a pull request of its own.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # A pre-release, pinned in Cargo.toml: both ends of a join must derive
+      # the same key from the code, so a new version comes only by hand,
+      # with a join between the versions before and after it.
+      - dependency-name: spake2

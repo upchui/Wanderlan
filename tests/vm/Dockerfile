@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # The images of scripts/vm-bench.sh (benchmark with virtual machines), the
 # same for every commit measured; only the .deb comes from the commit, as
@@ -10,7 +10,7 @@
 #   disk   the guest as an ext4 image (mke2fs -d, no loop mount), as qcow2
 #   image  disk.qcow2, vmlinuz and initrd.img only, for `docker build --output`
 
-ARG DEBIAN_IMAGE=debian:trixie-slim
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 FROM ${DEBIAN_IMAGE} AS tools
 RUN apt-get update \

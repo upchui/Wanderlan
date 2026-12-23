@@ -1,0 +1,53 @@
+# The rules for the crates of Cargo.lock, checked by cargo-deny (the stage
+# deny of docker/Dockerfile, .github/workflows/audit.yml): advisories of the
+# RustSec database, licenses, bans and sources.
+
+[graph]
+# Linux only: the release builds (musl) and the tests (glibc, in the build
+# container). The crates of other platforms are left out.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+# A yanked version is a reason to look, like an advisory.
+yanked = "deny"
+# Every advisory ignored says why.
+ignore = [
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, with no known vulnerability and no version to update to; it parses and formats the durations of the configuration" },
+]
+
+[licenses]
+# The licenses of the crates (cargo deny list), all permissive.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The crates of this workspace (LICENSE.md).
+exceptions = [
+    { allow = ["PolyForm-Noncommercial-1.0.0"], crate = "wanderlan-core" },
+    { allow = ["PolyForm-Noncommercial-1.0.0"], crate = "wanderland" },
+    { allow = ["PolyForm-Noncommercial-1.0.0"], crate = "wanderlan" },
+]
+
+[bans]
+multiple-versions = "warn"
+# Every dependency names its version; the crates of the workspace use each
+# other by path (none of them is published).
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

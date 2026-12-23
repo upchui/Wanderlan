@@ -3,7 +3,8 @@ description: >-
   Adds the .deb packages of a directory to the signed APT repository on the
   gh-pages branch (scripts/apt-repo.sh: the newest builds and every tagged
   release stay) and pushes the result as a single commit. Needs contents:
-  write and a checkout with the tags (fetch-depth: 0).
+  write and a checkout with the tags (fetch-depth: 0); the token goes only
+  to the git commands that reach origin.
 
 inputs:
   dist:
@@ -20,6 +21,10 @@ inputs:
     description: Passphrase of the signing key, if it has one
     required: false
     default: ""
+  token:
+    description: Token that pushes gh-pages
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -43,4 +48,5 @@ runs:
         APT_GPG_PASSPHRASE: ${{ inputs.passphrase }}
         DIST: ${{ inputs.dist }}
         MESSAGE: ${{ inputs.message }}
+        ORIGIN_TOKEN: ${{ inputs.token }}
       run: "$GITHUB_ACTION_PATH/publish.sh"
