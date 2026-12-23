@@ -1100,9 +1100,17 @@ impl Law {
         }
     }
 
-    /// Drops the pair that runs, and why (the relay has no current counts,
-    /// another part goes first).
+    /// The relay has no current counts, and why: the pair that runs is
+    /// dropped, and the others are not asked to hold still any longer, as
+    /// nobody knows when it counts again. They are asked anew then
+    /// ([`Self::tick`]).
     pub fn interrupt(&mut self, why: &str) {
+        self.drop_pair(why);
+        self.leave_alone();
+    }
+
+    /// Drops the pair that runs, and why.
+    fn drop_pair(&mut self, why: &str) {
         self.row = 0.0;
         if let Some(trial) = &mut self.trial
             && let Some(pair) = trial.pair.take()
@@ -1156,7 +1164,7 @@ impl Law {
             None
         };
         if let Some(why) = stops {
-            self.interrupt(&why);
+            self.drop_pair(&why);
             return None;
         }
         let ready = self.row >= RESUME && self.asked.is_some_and(|since| now - since >= ASKED.0);
@@ -1190,13 +1198,18 @@ impl Law {
         self.end(now, verdict?, middle)
     }
 
-    /// The others do as they like for `secs` from now on.
-    fn give_way(&mut self, now: f64, secs: f64) {
+    /// The others are not asked to hold still any longer.
+    fn leave_alone(&mut self) {
         self.asked = None;
-        self.turn = now + secs;
         if let Some(trial) = &mut self.trial {
             trial.row = 0;
         }
+    }
+
+    /// The others do as they like for `secs` from now on.
+    fn give_way(&mut self, now: f64, secs: f64) {
+        self.leave_alone();
+        self.turn = now + secs;
     }
 
     /// Asks the others to hold still where a test is due and the line is full
@@ -1206,7 +1219,7 @@ impl Law {
         if self.running() {
             self.asked = Some(now);
             if s.tries {
-                self.interrupt("the caps or the send limit have to do something");
+                self.drop_pair("the caps or the send limit have to do something");
                 self.give_way(now, TURN);
             }
             return;
@@ -1220,10 +1233,7 @@ impl Law {
                 None => self.due(now, s).is_some(),
             };
         if !due {
-            self.asked = None;
-            if let Some(trial) = &mut self.trial {
-                trial.row = 0;
-            }
+            self.leave_alone();
             return;
         }
         let since = *self.asked.get_or_insert(now);

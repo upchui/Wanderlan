@@ -906,6 +906,42 @@ fn what_the_others_have_to_do_ends_a_pair_and_they_get_the_line() {
 }
 
 #[test]
+fn without_counts_of_the_relay_the_others_are_not_asked_to_hold_still() {
+    // While a test waits for them. (The law gets no second then.)
+    let mut t = Tunnel::new(limits(), Line::new(5));
+    t.run(25);
+    assert_eq!(
+        (t.law.needs(), t.law.running()),
+        (Some(Needs::Quiet), false)
+    );
+    t.law.interrupt("the relay counted nothing");
+    assert_eq!(t.law.needs(), None);
+    // It counts again: asked at once, and the test begins as late as after
+    // the first time.
+    t.now += 60.0;
+    t.run(4);
+    assert_eq!(
+        (t.law.needs(), t.law.running()),
+        (Some(Needs::Quiet), false)
+    );
+    t.run_to_a_trial();
+    assert_eq!(t.law.needs(), Some(Needs::Fewer));
+    // While a pair runs: that is dropped, those before it stay.
+    for _ in 0..60 {
+        if t.law.pairs() == Some(1) && t.law.running() {
+            break;
+        }
+        t.run(1);
+    }
+    assert_eq!((t.law.running(), t.law.pairs()), (true, Some(1)));
+    t.law.interrupt("the counts of the relay are old");
+    assert_eq!((t.law.lanes(), t.law.needs()), (4, None));
+    assert_eq!((t.law.running(), t.law.pairs()), (false, Some(1)));
+    t.run_to_a_trial();
+    assert_eq!(t.law.pairs(), Some(1));
+}
+
+#[test]
 fn after_three_pairs_the_others_have_their_turn() {
     // (A line that lies between the bounds: the trial goes on for long.)
     let line = Line {
