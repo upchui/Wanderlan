@@ -37,9 +37,12 @@
 //! Base chains of their own ([`Shield`], written in a transaction of their
 //! own) keep the tunnels from what the cgroup programs of
 //! [`super::sock_guard`] do not see: nothing is forwarded into a WireGuard
-//! device, nothing the box sends to an inner address carries IP options or
-//! comes from a socket of another user than root, and nothing the box
-//! sends to itself reaches the port of a plain tunnel. At an inner port
+//! device or to the peer of a plain tunnel, nothing the box sends to either
+//! carries IP options, and nothing the box sends to itself reaches the port
+//! of a plain tunnel. No rule asks for the user of a socket (`meta skuid`):
+//! a tunnel packet still has the socket of the packet inside it, so such a
+//! rule would drop what every program without root sends over the tunnel
+//! from an interface of the box in a VLAN. At an inner port
 //! only the peers' own tunnels come in ([`Senders`]): WireGuard lets a peer
 //! send only from its inner address, but a VXLAN socket tells its tunnels
 //! apart by the VNI alone. ICMP that would lower the path MTU of the box's
@@ -105,18 +108,15 @@ const LOCAL_CHAIN: &str = "wl-local";
 const FORWARD: &str = "wl forward";
 /// Comment of the rule that drops IP options to the inner addresses.
 const OPTIONS: &str = "wl options";
-/// Comment of the rule that keeps users other than root from the inner
-/// addresses.
-const USERS: &str = "wl users";
 /// Comment prefix of the rules that drop what the box sends to itself at
 /// the port of a plain tunnel: the port.
 const PLAIN_PREFIX: &str = "wl plain ";
-/// Comment of the rules that keep what the box forwards, and what users
-/// other than root send, from the peers of the plain tunnels.
+/// Comment of the rules that keep what the box forwards from the peers of
+/// the plain tunnels.
 const PEERS: &str = "wl peers";
-/// Comment of the rule that keeps users other than root from sending from
-/// a port of wanderlan.
-const PORTS: &str = "wl ports";
+/// Comment of the rule that drops IP options to the peers of the plain
+/// tunnels.
+const PEER_OPTIONS: &str = "wl peer options";
 /// The inner addresses of the tunnels and of the relay's legs: 240.0.0.0/4
 /// but the limited broadcast, which is no address of a tunnel (as for the
 /// cgroup programs of [`super::sock_guard`]).
@@ -459,10 +459,8 @@ pub fn pmtu_floor(pmtu: u16, v6: bool) -> u16 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shield {
     /// There are WireGuard devices of wanderlan: nothing is forwarded into
-    /// one (`wlg*`), what the box sends to an inner address carries no IP
-    /// options (a source route would take it there past the programs), and
-    /// only root sends there (also where the programs are missing, and on
-    /// the subflows MPTCP opens on its own: they run the programs as root).
+    /// one (`wlg*`), and what the box sends to an inner address carries no
+    /// IP options (a source route would take it there past the programs).
     pub wireguard: bool,
     /// The ports of the plain tunnels over IPv4: what the box sends to
     /// itself there is dropped (their VXLAN sockets take every packet to
@@ -472,14 +470,9 @@ pub struct Shield {
     pub plain6: BTreeSet<u16>,
     /// The peers of the plain tunnels, their address and tunnel port (of
     /// both families): nothing the box forwards goes there (a peer takes
-    /// what comes from this box's address at its port as this box's), nor
-    /// what a socket of another user than root sends.
+    /// what comes from this box's address at its port as this box's), and
+    /// over IPv4 nothing it sends there carries IP options.
     pub peers: BTreeSet<SocketAddr>,
-    /// The ports of wanderlan: nothing a socket of another user than root
-    /// sends leaves from one of them (one that took such a port where the
-    /// cgroup programs are missing cannot answer as wanderlan). Written
-    /// into each table that has other rules.
-    pub ports: BTreeSet<u16>,
     /// Who sends to the inner ports, one per network with encrypted
     /// tunnels.
     pub senders: BTreeSet<Senders>,
@@ -512,7 +505,6 @@ impl Shield {
         self.plain.extend(&other.plain);
         self.plain6.extend(&other.plain6);
         self.peers.extend(&other.peers);
-        self.ports.extend(&other.ports);
         self.senders.extend(other.senders.iter().cloned());
         for (mine, theirs, v6) in [
             (&mut self.pmtu, &other.pmtu, false),
@@ -975,16 +967,12 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
         .map(|p| format!("{} . {}", p.ip(), p.port()))
         .collect();
     let peers = (!peers.is_empty()).then(|| peers.join(", "));
-    let ports = (!shield.ports.is_empty()).then(|| {
-        let ports: Vec<String> = shield.ports.iter().map(u16::to_string).collect();
-        ports.join(", ")
-    });
     let chains = [
         (FORWARD_CHAIN, "forward", wireguard || peers.is_some()),
         (
             LOCAL_CHAIN,
             "output",
-            wireguard || !plain.is_empty() || peers.is_some() || ports.is_some(),
+            wireguard || !plain.is_empty() || (v4 && peers.is_some()),
         ),
         (INPUT_CHAIN, "input", !senders.is_empty()),
     ];
@@ -1011,12 +999,6 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
             out,
             "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} ip hdrlength != 5 drop comment \"{OPTIONS}\""
         );
-        // (The box's own inner addresses are local: open to all. A socket
-        // without an owner, of the kernel, does not match.)
-        let _ = writeln!(
-            out,
-            "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} oifname != \"lo\" meta skuid != 0 drop comment \"{USERS}\""
-        );
     }
     if let Some(peers) = &peers {
         let ip = if v4 { "ip" } else { "ip6" };
@@ -1024,16 +1006,12 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
             out,
             "add rule {t} {FORWARD_CHAIN} {ip} daddr . udp dport {{ {peers} }} drop comment \"{PEERS}\""
         );
-        let _ = writeln!(
-            out,
-            "add rule {t} {LOCAL_CHAIN} {ip} daddr . udp dport {{ {peers} }} meta skuid != 0 drop comment \"{PEERS}\""
-        );
-    }
-    if let Some(ports) = &ports {
-        let _ = writeln!(
-            out,
-            "add rule {t} {LOCAL_CHAIN} meta l4proto {{ tcp, udp }} th sport {{ {ports} }} meta skuid != 0 drop comment \"{PORTS}\""
-        );
+        if v4 {
+            let _ = writeln!(
+                out,
+                "add rule {t} {LOCAL_CHAIN} ip daddr . udp dport {{ {peers} }} ip hdrlength != 5 drop comment \"{PEER_OPTIONS}\""
+            );
+        }
     }
     // What the box sends to one of its own addresses leaves by `lo`.
     for port in plain {
@@ -1293,12 +1271,10 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                     read.ports.extend(quoted_ports(rule));
                 }
                 read.kinds.insert(kind.to_string());
-            } else if [FORWARD, OPTIONS, USERS].contains(&comment) && !v6 {
+            } else if [FORWARD, OPTIONS].contains(&comment) && !v6 {
                 state.table.shield.wireguard = true;
-            } else if comment == PEERS {
+            } else if [PEERS, PEER_OPTIONS].contains(&comment) {
                 state.table.shield.peers.extend(peers_of(rule));
-            } else if comment == PORTS {
-                state.table.shield.ports.extend(sport_set(rule));
             } else if let Some(port) = comment.strip_prefix(PLAIN_PREFIX) {
                 let ports = if v6 {
                     &mut state.table.shield.plain6
@@ -1425,20 +1401,6 @@ fn peers_of(rule: &serde_json::Value) -> BTreeSet<SocketAddr> {
             Some(SocketAddr::new(ip, u16::try_from(port.as_u64()?).ok()?))
         })
         .collect()
-}
-
-/// The source ports a rule of [`PORTS`] keeps.
-fn sport_set(rule: &serde_json::Value) -> BTreeSet<u16> {
-    set_of(rule, |l| {
-        l.get("payload")
-            .and_then(|p| p.get("field"))
-            .and_then(|f| f.as_str())
-            == Some("sport")
-    })
-    .iter()
-    .filter_map(serde_json::Value::as_u64)
-    .filter_map(|p| u16::try_from(p).ok())
-    .collect()
 }
 
 /// The ICMP messages the rules of [`PmtuGuard`] dropped in the JSON of a
@@ -1885,7 +1847,6 @@ mod tests {
                     "[2001:db8::7]:52822".parse().unwrap(),
                 ]
                 .into(),
-                ports: [51821, 51822, 51824].into(),
                 senders: [senders()].into(),
                 pmtu: Some(PmtuGuard {
                     ports: [51821, 51822, 51823, 51825].into(),
@@ -1929,10 +1890,8 @@ mod tests {
              flush chain ip wanderlan wl-input\n\
              add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
              add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 ip hdrlength != 5 drop comment \"wl options\"\n\
-             add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
              add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
-             add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } meta skuid != 0 drop comment \"wl peers\"\n\
-             add rule ip wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
+             add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } ip hdrlength != 5 drop comment \"wl peer options\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
              add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
              add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
@@ -1947,14 +1906,15 @@ mod tests {
              flush chain ip6 wanderlan wl-input\n\
              delete chain ip6 wanderlan wl-input\n\
              add rule ip6 wanderlan wl-forward ip6 daddr . udp dport { 2001:db8::7 . 52822 } drop comment \"wl peers\"\n\
-             add rule ip6 wanderlan wl-local ip6 daddr . udp dport { 2001:db8::7 . 52822 } meta skuid != 0 drop comment \"wl peers\"\n\
-             add rule ip6 wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
              add chain ip6 wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
              flush chain ip6 wanderlan wl-pmtu\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
         );
+        // No rule asks for the user of a socket: the tunnel packets have
+        // that of the packet inside them.
+        assert!(!shield_script(&table).contains("skuid"));
         // Read back as written, whichever version of nft prints it.
         for (ip, ip6) in SHIELDED {
             let mut state = parse_state(ip).unwrap();
@@ -1969,9 +1929,8 @@ mod tests {
         for comment in [
             FORWARD,
             OPTIONS,
-            USERS,
             PEERS,
-            PORTS,
+            PEER_OPTIONS,
             "wl plain 51822",
             "wl senders 51824",
             "wl pmtu 1420 ports",
@@ -2084,7 +2043,7 @@ mod tests {
         let scripts = shield_scripts(&table);
         assert_eq!(scripts.len(), 2);
         assert_eq!(scripts[0], shield_script(&table));
-        assert!(!scripts[1].contains("@th") && scripts[1].contains("wl users"));
+        assert!(!scripts[1].contains("@th") && scripts[1].contains("wl options"));
         assert!(!scripts[1].contains("wl pmtu"));
         assert!(scripts[1].contains("flush chain ip wanderlan wl-input\n"));
         assert!(scripts[1].contains("delete chain ip wanderlan wl-input\n"));
@@ -2170,7 +2129,7 @@ mod tests {
         let counted = r#"{"nftables": [
             {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 7, "comment": "wl pmtu 1420 other", "expr": [{"counter": {"packets": 2, "bytes": 116}}, {"drop": null}]}},
             {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 8, "comment": "wl pmtu 1420 ports", "expr": [{"counter": {"packets": 3, "bytes": 168}}, {"drop": null}]}},
-            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-local", "handle": 9, "comment": "wl users", "expr": [{"counter": {"packets": 5, "bytes": 300}}, {"drop": null}]}}
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-local", "handle": 9, "comment": "wl options", "expr": [{"counter": {"packets": 5, "bytes": 300}}, {"drop": null}]}}
         ]}"#;
         assert_eq!(pmtu_drops_of(counted), 5);
         // A new floor: its rules alone are written anew, in their chain.

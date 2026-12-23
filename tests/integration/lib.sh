@@ -489,6 +489,27 @@ takes_boxes() {
   keyed "$1"
 }
 
+# box_users <site> <its address in the VLAN> <client> <its address there>:
+# a box interface serves the programs of every user of the box. The tunnel
+# packets around what they send still have their socket, so nothing that
+# keeps other users from the tunnels may take them for packets sent to a
+# tunnel. (Root's own passed anyway.)
+box_users() {
+  local site=$1 at=$2 client=$3 to=$4 nobody="setpriv --reuid 65534 --regid 65534 --clear-groups"
+  x "$client" "(setsid nc -lk 7070 >/dev/null 2>&1 </dev/null &)"
+  x "$site" "(setsid $nobody nc -lk 7071 >/dev/null 2>&1 </dev/null &)"
+  wait_for 10 "$site: a service of uid 65534 listens" \
+    x "$site" "ss -Hltne | grep ':7071 ' | grep -q 'uid:65534'"
+  check "a program of uid 65534 on $site reaches $client through the tunnel" \
+    x "$site" "$nobody nc -z -w 3 -s $at $to 7070"
+  check "a service of uid 65534 on $site answers $client through the tunnel" \
+    x "$client" "nc -z -w 3 $at 7071"
+  check "and sends it 1 MB" \
+    x "$site" "$nobody bash -c 'set -o pipefail; head -c 1000000 /dev/zero | nc -N -w 5 -s $at $to 7070'"
+  x "$site" "pkill -f 'nc -lk 7071'; true"
+  x "$client" "pkill -f 'nc -lk 7070'; true"
+}
+
 dump_logs() {
   local svc
   for svc in "$@"; do

@@ -1434,15 +1434,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         ports.insert(wg_port);
     }
     ports.extend(lanes.iter().map(|l| l.listen_port));
-    // No socket of another user than root sends from one of the ports of
-    // wanderlan (those of the lane relay's legs too), and nothing the box
-    // forwards or another user sends reaches a plain tunnel's peer at its
-    // port: also where the cgroup programs are missing.
-    let mut own_ports = ports.clone();
-    if encrypted {
-        own_ports.insert(inner_port);
-    }
-    own_ports.extend(crate::relay::PORTS);
+    // Nothing the box forwards reaches a plain tunnel's peer at its port.
     let plain_peers: BTreeSet<SocketAddr> = tunnels
         .iter()
         .filter(|t| !t.encap.wireguard)
@@ -1459,7 +1451,6 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         plain,
         plain6,
         peers: plain_peers,
-        ports: own_ports,
         senders,
         pmtu,
         pmtu6,
@@ -3124,7 +3115,6 @@ mod tests {
                     .iter()
                     .map(|p| p.parse().unwrap())
                     .collect(),
-                ports: [51821, 51822, 51824, 51825, 51826, 51827].into(),
                 pmtu: Some(PmtuGuard {
                     ports: [51821, 51822].into(),
                     floor: None,
@@ -3146,11 +3136,6 @@ mod tests {
         let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
         assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
         assert!(shield.peers.is_empty(), "{shield:?}");
-        assert!(
-            shield
-                .ports
-                .is_superset(&[51821, 51822, 51823, 51824].into())
-        );
     }
 
     #[test]

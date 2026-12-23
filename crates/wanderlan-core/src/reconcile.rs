@@ -821,14 +821,8 @@ impl fmt::Display for Change {
                 if !shield.peers.is_empty() {
                     let peers: Vec<String> = shield.peers.iter().map(ToString::to_string).collect();
                     parts.push(format!(
-                        "keeping what the box forwards and other users send from the plain tunnels' peers at {}",
+                        "keeping what the box forwards from the plain tunnels' peers at {}",
                         peers.join(", ")
-                    ));
-                }
-                if !shield.ports.is_empty() {
-                    parts.push(format!(
-                        "keeping other users from sending from {}",
-                        list(shield.ports.clone())
                     ));
                 }
                 if shield.pmtu.is_some() || shield.pmtu6.is_some() {

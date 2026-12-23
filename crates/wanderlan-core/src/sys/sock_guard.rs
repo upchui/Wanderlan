@@ -7,9 +7,16 @@
 //! limited broadcast 255.255.255.255 excepted) and to the address and port
 //! of a plain tunnel's peer, and only root binds
 //! a port of wanderlan; another user's bind gets `EADDRINUSE`, as for a port
-//! in use. Forwarded traffic does not pass these calls, nor does a ping
-//! socket's send or a subflow MPTCP opens on its own (as root): nftables
-//! keeps those ([`super::nft_ip::Shield`]).
+//! in use. They see the destination a program names, never a tunnel packet:
+//! what a program sends to another site from an interface of the box in a
+//! VLAN, or through a breakout, passes whoever runs it. Nor do they see
+//! forwarded traffic or where IP options take a packet: nftables keeps
+//! those ([`super::nft_ip::Shield`]), without a look at the user of the
+//! socket (a tunnel packet has that of the packet inside it). So where the
+//! programs are missing, nothing keeps other users from the tunnels, and
+//! the status says so. What else passes them does no harm: the ICMP echo of
+//! a ping socket is no tunnel packet, and a subflow MPTCP opens on its own
+//! (as root) joins only a connection the other end knows.
 //!
 //! The links are not pinned: they go with the daemon, so a downgrade leaves
 //! nothing behind and `wanderland --cleanup` has nothing to remove.

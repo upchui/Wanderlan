@@ -174,6 +174,11 @@ for port in 8088 51821; do
   check "port $port is closed" eval "! open 10.36.0.157 $port"
   check "port $port is closed from VLAN 11 too" x c-site3 "! nc -z -w 2 10.36.0.157 $port"
 done
+# The tunnel between site1 and site2 is a plain one (case 94: encrypted).
+check "port 7071 opened" \
+  x site2 "wanderlan interface set 36 --allow ssh,ping,tcp/7071 --confirm"
+wait_for 10 "site2 reaches site1's client from its VLAN address" x site2 "ping -c 1 -W 1 -I 10.36.0.157 10.36.0.1"
+box_users site2 10.36.0.157 c-site1 10.36.0.1
 check "close all services" x site2 "wanderlan interface set 36 --allow none --confirm"
 wait_for 10 "VLAN 11 can no longer reach SSH" x c-site3 "! nc -z -w 2 10.36.0.157 22"
 check "port 8088 opened for one sender only" \

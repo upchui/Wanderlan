@@ -278,13 +278,23 @@ check "site3: the guard of the inner port lets in wlgx and its lanes, each by it
   x site3 "nft -a list chain ip wanderlan pre | grep 'udp dport 51824' | grep -q 'wl guard 51824 wlgx,wlgx1,wlgx2'"
 check "site3: nothing is forwarded into a WireGuard device (wl forward)" \
   x site3 "nft list chain ip wanderlan wl-forward | grep -q 'oifname \"wlg\\*\" drop'"
-check "site3: only root sends to the inner addresses, without IP options (wl users, wl options)" \
-  x site3 "nft list chain ip wanderlan wl-local | grep -q 'meta skuid != 0 drop' && nft list chain ip wanderlan wl-local | grep -q 'ip hdrlength != 5 drop'"
+check "site3: nothing goes to the inner addresses with IP options (wl options), no rule asks for a user" \
+  x site3 "nft list chain ip wanderlan wl-local | grep 'wl options' | grep -q 'ip hdrlength != 5 drop' && ! nft list table ip wanderlan | grep -q skuid"
 check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
   x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'ip daddr . ip saddr . @th,96,24 != {'"
 peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
 check "another user of site3 does not send to natc1's inner address (${peer3%/*})" \
   x site3 "! setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/${peer3%/*}/51824'"
+# A box interface over the encrypted tunnel, for every user of the box.
+takes_boxes site3
+wait_for 90 "VLAN 20: natc1 reaches site3's client after its restart" ping_once c-natc1 10.20.0.11
+check "site3 gets an address in VLAN 20" \
+  x site3 "wanderlan interface add 20 --ipv4 10.20.0.91/24 --allow ping,tcp/7071 --confirm"
+wait_for 30 "site3 reaches natc1's client from it" x site3 "ping -c 1 -W 1 -I 10.20.0.91 10.20.0.31"
+box_users site3 10.20.0.91 c-natc1 10.20.0.31
+check "and gives it back" x site3 "wanderlan interface remove 20 --confirm"
+xp site3 "mount -o remount,ro /proc/sys"
+wait_eq 120 "natc1: its lanes 1 and 2 are up" "up up" lanes94 natc1 site3
 check "site3: its lane devices carry the inner address of wlgx" \
   x site3 "a=\$(ip -4 -br a show dev wlgx | awk '{print \$3}'); [ -n \"\$a\" ] && ip -4 -br a show dev wlgx1 | grep -qF \"\$a\" && ip -4 -br a show dev wlgx2 | grep -qF \"\$a\""
 check "site3: no lane hands on to wlgx (no redirect)" \

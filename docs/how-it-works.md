@@ -55,13 +55,17 @@ once more before every start in case that could not run):
   broadcast 255.255.255.255 excepted) and binds a port of wanderlan:
   cgroup programs on the connect, sendmsg and bind calls keep other users
   of the box from the tunnels, as from the peers of
-  plain tunnels at their tunnel port (`wanderlan status` warns where the
-  kernel cannot). The chains `wl-forward` and `wl-local` of the nftables
+  plain tunnels at their tunnel port. Where the kernel cannot run them
+  (no cgroup v2, a kernel without the programs), nothing keeps other users
+  of the box from the tunnels, and `wanderlan status` warns. The programs
+  see the destination a program names, not the tunnel packets: what a
+  program sends to another site from an [address of the box in a
+  VLAN](#box-interfaces) passes, whoever runs it. The chains `wl-forward`
+  and `wl-local` of the nftables
   table `ip wanderlan` drop what the box would forward into a WireGuard
   device (comment `wl forward`), and what it sends to an inner address
-  with IP options (`wl options`) or from a socket of another user than
-  root (`wl users`: also where the cgroup programs are missing, and for
-  what they do not see, such as a ping socket). The chain
+  with IP options (`wl options`: a source route would take it past the
+  programs). The chain
   `wl-input` takes at the inner port only what comes to the box's inner
   address from the inner address of a peer with the VNI of the tunnel to
   that peer (comment `wl senders 51824`, after the reassembly of
@@ -380,12 +384,10 @@ What it does is constants in
   rules: a base chain hooks every packet, even an empty one). With plain tunnels, a rule
   in the chain `wl-local` drops what the box sends to itself at their
   tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
-  packet to that port. The rules `wl peers` in `wl-forward` and `wl-local`
-  drop what the box forwards or masquerades to a plain tunnel's peer at
-  its tunnel port, and what a socket of another user than root sends
-  there; the rule `wl ports` drops what such a socket sends from a port of
-  wanderlan (also where the cgroup programs are missing, which keep other
-  users from binding those ports). What 1.1.x had there besides (the rules
+  packet to that port. The rule `wl peers` in `wl-forward`
+  drops what the box forwards or masquerades to a plain tunnel's peer at
+  its tunnel port, and over IPv4 `wl peer options` in `wl-local` what it
+  sends there with IP options. What 1.1.x had there besides (the rules
   `wl learn` with their sets `ep-<tunnel>` and gates, `wl fixed` for the
   source port) goes with the next reconcile, after the programs that do it
   now are in place;
