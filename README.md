@@ -290,6 +290,7 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 | [Project decisions](docs/design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](docs/development.md) | Building and testing in Docker, benchmarks, the crates. |
 | [Releases](docs/releases.md) | How every green push reaches the APT repository; tagged releases. |
+| [Security](SECURITY.md) | How to report a vulnerability in private. |
 
 ## Development
 
