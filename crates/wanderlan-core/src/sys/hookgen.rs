@@ -156,14 +156,12 @@ use super::{
 /// them.
 #[cfg(test)]
 pub(super) fn program(spec: &HookSpec) -> Vec<Insn> {
-    assemble(spec)
-        .try_finish()
-        .unwrap_or_else(|e| panic!("{e}"))
+    assemble(spec).finish().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The program for `spec`, its jumps not yet resolved: those of a large
 /// config may not reach (the exceptions of many breakouts,
-/// [`Asm::try_finish`]). The same spec gives the same code, always (the
+/// [`Asm::finish`]). The same spec gives the same code, always (the
 /// hash of a spec is memoized, [`HookSpec::hash`]).
 pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
@@ -616,7 +614,7 @@ pub struct NeighMaps<'a> {
 /// tried, and the reduced spec of a tunnel after that.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
     let mut insns = assemble(spec)
-        .try_finish()
+        .finish()
         .map_err(|e| LoadError::too_large(format!("load the BPF program: {e}")))?;
     let mut fds = Vec::new();
     if spec.learn.is_some() {
@@ -763,7 +761,8 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_LIM_SENT, m.sent.as_raw_fd()));
         fds.push((MAP_LIM_GOT, m.got.as_raw_fd()));
     }
-    set_maps(&mut insns, &fds);
+    set_maps(&mut insns, &fds)
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     super::bpf::load_program(&insns, &spec.program_name())
 }
 
@@ -791,7 +790,7 @@ pub(super) fn marker() -> Vec<Insn> {
     a.call(SKB_STORE_BYTES);
     a.movi(R0, TC_ACT_OK);
     a.exit();
-    a.finish()
+    a.finish().unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[cfg(test)]
@@ -2020,7 +2019,7 @@ mod tests {
         for magic in [[1, 2, 3, 4], [0xde, 0xad, 0xbe, 0xef]] {
             out.push((
                 format!("speed {magic:02x?}"),
-                crate::sys::speed::program(magic),
+                crate::sys::speed::program(magic).unwrap(),
             ));
         }
         let mut head: Vec<u8> = (0xe0..0xe0 + 27).collect();
@@ -2028,7 +2027,10 @@ mod tests {
         for (vid, len) in [(30, 27), (4094, 32), (1, 14), (2, 15)] {
             let mut head = head.clone();
             head.resize(len, 0xff);
-            out.push((format!("marker {vid} {len}"), marker_program(vid, &head)));
+            out.push((
+                format!("marker {vid} {len}"),
+                marker_program(vid, &head).unwrap(),
+            ));
         }
         let vlans = [
             vec![Some(130)],
@@ -2042,7 +2044,7 @@ mod tests {
                     vlans: vlans.iter().copied().collect(),
                     requests,
                 };
-                out.push((format!("watch {spec:?}"), watch_program(&spec)));
+                out.push((format!("watch {spec:?}"), watch_program(&spec).unwrap()));
             }
         }
         out
@@ -2828,7 +2830,7 @@ mod tests {
         a.exit();
         // Refused as the verifier refuses a program too complex: the
         // helper variant and the reduced spec are tried.
-        let why = LoadError::too_large(a.try_finish().unwrap_err());
+        let why = LoadError::too_large(a.finish().unwrap_err());
         assert!(
             why.refused() && !why.transient() && why.message.contains("too many for BPF"),
             "{why}"
@@ -2836,7 +2838,7 @@ mod tests {
         let mut a = Asm::default();
         let nowhere = a.label();
         a.ja(nowhere);
-        assert!(a.try_finish().is_err());
+        assert!(a.finish().is_err());
     }
 
     #[test]
@@ -2877,7 +2879,7 @@ mod tests {
         a.sti(Size::W, R2, 0, 1);
         a.bind(end);
         a.exit();
-        let stray = stray_stores(&a.finish());
+        let stray = stray_stores(&a.finish().unwrap());
         assert_eq!(stray.len(), 3, "{stray:?}");
         // Through a slot of the stack: found where it holds the skb on one of
         // the ways there, not where it holds the value.
@@ -2900,7 +2902,7 @@ mod tests {
         a.sti(Size::DW, R1, 0, 1);
         a.bind(done);
         a.exit();
-        let stray = stray_stores(&a.finish());
+        let stray = stray_stores(&a.finish().unwrap());
         assert_eq!(stray.len(), 1, "{stray:?}");
     }
 
@@ -3117,7 +3119,7 @@ mod tests {
         let template = {
             let mut a = Asm::default();
             count(&mut a, Count::Split);
-            ops(&a.finish())
+            ops(&a.finish().unwrap())
         };
         let count_at = |at: &[(u8, u8, i16, i32)]| -> Option<i32> {
             let kind = at.get(1)?.3;
@@ -3197,7 +3199,7 @@ mod tests {
         }
         // The map a placeholder, put in where it is loaded.
         let mut with = counted(&tunnel);
-        assert_eq!(set_maps(&mut with, &[(MAP_COUNTERS, 17)]), 4);
+        assert_eq!(set_maps(&mut with, &[(MAP_COUNTERS, 17)]).unwrap(), 4);
         assert_ne!(
             tunnel.hash(),
             HookSpec {
@@ -3229,7 +3231,7 @@ mod tests {
         assert!(before.contains(&MAP_LEARN) && before.contains(&MAP_ROUTERS6));
         let mut with = insns.clone();
         let fds = [(MAP_LEARN, MAP_ROUTERS6), (MAP_ROUTERS6, MAP_LEARN)];
-        assert_eq!(set_maps(&mut with, &fds), before.len());
+        assert_eq!(set_maps(&mut with, &fds).unwrap(), before.len());
         let swapped: Vec<i32> = before
             .iter()
             .map(|&p| {
@@ -3635,10 +3637,10 @@ mod tests {
     fn the_relay_programs_follow_the_rules() {
         for access in Access::ALL {
             for (what, insns) in [
-                ("inject", relay_hook::inject_program(access)),
+                ("inject", relay_hook::inject_program(access).unwrap()),
                 (
                     "assign",
-                    relay_hook::assign_program(access, crate::relay::LISTEN_PORT),
+                    relay_hook::assign_program(access, crate::relay::LISTEN_PORT).unwrap(),
                 ),
             ] {
                 let what = format!("{what} {access:?}");
@@ -4430,7 +4432,8 @@ mod tests {
         fn a_refused_program_says_why() {
             let mut a = Asm::default();
             a.exit();
-            let e = crate::sys::bpf::load_program(&a.finish(), "test_refused").unwrap_err();
+            let e =
+                crate::sys::bpf::load_program(&a.finish().unwrap(), "test_refused").unwrap_err();
             assert!(e.message.contains("R0 !read_ok"), "{e}");
             assert!(e.refused(), "{e:?}");
         }

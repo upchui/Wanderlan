@@ -583,28 +583,18 @@ impl Asm {
         self.jumps.iter().any(|(_, l)| l.0 == label.0)
     }
 
-    /// The instructions, jumps resolved, of a program whose size the config
-    /// does not decide: a jump too far or to a place never bound is a
-    /// mistake of the code, which the tests find ([`Asm::try_finish`] for
-    /// the others).
-    pub(super) fn finish(mut self) -> Vec<Insn> {
-        self.step_jumps();
-        let resolved = self.resolve();
-        debug_assert!(resolved.is_ok(), "{resolved:?}");
-        self.insns
-    }
-
     /// The instructions, jumps resolved, those of a large program with steps
     /// on the way ([`Asm::step_jumps`]); an error where a jump does not
     /// reach its place even so (an offset of 16 bits, and no place for a
-    /// step) or goes to a place never bound.
-    pub(super) fn try_finish(mut self) -> Result<Vec<Insn>, String> {
+    /// step) or goes to a place never bound (a mistake of the code, which
+    /// the tests find).
+    pub(super) fn finish(mut self) -> Result<Vec<Insn>, String> {
         self.step_jumps();
         self.resolve()?;
         Ok(self.insns)
     }
 
-    /// [`Asm::try_finish`] without the steps.
+    /// [`Asm::finish`] without the steps.
     #[cfg(test)]
     pub(super) fn without_steps(mut self) -> Result<Vec<Insn>, String> {
         self.resolve()?;
@@ -907,24 +897,30 @@ pub(super) fn write_mac(a: &mut Asm, mac: [u8; 6], at: i16, next: Label) {
 /// `insns` (placeholder [`MAP_LEARN`]): how many there are (the tests).
 #[cfg(test)]
 pub(super) fn set_map(insns: &mut [Insn], fd: i32) -> usize {
-    set_maps(insns, &[(MAP_LEARN, fd)])
+    set_maps(insns, &[(MAP_LEARN, fd)]).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Puts the maps `fds` (placeholder, descriptor) into the loads of maps in
 /// `insns` ([`Asm::ld_map_fd`]; all in one pass, so a descriptor that
-/// equals another placeholder stays): how many there are.
-pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> usize {
+/// equals another placeholder stays): how many there are. A load whose
+/// placeholder is not in `fds` is an error (the kernel would take the
+/// placeholder for a descriptor of the process).
+pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> Result<usize, String> {
     let mut n = 0;
     for insn in insns {
-        if insn.code == LD | IMM | Size::DW as u8
-            && insn.regs >> 4 == PSEUDO_MAP_FD
-            && let Some(&(_, fd)) = fds.iter().find(|(placeholder, _)| *placeholder == insn.imm)
-        {
+        if insn.code == LD | IMM | Size::DW as u8 && insn.regs >> 4 == PSEUDO_MAP_FD {
+            let Some(&(_, fd)) = fds.iter().find(|(placeholder, _)| *placeholder == insn.imm)
+            else {
+                return Err(format!(
+                    "the program loads the map {} without its descriptor",
+                    insn.imm
+                ));
+            };
             insn.imm = fd;
             n += 1;
         }
     }
-    n
+    Ok(n)
 }
 
 // Fields of `struct __sk_buff`.
@@ -1826,12 +1822,15 @@ pub fn probe_program() -> Result<OwnedFd, LoadError> {
     let mut a = Asm::default();
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
-    load_program(&a.finish(), "wl_probe")
+    let insns = a
+        .finish()
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+    load_program(&insns, "wl_probe")
 }
 
 /// A program with the direct access of [`Access::Direct`]: a [`read`]
 /// (its bounds check against `data_end`, its fallback to the helper).
-pub(super) fn direct_probe_program() -> Vec<Insn> {
+pub(super) fn direct_probe_program() -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let next = a.label();
     a.mov(R6, R1);
@@ -1848,7 +1847,7 @@ pub(super) fn direct_probe_program() -> Vec<Insn> {
 /// ([`Access::Direct`]) with the capabilities of the caller. The error says
 /// why not, in the verifier's words.
 pub fn probe_direct() -> Result<(), String> {
-    load(&direct_probe_program(), "wl_probe_direct").map(drop)
+    load(&direct_probe_program()?, "wl_probe_direct").map(drop)
 }
 
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
@@ -2151,7 +2150,7 @@ mod tests {
         let one = |emit: &dyn Fn(&mut Asm)| {
             let mut a = Asm::default();
             emit(&mut a);
-            let insns = a.finish();
+            let insns = a.finish().unwrap();
             assert_eq!(insns.len(), 1);
             insns[0].bytes()
         };
@@ -2217,7 +2216,40 @@ mod tests {
         let before = a.label();
         a.jmp32i(JGE, R2, 0x8000_0000, before);
         a.bind(before);
-        assert_eq!(a.finish()[0].bytes(), [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]);
+        assert_eq!(
+            a.finish().unwrap()[0].bytes(),
+            [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]
+        );
+    }
+
+    /// Every load of a map gets its descriptor, or the program none: a
+    /// placeholder is no descriptor.
+    #[test]
+    fn a_map_without_its_descriptor_is_an_error() {
+        let mut a = Asm::default();
+        a.ld_map_fd(R1, MAP_LEARN);
+        a.ld_map_fd(R1, MAP_COUNTERS);
+        a.movi(R0, 0);
+        a.exit();
+        let insns = a.finish().unwrap();
+        let mut one = insns.clone();
+        assert_eq!(
+            set_maps(&mut one, &[(MAP_LEARN, 5)]),
+            Err(format!(
+                "the program loads the map {MAP_COUNTERS} without its descriptor"
+            ))
+        );
+        let mut both = insns;
+        assert_eq!(
+            set_maps(&mut both, &[(MAP_LEARN, 5), (MAP_COUNTERS, 6)]),
+            Ok(2)
+        );
+        assert_eq!((both[0].imm, both[2].imm), (5, 6));
+        // More descriptors than loads: as many as there are.
+        let mut a = Asm::default();
+        a.movi(R0, 0);
+        a.exit();
+        assert_eq!(set_maps(&mut a.finish().unwrap(), &[(MAP_LEARN, 5)]), Ok(0));
     }
 
     /// Where the jump at `at` leads: past the steps on its way.
@@ -2263,7 +2295,7 @@ mod tests {
         for (n, far, steps) in [(20, 5, false), (300, 299, true), (600, 550, true)] {
             let plain = program(n, far).0.insns;
             let (a, jumps) = program(n, far);
-            let insns = a.try_finish().unwrap();
+            let insns = a.finish().unwrap();
             assert_eq!(insns.len() > plain.len(), steps, "{n} blocks");
             let without: Vec<Insn> = insns
                 .iter()
@@ -2392,7 +2424,7 @@ mod tests {
             a.bind(shot);
             a.movi(R0, TC_ACT_SHOT);
             a.exit();
-            a.finish()
+            a.finish().unwrap()
         }
 
         /// An Ethernet frame with IPv4 and UDP, 100 bytes.

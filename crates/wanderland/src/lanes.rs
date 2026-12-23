@@ -75,8 +75,11 @@ pub const LANE_RETRY: Duration = Duration::from_secs(2 * 60);
 pub const OLD_PORT_KEPT: Duration = Duration::from_secs(60);
 /// The lane server takes this many changes of lane 0's endpoint within
 /// [`ROAM_WINDOW`] while lanes are agreed as a failure ("lane 0 roams"): a
-/// lane handshake that lost its mark on the way reached lane 0. (Where a
-/// site moved its ports: one more for each move.)
+/// lane handshake that lost its mark on the way reached lane 0. Only a
+/// change to or from the endpoint of one of the tunnel's lanes counts
+/// (lane 0 takes it, and the next packet of its own takes it back); a NAT
+/// that gives the peer a new port, or another uplink of it, is none.
+/// (Where a site moved its ports: one more for each move.)
 pub const ROAMS: usize = 3;
 /// See [`ROAMS`].
 pub const ROAM_WINDOW: Duration = Duration::from_secs(60);
@@ -122,6 +125,8 @@ pub struct LaneSample {
     /// Its WireGuard counters.
     pub rx: u64,
     pub tx: u64,
+    /// Where its packets come from, as its device shows it.
+    pub endpoint: Option<SocketAddr>,
 }
 
 /// Why the lanes of a tunnel are switched off for [`FAILURE_PAUSE`].
@@ -259,7 +264,14 @@ impl Roams {
     /// little later then.)
     fn tick(&mut self, now: Instant, t: &TunnelSample) -> bool {
         if t.lane0_endpoint.is_some() && self.endpoint != t.lane0_endpoint {
-            if self.endpoint.is_some() {
+            let lane = |e: Option<SocketAddr>| {
+                e.is_some_and(|e| {
+                    t.lanes
+                        .values()
+                        .any(|(_, s)| s.is_some_and(|s| s.endpoint == Some(e)))
+                })
+            };
+            if self.endpoint.is_some() && (lane(t.lane0_endpoint) || lane(self.endpoint)) {
                 self.changed.push_back(now);
             }
             self.endpoint = t.lane0_endpoint;
@@ -814,12 +826,21 @@ mod tests {
 
     const PEER: SiteId = SiteId::from_bytes([9; 32]);
 
+    /// A lane that shook hands a second ago, its packets from `endpoint`.
+    fn with_endpoint(endpoint: SocketAddr) -> Option<LaneSample> {
+        sample(Some(1), 0, 0).map(|s| LaneSample {
+            endpoint: Some(endpoint),
+            ..s
+        })
+    }
+
     fn sample(handshake: Option<u64>, rx: u64, tx: u64) -> Option<LaneSample> {
         Some(LaneSample {
             device_up: true,
             handshake_ago: handshake.map(Duration::from_secs),
             rx,
             tx,
+            endpoint: None,
         })
     }
 
@@ -946,9 +967,11 @@ mod tests {
         let mut h = LaneHealth::default();
         let tick = h.tick(at(600), &tunnel(Role::Server, at(0), sample(None, 0, 0)));
         assert!(tick.failures.is_empty());
-        // Lane 0 at the server moves between two places: 3 times in 60 s.
+        // Lane 0 at the server moves between its place and lane 1's: 3
+        // times in 60 s.
         let mut roam = |s: u64, port: u16| {
-            let mut t = tunnel(Role::Server, at(0), sample(Some(1), 0, 0));
+            let lane1 = SocketAddr::from(([192, 0, 2, 1], 2000));
+            let mut t = tunnel(Role::Server, at(0), with_endpoint(lane1));
             t.get_mut(&PEER).unwrap().lane0_endpoint =
                 Some(SocketAddr::from(([192, 0, 2, 1], port)));
             h.tick(at(s), &t).failures
@@ -963,6 +986,30 @@ mod tests {
         assert!(roam(240, 1000).is_empty());
     }
 
+    /// Lane 0 at the lane server that moves on to new places where no lane
+    /// is (a NAT that gives it new ports, another uplink of the peer) does
+    /// not roam, however often it moves; one that moves to where a lane
+    /// is and back does.
+    #[test]
+    fn a_lane_0_that_moves_where_no_lane_is_does_not_roam() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LaneHealth::default();
+        let lane1 = SocketAddr::from(([192, 0, 2, 1], 9000));
+        let mut moved = |s: u64, port: u16| {
+            let mut t = tunnel(Role::Server, at(0), with_endpoint(lane1));
+            t.get_mut(&PEER).unwrap().lane0_endpoint =
+                Some(SocketAddr::from(([192, 0, 2, 1], port)));
+            h.tick(at(s), &t).failures
+        };
+        for (s, port) in [(0, 1000), (5, 2000), (10, 3000), (15, 4000), (20, 5000)] {
+            assert!(moved(s, port).is_empty(), "at {s} s");
+        }
+        assert!(moved(21, 9000).is_empty());
+        assert!(moved(22, 5000).is_empty());
+        assert_eq!(moved(23, 9000), [(PEER, Failure::Lane0Roams)]);
+    }
+
     #[test]
     fn a_move_of_lane_0_with_the_ports_of_a_site_is_not_one_of_the_path() {
         let t0 = Instant::now();
@@ -973,7 +1020,9 @@ mod tests {
             let mut h = LaneHealth::default();
             let mut out = Vec::new();
             for &(s, port, ports) in reads {
-                let mut t = tunnel(Role::Server, at(0), sample(Some(1), 0, 0));
+                // (Lane 1 is at port 2.)
+                let lane1 = SocketAddr::from(([192, 0, 2, 1], 2));
+                let mut t = tunnel(Role::Server, at(0), with_endpoint(lane1));
                 let sample = t.get_mut(&PEER).unwrap();
                 sample.lane0_endpoint = Some(SocketAddr::from(([192, 0, 2, 1], port)));
                 sample.ports = ports;

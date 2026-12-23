@@ -1282,7 +1282,7 @@ pub(super) fn emit_skip(a: &mut Asm, next: Label) {
 /// sockets): a frame of a flow in [`INJ_MAP`] gets its MACs and VLAN and
 /// goes, marked ([`RELAY_MARK`]), to the ingress of its tunnel; every other
 /// is dropped.
-pub fn inject_program(access: Access) -> Vec<Insn> {
+pub fn inject_program(access: Access) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let v6 = a.label();
@@ -1369,7 +1369,7 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
 /// takes the device the frame came in on) and passes, or is dropped where
 /// there is none; other segments pass (the stack resets them). Everything
 /// but TCP (of IPv6: right after its header) is dropped.
-pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
+pub fn assign_program(access: Access, port: u16) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let pass = a.label();
@@ -1709,14 +1709,19 @@ impl RelayMaps {
 
     /// Both entries of a flow the daemon relays on (the server's side of a
     /// split of the other box): the replies of the server into the relay,
-    /// the relay's segments to the server.
+    /// the relay's segments to the server ([`add_split`]: none over those
+    /// of another flow).
     pub fn add_flow(
         &self,
         div: (&DivKey, &DivValue),
         inj: (&InjKey, &InjValue),
     ) -> Result<(), String> {
-        self.inj.update(&inj.0.bytes(), &inj.1.bytes())?;
-        self.div.update(&div.0.bytes(), &div.1.bytes())
+        let had = (self.div_of(div.0)?, self.inj_of(inj.0)?);
+        add_split(
+            (&self.div, &div.0.bytes(), *div.1),
+            (&self.inj, &inj.0.bytes(), *inj.1),
+            had,
+        )
     }
 
     /// Both entries of a flow gone (either may be missing).
@@ -1773,10 +1778,11 @@ impl RelayMaps {
     ) -> Result<(), String> {
         match keys {
             FlowKeys::V4(d, i) => self.add_flow((d, div), (i, inj)),
-            FlowKeys::V6(d, i) => {
-                self.inj6.update(&i.bytes(), &inj.bytes())?;
-                self.div6.update(&d.bytes(), &div.bytes())
-            }
+            FlowKeys::V6(d, i) => add_split(
+                (&self.div6, &d.bytes(), *div),
+                (&self.inj6, &i.bytes(), *inj),
+                (self.div6_of(d)?, self.inj6_of(i)?),
+            ),
         }
     }
 
@@ -1888,6 +1894,54 @@ impl RelayMaps {
     }
 }
 
+/// Whether the entries `div` and `inj` of a split may go where `had` are
+/// (`None`: none): there are none, or they are those of a split before
+/// with the same peer and VLAN through the same tunnel and veth (they
+/// linger after its end). Those of another peer's split, or of a device's
+/// connection of this box (B1's), stay.
+pub fn same_split(
+    had: (Option<DivValue>, Option<InjValue>),
+    div: &DivValue,
+    inj: &InjValue,
+) -> bool {
+    had.0.is_none_or(|d| d.vx == div.vx && d.wlr == div.wlr)
+        && had
+            .1
+            .is_none_or(|i| i.peer == inj.peer && i.vlan == inj.vlan && i.vx == inj.vx)
+}
+
+/// Writes the entries of a split (map, key, value): `inj` into the
+/// replies, then `div` into the flows into the relay, where
+/// [`same_split`] lets it with what they `had`; each where there is none
+/// (`BPF_NOEXIST`: not over one written meanwhile), else over that of the
+/// split before. Nothing new of them stays where one cannot go.
+fn add_split(
+    div: (&Map, &[u8], DivValue),
+    inj: (&Map, &[u8], InjValue),
+    had: (Option<DivValue>, Option<InjValue>),
+) -> Result<(), String> {
+    if !same_split(had, &div.2, &inj.2) {
+        return Err("another flow has these addresses and ports".into());
+    }
+    let put = |map: &Map, key: &[u8], value: &[u8], there: bool| {
+        if there {
+            map.update(key, value)
+        } else if map.insert(key, value)? {
+            Ok(())
+        } else {
+            Err("another flow took these addresses and ports meanwhile".to_string())
+        }
+    };
+    put(inj.0, inj.1, &inj.2.bytes(), had.1.is_some())?;
+    if let Err(e) = put(div.0, div.1, &div.2.bytes(), had.0.is_some()) {
+        if had.1.is_none() {
+            let _ = inj.0.delete(inj.1);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The relay's maps of this process, made at the first call; the error
 /// where that failed. The daemon pins them ([`RelayMaps::pin`], [`pin_dir`])
 /// while a network has tunnels with lanes, and removes the pins when none
@@ -1958,7 +2012,8 @@ fn access() -> Access {
 
 /// Loads B3 with the maps `maps`.
 pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
-    let mut insns = inject_program(access());
+    let mut insns = inject_program(access())
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     set_maps(
         &mut insns,
         &[
@@ -1966,14 +2021,17 @@ pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
             (MAP_RL_INJ6, maps.inj6.fd().as_raw_fd()),
             (MAP_RL_CNT, maps.cnt.fd().as_raw_fd()),
         ],
-    );
+    )
+    .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_inject")
 }
 
 /// Loads B4 for the listeners at `port` with the maps `maps`.
 pub fn load_assign(maps: &RelayMaps, port: u16) -> Result<OwnedFd, LoadError> {
-    let mut insns = assign_program(access(), port);
-    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())]);
+    let mut insns = assign_program(access(), port)
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())])
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_assign")
 }
 

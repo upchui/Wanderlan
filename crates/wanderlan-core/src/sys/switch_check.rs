@@ -212,7 +212,7 @@ fn expect(a: &mut Asm, at: i16, bytes: &[u8], fail: Label) {
 /// its tag, from the destination to the end of the nonce (14 to
 /// [`MARKER_HEAD_MAX`] bytes); its source address (bytes 6 to 12) is not
 /// compared, its ethertype also in the metadata.
-pub(super) fn marker_program(vid: u16, head: &[u8]) -> Vec<Insn> {
+pub(super) fn marker_program(vid: u16, head: &[u8]) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let pass = a.label();
     a.mov(R6, R1);
@@ -319,7 +319,7 @@ const WATCH_VALUE_SIZE: u32 = 32;
 /// bits of a u64 of the host as in the frame, the VLAN above, 0 untagged,
 /// then the interface), its value four u64: requests, replies, the times
 /// of the last of each (`bpf_ktime_get_ns`).
-pub(super) fn watch_program(spec: &WatchSpec) -> Vec<Insn> {
+pub(super) fn watch_program(spec: &WatchSpec) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let pass = a.label();
     a.mov(R6, R1);
@@ -645,8 +645,8 @@ impl Marker {
         }
         let index = index_of(ifname).map_err(|e| fail(&e))?;
         let map = Map::percpu_array(MARKER_PROGRAM, 8, 1).map_err(|e| fail(&e))?;
-        let mut insns = marker_program(vid, head);
-        set_maps(&mut insns, &[(MAP_SEEN, map.fd().as_raw_fd())]);
+        let mut insns = marker_program(vid, head).map_err(|e| fail(&e))?;
+        set_maps(&mut insns, &[(MAP_SEEN, map.fd().as_raw_fd())]).map_err(|e| fail(&e))?;
         let net = Netlink::connect().map_err(|e| fail(&e))?;
         let name = format!("{} {vid}", SwitchFilter::Marker.prefix());
         let filter = attach(
@@ -809,10 +809,16 @@ impl Watch {
             // Replaced in place on the same interface (one on an interface
             // made anew went with the old one).
             let before = self.on.remove(name).filter(|(_, f)| f.index == index);
-            let mut insns = watch_program(spec);
-            set_maps(&mut insns, &[(MAP_DHCP, self.map.fd().as_raw_fd())]);
+            let insns = watch_program(spec).and_then(|mut insns| {
+                set_maps(&mut insns, &[(MAP_DHCP, self.map.fd().as_raw_fd())])?;
+                Ok(insns)
+            });
             let program = (WATCH_PROGRAM, spec.name());
-            match attach(&self.net, index, SwitchFilter::Watch, &insns, program).await {
+            let attached = match insns {
+                Ok(insns) => attach(&self.net, index, SwitchFilter::Watch, &insns, program).await,
+                Err(e) => Err(e),
+            };
+            match attached {
                 Ok(filter) => {
                     self.on.insert(name.clone(), (spec.clone(), filter));
                 }
@@ -1056,7 +1062,7 @@ mod tests {
             let mut a = Asm::default();
             a.movi(R0, TC_ACT_UNSPEC);
             a.exit();
-            let prog = load(&a.finish(), "test_left").unwrap();
+            let prog = load(&a.finish().unwrap(), "test_left").unwrap();
             let fd = u32::try_from(prog.as_raw_fd()).unwrap();
             let place = (SWITCH_PRIO, filter.handle());
             net.set_bpf(

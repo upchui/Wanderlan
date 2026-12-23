@@ -2214,6 +2214,13 @@ pub struct RelayStatus {
     /// lane lacked its subflow a while after the hello.
     #[serde(default)]
     pub replaced: u64,
+    /// The legs the peer opened that this box reset since the start
+    /// because it had as many splits and legs with this box as one peer
+    /// may (this box's descriptors shared among the peers it serves, 64 at
+    /// least); while it has that many, new connections to it pass
+    /// unsplit. None from a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub capped: u64,
     /// The send buffers of this box's legs to the peer together (bytes as
     /// set; the kernel holds twice that): as much as gives the round trip
     /// aimed at (`rtt_aim_us`), by a transfer lately; none: not capped.
@@ -2374,6 +2381,13 @@ impl RelayStatus {
             out.push_str(&format!(
                 " ({} replaced: a lane lacked its subflow)",
                 self.replaced
+            ));
+        }
+        if self.capped > 0 {
+            out.push_str(&format!(
+                "; {} leg{} of the peer reset: it had as many splits and legs as one may",
+                self.capped,
+                if self.capped == 1 { "" } else { "s" }
             ));
         }
         if let Some(queue) = self.queue_ms {
@@ -5204,6 +5218,14 @@ mod tests {
             ..on.clone()
         };
         assert_eq!(fine.text(), on.text());
+        let reset = RelayStatus {
+            capped: 3,
+            ..on.clone()
+        };
+        assert_eq!(
+            reset.text(),
+            "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; 3 legs of the peer reset: it had as many splits and legs as one may"
+        );
         let capped = RelayStatus {
             cap_bytes: Some(302_250),
             rate_bps: Some(100_000_000),

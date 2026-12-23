@@ -120,7 +120,7 @@ fn a_test_of_the_breakout_check_is_never_split() {
         a.bind(drop);
         a.movi(R0, 2);
         a.exit();
-        let insns = a.finish();
+        let insns = a.finish().unwrap();
         let at = insns
             .windows(2)
             .position(|w| {
@@ -155,6 +155,56 @@ fn a_key_of_the_fdb_mirror_reads_back() {
     assert_eq!(&b[4..6], &20u16.to_ne_bytes());
     assert_eq!(&b[6..], &key.mac);
     assert_eq!(FdbKey::of(&b), key);
+}
+
+/// The entries of a split go where there are none, or over those of a
+/// split before of the same peer, VLAN, tunnel and veth: not over another
+/// peer's, nor over those of a device's connection of this box.
+#[test]
+fn a_split_goes_only_over_entries_of_its_own() {
+    let div = DivValue {
+        wlr: 11,
+        rv_mac: [2, 0, 0, 0, 0, 1],
+        vx: 5,
+        t: 1,
+    };
+    let inj = InjValue {
+        peer: Ipv4Addr::new(240, 0, 0, 2),
+        vlan: 20,
+        dst: [2, 0, 0, 0, 0, 2],
+        src: [2, 0, 0, 0, 0, 3],
+        vx: 5,
+        t: 1,
+    };
+    assert!(same_split((None, None), &div, &inj));
+    let again = (
+        DivValue { t: 9, ..div },
+        InjValue {
+            t: 9,
+            dst: [2, 0, 0, 0, 0, 4],
+            ..inj
+        },
+    );
+    assert!(same_split((Some(div), Some(inj)), &again.0, &again.1));
+    let other = InjValue {
+        peer: Ipv4Addr::new(240, 0, 0, 3),
+        vx: 6,
+        ..inj
+    };
+    let other_div = DivValue { vx: 6, ..div };
+    assert!(
+        !same_split((Some(div), Some(inj)), &other_div, &other),
+        "another peer's"
+    );
+    assert!(
+        !same_split((None, Some(other)), &div, &inj),
+        "another peer's reply"
+    );
+    let device = DivValue { wlr: 12, ..div };
+    assert!(
+        !same_split((Some(device), None), &div, &inj),
+        "another veth"
+    );
 }
 
 /// The tests that need a real kernel (see the tests of
@@ -903,8 +953,8 @@ mod in_kernel {
         let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         for access in Access::ALL {
             for (what, mut insns) in [
-                ("inject", inject_program(access)),
-                ("assign", assign_program(access, LISTEN_PORT)),
+                ("inject", inject_program(access).unwrap()),
+                ("assign", assign_program(access, LISTEN_PORT).unwrap()),
             ] {
                 set_maps(
                     &mut insns,
@@ -913,7 +963,8 @@ mod in_kernel {
                         (MAP_RL_INJ6, maps.fds().inj6.as_raw_fd()),
                         (MAP_RL_CNT, maps.fds().cnt.as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let load = || crate::sys::bpf::load(&insns, "test_relay");
                 let got = if access == Access::Direct && !direct_without {
                     restricted_perfmon(load)
@@ -925,6 +976,55 @@ mod in_kernel {
                 }
             }
         }
+    }
+
+    /// The server's side writes the entries of a split where there are
+    /// none, or over those of a split before of the same peer; where
+    /// another peer's split has them, nothing of it. (The maps only: any
+    /// kernel.)
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn a_split_writes_no_entries_over_another_flow() {
+        let maps = restricted(RelayMaps::create).unwrap();
+        let f = flow();
+        let dk = DivKey {
+            net: 7,
+            vlan: 20,
+            flow: f,
+        };
+        let ik = InjKey {
+            wlr: 11,
+            flow: f.reversed(),
+        };
+        let keys = FlowKeys::V4(dk, ik);
+        let div = |vx, t| DivValue {
+            wlr: 11,
+            rv_mac: [2, 0, 0, 0, 0, 1],
+            vx,
+            t,
+        };
+        let inj = |peer, vx, t| InjValue {
+            peer,
+            vlan: 20,
+            dst: [2, 0, 0, 0, 0, 2],
+            src: [2, 0, 0, 0, 0, 3],
+            vx,
+            t,
+        };
+        let (a, b) = (Ipv4Addr::new(240, 0, 0, 2), Ipv4Addr::new(240, 0, 0, 3));
+        maps.add_flow_keys(&keys, &div(5, 1), &inj(a, 5, 1))
+            .unwrap();
+        assert!(
+            maps.add_flow_keys(&keys, &div(6, 2), &inj(b, 6, 2))
+                .is_err(),
+            "another peer's split"
+        );
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(div(5, 1)));
+        assert_eq!(maps.inj_of(&ik).unwrap(), Some(inj(a, 5, 1)));
+        maps.add_flow_keys(&keys, &div(5, 3), &inj(a, 5, 3))
+            .unwrap();
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(div(5, 3)), "its own again");
+        assert_eq!(maps.inj_of(&ik).unwrap(), Some(inj(a, 5, 3)));
     }
 
     /// A bridge with a trunk port (`wlrt0`, VLANs 20 and 30 tagged) and a

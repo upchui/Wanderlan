@@ -68,7 +68,7 @@ const MAGIC: i16 = 28;
 
 /// The program that counts the test frames with `magic` (the map a
 /// placeholder, [`MAP_COUNT`]).
-pub(super) fn program(magic: [u8; 4]) -> Vec<Insn> {
+pub(super) fn program(magic: [u8; 4]) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let pass = a.label();
     a.mov(R6, R1);
@@ -217,8 +217,8 @@ impl Counter {
         let index = index_of(ifname).map_err(|e| unavailable(&e))?;
         let live = Live::take(index).ok_or(StartError::Busy)?;
         let map = Map::percpu_array(PROGRAM, 8, 1).map_err(|e| unavailable(&e))?;
-        let mut insns = program(magic);
-        set_maps(&mut insns, &[(MAP_COUNT, map.fd().as_raw_fd())]);
+        let mut insns = program(magic).map_err(|e| unavailable(&e))?;
+        set_maps(&mut insns, &[(MAP_COUNT, map.fd().as_raw_fd())]).map_err(|e| unavailable(&e))?;
         let prog = load(&insns, PROGRAM).map_err(|e| unavailable(&e))?;
         live.set(prog_id(prog.as_fd()).map_err(|e| unavailable(&e))?);
         let fd = u32::try_from(prog.as_raw_fd()).map_err(|e| unavailable(&e))?;
@@ -461,7 +461,7 @@ mod tests {
             let mut a = Asm::default();
             a.movi(R0, TC_ACT_UNSPEC);
             a.exit();
-            let prog = load(&a.finish(), "test_left").unwrap();
+            let prog = load(&a.finish().unwrap(), "test_left").unwrap();
             let fd = u32::try_from(prog.as_raw_fd()).unwrap();
             let place = (SPEED_PRIO, SPEED_HANDLE);
             net.set_bpf(

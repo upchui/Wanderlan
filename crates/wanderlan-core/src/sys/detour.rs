@@ -130,7 +130,7 @@ pub(super) fn emit_send(a: &mut Asm, d: Detour, count: bool, ok: Label) {
 /// The program on the ingress of [`BACK_DEVICE`]: a frame with the marks
 /// of the detour back to the egress of its tunnel (marks cleared, its
 /// priority back); any other dropped.
-pub fn back_program() -> Vec<Insn> {
+pub fn back_program() -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
@@ -159,7 +159,7 @@ pub fn back_program() -> Vec<Insn> {
 /// follows (FNV-1a), so a daemon with another program puts its own.
 fn back_name() -> String {
     let mut hash: u32 = 0x811c_9dc5;
-    for insn in back_program() {
+    for insn in back_program().into_iter().flatten() {
         for byte in insn.bytes() {
             hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
@@ -203,7 +203,7 @@ pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
     set_feature(&socket, BACK_DEVICE, ETHTOOL_GGRO, ETHTOOL_SGRO)?;
     up(net, [back, send]).await?;
     put_program(net, back, back_name(), || {
-        load(&back_program(), "wl_detour")
+        load(&back_program()?, "wl_detour")
     })
     .await?;
     Ok(DetourDevices {
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn the_programs_are_whole() {
-        let back = back_program();
+        let back = back_program().unwrap();
         assert!(back.len() < 40, "{} instructions", back.len());
         assert_eq!(back.last().map(|i| i.code), Some(JMP | EXIT));
         // The name fits that of a filter and follows the program.
@@ -546,7 +546,7 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_programs_carry_the_marks() {
-            let back = load(&back_program(), "wl_detour").unwrap();
+            let back = load(&back_program().unwrap(), "wl_detour").unwrap();
             let marked = [MARK0 as u32, MARK1 as u32, 41, 6];
             let (run, out) =
                 test_run_skb(&back, &frame(200, 17), &skb(marked, 0, 0, 0), 1).unwrap();

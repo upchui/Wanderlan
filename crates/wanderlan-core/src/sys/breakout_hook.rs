@@ -3006,9 +3006,9 @@ mod tests {
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(spec));
-            set_maps(&mut insns, &[(MAP_ROUTERS6, routers.fd().as_raw_fd())]);
+            set_maps(&mut insns, &[(MAP_ROUTERS6, routers.fd().as_raw_fd())]).unwrap();
             restricted(|| crate::sys::bpf::load(&insns, "test_breakout"))
                 .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
         }
@@ -3024,7 +3024,7 @@ mod tests {
             let mut insns = hookgen::program(spec);
             let mut fds = vec![(MAP_ROUTERS6, routers.fd().as_raw_fd())];
             fds.extend(crate::sys::fwcheck_hook::map_fds(check.fds()));
-            set_maps(&mut insns, &fds);
+            set_maps(&mut insns, &fds).unwrap();
             restricted(|| crate::sys::bpf::load(&insns, "test_fwcheck"))
                 .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
         }

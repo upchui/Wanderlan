@@ -770,7 +770,7 @@ impl Relay {
                     && !plain
                     && attached.contains(&p)
                     && legs.ready(p)
-                    && splitter.is_some_and(|s| !s.tripped(p))
+                    && splitter.is_some_and(|s| !s.tripped(p) && !s.full(p))
             };
             let ipv6 = |p: Ipv4Addr| legs.takes_ipv6(p) == Some(true);
             if i.tick(
@@ -1037,6 +1037,7 @@ impl Relay {
             .splitter
             .as_ref()
             .is_some_and(|s| s.tripped(peer));
+        let full = self.inner.splitter.as_ref().is_some_and(|s| s.full(peer));
         let degraded = pool.degraded.is_some();
         let why = if ready {
             pool.degraded.map(|d| format!("degraded: {d}"))
@@ -1045,6 +1046,10 @@ impl Relay {
         } else {
             Some(match pool.failed {
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
+                _ if full => {
+                    "as many splits and legs with the peer as one may have: new connections pass unsplit"
+                        .to_string()
+                }
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
                 _ if pool.lacking > 0 && pool.settled == 0 && !degraded => format!(
                     "warm legs lack a lane's subflow ({} in a row){}",
@@ -1118,6 +1123,7 @@ impl Relay {
             rx_bytes: count.back,
             warm: u64::try_from(warm).unwrap_or(u64::MAX),
             replaced: pool.replaced,
+            capped: pool.capped,
             cap_bytes: caps.map(|c| c.cap),
             rate_bps: caps.map(|c| c.rate.saturating_mul(8)),
             rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),

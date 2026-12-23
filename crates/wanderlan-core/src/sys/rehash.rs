@@ -166,7 +166,7 @@ mod tests {
                 emit(&mut a, Access::Helper, &rehash, next);
                 a.bind(next);
                 a.exit();
-                let insns = a.finish();
+                let insns = a.finish().unwrap();
                 for port in ports {
                     assert!(
                         insns.iter().any(|i| i.imm == be16(port)),
@@ -194,7 +194,7 @@ mod tests {
         emit(&mut a, Access::Direct, &empty, next);
         a.bind(next);
         a.exit();
-        assert_eq!(a.finish().len(), 1);
+        assert_eq!(a.finish().unwrap().len(), 1);
     }
 
     /// The tests that need a real kernel (see the tests of
@@ -229,7 +229,7 @@ mod tests {
             a.bind(next);
             a.ldx(Size::W, R0, R6, SKB_HASH);
             a.exit();
-            a.finish()
+            a.finish().unwrap()
         }
 
         /// An Ethernet frame for this host with IPv4 (`options` words of

@@ -2558,10 +2558,15 @@ mod tests {
             }
         }
 
-        /// The program of `spec` with the maps `maps`, each frame first
-        /// tagged with VLAN `vid` in its metadata (as the bridge leaves it;
-        /// a test run's frame has none).
-        pub(super) fn program(spec: &HookSpec, maps: &KernelMaps, vid: Option<u16>) -> Vec<Insn> {
+        /// The program of `spec` with the maps `maps` and `more` (in the
+        /// same pass), each frame first tagged with VLAN `vid` in its
+        /// metadata (as the bridge leaves it; a test run's frame has none).
+        pub(super) fn program(
+            spec: &HookSpec,
+            maps: &KernelMaps,
+            vid: Option<u16>,
+            more: &[(i32, i32)],
+        ) -> Vec<Insn> {
             let mut insns = Vec::new();
             if let Some(vid) = vid {
                 let mut a = Asm::default();
@@ -2570,20 +2575,19 @@ mod tests {
                 a.movi(R3, i32::from(vid));
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
-                insns = a.finish();
+                insns = a.finish().unwrap();
             }
             insns.extend(hookgen::program(spec));
             let fds = maps.fds();
-            let placed = set_maps(
-                &mut insns,
-                &[
-                    (MAP_CONN, fds.conn.as_raw_fd()),
-                    (MAP_TUN_CTL, fds.ctl.as_raw_fd()),
-                    (MAP_TUN_STAT, fds.stat.as_raw_fd()),
-                    (MAP_TUN_ZEROS, fds.zeros.as_raw_fd()),
-                    (MAP_TUN_FLY, fds.fly.as_raw_fd()),
-                ],
-            );
+            let mut all = vec![
+                (MAP_CONN, fds.conn.as_raw_fd()),
+                (MAP_TUN_CTL, fds.ctl.as_raw_fd()),
+                (MAP_TUN_STAT, fds.stat.as_raw_fd()),
+                (MAP_TUN_ZEROS, fds.zeros.as_raw_fd()),
+                (MAP_TUN_FLY, fds.fly.as_raw_fd()),
+            ];
+            all.extend_from_slice(more);
+            let placed = set_maps(&mut insns, &all).unwrap();
             assert!(placed > 0);
             insns
         }
@@ -2623,7 +2627,7 @@ mod tests {
                         access,
                         ..HookSpec::measuring(direction)
                     };
-                    let insns = program(&spec, &maps, vid);
+                    let insns = program(&spec, &maps, vid, &[]);
                     let load = || crate::sys::bpf::load(&insns, "test_pacer");
                     if perfmon {
                         restricted_perfmon(load)
@@ -2760,8 +2764,7 @@ mod tests {
                     pacer_lanes: Some(lanes),
                     ..HookSpec::measuring(direction)
                 };
-                let mut insns = program(&spec, &maps, None);
-                set_maps(&mut insns, &[(MAP_LANES, pins.fd().as_raw_fd())]);
+                let insns = program(&spec, &maps, None, &[(MAP_LANES, pins.fd().as_raw_fd())]);
                 restricted(|| crate::sys::bpf::load(&insns, "test_pacer")).unwrap()
             };
             let rig = Rig {
@@ -2779,7 +2782,8 @@ mod tests {
             let mut a = Asm::default();
             a.call(GET_HASH_RECALC);
             a.exit();
-            let prog = restricted(|| crate::sys::bpf::load(&a.finish(), "test_hash")).unwrap();
+            let prog =
+                restricted(|| crate::sys::bpf::load(&a.finish().unwrap(), "test_hash")).unwrap();
             let (run, _) = test_run_skb(&prog, frame, &skb(Meta::default()), 1).unwrap();
             run.ret.max(1)
         }
@@ -2982,7 +2986,7 @@ mod tests {
                             access,
                             ..HookSpec::measuring(direction)
                         };
-                        let insns = program(&spec, &maps, None);
+                        let insns = program(&spec, &maps, None, &[]);
                         let load = || crate::sys::bpf::load_stats(&insns, "test_pacer");
                         let what = format!(
                             "{direction:?} {access:?}{}",
@@ -4805,8 +4809,8 @@ mod tests {
                             pacer_lanes: with,
                             ..HookSpec::measuring(direction)
                         };
-                        let mut insns = super::in_kernel::program(&spec, &maps, None);
-                        set_maps(&mut insns, &[(MAP_LANES, pins.fd().as_raw_fd())]);
+                        let lanes = [(MAP_LANES, pins.fd().as_raw_fd())];
+                        let insns = super::in_kernel::program(&spec, &maps, None, &lanes);
                         let load = || crate::sys::bpf::load(&insns, "test_pacer");
                         let prog = if perfmon {
                             restricted_perfmon(load)

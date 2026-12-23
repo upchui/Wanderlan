@@ -341,7 +341,7 @@ mod tests {
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(spec));
             insns
         }
@@ -400,7 +400,7 @@ mod tests {
                     .into_iter()
                     .map(|vid| {
                         let mut insns = tagged_first(&spec, vid);
-                        assert_eq!(set_maps(&mut insns, &fds), 4);
+                        assert_eq!(set_maps(&mut insns, &fds).unwrap(), 4);
                         (vid, crate::sys::bpf::load(&insns, "test_storm").unwrap())
                     })
                     .collect();

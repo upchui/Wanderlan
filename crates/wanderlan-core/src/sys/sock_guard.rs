@@ -94,12 +94,12 @@ impl Guard {
             .map_err(|e| format!("open {}: {e}", cgroup.display()))?;
         let maps = (own.fd(), plain.fd());
         let programs = [
-            (connect_program(netns, maps, false), INET4_CONNECT),
-            (connect_program(netns, maps, false), UDP4_SENDMSG),
-            (connect_program(netns, maps, true), INET6_CONNECT),
-            (connect_program(netns, maps, true), UDP6_SENDMSG),
-            (bind_program(netns, binds.fd()), INET4_POST_BIND),
-            (bind_program(netns, binds.fd()), INET6_POST_BIND),
+            (connect_program(netns, maps, false)?, INET4_CONNECT),
+            (connect_program(netns, maps, false)?, UDP4_SENDMSG),
+            (connect_program(netns, maps, true)?, INET6_CONNECT),
+            (connect_program(netns, maps, true)?, UDP6_SENDMSG),
+            (bind_program(netns, binds.fd())?, INET4_POST_BIND),
+            (bind_program(netns, binds.fd())?, INET6_POST_BIND),
         ];
         let mut links = Vec::with_capacity(programs.len());
         for (insns, kind) in programs {
@@ -192,7 +192,7 @@ fn connect_program(
     netns: u64,
     (own, plain): (BorrowedFd<'_>, BorrowedFd<'_>),
     v6: bool,
-) -> Vec<Insn> {
+) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let allow = a.label();
     let deny = a.label();
@@ -261,7 +261,7 @@ fn connect_program(
 
 /// The program after bind: a port in the map of wanderlan's ports is
 /// refused with `EADDRINUSE`.
-fn bind_program(netns: u64, binds: BorrowedFd<'_>) -> Vec<Insn> {
+fn bind_program(netns: u64, binds: BorrowedFd<'_>) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let allow = a.label();
     common(&mut a, netns, allow);

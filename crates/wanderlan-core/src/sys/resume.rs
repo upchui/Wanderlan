@@ -72,7 +72,7 @@ const HOST: u8 = 1;
 /// The program that answers with `snd_una` of the connection asked for: it
 /// returns 1 and has it in the frame, or 0 where there is no such connection
 /// (gone, or not established).
-pub(super) fn program() -> Vec<Insn> {
+pub(super) fn program() -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let (none, release, found) = (a.label(), a.label(), a.label());
     let (tuple, answer) = (-16i16, -24i16);
@@ -206,7 +206,7 @@ impl Resume {
     /// then runs without).
     #[allow(unsafe_code)]
     pub fn new() -> Result<Self, String> {
-        let prog = load_program(&program(), "wl_snd_una").map_err(|e: LoadError| e.to_string())?;
+        let prog = load_program(&program()?, "wl_snd_una").map_err(|e: LoadError| e.to_string())?;
         // SAFETY: plain arguments; the result is checked.
         let fd = unsafe {
             libc::socket(

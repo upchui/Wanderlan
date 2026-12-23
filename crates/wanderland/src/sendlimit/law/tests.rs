@@ -188,6 +188,9 @@ struct Path {
     /// (the bursts), and one with a line of its own behind that.
     first: Option<u8>,
     own: Option<(u8, f64)>,
+    /// The tunnel whose peer says that up to twice this share of what arrived
+    /// was lost, at random and whatever it sends.
+    lies: Option<(u8, f64)>,
     /// Nothing gets through until then, and the peers' daemons say nothing
     /// until then (s).
     dead: f64,
@@ -235,6 +238,7 @@ impl Path {
             held: (0.0, 0.0),
             first: None,
             own: None,
+            lies: None,
             dead: 0.0,
             silent: 0.0,
             delays: Delays::default(),
@@ -342,7 +346,12 @@ impl Path {
             if first.key().0 > (t * 1e9) as u64 {
                 break;
             }
-            let (k, at, packets) = first.remove();
+            let (k, at, mut packets) = first.remove();
+            if let Some((liar, share)) = self.lies
+                && liar == k
+            {
+                packets *= 1.0 - share * 2.0 * self.chance();
+            }
             self.senders.get_mut(&k).unwrap().arrived[at] += packets;
         }
     }
@@ -1004,6 +1013,75 @@ fn a_slow_line_of_one_tunnel_is_not_for_the_others_to_mend() {
         println!("{first} {:?} {:?}", p.limit(1), p.limit(2));
         assert!(first > 138.0, "{first}");
         assert!(p.limit(2).is_some_and(|l| (17.0..21.0).contains(&l)));
+    }
+}
+
+/// A tunnel whose peer says that it loses, whatever it sends, gets some of
+/// another's limit for as long as its check takes, and no longer: where the
+/// check ends with the loss at any rate, the other has its limit back.
+#[test]
+fn what_is_lent_for_a_loss_at_any_rate_is_given_back() {
+    let mut checked = 0;
+    for (on, off) in [(300.0, 0.0), (4.0, 16.0), (8.0, 30.0)] {
+        for share in [0.01, 0.03] {
+            let mut p = Path::new(100.0, 100e3, 0.0)
+                .with(1, Wants::Steady(150.0), Some(98.0))
+                .with(2, Wants::Steady(0.0), None);
+            p.run(10.0);
+            p.begin(2, Wants::Steady(15.0));
+            p.run(10.0);
+            let (from, got) = (p.now, p.senders[&1].got);
+            while p.now < from + 300.0 {
+                p.lies = ((p.now - from) % (on + off) < on).then_some((2, share));
+                let lent = p.law.lent.clone();
+                let n = p.said.len();
+                // (One look of the law.)
+                for _ in 0..ASK {
+                    p.step();
+                }
+                let random = p.said[n..]
+                    .iter()
+                    .any(|(_, k, s)| *k == 2 && matches!(s, Said::Random { .. }));
+                if let Some(lent) = lent.filter(|l| l.to == 2 && random) {
+                    checked += 1;
+                    let now = p.law.tunnels[&1].limit;
+                    println!(
+                        "{on} {share} at {:.1}: had {:?}, has {now:?}",
+                        p.now, lent.had
+                    );
+                    assert_eq!(now, lent.had, "{on} {share} at {:.1}: {:?}", p.now, p.said);
+                }
+            }
+            let a = (p.senders[&1].got - got) / 300.0 / MBIT;
+            println!("{on} {share}: {a:.1} Mbit/s beside it");
+            assert!(a > 82.0, "{on} {share}: {a}");
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// What another tunnel loses anyway, or its peer says it loses, is not what
+/// it gave way to a try with: the try goes on.
+#[test]
+fn what_another_loses_anyway_does_not_end_a_try() {
+    for (b, fair) in [(15.0, 84.0), (30.0, 68.5)] {
+        for share in [0.0, 0.05, 0.1] {
+            let mut p = Path::new(100.0, 100e3, 0.0)
+                .with(1, Wants::Steady(150.0), Some(98.0))
+                .with(2, Wants::Steady(0.0), None);
+            p.lies = Some((2, share));
+            p.run(10.0);
+            p.begin(2, Wants::Steady(b));
+            p.run(30.0);
+            let got = p.senders[&1].got;
+            p.run(120.0);
+            let a = (p.senders[&1].got - got) / 120.0 / MBIT;
+            println!(
+                "beside {b} that says it loses {share}: {a:.1} Mbit/s: {:?}",
+                p.limit(1)
+            );
+            assert!(a > fair * 0.93, "{b} {share}: {a}");
+        }
     }
 }
 

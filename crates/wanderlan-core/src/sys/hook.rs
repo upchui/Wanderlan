@@ -1019,7 +1019,7 @@ impl HookSpec {
         h.u8(dir_char(self.direction) as u8);
         self.tokens().bytes().for_each(|b| h.u8(b));
         h.u8(0);
-        match super::hookgen::assemble(self).try_finish() {
+        match super::hookgen::assemble(self).finish() {
             Ok(insns) => {
                 for insn in insns {
                     insn.bytes().into_iter().for_each(|b| h.u8(b));
