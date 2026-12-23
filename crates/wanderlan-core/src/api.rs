@@ -3283,6 +3283,11 @@ pub struct Status {
     /// an older daemon).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub box_interfaces: Vec<crate::boxif::status::BoxInterfaceStatus>,
+    /// Why other users of the box are not kept from the tunnels' inner
+    /// addresses and ports (no cgroup v2 hierarchy, a kernel without the
+    /// cgroup programs); none where they are, or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_problem: Option<String>,
 }
 
 /// The TCP congestion control of the box (`tcp_congestion`): the default

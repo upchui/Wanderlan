@@ -407,7 +407,8 @@ async fn teardown_removes_everything_we_created() {
     run(&net, &desired("heim")).await;
     net.take_calls();
     let changes = teardown(&net, |_| {}).await.unwrap();
-    assert_eq!(changes.len(), 4, "bridge and three tunnels");
+    assert_eq!(changes.len(), 5, "bridge, three tunnels and the table");
+    assert!(changes.contains(&Change::DeleteLearn));
     // The rules of the breakouts in Docker's chain go also without one in
     // place (they go in while one is configured).
     assert!(
@@ -1567,6 +1568,46 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
     );
 }
 
+/// A new floor of the guard of the path MTU (the paths measured anew)
+/// rewrites its rules alone, not the rest of the tables.
+#[tokio::test]
+async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
+    let all = |pmtu: u16| {
+        let mut runtime = Runtime::default();
+        for peer in ["buero", "haus2", "haus3"] {
+            runtime.pmtu.insert(peer.into(), pmtu);
+        }
+        derive(&config_from(NETWORK, "heim"), &runtime)
+    };
+    // (The clamping of the MSS follows the paths too: only the changes of
+    // the tables count here.)
+    let tables = |changes: Vec<Change>| -> Vec<Change> {
+        changes
+            .into_iter()
+            .filter(|c| c.to_string().contains("wanderlan)"))
+            .collect()
+    };
+    let net = fresh();
+    run(&net, &all(1500)).await;
+    // Within 8 bytes: nothing; more: the rules of the floor alone.
+    assert!(tables(run(&net, &all(1495)).await).is_empty());
+    let changes = tables(run(&net, &all(1400)).await);
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    assert!(
+        !changes.iter().any(|c| matches!(c, Change::SetLearn { .. })),
+        "the tables are not written anew: {text:#?}"
+    );
+    assert!(
+        matches!(&changes[..], [Change::SetPmtu { .. }]),
+        "{text:#?}"
+    );
+    assert!(
+        text[0].contains("path MTU of its ports below 1320 bytes"),
+        "{text:#?}"
+    );
+    assert!(tables(run(&net, &all(1400)).await).is_empty());
+}
+
 #[tokio::test]
 async fn mss_clamping_follows_measurements() {
     let net = fresh();
@@ -1586,11 +1627,15 @@ async fn mss_clamping_follows_measurements() {
         6,
         "both ways on each of the three tunnels: {text:#?}"
     );
+    // Nothing in the table bridge wanderlan; the floor of the path MTU
+    // (80 bytes below the path) in the table ip wanderlan.
     assert!(
-        changes
-            .iter()
-            .all(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. })),
-        "nothing in nftables: {text:#?}"
+        changes.iter().all(|c| match c {
+            Change::SetLearn { table } =>
+                table.shield.pmtu.as_ref().and_then(|g| g.floor) == Some(1320),
+            c => matches!(c, Change::AddClsact { .. } | Change::SetHook { .. }),
+        }),
+        "{text:#?}"
     );
     assert!(!net.state().nft_table);
     for direction in [Direction::Ingress, Direction::Egress] {
@@ -2435,7 +2480,9 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     // Its uplink learns where the client is, by the VNI of its tunnel.
     let learn = net.hook("eth0", Direction::Ingress).and_then(|h| h.learn);
     assert_eq!(learn.map(|l| l.ports), Some([(51822, [vni].into())].into()));
-    assert!(net.state().learn.is_none(), "no table: nothing to track");
+    let table = net.state().learn.unwrap().table;
+    assert!(table.notrack.is_empty(), "nothing to track");
+    assert_eq!(table.shield.plain, [51822].into());
     let index = net.link("vx-haus3").unwrap().index;
     assert!(!net.state().remotes.contains_key(&index));
 
@@ -2841,11 +2888,17 @@ async fn the_rules_of_an_older_version_go_once_the_programs_do_it() {
     assert!(left.holds(&server.learn), "{left:?}");
     assert_eq!(left.table.notrack, [51822].into());
     assert!(run(&net, &server).await.is_empty());
-    // Nothing to track: the table goes, also with what 1.1.x left.
+    // Nothing to track: only the shield is left, also of what 1.1.x left.
     let (net, server) = server_with_client(&Runtime::default()).await;
     run(&net, &server).await;
     net.add_old_learn(&server.learn);
-    assert_eq!(run(&net, &server).await, [Change::DeleteLearn]);
+    assert_eq!(
+        run(&net, &server).await,
+        [Change::SetLearn {
+            table: server.learn.exceptions()
+        }]
+    );
+    assert!(server.learn.exceptions().notrack.is_empty());
 }
 
 #[tokio::test]

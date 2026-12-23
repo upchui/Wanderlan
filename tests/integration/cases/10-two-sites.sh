@@ -85,6 +85,20 @@ check "the tunnel has the VNI of the two identities, the same at both ends ($k1)
 # (iproute2 6.15 prints the flag as text only with `-d -d`.)
 check "it sends a UDP checksum (it leaves by Ethernet, not by WireGuard)" \
   x site1 "ip -j -d link show dev \$(tun site2) | jq -e '.[0].linkinfo.info_data.udp_csum' >/dev/null"
+# Other users of the box do not get to the tunnels: not to site2's tunnel
+# port (the guard), and nothing the box sends to itself reaches its own
+# (nftables, root's packets too). Another port is open to all.
+nobody10() { x site1 "setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/$1'"; }
+check "site1 keeps other users from the tunnels (no problem with the guard)" \
+  x site1 "wanderlan status --json | jq -e '.guard_problem == null'"
+check "another user of site1 does not send to site2's tunnel port" eval '! nobody10 10.100.2.10/51822'
+check "nor to site1's own (wl plain 51822)" eval '! nobody10 127.0.0.1/51822'
+check "nor does root" x site1 "! bash -c 'echo x > /dev/udp/127.0.0.1/51822'"
+check "another user of site1 sends to another port of site2" nobody10 10.100.2.10/51899
+# ICMP that would lower the path MTU of its ports below the floor is
+# dropped (the floor follows the measured paths).
+check "site1 guards the path MTU of its ports (wl pmtu)" \
+  x site1 "nft list chain ip wanderlan wl-pmtu | grep -q 'comment \"wl pmtu [0-9]* ports\"'"
 # Written once the synced change is confirmed (a moment after it applies):
 # with every site identified, by their identities (format 3).
 wait_for 30 "site1's network.toml names both sites by their identities" \

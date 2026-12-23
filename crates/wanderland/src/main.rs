@@ -21,6 +21,7 @@ mod fdb_guard;
 mod files;
 mod former;
 mod fwcheck;
+mod guard;
 mod history;
 mod host;
 mod invites;
@@ -39,11 +40,13 @@ mod rawframe;
 mod reasm;
 mod relay;
 mod reseq;
+mod reserved;
 mod revisions;
 mod secure;
 mod sendlimit;
 mod shaping;
 mod shared_switch;
+mod sockdiag;
 mod sockopt;
 mod speedtest;
 mod stats;
@@ -169,6 +172,9 @@ fn main() -> ExitCode {
         compress_switch();
         headers_switch();
         bundle_switch();
+        // Before the daemon binds its ports: local users are kept from them
+        // and from the tunnels from the start.
+        guard::start();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

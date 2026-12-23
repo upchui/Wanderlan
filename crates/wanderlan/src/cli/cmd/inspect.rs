@@ -112,6 +112,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     for problem in &st.file_problems {
         println!("WARNING: files of the box: {problem}");
     }
+    if let Some(why) = &st.guard_problem {
+        println!("WARNING: other users of the box are not kept from the tunnels: {why}");
+    }
     if let Some(signatures) = &st.signatures {
         println!("{}", signatures.summary());
         for problem in &signatures.problems {

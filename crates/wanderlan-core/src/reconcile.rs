@@ -407,6 +407,10 @@ pub enum Change {
     /// Write the exceptions of connection tracking of the tunnels (table
     /// `ip wanderlan`), and remove what older versions had there.
     SetLearn { table: LearnTable },
+    /// Write the rules of the guard of the path MTU alone (a new floor or
+    /// other ports; their chain in the tables `ip wanderlan` and `ip6
+    /// wanderlan`), where all else of the tables holds.
+    SetPmtu { table: LearnTable },
     /// Delete the table `ip wanderlan`.
     DeleteLearn,
     /// Create the veth pair of a breakout.
@@ -511,6 +515,19 @@ fn vid_list(vids: impl IntoIterator<Item = u16>) -> String {
         let _ = set.insert_checked(i64::from(v));
     }
     set.to_string()
+}
+
+/// The floors of the guard of the path MTU in words: "1420 bytes over
+/// IPv4 and 1281 bytes over IPv6".
+fn pmtu_floors(shield: &crate::sys::nft_ip::Shield) -> String {
+    let floors: Vec<String> = [(&shield.pmtu, "IPv4"), (&shield.pmtu6, "IPv6")]
+        .into_iter()
+        .filter_map(|(g, family)| {
+            let floor = g.as_ref()?.floor(family == "IPv6");
+            Some(format!("{floor} bytes over {family}"))
+        })
+        .collect();
+    floors.join(" and ")
 }
 
 impl fmt::Display for Change {
@@ -752,10 +769,17 @@ impl fmt::Display for Change {
             Self::DelSwitch { dev, filter } => write!(f, "On {dev}: no longer {filter}"),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
-                let list = |ports: &BTreeSet<u16>| {
+                let list = |ports: BTreeSet<u16>| {
                     ports
                         .iter()
                         .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let devices = |dev: &String, lanes: &[String]| {
+                    std::iter::once(dev)
+                        .chain(lanes)
+                        .map(String::as_str)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
@@ -764,57 +788,91 @@ impl fmt::Display for Change {
                 } else {
                     "table ip wanderlan"
                 };
+                let mut parts = Vec::new();
                 if !table.guards.is_empty() {
                     let guards: Vec<String> = table
                         .guards
                         .iter()
-                        .map(|g| {
-                            let devs: Vec<&str> = std::iter::once(&g.dev)
-                                .chain(&g.lanes)
-                                .map(String::as_str)
-                                .collect();
-                            format!("UDP {} only from {}", g.port, devs.join(", "))
-                        })
+                        .map(|g| format!("UDP {} only from {}", g.port, devices(&g.dev, &g.lanes)))
                         .chain(table.frag_guards.iter().map(|g| {
-                            let devs: Vec<&str> = std::iter::once(&g.dev)
-                                .chain(&g.lanes)
-                                .map(String::as_str)
-                                .collect();
                             format!(
                                 "IPv4 fragments to {} only from {}",
                                 g.address,
-                                devs.join(", ")
+                                devices(&g.dev, &g.lanes)
                             )
                         }))
                         .collect();
-                    let notrack: BTreeSet<u16> =
-                        table.notrack.union(&table.notrack6).copied().collect();
-                    write!(
-                        f,
-                        "Guarding the tunnels inside WireGuard ({}){} ({tables})",
-                        guards.join(", "),
-                        if notrack.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                ", letting the tunnels on UDP {} skip connection tracking",
-                                list(&notrack)
-                            )
-                        }
-                    )
-                } else if table.has_v6() {
-                    write!(
-                        f,
-                        "Letting the client tunnels on UDP {} skip connection tracking (tables ip and ip6 wanderlan)",
-                        list(&table.notrack.union(&table.notrack6).copied().collect())
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Letting the client tunnels on UDP {} skip connection tracking (table ip wanderlan)",
-                        list(&table.notrack)
-                    )
+                    parts.push(format!(
+                        "guarding the tunnels inside WireGuard ({})",
+                        guards.join(", ")
+                    ));
                 }
+                let shield = &table.shield;
+                if shield.wireguard {
+                    parts.push("forwarding nothing into WireGuard".to_string());
+                }
+                let plain: BTreeSet<u16> = shield.plain.union(&shield.plain6).copied().collect();
+                if !plain.is_empty() {
+                    parts.push(format!(
+                        "keeping what the box sends to itself from the plain tunnels on UDP {}",
+                        list(plain)
+                    ));
+                }
+                if !shield.peers.is_empty() {
+                    let peers: Vec<String> = shield.peers.iter().map(ToString::to_string).collect();
+                    parts.push(format!(
+                        "keeping what the box forwards and other users send from the plain tunnels' peers at {}",
+                        peers.join(", ")
+                    ));
+                }
+                if !shield.ports.is_empty() {
+                    parts.push(format!(
+                        "keeping other users from sending from {}",
+                        list(shield.ports.clone())
+                    ));
+                }
+                if shield.pmtu.is_some() || shield.pmtu6.is_some() {
+                    parts.push(format!(
+                        "dropping ICMP that would lower the path MTU of its ports below {}",
+                        pmtu_floors(shield)
+                    ));
+                }
+                let senders: BTreeSet<u16> = shield.senders.iter().map(|s| s.port).collect();
+                if !senders.is_empty() {
+                    parts.push(format!(
+                        "taking only each peer's own tunnel at UDP {}",
+                        list(senders)
+                    ));
+                }
+                let notrack: BTreeSet<u16> = [
+                    &table.notrack,
+                    &table.notrack6,
+                    &table.notrack_out,
+                    &table.notrack_out6,
+                ]
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+                if !notrack.is_empty() {
+                    parts.push(format!(
+                        "letting the tunnels on UDP {} skip connection tracking",
+                        list(notrack)
+                    ));
+                }
+                write!(f, "{} ({tables})", crate::api::sentence(&parts.join(", ")))
+            }
+            Self::SetPmtu { table } => {
+                let tables = if table.has_v6() {
+                    "tables ip and ip6 wanderlan"
+                } else {
+                    "table ip wanderlan"
+                };
+                write!(
+                    f,
+                    "Dropping ICMP that would lower the path MTU of its ports below {} ({tables})",
+                    pmtu_floors(&table.shield)
+                )
             }
             Self::DeleteLearn => write!(f, "Deleting nftables table ip wanderlan"),
             Self::CreateVeth { router, port, .. } => write!(
@@ -1497,6 +1555,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         Some(_) if exceptions.is_empty() => vec![Change::DeleteLearn],
         _ if exceptions.is_empty() => Vec::new(),
         Some(have) if have.holds(&desired.learn) => Vec::new(),
+        Some(have) if have.holds_but_pmtu(&desired.learn) => {
+            vec![Change::SetPmtu { table: exceptions }]
+        }
         _ => vec![Change::SetLearn { table: exceptions }],
     };
 
@@ -2434,6 +2495,7 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::DelSwitch { dev, filter } => net.del_switch(index_of(dev)?, *filter).await?,
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
+        Change::SetPmtu { table } => net.set_pmtu(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
         Change::CreateVeth { router, port, mac } => {
             // (A veth goes with its peer, also where a label fails.)
@@ -2536,7 +2598,12 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     let mut applied = Vec::new();
     // The table `ip wanderlan` only concerns connection tracking: the rest
     // goes on without it.
-    let is_nat = |c: &Change| matches!(c, Change::SetLearn { .. } | Change::DeleteLearn);
+    let is_nat = |c: &Change| {
+        matches!(
+            c,
+            Change::SetLearn { .. } | Change::SetPmtu { .. } | Change::DeleteLearn
+        )
+    };
     let mut nat_failed: Option<SysError> = None;
     // The breakout only concerns the internet of its VLANs: the rest goes
     // on without it (and its VLANs go through the tunnel). Where one of its

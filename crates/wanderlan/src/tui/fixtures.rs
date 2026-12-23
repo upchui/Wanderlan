@@ -267,6 +267,7 @@ pub fn status() -> Status {
             value: "bbr".into(),
             note: "set by wanderlan; was cubic, back when it stops".into(),
         }),
+        guard_problem: None,
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -370,6 +371,7 @@ pub fn unconfigured_status() -> Status {
         signatures: None,
         file_problems: Vec::new(),
         tcp_congestion: None,
+        guard_problem: None,
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),

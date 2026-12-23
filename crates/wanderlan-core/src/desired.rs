@@ -15,7 +15,7 @@ use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::hook::BundlePeer;
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
-use crate::sys::nft_ip::{FragGuard, Guard};
+use crate::sys::nft_ip::{FragGuard, Guard, PmtuGuard, Senders, Shield, pmtu_floor};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -1383,6 +1383,87 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             lanes: g.lanes.clone(),
         })
         .collect();
+    // What else keeps the tunnels: the WireGuard devices from what the box
+    // forwards, the plain tunnels' sockets from what it sends to itself.
+    let plain: BTreeSet<u16> = tunnels
+        .iter()
+        .filter(|t| !t.encap.wireguard)
+        .map(|t| t.params.port)
+        .collect();
+    let (plain, plain6) = if family.is_v6() {
+        (BTreeSet::new(), plain)
+    } else {
+        (plain, BTreeSet::new())
+    };
+    // At the inner port only the peers' own tunnels: each from its inner
+    // address with the VNI of its tunnel.
+    let peers: BTreeMap<Ipv4Addr, u32> = tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .filter_map(|t| match t.remote {
+            Some(SocketAddr::V4(at)) => Some((*at.ip(), t.params.vni)),
+            _ => None,
+        })
+        .collect();
+    let senders = (!peers.is_empty())
+        .then_some(Senders {
+            port: inner_port,
+            address: inner,
+            peers,
+        })
+        .into_iter()
+        .collect();
+    // ICMP that would lower the path MTU of the box's sockets below what
+    // the paths to the peers take: the lowest floor of the peers, for the
+    // ports of the network; a peer not measured yet counts with the
+    // default (none at all: the default).
+    let v6 = family.is_v6();
+    let floors: Vec<Option<u16>> = tunnels
+        .iter()
+        .map(|t| runtime.pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)))
+        .collect();
+    let floor = floors.iter().any(Option::is_some).then(|| {
+        floors
+            .iter()
+            .map(|f| f.unwrap_or(PmtuGuard::default().floor(v6)))
+            .min()
+            .unwrap_or_default()
+    });
+    let mut ports: BTreeSet<u16> = [cfg.control_port(), tunnel_port].into();
+    if encrypted {
+        ports.insert(wg_port);
+    }
+    ports.extend(lanes.iter().map(|l| l.listen_port));
+    // No socket of another user than root sends from one of the ports of
+    // wanderlan (those of the lane relay's legs too), and nothing the box
+    // forwards or another user sends reaches a plain tunnel's peer at its
+    // port: also where the cgroup programs are missing.
+    let mut own_ports = ports.clone();
+    if encrypted {
+        own_ports.insert(inner_port);
+    }
+    own_ports.extend(crate::relay::PORTS);
+    let plain_peers: BTreeSet<SocketAddr> = tunnels
+        .iter()
+        .filter(|t| !t.encap.wireguard)
+        .filter_map(|t| t.remote)
+        .collect();
+    let pmtu = (!tunnels.is_empty()).then_some(PmtuGuard { ports, floor });
+    let (pmtu, pmtu6) = if family.is_v6() {
+        (None, pmtu)
+    } else {
+        (pmtu, None)
+    };
+    let shield = Shield {
+        wireguard: encrypted,
+        plain,
+        plain6,
+        peers: plain_peers,
+        ports: own_ports,
+        senders,
+        pmtu,
+        pmtu6,
+    };
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
     let whole: BTreeSet<String> = whole_split.keys().cloned().collect();
@@ -1485,6 +1566,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             fixed,
             guards,
             frag_guards,
+            shield,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
@@ -2994,18 +3076,15 @@ mod tests {
             ..Runtime::default()
         };
         // By default (`clients`) a server without clients tracks them.
-        assert!(derive(&config("heim"), &tracked).learn.is_empty());
+        let tracks = |d: &Desired| d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty();
+        assert!(tracks(&derive(&config("heim"), &tracked)));
         // `all`: servers among each other, in and out.
         let mut all = config("heim");
         all.local.skip_conntrack = ConntrackSkip::All;
         let d = derive(&all, &tracked);
         assert_eq!(d.learn.notrack, BTreeSet::from([51822]));
         assert_eq!(d.learn.notrack_out, BTreeSet::from([51822]));
-        assert!(
-            derive(&config("heim"), &Runtime::default())
-                .learn
-                .is_empty()
-        );
+        assert!(tracks(&derive(&config("heim"), &Runtime::default())));
         // A client keeps it for its uplink.
         let cfg = match load(NETWORK_CLIENTS, "self = \"nat1\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -3016,8 +3095,7 @@ mod tests {
         };
         let mut cfg = cfg;
         cfg.local.skip_conntrack = ConntrackSkip::All;
-        let d = derive(&cfg, &tracked);
-        assert!(d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty());
+        assert!(tracks(&derive(&cfg, &tracked)));
         // A site with clients: their tunnels by default, none with `off`.
         let mut heim = match load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -3032,6 +3110,124 @@ mod tests {
         );
         heim.local.skip_conntrack = ConntrackSkip::Off;
         assert!(derive(&heim, &tracked).learn.notrack.is_empty());
+    }
+
+    #[test]
+    fn the_tunnels_are_kept_from_what_the_box_forwards_and_sends_itself() {
+        // Plain tunnels: their port, whatever connection tracking does.
+        let plain = derive(&config("heim"), &Runtime::default()).learn;
+        assert_eq!(
+            plain.shield,
+            Shield {
+                plain: [51822].into(),
+                peers: ["10.8.0.2:51822", "10.8.0.11:51822", "10.8.0.12:51822"]
+                    .iter()
+                    .map(|p| p.parse().unwrap())
+                    .collect(),
+                ports: [51821, 51822, 51824, 51825, 51826, 51827].into(),
+                pmtu: Some(PmtuGuard {
+                    ports: [51821, 51822].into(),
+                    floor: None,
+                }),
+                ..Shield::default()
+            }
+        );
+        assert!(plain.has_v4() && plain.notrack.is_empty());
+        // Encrypted ones: nothing forwarded into WireGuard, no plain port.
+        let Loaded::Configured(mut cfg) =
+            load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
+                .unwrap()
+                .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
+        assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
+        assert!(shield.peers.is_empty(), "{shield:?}");
+        assert!(
+            shield
+                .ports
+                .is_superset(&[51821, 51822, 51823, 51824].into())
+        );
+    }
+
+    #[test]
+    fn the_path_mtu_of_the_ports_stays_above_a_floor() {
+        // The control and tunnel ports; no floor before a measurement.
+        let ports = |pmtu: &Option<PmtuGuard>| pmtu.as_ref().map(|g| (g.ports.clone(), g.floor));
+        let plain = derive(&config("heim"), &Runtime::default()).learn.shield;
+        assert_eq!(ports(&plain.pmtu), Some(([51821, 51822].into(), None)));
+        assert_eq!(plain.pmtu6, None);
+        // 80 bytes below the narrowest path measured to a peer (each one
+        // measured).
+        let measured = Runtime {
+            pmtu: [
+                ("buero".into(), 1500),
+                ("haus2".into(), 1400),
+                ("haus3".into(), 1500),
+            ]
+            .into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &measured).learn.shield;
+        assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // With encrypted tunnels the WireGuard port too.
+        let mut cfg = config("heim");
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "buero".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &measured)).learn.shield;
+        assert_eq!(
+            ports(&shield.pmtu),
+            Some(([51821, 51822, 51823].into(), Some(1320)))
+        );
+    }
+
+    #[test]
+    fn a_peer_without_a_measurement_keeps_the_default_floor() {
+        // buero measured at 9000, haus2 not yet: haus2's genuine messages
+        // (its path may be 1280) pass, the floor is the default.
+        let one = Runtime {
+            pmtu: [("buero".into(), 9000)].into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &one).learn.shield;
+        assert_eq!(shield.pmtu.map(|g| g.floor(false)), Some(1280));
+    }
+
+    #[test]
+    fn each_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
+        let mut cfg = config("heim");
+        for peer in ["buero", "haus2"] {
+            cfg.network
+                .set_tunnel_encrypted("heim".into(), peer.into(), true);
+        }
+        let runtime = keyed(&cfg, &Runtime::default());
+        // From the inner address of each peer, with the VNI of the tunnel
+        // to it (as the peer derives both), to that of this box.
+        let peer = |site: &str| {
+            let id = SiteId::from(site);
+            (topology::inner_address(&id), runtime.vnis[&id])
+        };
+        let shield = derive(&cfg, &runtime).learn.shield;
+        assert_eq!(
+            shield.senders,
+            [Senders {
+                port: 51824,
+                address: topology::inner_address(&SiteId::from("heim")),
+                peers: [peer("buero"), peer("haus2")].into(),
+            }]
+            .into()
+        );
+        // Only the encrypted ones; none without.
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "haus2".into(), false);
+        let senders = derive(&cfg, &runtime).learn.shield.senders;
+        let peers: Vec<_> = senders.iter().map(|s| s.peers.clone()).collect();
+        assert_eq!(peers, [[peer("buero")].into()]);
+        let plain = derive(&config("heim"), &runtime).learn.shield;
+        assert!(plain.senders.is_empty());
     }
 
     #[test]
@@ -4084,9 +4280,10 @@ mod tests {
             Some(&1426),
             "not measured: as large as an interface of 1500"
         );
-        // Connection tracking: the table ip6.
+        // Connection tracking and the plain tunnels' port: the table ip6.
         assert!(!d.learn.has_v4());
         assert_eq!(d.learn.notrack6, [51822].into());
+        assert_eq!(d.learn.shield.plain6, [51822].into());
         assert_eq!(d.learn.notrack_out6, [51822].into());
         // An IPv4 peer in it (an invalid file): no tunnel.
         let mut mixed = cfg.clone();

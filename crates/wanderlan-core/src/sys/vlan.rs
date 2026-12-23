@@ -672,6 +672,44 @@ mod tests {
             });
         }
 
+        /// A program replaced by another on the same interface counts on
+        /// where the one before stopped: the counters are the daemon's,
+        /// by interface and kind, and go only where the interface has no
+        /// counting program any more.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        fn a_replaced_program_counts_on() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let (a, _b) = pair(&net, "wlra", "wlrb").await;
+                vlans(&net, "wlra", &[30, 40]).await;
+                net.add_clsact(a).await.unwrap();
+                let drop40 = HookSpec {
+                    count: true,
+                    ..spec(Direction::Egress, &[(40, TcAction::Drop)])
+                };
+                net.set_hook(a, &drop40).await.unwrap();
+                send_dropped(&on(&net, "wlra", 40).await, &frame(1));
+                let other = HookSpec {
+                    count: true,
+                    ..spec(
+                        Direction::Egress,
+                        &[(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+                    )
+                };
+                net.set_hook(a, &other).await.unwrap();
+                send_dropped(&on(&net, "wlra", 40).await, &frame(2));
+                assert_eq!(
+                    net.hook_counts()
+                        .await
+                        .unwrap()
+                        .get(&(a, Count::MappedDropOut)),
+                    Some(&2)
+                );
+                net.delete_link(a).await.unwrap();
+            });
+        }
+
         /// The filter of an older version in the place of the program
         /// (`wl-vlan …`, at the end `TC_ACT_OK`) is replaced in place: a
         /// frame is never translated twice. A filter of someone else after

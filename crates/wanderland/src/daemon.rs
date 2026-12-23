@@ -51,7 +51,7 @@ use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::hook;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
-use wanderlan_core::sys::nft_ip::LearnOps as _;
+use wanderlan_core::sys::nft_ip::{LearnOps as _, PmtuDrops};
 use wanderlan_core::sys::observe::ObserveOps as _;
 use wanderlan_core::sys::pacer::PacerMaps;
 use wanderlan_core::sys::shape::{Owner, RootQdisc, ShapeState};
@@ -630,6 +630,9 @@ struct Controller {
     path_mtus: BTreeMap<SiteId, pmtu::Recovery>,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
+    /// What keeps local users from the tunnels and cannot, as told last
+    /// ([`crate::guard::problem`]).
+    guard_told: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
     /// does instead (see [`Self::follow_own_address`]).
     address_problem: Option<String>,
@@ -671,6 +674,9 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
+    /// The ICMP messages the guard of the path MTU dropped, as the rounds
+    /// read them ([`Self::watch_pmtu`]).
+    pmtu: PmtuWatch,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -1007,6 +1013,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1059,6 +1066,13 @@ pub async fn run(args: Args) -> Result<()> {
     for problem in &problems {
         warn!("{problem}");
     }
+    // Local users are kept from the ports the files name before a network
+    // binds one (the first reconcile gives the guard all it keeps).
+    crate::guard::hold(
+        found
+            .iter()
+            .flat_map(|(name, _)| crate::guard::ports_in_files(&layout.paths(name))),
+    );
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
@@ -1223,6 +1237,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::tuning::restore_all();
         crate::congestion::restore_all();
         crate::reasm::restore_all();
+        crate::reserved::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1246,6 +1261,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_all();
     crate::congestion::restore_all();
     crate::reasm::restore_all();
+    crate::reserved::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -1462,6 +1478,7 @@ impl Controller {
             path_mtus: BTreeMap::new(),
             applied_key: None,
             last_error: None,
+            guard_told: None,
             address_problem: None,
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
@@ -1483,6 +1500,7 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
+            pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
@@ -2075,6 +2093,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result.and(boxes)
@@ -4311,7 +4330,6 @@ impl Controller {
                 return;
             }
         };
-        let learned = wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
             return;
         };
@@ -4327,6 +4345,18 @@ impl Controller {
                 ))
             })
             .collect();
+        // Where their control traffic comes from (confirmed by a challenge).
+        let control_at: BTreeMap<String, IpAddr> = clients
+            .iter()
+            .filter_map(|(peer, tunnel)| {
+                Some((
+                    (*tunnel).to_string(),
+                    self.control_endpoints.get(peer)?.ip(),
+                ))
+            })
+            .collect();
+        let learned =
+            wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules, &control_at);
         let mut endpoints = BTreeMap::new();
         for (peer, tunnel) in &clients {
             // A client (its tunnel is there only with its key) proves where
@@ -4348,11 +4378,22 @@ impl Controller {
                         self.endpoint_seen.insert(*peer, at);
                     }
                 }
+                // The last endpoint stays where it is at the address of the
+                // control traffic (keepalives from elsewhere prove nothing).
                 Err(wanderlan_core::nat::NatProblem::OtherAddress(ip)) => {
                     self.error_once(format!(
                         "The tunnel packets of client \"{}\" come from {ip}, its control traffic from another address; not used",
                         network.label(*peer)
                     ));
+                    let at = control_at.get(*tunnel).map(|ip| ip.to_canonical());
+                    if let Some(addr) = self
+                        .runtime
+                        .endpoints
+                        .get(peer)
+                        .filter(|a| Some(a.ip().to_canonical()) == at)
+                    {
+                        endpoints.insert(*peer, *addr);
+                    }
                 }
                 // Nothing learned (yet, or expired), or not proven yet (the
                 // client answers a challenge within seconds): the last
@@ -4779,6 +4820,8 @@ impl Controller {
         self.tell_table().await;
         self.tell_bundles();
         self.watch_storms().await;
+        self.watch_pmtu().await;
+        self.watch_guard();
         if let Err(e) = result {
             let msg = e.to_string();
             if self.last_error.as_deref() != Some(msg.as_str()) {
@@ -4787,6 +4830,22 @@ impl Controller {
             }
             self.last_error = Some(msg);
         }
+    }
+
+    /// Tells a new reason why local users are not kept from the tunnels
+    /// (a failed sweep, a port another user holds, ports not reserved), as a
+    /// warning; the status has it ([`crate::guard::problem`]).
+    fn watch_guard(&mut self) {
+        let problem = crate::guard::problem();
+        if let Some(p) = problem
+            .as_ref()
+            .filter(|p| self.guard_told.as_ref() != Some(*p))
+        {
+            self.events.warn(format!(
+                "Other users of the box are not kept from the tunnels: {p}"
+            ));
+        }
+        self.guard_told = problem;
     }
 
     /// The slots of the table of the compression
@@ -6296,6 +6355,28 @@ impl Controller {
         }
     }
 
+    /// The ICMP messages that would have lowered the path MTU of the box's
+    /// ports below the floor ([`wanderlan_core::sys::nft_ip::PmtuGuard`]):
+    /// where more were dropped, the paths to the peers are measured again
+    /// (one that got narrower than the floor would be dropped too), at most
+    /// once in [`PMTU_AGAIN`] ([`PmtuWatch`]).
+    async fn watch_pmtu(&mut self) {
+        let drops = match self.sys.pmtu_drops().await {
+            Ok(drops) => drops,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        if let Some(n) = self.pmtu.feed(drops, std::time::Instant::now()) {
+            info!(
+                "{n} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again"
+            );
+            self.generation += 1;
+            self.publish();
+        }
+    }
+
     /// Keeps `links` as read now (`None`: forgets those kept), by a
     /// reconcile that started when the link watch's count was `generation`
     /// (`None`: not known, they are not kept beyond `max_age` for
@@ -7029,9 +7110,77 @@ fn pacer_lanes(
         .collect()
 }
 
+/// The least time between two measurements of the paths that the drops of
+/// the guard of the path MTU ask for ([`PmtuWatch`]).
+const PMTU_AGAIN: Duration = Duration::from_secs(300);
+
+/// The drops of the guard of the path MTU as the rounds read them: where
+/// more were dropped, the paths are measured again, at most once in
+/// [`PMTU_AGAIN`]; what is dropped meanwhile asks for the next one. A
+/// forged message each round so costs a measurement every few minutes at
+/// most.
+#[derive(Debug, Default)]
+struct PmtuWatch {
+    /// The counters read last.
+    seen: PmtuDrops,
+    /// The drops since the last measurement asked for.
+    pending: u64,
+    /// When one was asked for last.
+    asked: Option<std::time::Instant>,
+}
+
+impl PmtuWatch {
+    /// The counters as read at `now` (written anew since the read before,
+    /// or lower than then: they count from 0): the drops since the last
+    /// measurement where the paths are to be measured again now.
+    fn feed(&mut self, drops: PmtuDrops, now: std::time::Instant) -> Option<u64> {
+        let new = if drops.written == self.seen.written {
+            drops
+                .dropped
+                .checked_sub(self.seen.dropped)
+                .unwrap_or(drops.dropped)
+        } else {
+            drops.dropped
+        };
+        self.seen = drops;
+        self.pending = self.pending.saturating_add(new);
+        if self.pending == 0
+            || self
+                .asked
+                .is_some_and(|at| now.duration_since(at) < PMTU_AGAIN)
+        {
+            return None;
+        }
+        self.asked = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {
+        let start = std::time::Instant::now();
+        let mut watch = PmtuWatch::default();
+        let drops = |dropped, written| PmtuDrops { dropped, written };
+        assert_eq!(watch.feed(drops(0, 1), start), None, "nothing dropped");
+        assert_eq!(watch.feed(drops(1, 1), start), Some(1));
+        // One more each round (30 s): told only after the pause, with all
+        // that came meanwhile.
+        let mut asked = Vec::new();
+        for round in 1..=12u64 {
+            let at = start + Duration::from_secs(30 * round);
+            asked.extend(watch.feed(drops(1 + round, 1), at).map(|n| (round, n)));
+        }
+        assert_eq!(asked, [(10, 10)]);
+        // New rules count from 0, also where they passed the count before.
+        let later = start + PMTU_AGAIN * 3;
+        assert_eq!(watch.feed(drops(2, 1), later), Some(4));
+        let later = later + PMTU_AGAIN;
+        assert_eq!(watch.feed(drops(5, 2), later), Some(5));
+    }
 
     /// A peer set anew at its restart that has not shaken hands since (its
     /// first handshake came before it knew this site's key) is set anew
@@ -7508,6 +7657,24 @@ mod tests {
     /// `control`), as it derives its desired state.
     fn derived_on_trunk0(name: &str, tag: char, vlans: &str, control: u16) -> desired::Desired {
         on_trunk(name, tag, vlans, control, "trunk0").1
+    }
+
+    /// The guard and the reserved ports take the control and tunnel ports
+    /// of every network of the box, not only those of the first one.
+    #[test]
+    fn the_guard_keeps_the_ports_of_every_network() {
+        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        let lab = derived_on_trunk0("lab", 'a', "60", 51830);
+        let merged =
+            wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
+        assert!(merged.has_ports("lab"));
+        let binds = crate::guard::wanted(&merged).binds;
+        for port in [home.control_port, home.tunnel_port] {
+            assert!(binds.contains(&port), "home {port} in {binds:?}");
+        }
+        for port in [lab.control_port, lab.tunnel_port] {
+            assert!(binds.contains(&port), "lab {port} in {binds:?}");
+        }
     }
 
     /// The configuration of network `name` of site1 with `vlans` on

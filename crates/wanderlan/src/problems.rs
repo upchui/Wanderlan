@@ -109,6 +109,13 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("left out: {}", status.conflicts.join("; ")),
         ));
     }
+    if let Some(why) = &status.guard_problem {
+        out.push(Problem::new(
+            Warning,
+            "guard",
+            format!("other users of the box are not kept from the tunnels: {why}"),
+        ));
+    }
     if !status.file_problems.is_empty() {
         out.push(Problem::new(
             Warning,

@@ -276,6 +276,15 @@ check "site3's lanes carried flows of natc1 (${before:-?} → ${after:-?} bytes)
 # refused.
 check "site3: the guard of the inner port lets in wlgx and its lanes, each by its name" \
   x site3 "nft -a list chain ip wanderlan pre | grep 'udp dport 51824' | grep -q 'wl guard 51824 wlgx,wlgx1,wlgx2'"
+check "site3: nothing is forwarded into a WireGuard device (wl forward)" \
+  x site3 "nft list chain ip wanderlan wl-forward | grep -q 'oifname \"wlg\\*\" drop'"
+check "site3: only root sends to the inner addresses, without IP options (wl users, wl options)" \
+  x site3 "nft list chain ip wanderlan wl-local | grep -q 'meta skuid != 0 drop' && nft list chain ip wanderlan wl-local | grep -q 'ip hdrlength != 5 drop'"
+check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
+  x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'ip daddr . ip saddr . @th,96,24 != {'"
+peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
+check "another user of site3 does not send to natc1's inner address (${peer3%/*})" \
+  x site3 "! setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/${peer3%/*}/51824'"
 check "site3: its lane devices carry the inner address of wlgx" \
   x site3 "a=\$(ip -4 -br a show dev wlgx | awk '{print \$3}'); [ -n \"\$a\" ] && ip -4 -br a show dev wlgx1 | grep -qF \"\$a\" && ip -4 -br a show dev wlgx2 | grep -qF \"\$a\""
 check "site3: no lane hands on to wlgx (no redirect)" \

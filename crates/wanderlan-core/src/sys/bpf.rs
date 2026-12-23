@@ -1069,7 +1069,11 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 /// new one.
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
-const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+/// A program's type and the attach type the kernel expects at its load
+/// (`BPF_PROG_TYPE_*`, `BPF_*`).
+pub(super) type Kind = (u32, u32);
+/// The programs on the interfaces (tc, TCX).
+const SCHED_CLS: Kind = (3, 0);
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
 /// or a longer one, the rest zero).
 pub(super) const ATTR_SIZE: usize = 128;
@@ -1777,13 +1781,18 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
 /// [`load`], with an error that tells a refusal of the verifier from other
 /// failures ([`LoadError::refused`]).
 pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
+    load_kind(insns, name, SCHED_CLS)
+}
+
+/// [`load_program`] for a program of another `kind`.
+pub(super) fn load_kind(insns: &[Insn], name: &str, kind: Kind) -> Result<OwnedFd, LoadError> {
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
-    let e = match prog_load(&code, name, None) {
+    let e = match prog_load(&code, name, kind, None) {
         Ok(fd) => return Ok(fd),
         Err(e) => e,
     };
     let mut log = vec![0u8; LOG_SIZE];
-    let again = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)));
+    let again = prog_load(&code, name, kind, Some((&mut log, BPF_LOG_STATS)));
     let text = String::from_utf8_lossy(&log);
     let lines: Vec<&str> = text
         .trim_end_matches('\0')
@@ -1854,12 +1863,13 @@ pub(super) fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
 fn prog_load(
     insns: &[u8],
     name: &str,
+    (prog_type, attach_type): Kind,
     log: Option<(&mut Vec<u8>, u32)>,
 ) -> std::io::Result<OwnedFd> {
     let license = c"Dual MIT/GPL";
     let name = &name.as_bytes()[..name.len().min(15)];
     let mut attr = [0u8; ATTR_SIZE];
-    put32(&mut attr, 0, BPF_PROG_TYPE_SCHED_CLS);
+    put32(&mut attr, 0, prog_type);
     put32(&mut attr, 4, u32::try_from(insns.len() / 8).unwrap_or(0));
     put64(&mut attr, 8, insns.as_ptr() as u64);
     put64(&mut attr, 16, license.as_ptr() as u64);
@@ -1869,6 +1879,7 @@ fn prog_load(
         put64(&mut attr, 32, log.as_mut_ptr() as u64);
     }
     attr[48..48 + name.len()].copy_from_slice(name);
+    put32(&mut attr, 68, attach_type);
     // SAFETY: `attr` is a zeroed `union bpf_attr` prefix of `ATTR_SIZE`
     // bytes for BPF_PROG_LOAD; the pointers in it (instructions, license,
     // log) refer to buffers that live for the duration of the call, with
@@ -1891,7 +1902,7 @@ fn prog_load(
 pub(super) fn load_stats(insns: &[Insn], name: &str) -> Result<(OwnedFd, String), String> {
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let mut log = vec![0u8; LOG_SIZE];
-    let fd = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)))
+    let fd = prog_load(&code, name, SCHED_CLS, Some((&mut log, BPF_LOG_STATS)))
         .map_err(|e| format!("load the BPF program: {e}"))?;
     let text = String::from_utf8_lossy(&log);
     // The rest of the line after `prefix`, and its first word.

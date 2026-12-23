@@ -34,6 +34,18 @@
 //! broadcast or multicast address (the socket is bound to 0.0.0.0 and takes
 //! those too). What the box forwards (it may route a LAN) passes.
 //!
+//! Base chains of their own ([`Shield`], written in a transaction of their
+//! own) keep the tunnels from what the cgroup programs of
+//! [`super::sock_guard`] do not see: nothing is forwarded into a WireGuard
+//! device, nothing the box sends to an inner address carries IP options or
+//! comes from a socket of another user than root, and nothing the box
+//! sends to itself reaches the port of a plain tunnel. At an inner port
+//! only the peers' own tunnels come in ([`Senders`]): WireGuard lets a peer
+//! send only from its inner address, but a VXLAN socket tells its tunnels
+//! apart by the VNI alone. ICMP that would lower the path MTU of the box's
+//! sockets below what the paths to the peers take is dropped
+//! ([`PmtuGuard`]).
+//!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
 //! and put the tunnel port back into the packets of the tunnels through NAT
@@ -46,7 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -85,6 +97,47 @@ const FRAG_CHAIN: &str = "wl-fragments";
 const FRAG_PREFIX: &str = "wl fguard ";
 /// Prefix of the sets of older versions, one per client.
 const SET_PREFIX: &str = "ep-";
+/// The base chain of [`Shield`] on what the box forwards.
+const FORWARD_CHAIN: &str = "wl-forward";
+/// The base chain of [`Shield`] on what the box sends.
+const LOCAL_CHAIN: &str = "wl-local";
+/// Comment of the rule that drops what would be forwarded into WireGuard.
+const FORWARD: &str = "wl forward";
+/// Comment of the rule that drops IP options to the inner addresses.
+const OPTIONS: &str = "wl options";
+/// Comment of the rule that keeps users other than root from the inner
+/// addresses.
+const USERS: &str = "wl users";
+/// Comment prefix of the rules that drop what the box sends to itself at
+/// the port of a plain tunnel: the port.
+const PLAIN_PREFIX: &str = "wl plain ";
+/// Comment of the rules that keep what the box forwards, and what users
+/// other than root send, from the peers of the plain tunnels.
+const PEERS: &str = "wl peers";
+/// Comment of the rule that keeps users other than root from sending from
+/// a port of wanderlan.
+const PORTS: &str = "wl ports";
+/// The inner addresses of the tunnels and of the relay's legs: 240.0.0.0/4
+/// but the limited broadcast, which is no address of a tunnel (as for the
+/// cgroup programs of [`super::sock_guard`]).
+const INNER: &str = "240.0.0.0-255.255.255.254";
+/// The base chain of [`Shield`] on what comes in to the box, after the
+/// reassembly of fragments.
+const INPUT_CHAIN: &str = "wl-input";
+/// Comment prefix of the rule of [`Senders`]: the inner port.
+const SENDERS_PREFIX: &str = "wl senders ";
+/// The base chain of [`PmtuGuard`] (input): its rules alone, so that a new
+/// floor rewrites them alone ([`pmtu_script`]).
+const PMTU_CHAIN: &str = "wl-pmtu";
+/// Comment prefix of the rules of [`PmtuGuard`]: the floor, then `ports`
+/// or `other`.
+const PMTU_PREFIX: &str = "wl pmtu ";
+/// How far the floor of [`PmtuGuard`] stays below the smallest path MTU
+/// measured to a peer.
+pub const PMTU_MARGIN: u16 = 80;
+/// The floor of [`PmtuGuard`] moves only by this much or more: a rule
+/// within it stays as written.
+pub const PMTU_STEP: u16 = 8;
 /// How long a learned endpoint stays without a new keepalive.
 pub const ENDPOINT_TIMEOUT_SECS: u32 = 90;
 /// Endpoints kept per client (a NAT that rebinds leaves the old one), as
@@ -191,7 +244,7 @@ impl Guard {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FragGuard {
     /// The address of the box inside WireGuard (of a network).
-    pub address: std::net::Ipv4Addr,
+    pub address: Ipv4Addr,
     /// Its WireGuard device.
     pub dev: String,
     /// Its lane devices that hand on what they decrypt where it comes in.
@@ -231,6 +284,278 @@ impl FragGuard {
     }
 }
 
+/// Who sends to an inner port (table `ip wanderlan`, chain
+/// [`INPUT_CHAIN`]): the packets to it pass where they come to the box's
+/// inner address from the inner address of a peer with the VNI of the
+/// tunnel to that peer (in the VXLAN header, 12 bytes into UDP); all
+/// others are dropped. WireGuard lets a peer send only from its own inner
+/// address, and the guard of the port ([`Guard`]) only what came out of
+/// WireGuard; without this a peer could still send into the tunnel to
+/// another peer, whose VNI the VXLAN socket takes from anyone. Checked
+/// after the reassembly (in fragments of a few bytes the VNI is past the
+/// first one); the relay's legs (TCP) and ICMP pass.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Senders {
+    /// The inner port of a network.
+    pub port: u16,
+    /// The inner address of the box in it.
+    pub address: Ipv4Addr,
+    /// The inner address of each peer with an encrypted tunnel, and the
+    /// VNI of that tunnel (never empty: a network without one has none).
+    pub peers: BTreeMap<Ipv4Addr, u32>,
+}
+
+impl Senders {
+    /// The rule (after `add rule <table> wl-input`).
+    fn rule(&self) -> String {
+        let elements: Vec<String> = self
+            .peers
+            .iter()
+            .map(|(peer, vni)| format!("{} . {peer} . {vni}", self.address))
+            .collect();
+        format!(
+            "udp dport {port} ip daddr . ip saddr . @th,96,24 != {{ {} }} drop comment \"{SENDERS_PREFIX}{port}\"",
+            elements.join(", "),
+            port = self.port
+        )
+    }
+
+    /// The senders of the inner port `port` (the comment of a rule) as
+    /// nftables lists that rule (JSON): its set of address, peer and VNI.
+    /// Anything else gives senders that are never wanted (no peers), so
+    /// that the rule is written anew.
+    fn from_rule(port: u16, rule: &serde_json::Value) -> Self {
+        let read = || {
+            let right = rule.get("expr")?.as_array()?.iter().find_map(|e| {
+                let m = e.get("match")?;
+                (m.get("op")?.as_str()? == "!=" && m.get("left")?.get("concat").is_some())
+                    .then(|| m.get("right"))?
+            })?;
+            let elements = match right.get("set") {
+                Some(set) => set.as_array()?.iter().collect(),
+                None => vec![right],
+            };
+            let mut address = None;
+            let mut peers = BTreeMap::new();
+            for element in elements {
+                let [to, from, vni] = element.get("concat")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                let to: Ipv4Addr = to.as_str()?.parse().ok()?;
+                if *address.get_or_insert(to) != to {
+                    return None;
+                }
+                let vni = match vni.as_str() {
+                    Some(hex) => u32::from_str_radix(hex.strip_prefix("0x")?, 16).ok()?,
+                    None => u32::try_from(vni.as_u64()?).ok()?,
+                };
+                peers.insert(from.as_str()?.parse().ok()?, vni);
+            }
+            Some(Self {
+                port,
+                address: address?,
+                peers,
+            })
+        };
+        read().unwrap_or(Self {
+            port,
+            address: Ipv4Addr::UNSPECIFIED,
+            peers: BTreeMap::new(),
+        })
+    }
+}
+
+/// The guard of the path MTU of the box's sockets (table of the family,
+/// chain [`INPUT_CHAIN`]): an ICMP "fragmentation needed" (ICMPv6 "packet
+/// too big") to the box that reports a path MTU below the floor is dropped
+/// where it quotes a UDP packet from one of `ports`, or one the box's
+/// sockets of wanderlan never send: neither TCP nor UDP, or with IP options
+/// or extension headers (where the rule would not find the port, and the
+/// kernel lowers the path MTU all the same). The kernel keeps the path MTU
+/// per destination: a forged message from anywhere lowered it towards a
+/// peer for every tunnel there for ten minutes. Each dropped message is
+/// counted ([`pmtu_drops`]): a real path that got narrower would be
+/// dropped too, so the daemon measures the paths again (at most once in a
+/// few minutes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PmtuGuard {
+    /// The UDP ports of the box's sockets of wanderlan: the control, tunnel,
+    /// WireGuard and lane ports of each network.
+    pub ports: BTreeSet<u16>,
+    /// The floor from the smallest path MTU measured to a peer
+    /// ([`pmtu_floor`]); `None` before one is measured (1280 bytes, 1281
+    /// over IPv6).
+    pub floor: Option<u16>,
+}
+
+impl PmtuGuard {
+    /// The floor written (over IPv6 with `v6`).
+    pub fn floor(&self, v6: bool) -> u16 {
+        self.floor.unwrap_or(if v6 { 1281 } else { 1280 })
+    }
+
+    /// The rules (after `add rule <table> wl-input`): what quotes a packet
+    /// the box's sockets of wanderlan never send, then what quotes their
+    /// ports. In the message: the reported MTU, then the quoted IP header
+    /// at byte 8 (version and length, protocol at byte 17, the next header
+    /// at byte 14 over IPv6), its UDP source port at byte 28 (48).
+    fn rules(&self, v6: bool) -> [String; 2] {
+        let floor = self.floor(v6);
+        let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
+        let ports = ports.join(", ");
+        let comment = |kind: &str| format!("counter drop comment \"{PMTU_PREFIX}{floor} {kind}\"");
+        if v6 {
+            let head = format!("icmpv6 type packet-too-big icmpv6 mtu < {floor}");
+            [
+                format!("{head} @th,112,8 != {{ 6, 17 }} {}", comment("other")),
+                format!(
+                    "{head} @th,112,8 17 @th,384,16 {{ {ports} }} {}",
+                    comment("ports")
+                ),
+            ]
+        } else {
+            let head = format!(
+                "icmp type destination-unreachable icmp code frag-needed icmp mtu < {floor}"
+            );
+            [
+                format!(
+                    "{head} @th,64,8 . @th,136,8 != {{ 69 . 6, 69 . 17 }} {}",
+                    comment("other")
+                ),
+                format!(
+                    "{head} @th,136,8 17 @th,224,16 {{ {ports} }} {}",
+                    comment("ports")
+                ),
+            ]
+        }
+    }
+
+    /// Takes over the ports of `other` (another network, over IPv6 with
+    /// `v6`) and its floor where that is lower; one without a measurement
+    /// counts with the default.
+    fn extend(&mut self, other: &Self, v6: bool) {
+        self.ports.extend(&other.ports);
+        if self.floor.is_some() || other.floor.is_some() {
+            self.floor = Some(self.floor(v6).min(other.floor(v6)));
+        }
+    }
+}
+
+/// The floor of [`PmtuGuard`] for the smallest path MTU `pmtu` measured to
+/// a peer: [`PMTU_MARGIN`] below it, at least 553 bytes (the kernel takes
+/// no less than 552 anyway) or over IPv6 1281, but never above the path
+/// itself (a report of the measured path MTU passes: an IPv6 path of 1280
+/// gets 1280).
+pub fn pmtu_floor(pmtu: u16, v6: bool) -> u16 {
+    pmtu.saturating_sub(PMTU_MARGIN)
+        .max(if v6 { 1281 } else { 553 })
+        .min(pmtu)
+}
+
+/// What nftables keeps from the tunnels beside the cgroup programs of
+/// [`super::sock_guard`], which see only the calls of local processes: in
+/// base chains of their own, written in a transaction of their own
+/// ([`shield_script`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shield {
+    /// There are WireGuard devices of wanderlan: nothing is forwarded into
+    /// one (`wlg*`), what the box sends to an inner address carries no IP
+    /// options (a source route would take it there past the programs), and
+    /// only root sends there (also where the programs are missing, and on
+    /// the subflows MPTCP opens on its own: they run the programs as root).
+    pub wireguard: bool,
+    /// The ports of the plain tunnels over IPv4: what the box sends to
+    /// itself there is dropped (their VXLAN sockets take every packet to
+    /// their port).
+    pub plain: BTreeSet<u16>,
+    /// The same over IPv6.
+    pub plain6: BTreeSet<u16>,
+    /// The peers of the plain tunnels, their address and tunnel port (of
+    /// both families): nothing the box forwards goes there (a peer takes
+    /// what comes from this box's address at its port as this box's), nor
+    /// what a socket of another user than root sends.
+    pub peers: BTreeSet<SocketAddr>,
+    /// The ports of wanderlan: nothing a socket of another user than root
+    /// sends leaves from one of them (one that took such a port where the
+    /// cgroup programs are missing cannot answer as wanderlan). Written
+    /// into each table that has other rules.
+    pub ports: BTreeSet<u16>,
+    /// Who sends to the inner ports, one per network with encrypted
+    /// tunnels.
+    pub senders: BTreeSet<Senders>,
+    /// The guard of the path MTU of the networks over IPv4.
+    pub pmtu: Option<PmtuGuard>,
+    /// The same over IPv6.
+    pub pmtu6: Option<PmtuGuard>,
+}
+
+impl Shield {
+    /// It has rules for the table `ip wanderlan`.
+    fn has_v4(&self) -> bool {
+        self.wireguard
+            || !self.plain.is_empty()
+            || self.peers.iter().any(SocketAddr::is_ipv4)
+            || !self.senders.is_empty()
+            || self.pmtu.is_some()
+    }
+
+    /// It has rules for the table `ip6 wanderlan`.
+    fn has_v6(&self) -> bool {
+        !self.plain6.is_empty()
+            || self.peers.iter().any(SocketAddr::is_ipv6)
+            || self.pmtu6.is_some()
+    }
+
+    /// Takes over the rules of `other` (another network).
+    fn extend(&mut self, other: &Self) {
+        self.wireguard |= other.wireguard;
+        self.plain.extend(&other.plain);
+        self.plain6.extend(&other.plain6);
+        self.peers.extend(&other.peers);
+        self.ports.extend(&other.ports);
+        self.senders.extend(other.senders.iter().cloned());
+        for (mine, theirs, v6) in [
+            (&mut self.pmtu, &other.pmtu, false),
+            (&mut self.pmtu6, &other.pmtu6, true),
+        ] {
+            match (mine.as_mut(), theirs) {
+                (Some(mine), Some(theirs)) => mine.extend(theirs, v6),
+                (None, Some(theirs)) => *mine = Some(theirs.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes the floors of `written` where the wanted ones are within
+    /// [`PMTU_STEP`] of them (the same ports): such a rule stays.
+    fn keep_floors(&mut self, written: &Self) {
+        let pairs = [
+            (&mut self.pmtu, &written.pmtu, false),
+            (&mut self.pmtu6, &written.pmtu6, true),
+        ];
+        for (want, have, v6) in pairs {
+            if let (Some(want), Some(have)) = (want.as_mut(), have)
+                && want.ports == have.ports
+                && want.floor(v6).abs_diff(have.floor(v6)) < PMTU_STEP
+            {
+                want.floor = have.floor;
+            }
+        }
+    }
+
+    /// Without the rules that look into the packets past their headers
+    /// (raw payload, which an older nftables may refuse): what is written
+    /// where nftables refuses the whole.
+    pub fn essential(&self) -> Self {
+        Self {
+            senders: BTreeSet::new(),
+            pmtu: None,
+            pmtu6: None,
+            ..self.clone()
+        }
+    }
+}
+
 /// A tunnel through NAT whose packets leave from the tunnel port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FixedRule {
@@ -266,6 +591,8 @@ pub struct LearnTable {
     pub guards: BTreeSet<Guard>,
     /// The guards of the fragments to the inner addresses (the same).
     pub frag_guards: BTreeSet<FragGuard>,
+    /// What else keeps the tunnels (both tables).
+    pub shield: Shield,
 }
 
 impl LearnTable {
@@ -280,11 +607,12 @@ impl LearnTable {
             || !self.notrack_out.is_empty()
             || !self.guards.is_empty()
             || !self.frag_guards.is_empty()
+            || self.shield.has_v4()
     }
 
     /// It has rules for the table `ip6 wanderlan`.
     pub fn has_v6(&self) -> bool {
-        !self.notrack6.is_empty() || !self.notrack_out6.is_empty()
+        !self.notrack6.is_empty() || !self.notrack_out6.is_empty() || self.shield.has_v6()
     }
 
     /// The VNIs of the learned clients by tunnel port: what the uplinks
@@ -298,7 +626,7 @@ impl LearnTable {
     }
 
     /// What goes into the table: the exceptions of connection tracking,
-    /// and the guards of the inner ports.
+    /// the guards of the inner ports and the shield.
     pub fn exceptions(&self) -> LearnTable {
         LearnTable {
             notrack: self.notrack.clone(),
@@ -307,6 +635,7 @@ impl LearnTable {
             notrack_out6: self.notrack_out6.clone(),
             guards: self.guards.clone(),
             frag_guards: self.frag_guards.clone(),
+            shield: self.shield.clone(),
             ..LearnTable::default()
         }
     }
@@ -321,6 +650,7 @@ impl LearnTable {
         self.fixed.extend(other.fixed.iter().copied());
         self.guards.extend(other.guards.iter().cloned());
         self.frag_guards.extend(other.frag_guards.iter().cloned());
+        self.shield.extend(&other.shield);
     }
 }
 
@@ -366,13 +696,24 @@ impl LearnState {
     /// (each table and each base chain there only with rules), and nothing
     /// older versions had there.
     pub fn holds(&self, want: &LearnTable) -> bool {
-        self.table == want.exceptions()
+        let mut want = want.exceptions();
+        want.shield.keep_floors(&self.table.shield);
+        self.table == want
             && self.gates.is_empty()
             && self.sets.is_empty()
             && !self.learn_chain
             && !self.empty_chain
             && self.ip == want.has_v4()
             && self.ip6 == want.has_v6()
+    }
+
+    /// [`Self::holds`] but for the rules of [`PmtuGuard`] (a new floor or
+    /// other ports): [`pmtu_script`] writes those alone.
+    pub fn holds_but_pmtu(&self, want: &LearnTable) -> bool {
+        let mut want = want.clone();
+        want.shield.pmtu.clone_from(&self.table.shield.pmtu);
+        want.shield.pmtu6.clone_from(&self.table.shield.pmtu6);
+        self.holds(&want)
     }
 
     /// Takes over what `other` read (the other table).
@@ -409,9 +750,17 @@ pub struct Seen {
 }
 
 /// The endpoints of the clients of `rules` (by the name of their tunnel),
-/// found by the tunnel port and VNI of their keepalives: the newest first,
-/// at most [`KEPT`] each, none older than [`ENDPOINT_TIMEOUT_SECS`].
-pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String, Vec<Learned>> {
+/// found by the tunnel port and VNI of their keepalives: those from the
+/// address the control traffic of the client comes from (`control`, by the
+/// name of its tunnel) first, then the others, each the newest first; at
+/// most [`KEPT`] each, none older than [`ENDPOINT_TIMEOUT_SECS`]. (Anyone
+/// may send a keepalive with the VNI of a client: those never push its own
+/// out.)
+pub fn endpoints(
+    seen: &[Seen],
+    rules: &BTreeSet<LearnRule>,
+    control: &BTreeMap<String, std::net::IpAddr>,
+) -> BTreeMap<String, Vec<Learned>> {
     let timeout = Duration::from_secs(ENDPOINT_TIMEOUT_SECS.into());
     let clients: BTreeMap<(u16, u32), &str> = rules
         .iter()
@@ -428,8 +777,9 @@ pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String,
                 .push(Learned { addr, age: s.age });
         }
     }
-    for learned in out.values_mut() {
-        learned.sort_by_key(|l| l.age);
+    for (client, learned) in &mut out {
+        let control = control.get(client).map(|ip| ip.to_canonical());
+        learned.sort_by_key(|l| (Some(l.addr.ip().to_canonical()) != control, l.age));
         learned.truncate(KEPT);
     }
     out
@@ -448,8 +798,16 @@ pub trait LearnOps: Send + Sync {
     /// table without rules.
     fn set_learn(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
 
+    /// Writes the rules of the guard of the path MTU of `table` alone, in a
+    /// transaction of their own ([`pmtu_script`]): all else holds.
+    fn set_pmtu(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
+
     /// Deletes the tables.
     fn delete_learn(&self) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// The ICMP messages the guard of the path MTU dropped so far
+    /// ([`pmtu_drops`]).
+    fn pmtu_drops(&self) -> impl Future<Output = SysResult<PmtuDrops>> + Send;
 
     /// The keepalives the programs of the uplinks saw within
     /// [`ENDPOINT_TIMEOUT_SECS`] (map [`LEARN_MAP`]); older ones are
@@ -582,6 +940,169 @@ fn family_script(
     }
 }
 
+/// The script that writes the rules of [`Shield`] into the tables
+/// [`learn_script`] keeps (each table with rules). Run after it, in a
+/// transaction of its own: where nftables refuses one of these rules, the
+/// guards and the exceptions stay in place. A chain that gets no rules
+/// goes after its flush.
+pub fn shield_script(table: &LearnTable) -> String {
+    let mut out = String::new();
+    if table.has_v4() {
+        shield_family(&mut out, "ip", &table.shield);
+    }
+    if table.has_v6() {
+        shield_family(&mut out, "ip6", &table.shield);
+    }
+    out
+}
+
+/// The part of [`shield_script`] for the table of `family`.
+fn shield_family(out: &mut String, family: &str, shield: &Shield) {
+    let t = format!("{family} {TABLE}");
+    // (WireGuard carries the inner addresses over IPv4 only.)
+    let v4 = family == "ip";
+    let wireguard = v4 && shield.wireguard;
+    let plain = if v4 { &shield.plain } else { &shield.plain6 };
+    let senders: Vec<&Senders> = shield
+        .senders
+        .iter()
+        .filter(|s| v4 && !s.peers.is_empty())
+        .collect();
+    let peers: Vec<String> = shield
+        .peers
+        .iter()
+        .filter(|p| p.is_ipv4() == v4)
+        .map(|p| format!("{} . {}", p.ip(), p.port()))
+        .collect();
+    let peers = (!peers.is_empty()).then(|| peers.join(", "));
+    let ports = (!shield.ports.is_empty()).then(|| {
+        let ports: Vec<String> = shield.ports.iter().map(u16::to_string).collect();
+        ports.join(", ")
+    });
+    let chains = [
+        (FORWARD_CHAIN, "forward", wireguard || peers.is_some()),
+        (
+            LOCAL_CHAIN,
+            "output",
+            wireguard || !plain.is_empty() || peers.is_some() || ports.is_some(),
+        ),
+        (INPUT_CHAIN, "input", !senders.is_empty()),
+    ];
+    for (chain, hook, _) in chains {
+        let _ = writeln!(
+            out,
+            "add chain {t} {chain} {{ type filter hook {hook} priority 0; policy accept; }}"
+        );
+    }
+    for (chain, _, _) in chains {
+        let _ = writeln!(out, "flush chain {t} {chain}");
+    }
+    for (chain, _, used) in chains {
+        if !used {
+            let _ = writeln!(out, "delete chain {t} {chain}");
+        }
+    }
+    if wireguard {
+        let _ = writeln!(
+            out,
+            "add rule {t} {FORWARD_CHAIN} oifname \"wlg*\" drop comment \"{FORWARD}\""
+        );
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} ip hdrlength != 5 drop comment \"{OPTIONS}\""
+        );
+        // (The box's own inner addresses are local: open to all. A socket
+        // without an owner, of the kernel, does not match.)
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} oifname != \"lo\" meta skuid != 0 drop comment \"{USERS}\""
+        );
+    }
+    if let Some(peers) = &peers {
+        let ip = if v4 { "ip" } else { "ip6" };
+        let _ = writeln!(
+            out,
+            "add rule {t} {FORWARD_CHAIN} {ip} daddr . udp dport {{ {peers} }} drop comment \"{PEERS}\""
+        );
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} {ip} daddr . udp dport {{ {peers} }} meta skuid != 0 drop comment \"{PEERS}\""
+        );
+    }
+    if let Some(ports) = &ports {
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} meta l4proto {{ tcp, udp }} th sport {{ {ports} }} meta skuid != 0 drop comment \"{PORTS}\""
+        );
+    }
+    // What the box sends to one of its own addresses leaves by `lo`.
+    for port in plain {
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} oifname \"lo\" udp dport {port} drop comment \"{PLAIN_PREFIX}{port}\""
+        );
+    }
+    for s in senders {
+        let _ = writeln!(out, "add rule {t} {INPUT_CHAIN} {}", s.rule());
+    }
+    pmtu_family(out, family, shield);
+}
+
+/// The script that writes the rules of [`PmtuGuard`] alone, into the
+/// tables there are ([`PMTU_CHAIN`]): a new floor or other ports, where
+/// all else holds ([`LearnState::holds_but_pmtu`]). [`shield_script`] has
+/// it at its end.
+pub fn pmtu_script(table: &LearnTable) -> String {
+    let mut out = String::new();
+    if table.has_v4() {
+        pmtu_family(&mut out, "ip", &table.shield);
+    }
+    if table.has_v6() {
+        pmtu_family(&mut out, "ip6", &table.shield);
+    }
+    out
+}
+
+/// The part of [`pmtu_script`] for the table of `family`.
+fn pmtu_family(out: &mut String, family: &str, shield: &Shield) {
+    let t = format!("{family} {TABLE}");
+    let v6 = family == "ip6";
+    let pmtu = if v6 { &shield.pmtu6 } else { &shield.pmtu };
+    let pmtu = pmtu.as_ref().filter(|g| !g.ports.is_empty());
+    let _ = writeln!(
+        out,
+        "add chain {t} {PMTU_CHAIN} {{ type filter hook input priority 0; policy accept; }}"
+    );
+    let _ = writeln!(out, "flush chain {t} {PMTU_CHAIN}");
+    match pmtu {
+        Some(guard) => {
+            for rule in guard.rules(v6) {
+                let _ = writeln!(out, "add rule {t} {PMTU_CHAIN} {rule}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "delete chain {t} {PMTU_CHAIN}");
+        }
+    }
+}
+
+/// The scripts of [`shield_script`] to try in turn: the whole, then (where
+/// it has rules that look into the packets) without those
+/// ([`Shield::essential`]), so that an nftables that refuses them keeps
+/// the rest.
+pub fn shield_scripts(table: &LearnTable) -> Vec<String> {
+    let mut out = vec![shield_script(table)];
+    let essential = table.shield.essential();
+    if essential != table.shield {
+        out.push(shield_script(&LearnTable {
+            shield: essential,
+            ..table.clone()
+        }));
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 /// How long one `nft` call may take (a stuck lock would block the
 /// reconciliation).
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -698,6 +1219,9 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
     // The base chains there, and the chains with rules (by family).
     let mut base = BTreeSet::new();
     let mut used = BTreeSet::new();
+    // The rules of the guard of the path MTU by family (IPv6 or not): their
+    // floors, kinds and ports.
+    let mut pmtu: BTreeMap<bool, PmtuRead> = BTreeMap::new();
     for object in value.get("nftables")?.as_array()? {
         if let Some(table) = object.get("table")
             && table.get("name").and_then(|n| n.as_str()) == Some(TABLE)
@@ -748,6 +1272,40 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 }
             } else if let Some(rule) = LearnRule::from_comment(comment) {
                 state.table.rules.insert(rule);
+            } else if let Some(port) = comment.strip_prefix(SENDERS_PREFIX)
+                && let Ok(port) = port.parse()
+                && !v6
+            {
+                let senders = Senders::from_rule(port, rule);
+                state.table.shield.senders.insert(senders);
+            } else if let Some(rest) = comment.strip_prefix(PMTU_PREFIX) {
+                // (Built before the rules had a chain of their own: written
+                // anew.)
+                if rule.get("chain").and_then(|c| c.as_str()) != Some(PMTU_CHAIN) {
+                    state.empty_chain = true;
+                }
+                let read = pmtu.entry(v6).or_default();
+                let mut parts = rest.split_whitespace();
+                read.floors
+                    .insert(parts.next().and_then(|f| f.parse().ok()));
+                let kind = parts.next().unwrap_or_default();
+                if kind == "ports" {
+                    read.ports.extend(quoted_ports(rule));
+                }
+                read.kinds.insert(kind.to_string());
+            } else if [FORWARD, OPTIONS, USERS].contains(&comment) && !v6 {
+                state.table.shield.wireguard = true;
+            } else if comment == PEERS {
+                state.table.shield.peers.extend(peers_of(rule));
+            } else if comment == PORTS {
+                state.table.shield.ports.extend(sport_set(rule));
+            } else if let Some(port) = comment.strip_prefix(PLAIN_PREFIX) {
+                let ports = if v6 {
+                    &mut state.table.shield.plain6
+                } else {
+                    &mut state.table.shield.plain
+                };
+                ports.extend(port.parse::<u16>().ok());
             }
         } else if let Some(set) = object.get("set")
             && let Some(name) = set.get("name").and_then(|n| n.as_str())
@@ -762,13 +1320,174 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             } else if name == FRAG_CHAIN {
                 state.frag_chain = true;
                 base.insert((family(chain), name.to_string()));
-            } else if name == CHAIN || name == OUT_CHAIN {
+            } else if [
+                CHAIN,
+                OUT_CHAIN,
+                FORWARD_CHAIN,
+                LOCAL_CHAIN,
+                INPUT_CHAIN,
+                PMTU_CHAIN,
+            ]
+            .contains(&name)
+            {
                 base.insert((family(chain), name.to_string()));
             }
         }
     }
     state.empty_chain = !base.is_subset(&used);
+    // Both rules with one floor, else written anew (never wanted: no
+    // ports).
+    for (v6, read) in pmtu {
+        let both = read.kinds.iter().eq(["other", "ports"]);
+        let guard = match read.floors.into_iter().collect::<Vec<_>>().as_slice() {
+            [Some(floor)] if both => PmtuGuard {
+                ports: read.ports,
+                floor: Some(*floor),
+            },
+            _ => PmtuGuard::default(),
+        };
+        if v6 {
+            state.table.shield.pmtu6 = Some(guard);
+        } else {
+            state.table.shield.pmtu = Some(guard);
+        }
+    }
     Some(state)
+}
+
+/// What [`parse_state`] reads of the rules of [`PmtuGuard`] in a table.
+#[derive(Debug, Default)]
+struct PmtuRead {
+    floors: BTreeSet<Option<u16>>,
+    kinds: BTreeSet<String>,
+    ports: BTreeSet<u16>,
+}
+
+/// The quoted source ports a rule of [`PmtuGuard`] matches, as nftables
+/// lists it (JSON): the set (or the one value) its 16 bits of raw payload
+/// are compared with.
+fn quoted_ports(rule: &serde_json::Value) -> BTreeSet<u16> {
+    let right = rule
+        .get("expr")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("match"))
+        .find(|m| {
+            m.get("left")
+                .and_then(|l| l.get("payload"))
+                .and_then(|p| p.get("len"))
+                .and_then(serde_json::Value::as_u64)
+                == Some(16)
+        })
+        .and_then(|m| m.get("right"));
+    let values = match right.and_then(|r| r.get("set")) {
+        Some(set) => set.as_array().cloned().unwrap_or_default(),
+        None => right.cloned().into_iter().collect(),
+    };
+    values
+        .iter()
+        .filter_map(serde_json::Value::as_u64)
+        .filter_map(|p| u16::try_from(p).ok())
+        .collect()
+}
+
+/// The elements of the set (or the one value) that the first match of a
+/// rule compares with whose left side passes `left`, as nftables lists the
+/// rule (JSON).
+fn set_of(
+    rule: &serde_json::Value,
+    left: impl Fn(&serde_json::Value) -> bool,
+) -> Vec<serde_json::Value> {
+    let right = rule
+        .get("expr")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("match"))
+        .find(|m| m.get("left").is_some_and(&left))
+        .and_then(|m| m.get("right"));
+    match right.and_then(|r| r.get("set")) {
+        Some(set) => set.as_array().cloned().unwrap_or_default(),
+        None => right.cloned().into_iter().collect(),
+    }
+}
+
+/// The peers a rule of [`PEERS`] keeps (address and port).
+fn peers_of(rule: &serde_json::Value) -> BTreeSet<SocketAddr> {
+    set_of(rule, |l| l.get("concat").is_some())
+        .iter()
+        .filter_map(|e| {
+            let [ip, port] = e.get("concat")?.as_array()?.as_slice() else {
+                return None;
+            };
+            let ip: std::net::IpAddr = ip.as_str()?.parse().ok()?;
+            Some(SocketAddr::new(ip, u16::try_from(port.as_u64()?).ok()?))
+        })
+        .collect()
+}
+
+/// The source ports a rule of [`PORTS`] keeps.
+fn sport_set(rule: &serde_json::Value) -> BTreeSet<u16> {
+    set_of(rule, |l| {
+        l.get("payload")
+            .and_then(|p| p.get("field"))
+            .and_then(|f| f.as_str())
+            == Some("sport")
+    })
+    .iter()
+    .filter_map(serde_json::Value::as_u64)
+    .filter_map(|p| u16::try_from(p).ok())
+    .collect()
+}
+
+/// The ICMP messages the rules of [`PmtuGuard`] dropped in the JSON of a
+/// table (their counters).
+fn pmtu_drops_of(json: &str) -> u64 {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value
+        .get("nftables")
+        .and_then(|n| n.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("rule"))
+        .filter(|r| {
+            r.get("comment")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.starts_with(PMTU_PREFIX))
+        })
+        .filter_map(|r| r.get("expr")?.as_array())
+        .flatten()
+        .filter_map(|e| e.get("counter")?.get("packets")?.as_u64())
+        .sum()
+}
+
+/// The writes of the rules of [`PmtuGuard`] by this process: each starts
+/// their counters anew.
+static PMTU_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// What the counters of the guard of the path MTU say ([`pmtu_drops`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PmtuDrops {
+    /// The ICMP messages dropped, both tables (0 without them).
+    pub dropped: u64,
+    /// How often the rules were written: where this differs from the read
+    /// before, the counters started anew in between (so a count above the
+    /// one before is not more drops).
+    pub written: u64,
+}
+
+/// The ICMP messages the guard of the path MTU dropped ([`PmtuGuard`]).
+pub async fn pmtu_drops() -> SysResult<PmtuDrops> {
+    let written = PMTU_WRITES.load(Ordering::SeqCst);
+    let (ip, ip6) = present().await?;
+    let mut dropped = 0;
+    for (family, there) in [("ip", ip), ("ip6", ip6)] {
+        if there {
+            dropped += pmtu_drops_of(&read_table(family).await?);
+        }
+    }
+    Ok(PmtuDrops { dropped, written })
 }
 
 /// How long the state read from (or written to) the table is trusted while
@@ -845,8 +1564,42 @@ impl LearnCli {
         } else {
             "apply nftables table ip wanderlan"
         };
-        let result = apply_script(what, &script).await;
-        self.store(result.is_ok().then(|| Some(LearnState::written(table))));
+        if let Err(e) = apply_script(what, &script).await {
+            self.store(None);
+            return Err(e);
+        }
+        // Where nftables refuses the whole, what it takes goes in all the
+        // same; the refusal is reported (and the whole tried again with
+        // the next reconcile).
+        let mut shielded = Ok(());
+        PMTU_WRITES.fetch_add(1, Ordering::SeqCst);
+        for script in shield_scripts(table) {
+            let what = "apply the nftables chains that keep the tunnels";
+            match apply_script(what, &script).await {
+                Ok(()) => break,
+                Err(e) => {
+                    shielded = shielded.and(Err(e));
+                }
+            }
+        }
+        self.store(shielded.is_ok().then(|| Some(LearnState::written(table))));
+        shielded
+    }
+
+    /// See [`LearnOps::set_pmtu`].
+    pub async fn set_pmtu(&self, table: &LearnTable) -> SysResult<()> {
+        PMTU_WRITES.fetch_add(1, Ordering::SeqCst);
+        let what = "apply the nftables chain that guards the path MTU";
+        let result = apply_script(what, &pmtu_script(table)).await;
+        match &result {
+            Ok(()) => {
+                if let Some((_, _, Some(state))) = self.lock().as_mut() {
+                    state.table.shield.pmtu.clone_from(&table.shield.pmtu);
+                    state.table.shield.pmtu6.clone_from(&table.shield.pmtu6);
+                }
+            }
+            Err(_) => self.store(None),
+        }
         result
     }
 
@@ -964,6 +1717,7 @@ mod tests {
             .into(),
             guards: BTreeSet::new(),
             frag_guards: BTreeSet::new(),
+            shield: Shield::default(),
         }
     }
 
@@ -1086,6 +1840,369 @@ mod tests {
             .collect();
         let now = parse_state(&without_out.join("\n")).unwrap();
         assert!(!now.empty_chain && now.holds(&guarded), "{now:?}");
+    }
+
+    /// The tables as nft 1.0.6, 1.0.9 and 1.1.3 print them once
+    /// [`learn_script`] and [`shield_script`] of [`shielded`] ran.
+    const SHIELDED: [(&str, &str); 3] = [
+        (
+            include_str!("testdata/shield/1.0.6-ip.json"),
+            include_str!("testdata/shield/1.0.6-ip6.json"),
+        ),
+        (
+            include_str!("testdata/shield/1.0.9-ip.json"),
+            include_str!("testdata/shield/1.0.9-ip6.json"),
+        ),
+        (
+            include_str!("testdata/shield/1.1.3-ip.json"),
+            include_str!("testdata/shield/1.1.3-ip6.json"),
+        ),
+    ];
+
+    fn shielded() -> LearnTable {
+        let wlgx = || "wlgx".to_string();
+        LearnTable {
+            notrack: [51824].into(),
+            guards: [Guard {
+                port: 51824,
+                dev: wlgx(),
+                lanes: Vec::new(),
+            }]
+            .into(),
+            frag_guards: [FragGuard {
+                address: "240.1.2.3".parse().unwrap(),
+                dev: wlgx(),
+                lanes: Vec::new(),
+            }]
+            .into(),
+            shield: Shield {
+                wireguard: true,
+                plain: [51822].into(),
+                plain6: [52822].into(),
+                peers: [
+                    "192.0.2.7:51822".parse().unwrap(),
+                    "198.51.100.9:51822".parse().unwrap(),
+                    "[2001:db8::7]:52822".parse().unwrap(),
+                ]
+                .into(),
+                ports: [51821, 51822, 51824].into(),
+                senders: [senders()].into(),
+                pmtu: Some(PmtuGuard {
+                    ports: [51821, 51822, 51823, 51825].into(),
+                    floor: Some(1420),
+                }),
+                pmtu6: Some(PmtuGuard {
+                    ports: [52821, 52822].into(),
+                    floor: None,
+                }),
+            },
+            ..LearnTable::default()
+        }
+    }
+
+    /// Two peers at the inner port 51824, one with the largest VNI.
+    fn senders() -> Senders {
+        Senders {
+            port: 51824,
+            address: "240.1.2.3".parse().unwrap(),
+            peers: [
+                ("240.0.0.2".parse().unwrap(), 100),
+                ("247.1.2.3".parse().unwrap(), 0xff_ffff),
+            ]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn the_shield_has_chains_and_a_transaction_of_its_own() {
+        let table = shielded();
+        let learn = learn_script(&table, &LearnState::default());
+        assert!(!learn.contains("wl-forward") && !learn.contains("wl-local"));
+        assert!(learn.contains("insert rule ip wanderlan pre udp dport 51824"));
+        assert_eq!(
+            shield_script(&table),
+            "add chain ip wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
+             add chain ip wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             add chain ip wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip wanderlan wl-forward\n\
+             flush chain ip wanderlan wl-local\n\
+             flush chain ip wanderlan wl-input\n\
+             add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 ip hdrlength != 5 drop comment \"wl options\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
+             add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
+             add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } meta skuid != 0 drop comment \"wl peers\"\n\
+             add rule ip wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
+             add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
+             add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
+             add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip wanderlan wl-pmtu\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
+             add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
+             add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             add chain ip6 wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip6 wanderlan wl-forward\n\
+             flush chain ip6 wanderlan wl-local\n\
+             flush chain ip6 wanderlan wl-input\n\
+             delete chain ip6 wanderlan wl-input\n\
+             add rule ip6 wanderlan wl-forward ip6 daddr . udp dport { 2001:db8::7 . 52822 } drop comment \"wl peers\"\n\
+             add rule ip6 wanderlan wl-local ip6 daddr . udp dport { 2001:db8::7 . 52822 } meta skuid != 0 drop comment \"wl peers\"\n\
+             add rule ip6 wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
+             add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
+             add chain ip6 wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip6 wanderlan wl-pmtu\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
+        );
+        // Read back as written, whichever version of nft prints it.
+        for (ip, ip6) in SHIELDED {
+            let mut state = parse_state(ip).unwrap();
+            state.absorb(parse_state(ip6).unwrap());
+            // (The floor written where none is measured yet: 1281.)
+            let mut want = table.exceptions();
+            want.shield.keep_floors(&state.table.shield);
+            assert_eq!(state.table, want);
+            assert!(state.holds(&table), "{state:?}");
+        }
+        // Older versions take none of its rules for theirs.
+        for comment in [
+            FORWARD,
+            OPTIONS,
+            USERS,
+            PEERS,
+            PORTS,
+            "wl plain 51822",
+            "wl senders 51824",
+            "wl pmtu 1420 ports",
+            "wl pmtu 1420 other",
+        ] {
+            assert_eq!(LearnRule::from_comment(comment), None);
+            assert_eq!(Guard::from_comment(comment), None);
+            assert_eq!(FragGuard::from_comment(comment), None);
+            assert!(
+                [NOTRACK, NOTRACK_OUT, FIXED_PREFIX, "wl learn gate "]
+                    .iter()
+                    .all(|p| !comment.starts_with(p))
+            );
+        }
+        // A table with nothing but the shield stays; a chain without rules
+        // goes.
+        let plain = LearnTable {
+            shield: Shield {
+                plain: [51822].into(),
+                ..Shield::default()
+            },
+            ..LearnTable::default()
+        };
+        let there = LearnState {
+            ip: true,
+            ..LearnState::default()
+        };
+        assert!(!learn_script(&plain, &there).contains("delete table"));
+        let script = shield_script(&plain);
+        assert!(
+            script.contains("delete chain ip wanderlan wl-forward\n"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("delete chain ip wanderlan wl-local"),
+            "{script}"
+        );
+        let bare = shield_script(&LearnTable {
+            notrack: [51822].into(),
+            ..LearnTable::default()
+        });
+        assert!(
+            bare.ends_with(
+                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\ndelete chain ip wanderlan wl-input\n\
+                 add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+                 flush chain ip wanderlan wl-pmtu\ndelete chain ip wanderlan wl-pmtu\n"
+            ),
+            "{bare}"
+        );
+        assert_eq!(shield_script(&LearnTable::default()), "");
+    }
+
+    #[test]
+    fn a_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
+        let table = shielded();
+        // One rule per inner port: to the box's inner address, from a peer's
+        // with the VNI of its tunnel; anything else at the port drops.
+        let script = shield_script(&table);
+        assert!(
+            script.contains("add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("rule ip6 wanderlan wl-input udp"),
+            "{script}"
+        );
+        // Read back by its set, whichever version of nft prints it.
+        for (ip, _) in SHIELDED {
+            let state = parse_state(ip).unwrap();
+            assert_eq!(state.table.shield.senders, [senders()].into());
+            assert!(!state.empty_chain, "{state:?}");
+        }
+        // Another peer, another VNI, a rule listed otherwise: written anew.
+        let other = |change: fn(&mut Senders)| {
+            let mut want = table.clone();
+            let mut senders = senders();
+            change(&mut senders);
+            want.shield.senders = [senders].into();
+            want
+        };
+        let (ip, ip6) = SHIELDED[2];
+        let mut read = parse_state(ip).unwrap();
+        read.absorb(parse_state(ip6).unwrap());
+        assert!(read.holds(&table));
+        assert!(!read.holds(&other(|s| {
+            s.peers.insert("240.0.0.9".parse().unwrap(), 7);
+        })));
+        assert!(!read.holds(&other(|s| {
+            s.peers.insert("240.0.0.2".parse().unwrap(), 101);
+        })));
+        assert!(!read.holds(&other(|s| s.address = "240.1.2.4".parse().unwrap())));
+        let listed = r#"{"nftables": [
+            {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders 51824", "expr": [{"match": {"op": "!=", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}]}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 3, "comment": "wl senders 51834", "expr": [{"drop": null}]}}
+        ]}"#;
+        let read = parse_state(listed).unwrap().table.shield.senders;
+        let one = Senders {
+            peers: [("240.0.0.2".parse().unwrap(), 100)].into(),
+            ..senders()
+        };
+        let unknown = Senders {
+            port: 51834,
+            address: Ipv4Addr::UNSPECIFIED,
+            peers: BTreeMap::new(),
+        };
+        assert_eq!(read, [one, unknown].into());
+        // Where nftables refuses the rule, the rest of the shield goes in
+        // all the same (and a chain of the rule written before goes).
+        let scripts = shield_scripts(&table);
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0], shield_script(&table));
+        assert!(!scripts[1].contains("@th") && scripts[1].contains("wl users"));
+        assert!(!scripts[1].contains("wl pmtu"));
+        assert!(scripts[1].contains("flush chain ip wanderlan wl-input\n"));
+        assert!(scripts[1].contains("delete chain ip wanderlan wl-input\n"));
+        let plain = LearnTable {
+            shield: table.shield.essential(),
+            ..table.clone()
+        };
+        assert_eq!(shield_scripts(&plain), [shield_script(&plain)]);
+    }
+
+    #[test]
+    fn icmp_that_would_lower_the_path_mtu_below_the_floor_is_dropped() {
+        // 80 bytes below the smallest path measured, at least 553 (IPv6
+        // 1281); before a measurement 1280 (1281).
+        assert_eq!(pmtu_floor(1500, false), 1420);
+        assert_eq!(pmtu_floor(600, false), 553);
+        assert_eq!(pmtu_floor(1400, true), 1320);
+        assert_eq!(pmtu_floor(1300, true), 1281);
+        let guard = |floor| PmtuGuard {
+            ports: [51822].into(),
+            floor,
+        };
+        assert_eq!(
+            (guard(None).floor(false), guard(None).floor(true)),
+            (1280, 1281)
+        );
+        // Read back by its comments and its set of ports, whichever version
+        // of nft prints it (and counted: none dropped yet).
+        let table = shielded();
+        for (ip, ip6) in SHIELDED {
+            let mut state = parse_state(ip).unwrap();
+            state.absorb(parse_state(ip6).unwrap());
+            assert_eq!(state.table.shield.pmtu, table.shield.pmtu);
+            assert_eq!(
+                state.table.shield.pmtu6,
+                Some(PmtuGuard {
+                    floor: Some(1281),
+                    ..table.shield.pmtu6.clone().unwrap()
+                })
+            );
+            assert!(state.holds(&table), "{state:?}");
+            assert_eq!(pmtu_drops_of(ip) + pmtu_drops_of(ip6), 0);
+        }
+        // The floor moves by 8 bytes or more, or a port comes or goes: the
+        // rules are written anew; less leaves them as they are.
+        let (ip, ip6) = SHIELDED[0];
+        let mut read = parse_state(ip).unwrap();
+        read.absorb(parse_state(ip6).unwrap());
+        let with = |floor: Option<u16>, port: u16| {
+            let mut want = table.clone();
+            let pmtu = want.shield.pmtu.as_mut().unwrap();
+            pmtu.floor = floor;
+            pmtu.ports.insert(port);
+            want
+        };
+        assert!(read.holds(&with(Some(1413), 51821)));
+        assert!(read.holds(&with(Some(1427), 51821)));
+        assert!(!read.holds(&with(Some(1412), 51821)));
+        assert!(!read.holds(&with(Some(1428), 51821)));
+        assert!(!read.holds(&with(Some(1420), 51831)));
+        assert!(!read.holds(&with(None, 51821)));
+        // Two floors, or one of the rules alone: written anew.
+        let one = ip.replace("wl pmtu 1420 other", "wl pmtu 1412 other");
+        assert!(!parse_state(&one).unwrap().holds(&table));
+        // The ports and the floor of all networks: the lower floor, one
+        // without a measurement with the default.
+        let mut both = guard(Some(1420));
+        both.extend(
+            &PmtuGuard {
+                ports: [51832].into(),
+                floor: Some(1300),
+            },
+            false,
+        );
+        assert_eq!(
+            (both.ports, both.floor),
+            ([51822, 51832].into(), Some(1300))
+        );
+        let mut first = guard(None);
+        first.extend(&guard(Some(1400)), false);
+        assert_eq!(first.floor, Some(1280));
+        // The drops, as the counters of both rules have them.
+        let counted = r#"{"nftables": [
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 7, "comment": "wl pmtu 1420 other", "expr": [{"counter": {"packets": 2, "bytes": 116}}, {"drop": null}]}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 8, "comment": "wl pmtu 1420 ports", "expr": [{"counter": {"packets": 3, "bytes": 168}}, {"drop": null}]}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-local", "handle": 9, "comment": "wl users", "expr": [{"counter": {"packets": 5, "bytes": 300}}, {"drop": null}]}}
+        ]}"#;
+        assert_eq!(pmtu_drops_of(counted), 5);
+        // A new floor: its rules alone are written anew, in their chain.
+        let mut lower = table.clone();
+        lower.shield.pmtu.as_mut().unwrap().floor = Some(1320);
+        assert!(!read.holds(&lower) && read.holds_but_pmtu(&lower));
+        let script = pmtu_script(&lower);
+        assert!(
+            script.starts_with(
+                "add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+                 flush chain ip wanderlan wl-pmtu\n"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("icmp mtu < 1320") && script.contains("rule ip6 wanderlan wl-pmtu")
+        );
+        for other in ["wl-input", "wl-local", "wl-forward", " pre ", " out "] {
+            assert!(!script.contains(other), "{other} in {script}");
+        }
+        // (The whole writes them too, after the other chains of each table.)
+        let whole = shield_script(&table);
+        assert!(pmtu_script(&table).lines().all(|l| whole.contains(l)));
+        // Anything else that differs: the whole.
+        let mut more = lower.clone();
+        more.shield.plain.insert(51900);
+        assert!(!read.holds_but_pmtu(&more));
+        // Rules of the floor outside their chain (written before they had
+        // it): the whole is written anew.
+        let elsewhere = ip.replace(r#""chain": "wl-pmtu""#, r#""chain": "wl-input""#);
+        assert_ne!(elsewhere, ip);
+        assert!(parse_state(&elsewhere).unwrap().empty_chain);
     }
 
     #[test]
@@ -1289,7 +2406,7 @@ mod tests {
             key: LearnKey::new("[2001:db8::9]:5000".parse().unwrap(), 51900, 7),
             age: Duration::from_secs(0),
         });
-        let out = endpoints(&all, &rules);
+        let out = endpoints(&all, &rules, &BTreeMap::new());
         assert_eq!(out.len(), 2);
         let lab = &out["vx-lab"];
         assert_eq!(lab.len(), KEPT);
@@ -1305,5 +2422,76 @@ mod tests {
             out["vx-other"][1].addr,
             "198.51.100.9:5000".parse().unwrap()
         );
+    }
+
+    /// Keepalives from other addresses with the VNI of a client (anyone on
+    /// the path sees it in a plain tunnel) never push out the newest one
+    /// from where its control traffic comes.
+    #[test]
+    fn forged_keepalives_keep_the_endpoint_of_the_control_address() {
+        let rules: BTreeSet<LearnRule> = [LearnRule {
+            client: "vx-lab".into(),
+            vni: 7,
+            port: 51822,
+        }]
+        .into();
+        let seen = |ip: [u8; 4], sport: u16, age: u64| Seen {
+            key: LearnKey::new(SocketAddr::from((ip, sport)), 51822, 7),
+            age: Duration::from_secs(age),
+        };
+        let mut all = vec![seen([203, 0, 113, 7], 40001, 20)];
+        all.extend((0..12).map(|i| seen([198, 51, 100, 1 + i], 6000, u64::from(i))));
+        let control = std::net::IpAddr::from([203, 0, 113, 7]);
+        let out = endpoints(&all, &rules, &[("vx-lab".into(), control)].into());
+        assert_eq!(out["vx-lab"].len(), KEPT);
+        assert_eq!(
+            crate::nat::choose_endpoint(&out["vx-lab"], crate::nat::Control::At(control)),
+            Ok("203.0.113.7:40001".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_measured_path_gets_a_floor_its_own_reports_pass() {
+        // The rule drops `mtu < floor`: a report of the measured path MTU
+        // itself passes, from the smallest probe of each family on.
+        for pmtu in [576u16, 600, 632, 633, 1280, 1400, 1500, 9000] {
+            assert!(pmtu_floor(pmtu, false) <= pmtu, "IPv4 path {pmtu}");
+        }
+        for pmtu in [1280u16, 1281, 1360, 1361, 1500, 9000] {
+            assert!(
+                pmtu_floor(pmtu, true) <= pmtu,
+                "IPv6 path {pmtu}: floor {}",
+                pmtu_floor(pmtu, true)
+            );
+        }
+        assert_eq!(pmtu_floor(1280, true), 1280);
+    }
+
+    #[test]
+    fn a_network_without_a_measurement_keeps_its_default_floor_beside_another() {
+        // Network a has measured 1500 (floor 1420); network b nothing yet,
+        // which on its own writes 1280. Together the lower one counts.
+        let guard = |port, floor| PmtuGuard {
+            ports: [port].into(),
+            floor,
+        };
+        let mut a = Shield {
+            pmtu: Some(guard(51821, Some(pmtu_floor(1500, false)))),
+            pmtu6: Some(guard(52821, Some(pmtu_floor(1500, true)))),
+            ..Shield::default()
+        };
+        let b = Shield {
+            pmtu: Some(guard(53821, None)),
+            pmtu6: Some(guard(54821, None)),
+            ..Shield::default()
+        };
+        a.extend(&b);
+        let floors =
+            [(&a.pmtu, false), (&a.pmtu6, true)].map(|(g, v6)| g.as_ref().unwrap().floor(v6));
+        assert_eq!(floors, [1280, 1281], "merged floors for the ports of b");
+        // Both without a measurement: the default stays.
+        let mut c = b.clone();
+        c.extend(&b);
+        assert_eq!(c.pmtu.unwrap().floor, None);
     }
 }

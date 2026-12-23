@@ -50,7 +50,25 @@ once more before every start in case that could not run):
   provider or CGNAT uses, which never leaves the box but encrypted) and a
   route (/32, `proto static`) to the inner address of every encrypted
   peer, added only where the box has no route to that address through
-  another interface (it replaces only one of its own). Its private key is derived from the identity; each peer has the
+  another interface (it replaces only one of its own). Only root sends to
+  the inner addresses (240.0.0.0/4, the box's own and the limited
+  broadcast 255.255.255.255 excepted) and binds a port of wanderlan:
+  cgroup programs on the connect, sendmsg and bind calls keep other users
+  of the box from the tunnels, as from the peers of
+  plain tunnels at their tunnel port (`wanderlan status` warns where the
+  kernel cannot). The chains `wl-forward` and `wl-local` of the nftables
+  table `ip wanderlan` drop what the box would forward into a WireGuard
+  device (comment `wl forward`), and what it sends to an inner address
+  with IP options (`wl options`) or from a socket of another user than
+  root (`wl users`: also where the cgroup programs are missing, and for
+  what they do not see, such as a ping socket). The chain
+  `wl-input` takes at the inner port only what comes to the box's inner
+  address from the inner address of a peer with the VNI of the tunnel to
+  that peer (comment `wl senders 51824`, after the reassembly of
+  fragments): a VXLAN socket tells its tunnels apart by the VNI alone, and
+  a peer could otherwise send into the tunnel to another peer. Where
+  nftables refuses that rule (it reads the VNI as raw payload), the other
+  chains go in all the same and the reconcile reports the error. Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
@@ -357,11 +375,20 @@ What it does is constants in
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
-  guard in `ip wanderlan`; each table, and each of its chains `pre` and
-  `out`, only while it has rules: a base chain hooks every packet, even
-  an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
-  `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
-  next reconcile, after the programs that do it now are in place;
+  guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
+  `wl-forward`, `wl-local`, `wl-input` and `wl-pmtu`, only while it has
+  rules: a base chain hooks every packet, even an empty one). With plain tunnels, a rule
+  in the chain `wl-local` drops what the box sends to itself at their
+  tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
+  packet to that port. The rules `wl peers` in `wl-forward` and `wl-local`
+  drop what the box forwards or masquerades to a plain tunnel's peer at
+  its tunnel port, and what a socket of another user than root sends
+  there; the rule `wl ports` drops what such a socket sends from a port of
+  wanderlan (also where the cgroup programs are missing, which keep other
+  users from binding those ports). What 1.1.x had there besides (the rules
+  `wl learn` with their sets `ep-<tunnel>` and gates, `wl fixed` for the
+  source port) goes with the next reconcile, after the programs that do it
+  now are in place;
 * with `shape` on an encrypted tunnel (see [The send
   limit](performance.md#the-send-limit)): a block at the end of the program
   on the way out of the network's WireGuard device and of each of its lane
@@ -833,7 +860,20 @@ last value and is made again after 30 s. A path that takes less than the
 box sends (the size above the result left the box and was lost on the
 way) is measured again after 30 s, then at twice the pause each time up
 to `mtu_probe_interval`, so that a value lowered by losses that were not
-the path's comes back up. TCP SYNs (and SYN-ACKs)
+the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
+"packet too big") to the box that reports less than 80 bytes below the
+narrowest path measured (at least 553 bytes, over IPv6 1281, never above
+the path itself; 1280 before a measurement) is dropped in the chain `wl-pmtu` (comments `wl pmtu
+<floor> ports` and `wl pmtu <floor> other`; a new floor writes this chain
+alone, in a transaction of its own) where it quotes a UDP packet
+from a port of wanderlan (control, tunnel, WireGuard, lanes), or a packet
+that is neither TCP nor UDP or carries IP options or extension headers:
+the kernel keeps the path MTU per destination, and such a message from
+anywhere would lower it towards a peer for ten minutes. The floor moves
+only by 8 bytes or more. Where the rules drop one, the daemon measures
+the paths again (at most once in 5 minutes): a path that really got
+narrower is found that way. A message that quotes another service's UDP
+port on the box is not dropped. TCP SYNs (and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
