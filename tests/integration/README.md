@@ -68,8 +68,9 @@ to its flows (and what goes to the ports of its set `open`), so v6s1 reaches
 it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 
-Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
-some cases. Case 91 is opt-in. It needs case 10 first and a separate
+Options: `KEEP=1` keeps the containers running (those of the last chain),
+`CASES="10 20"` runs only some cases, `PART=1/3` only those of one part of
+three. Case 91 is opt-in. It needs case 10 first and a separate
 isolated lab slot. It can take about half an hour.
 Case 95 is three files, and the first is needed by the others
 (site3 becomes a client there): the breakout, its check in strict mode
@@ -81,6 +82,43 @@ programs on filters of cls_bpf, not on TCX links (the systemd test and the
 kernel tests run TCX). The checks read the programs with `wl-hooks
 <interface> <ingress|egress>` (in the image): their names as `wanderlan
 status --json` lists them, however they hang.
+
+## Chains and parts
+
+Cases that build on each other are a chain: they run one after the other in
+the same containers. Every chain starts in fresh containers and in a shell
+of its own, so it runs alone as well as after the others, and CI shares the
+chains out over three machines. `parts.sh show` prints the chains and the
+parts, `parts.sh show 4` what four parts would do.
+
+A case belongs to the chain of the case before it (by the number), without
+a word about it. Another place is a line of its own in the comment at the
+top of the case:
+
+| Line                              | Meaning                                    |
+|-----------------------------------|--------------------------------------------|
+| `# Starts from: nothing`          | a new chain, in fresh containers           |
+| `# Starts from: five sites`       | a new chain; before it `run.sh` sets up site1 to site5 with their tunnels and a client in VLAN 20 each (`five_sites` in `lib.sh`) |
+| `# Goes on after: 92-nat`         | in the chain of that case, which must come before it |
+| `# Runs at the end of: every chain` | case 99: what is left after the daemons stop |
+| `# Runs only: when CASES names it` | case 91, in no part (`scripts/test-integration-parts.sh` names it too) |
+
+A case that needs something of an earlier one must be in its chain. A case
+that needs only the five sites starts a chain, and then runs in any part:
+the more chains, the more even the parts.
+
+`parts.sh` puts the longest chain first, each into the part with the least
+to do, by the times in `seconds` (a case without a line counts as two
+minutes; the job `integration tests` of a CI run prints what it measured).
+The longest chain sets the time of all: now case 96, about half an hour. It
+is one story (its lanes, splits, restarts and counters build on each other),
+so it stays in one piece; the place to cut it would be before "MTU: a restart
+begins with the size", with a start of its own.
+
+In CI the job `plan` checks that every case is in exactly one part
+(`scripts/test-integration-parts.sh`), and the job `integration tests` compares
+what the parts really ran (`.run/ran`) with the files in `cases/`: a case that
+ran in no part or in two, or checked nothing, makes the run red.
 
 ## The BPF programs on other kernels
 

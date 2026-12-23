@@ -1,5 +1,6 @@
 # shellcheck shell=bash
 # Stopping the daemon removes everything it created.
+# Runs at the end of: every chain
 
 begin "Stopping the daemon removes all interfaces it created"
 

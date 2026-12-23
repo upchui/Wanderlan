@@ -11,6 +11,7 @@
 # counts) what natc1 sends to site3's own address; it keeps that address
 # and reaches site3 only there. (After 20; 92 leaves natc1 and natc2 at
 # site1. At the end they leave site3 again: 95 makes site3 a client.)
+# Goes on after: 92-nat
 
 enc_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 enc_peer() { # enc_peer <site> <peer> <jq expression on the peer>
