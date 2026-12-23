@@ -8,7 +8,7 @@ expression: render(&app)
 "0.1.0                                                                           "
 " tunnels in 1.4Mbit/s  out 394.6kbit/s  (Enter: details)                        "
 " 1 open invitation(s)  (Sites: I)                                               "
-" … 1 more line: `wanderlan status` shows all of them                            "
+" Blocked by the loop guard: vx-lab, again in 4m (3rd)  (peer row: u)            "
 "┌ Direct peers (live) ─────────────────────────────────────────────────────────┐"
 "│PEER         PORT    REPLY RTT    PMTU MSS  MACS RX b/s TX b/s CONFIG         │"
 "│office       up      1s    12ms   1420 1326   12   1.2M 345.6k r7 ok          █"

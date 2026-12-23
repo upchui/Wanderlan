@@ -71,6 +71,50 @@ fn overview() {
     insta::assert_snapshot!(render(&connected()));
 }
 
+/// The overview names every problem of the site: identities that
+/// collide, other users the box does not keep from the tunnels, and
+/// identities a box offers that are not confirmed yet.
+#[test]
+fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.collisions = vec!["\"lab\": the VNI of \"office\"".into()];
+    status.guard_problem = Some("no cgroup v2 hierarchy".into());
+    status.peers[0].offered_identity = Some("x".repeat(44));
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render_size(&app, 160, 40);
+    for text in [
+        "Tunnel not built, its identity collides: \"lab\": the VNI of \"office\"",
+        "Other users of the box are not kept from the tunnels: no cgroup v2 hierarchy",
+        "office offers an identity, not confirmed yet",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
+/// Where the header does not fit, it keeps the site and its problems and
+/// leaves out lines about what runs first; it says how many it leaves
+/// out.
+#[test]
+fn a_capped_header_keeps_the_problems() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.sync_problem =
+        Some("Your change was not taken over by \"office\": site \"depot\" is already used".into());
+    status.conflicts = vec!["VLANs 20 in bridge br0: network \"iot\" has them there".into()];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render(&app);
+    for text in [
+        " hq  server",
+        "Blocked by the loop guard",
+        "Your change was not taken over",
+        "Left out, another network of this box has it",
+        "more lines: `wanderlan status` shows all of them",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
 /// Many problems at once (here VLANs that another network of the box
 /// has) take about a third of the overview at most, more only where the
 /// lists leave room: the peers stay in view, and the header says that
@@ -92,6 +136,38 @@ fn many_problems_leave_the_peers_in_view() {
         assert!(screen.contains("more lines"), "{screen}");
         insta::assert_snapshot!(name, screen);
     }
+}
+
+/// A port the loop guard blocked, when it comes back and how to unblock
+/// it take one row of 80 columns, also with the longest name of an
+/// interface and the longest wait.
+#[test]
+fn a_blocked_port_takes_one_row() {
+    let app = connected();
+    let line = " Blocked by the loop guard: vx-lab, again in 4m (3rd)  (peer row: u)";
+    for (name, width, height) in [
+        ("a_blocked_port_80x24", 80, 24),
+        ("a_blocked_port_160x40", 160, 40),
+    ] {
+        let screen = render_size(&app, width, height);
+        assert!(screen.lines().any(|l| l.contains(line)), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+    let mut app = connected();
+    let mut status = fixtures::status();
+    let port = "vx-abcdefghijkl";
+    status.peers[0].port = port.into();
+    status.blocked = vec![port.into()];
+    status.blocked_retry = vec![wanderlan_core::api::BlockedRetry {
+        port: port.into(),
+        seconds: 3600,
+        count: 12,
+    }];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let line = format!(" Blocked by the loop guard: {port}, again in 60m (12th)  (peer row: u)");
+    assert!(line.len() <= 80);
+    let screen = render(&app);
+    assert!(screen.lines().any(|l| l.contains(&line)), "{screen}");
 }
 
 #[test]

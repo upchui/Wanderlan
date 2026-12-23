@@ -2,11 +2,14 @@
 //! tunnels with the VLANs each carries. Conflicts are marked from the draft's
 //! diagnostics, which are recomputed on every edit.
 
+use std::collections::{HashMap, HashSet};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
-use wanderlan_core::config::{FieldPath, Severity, VlanSet};
+use wanderlan_core::config::{FieldPath, LocalVid, Severity, VlanMap, VlanSet};
+use wanderlan_core::identity::SiteId;
 
 use super::{box_interfaces, diagnostic_line, list, not_configured, severity_style, titled};
 use crate::tui::app::{App, Grouped};
@@ -353,11 +356,23 @@ fn draw_maps(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
         .max()
         .unwrap_or_default()
         .min(30);
-    let count_of = |site| {
-        rows.iter()
-            .filter(|r| matches!(r, Grouped::Entry(i) if network.maps.get(*i).is_some_and(|m| m.site == site)))
-            .count()
-    };
+    let mut counts: HashMap<SiteId, usize> = HashMap::new();
+    for r in &rows {
+        if let Grouped::Entry(i) = r
+            && let Some(m) = network.maps.get(*i)
+        {
+            *counts.entry(m.site).or_default() += 1;
+        }
+    }
+    let count_of = |site| counts.get(&site).copied().unwrap_or_default();
+    // What runs: the mappings, and by site the VLANs they take.
+    let old = running.map(|old| {
+        let maps: HashSet<&VlanMap> = old.maps.iter().collect();
+        let local: HashSet<(SiteId, LocalVid)> =
+            old.maps.iter().map(|m| (m.site, m.local)).collect();
+        let shared: HashSet<(SiteId, u16)> = old.maps.iter().map(|m| (m.site, m.shared)).collect();
+        (maps, local, shared)
+    });
     let meaning_of = |r: &Grouped<usize>| match r {
         Grouped::Head(site) => summary(*site, count_of(*site)),
         Grouped::Entry(i) => network
@@ -395,12 +410,11 @@ fn draw_maps(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
                 let Some(map) = network.maps.get(*i) else {
                     return Row::new(Vec::<Cell>::new());
                 };
-                let marker = match running {
-                    Some(old) if old.maps.contains(map) => Span::raw(" "),
-                    Some(old)
-                        if old.maps.iter().any(|m| {
-                            m.site == map.site && (m.local == map.local || m.shared == map.shared)
-                        }) =>
+                let marker = match &old {
+                    Some((maps, _, _)) if maps.contains(map) => Span::raw(" "),
+                    Some((_, local, shared))
+                        if local.contains(&(map.site, map.local))
+                            || shared.contains(&(map.site, map.shared)) =>
                     {
                         Span::styled("*", theme::warn())
                     }

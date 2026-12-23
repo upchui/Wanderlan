@@ -55,7 +55,7 @@ pub enum ClientError {
     Closed,
     /// The daemon closed the connection and said why (it takes no more
     /// connections, say).
-    #[error("the daemon closed the connection: {0}")]
+    #[error("the daemon refused the connection: {0}")]
     Refused(ApiError),
     /// The daemon answered with an error.
     #[error(transparent)]
@@ -274,7 +274,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("api.sock");
         refusing(&socket);
-        let why = "the daemon closed the connection: too many connections";
+        let why = "the daemon refused the connection: too many connections";
         let (client, _) = Client::connect(&socket).await.unwrap();
         let at_once = client.call::<serde_json::Value>(Request::Status).await;
         let (client, _) = Client::connect(&socket).await.unwrap();

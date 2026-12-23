@@ -1,6 +1,8 @@
 //! The rows of the lists (those passing the search and the tunnel
 //! filter) and the selection in them.
 
+use std::collections::{HashMap, HashSet};
+
 use wanderlan_core::api::SiteSummary;
 use wanderlan_core::config::{Forward, VlanMap};
 use wanderlan_core::identity::SiteId;
@@ -34,21 +36,20 @@ fn group_rows<T: Copy>(
         .into_iter()
         .filter_map(|(i, _)| network.sites.get(i).map(|s| s.id))
         .collect();
-    for (site, _) in entries {
-        if !order.contains(site) {
+    let known: HashSet<SiteId> = order.iter().copied().collect();
+    let mut groups: HashMap<SiteId, Vec<T>> = HashMap::new();
+    for (site, entry) in entries {
+        let group = groups.entry(*site).or_default();
+        if group.is_empty() && !known.contains(site) {
             order.push(*site);
         }
+        group.push(*entry);
     }
     let mut rows = Vec::new();
     for site in order.into_iter().filter(|s| only.is_none_or(|o| o == *s)) {
-        let mut group = entries
-            .iter()
-            .filter(|(s, _)| *s == site)
-            .map(|(_, e)| Grouped::Entry(*e))
-            .peekable();
-        if group.peek().is_some() {
+        if let Some(group) = groups.remove(&site) {
             rows.push(Grouped::Head(site));
-            rows.extend(group);
+            rows.extend(group.into_iter().map(Grouped::Entry));
         }
     }
     rows
@@ -481,5 +482,51 @@ impl App {
             .and_then(|b| self.breakout_rows().iter().position(|x| *x == b))
             .unwrap_or(0);
         self.clamp_selection();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use wanderlan_core::config::parse_network;
+
+    use super::*;
+    use crate::tui::fixtures::{self, id};
+
+    /// The entries go into the groups of their sites in the order of the
+    /// Sites view, unknown sites after them in the order they come, and
+    /// in one pass: many entries of many sites are grouped at once.
+    #[test]
+    fn entries_are_grouped_by_site_in_one_pass() {
+        let texts = fixtures::config_texts();
+        let network = parse_network(&texts.network).unwrap().network.unwrap();
+        let entries = [(id("x"), 1), (id("office"), 2), (id("hq"), 3), (id("x"), 4)];
+        let rows = group_rows(&network, &entries, None);
+        let ids = |rows: &[Grouped<i32>]| -> Vec<String> {
+            rows.iter()
+                .map(|r| match r {
+                    Grouped::Head(site) => network.label(*site),
+                    Grouped::Entry(e) => e.to_string(),
+                })
+                .collect()
+        };
+        let hq = network.label(id("hq"));
+        let office = network.label(id("office"));
+        let x = network.label(id("x"));
+        assert_eq!(ids(&rows), [hq.as_str(), "3", &office, "2", &x, "1", "4"]);
+        let only = group_rows(&network, &entries, Some(id("x")));
+        assert_eq!(ids(&only), [x.as_str(), "1", "4"]);
+        let sites: Vec<SiteId> = (0..50_000).map(|n| id(&format!("s{n}"))).collect();
+        let many: Vec<(SiteId, usize)> =
+            (0..200_000).map(|n| (sites[n % sites.len()], n)).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(group_rows(&network, &many, None).len());
+        });
+        let rows = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("grouped in time");
+        assert_eq!(rows, 250_000);
     }
 }

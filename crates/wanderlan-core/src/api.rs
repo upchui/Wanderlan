@@ -1174,13 +1174,13 @@ impl PortTraffic {
         let plural = |n: u64| if n == 1 { "" } else { "s" };
         let dropped = self.hop_drops.filter(|n| *n > 0).map(|n| {
             format!(
-                "{n} frame{} with a VLAN tag inside dropped as they would have left untagged (VLAN hopping)",
+                "{n} frame{} with an inner VLAN tag dropped (VLAN hopping)",
                 plural(n)
             )
         });
         let seen = self.hop_seen.filter(|n| *n > 0).map(|n| {
             format!(
-                "{n} frame{} with an 802.1ad tag inside left untagged",
+                "{n} frame{} with an inner 802.1ad tag passed untagged",
                 plural(n)
             )
         });
@@ -4979,7 +4979,7 @@ mod tests {
         assert_eq!(
             hops(Some(2), Some(1)).hop_note().as_deref(),
             Some(
-                "2 frames with a VLAN tag inside dropped as they would have left untagged (VLAN hopping); 1 frame with an 802.1ad tag inside left untagged"
+                "2 frames with an inner VLAN tag dropped (VLAN hopping); 1 frame with an inner 802.1ad tag passed untagged"
             )
         );
         let json = serde_json::to_string(&hops(None, None)).unwrap();

@@ -2,6 +2,7 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use wanderlan_core::identity::SiteId;
 
 /// An age in seconds: `12s`, `5m`, `3h`, `2d`.
@@ -93,36 +94,73 @@ pub fn clock_at(time_ms: u64, offset: i32) -> (String, String) {
     clock(u64::try_from(shifted).unwrap_or_default())
 }
 
-/// Splits a text into lines of at most `width` characters, breaking at
-/// spaces where possible.
+/// How much of `text` fits into `width` columns of the terminal: the bytes
+/// of the longest start that does, and its columns. A character is
+/// measured with what goes with it, as the terminal draws it: the marks
+/// after it, a variation selector (an emoji in emoji style is two
+/// columns), a keycap mark, and an emoji joined to it by a zero width
+/// joiner; a wide character takes two columns, a combining one none.
+pub fn fitting(text: &str, width: usize) -> (usize, usize) {
+    let mut used = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, first)) = chars.next() {
+        let mut end = at + first.len_utf8();
+        while let Some(&(next_at, next)) = chars.peek() {
+            let joined = next == '\u{200d}';
+            if !joined && next.width().unwrap_or_default() > 0 {
+                break;
+            }
+            chars.next();
+            end = next_at + next.len_utf8();
+            // The emoji after a joiner goes with it.
+            if joined && let Some((after_at, after)) = chars.next() {
+                end = after_at + after.len_utf8();
+            }
+        }
+        let w = text[at..end].width();
+        if used + w > width {
+            return (at, used);
+        }
+        used += w;
+    }
+    (text.len(), used)
+}
+
+/// Splits a text into lines of at most `width` columns of the terminal
+/// ([`fitting`]), breaking at spaces where possible. A word longer than a
+/// line is broken where the line ends, a character wider than a line goes
+/// on one of its own: each line takes at least one character.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut line = String::new();
+    let mut used = 0;
     for word in text.split_whitespace() {
-        let mut word = word.to_string();
-        loop {
-            let used = line.chars().count();
-            let len = word.chars().count();
+        let mut rest = word;
+        while !rest.is_empty() {
             let sep = usize::from(used > 0);
-            if used + sep + len <= width {
+            let (end, columns) = fitting(rest, width.saturating_sub(used + sep));
+            if end == rest.len() {
                 if sep == 1 {
                     line.push(' ');
                 }
-                line.push_str(&word);
+                line.push_str(rest);
+                used += sep + columns;
                 break;
             }
             if used > 0 {
                 lines.push(std::mem::take(&mut line));
+                used = 0;
                 continue;
             }
-            // A single word longer than the line: hard break.
-            let head: String = word.chars().take(width).collect();
-            word = word.chars().skip(width).collect();
-            lines.push(head);
-            if word.is_empty() {
-                break;
-            }
+            // Longer than a line on its own: broken where it ends.
+            let end = if end == 0 {
+                rest.chars().next().map_or(rest.len(), char::len_utf8)
+            } else {
+                end
+            };
+            lines.push(rest[..end].to_string());
+            rest = &rest[end..];
         }
     }
     if !line.is_empty() || lines.is_empty() {
@@ -485,5 +523,26 @@ mod tests {
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("", 4), [""]);
+    }
+
+    /// A line takes the width in columns of the terminal at most: a wide
+    /// character two, a combining one none. A character wider than the
+    /// line goes on one of its own, and a long text without a space takes
+    /// time by its length, not by its square.
+    #[test]
+    fn wraps_by_the_columns_of_the_terminal() {
+        let printer = "\u{30d7}\u{30ea}\u{30f3}\u{30bf}\u{30fc}";
+        assert_eq!(
+            wrap(&format!("{printer} {printer}"), 6),
+            [&printer[..9], &printer[9..], &printer[..9], &printer[9..]]
+        );
+        let accented = "e\u{301}".repeat(4);
+        assert_eq!(wrap(&accented, 4), [accented.as_str()]);
+        assert_eq!(wrap(&printer[..6], 1), [&printer[..3], &printer[3..6]]);
+        assert_eq!(wrap("ab", 0), ["a", "b"]);
+        let long = "x".repeat(1 << 20);
+        let lines = wrap(&long, 80);
+        assert_eq!(lines.len(), (1 << 20) / 80 + 1);
+        assert!(lines.iter().all(|l| l.len() <= 80));
     }
 }

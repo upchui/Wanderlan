@@ -101,34 +101,73 @@ pub fn draw(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     draw_sites(frame, app, status, sites);
 }
 
-/// `lines` in `rows` rows at most, wrapped at `width`: those that fit, then
-/// how many more there are.
-fn capped(lines: Vec<Line<'static>>, width: u16, rows: usize) -> Vec<Line<'static>> {
-    if wrapped_rows(&lines, width) <= rows {
-        return lines;
-    }
-    let total = lines.len();
-    // One row is for the note.
-    let mut used = 0;
-    let mut kept: Vec<Line<'static>> = lines
-        .into_iter()
-        .take_while(|line| {
-            used += wrapped_rows(std::slice::from_ref(line), width);
-            used < rows
-        })
-        .collect();
-    let more = total - kept.len();
-    kept.push(Line::styled(
-        format!(
-            " … {more} more line{}: `wanderlan status` shows all of them",
-            if more == 1 { "" } else { "s" }
-        ),
-        theme::dim(),
-    ));
-    kept
+/// How much a line of the header matters where they do not all fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Weight {
+    /// The site itself: always there.
+    Site,
+    /// A problem that keeps the network from working.
+    Critical,
+    /// A problem worth a look.
+    Warning,
+    /// What runs, as it should.
+    Info,
 }
 
-fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
+/// `lines` in `rows` rows at most, wrapped at `width`, in their order:
+/// where they do not all fit, the site, then the problems (the worst
+/// first), then the rest as far as there is room, and how many more there
+/// are.
+fn capped(lines: Vec<(Weight, Line<'static>)>, width: u16, rows: usize) -> Vec<Line<'static>> {
+    let height = |line: &Line<'static>| wrapped_rows(std::slice::from_ref(line), width);
+    if lines.iter().map(|(_, l)| height(l)).sum::<usize>() <= rows {
+        return lines.into_iter().map(|(_, l)| l).collect();
+    }
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| lines[i].0);
+    // One row is for the note.
+    let mut room = rows.saturating_sub(1);
+    let mut kept = vec![false; lines.len()];
+    for i in order {
+        let h = height(&lines[i].1);
+        if h <= room {
+            room -= h;
+            kept[i] = true;
+        }
+    }
+    let left: Vec<Weight> = lines
+        .iter()
+        .zip(&kept)
+        .filter(|(_, k)| !**k)
+        .map(|((w, _), _)| *w)
+        .collect();
+    let problems = left.iter().filter(|w| **w < Weight::Info).count();
+    let mut out: Vec<Line<'static>> = lines
+        .into_iter()
+        .zip(kept)
+        .filter_map(|((_, line), k)| k.then_some(line))
+        .collect();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let of_them = match problems {
+        0 => String::new(),
+        n => format!(" ({n} problem{})", plural(n)),
+    };
+    out.push(Line::styled(
+        format!(
+            " … {} more line{}{of_them}: `wanderlan status` shows all of them",
+            left.len(),
+            plural(left.len())
+        ),
+        if problems > 0 {
+            theme::warn()
+        } else {
+            theme::dim()
+        },
+    ));
+    out
+}
+
+fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
     let mut lines = Vec::new();
     match &status.site {
         Some(site) => {
@@ -140,7 +179,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
                 .map_or_else(String::new, |s| {
                     format::role(s.uplink.as_deref(), format::serves(&status.sites, &s.name))
                 });
-            lines.push(Line::from(vec![
+            lines.push((Weight::Site, Line::from(vec![
                 Span::styled(format!(" {site}"), theme::bold()),
                 Span::styled(format!("  {role}"), theme::title()),
                 Span::styled("  address ", theme::dim()),
@@ -153,24 +192,27 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
                 }),
                 Span::styled("  VLANs ", theme::dim()),
                 Span::raw(value(&status.vlans)),
-            ]));
+            ])));
         }
-        None => lines.push(Line::styled(
+        None => lines.push((Weight::Site, Line::styled(
             format!(
                 " This site is not configured yet. Press {} to start a new network or join one.",
                 View::Setup.key()
             ),
             theme::warn(),
-        )),
+        ))),
     }
     if status.site.is_some() && !status.online {
         let how = app.restricted_by().map_or_else(
             || "Sites (2): o, then a".to_string(),
             |manager| format!("only its server {manager} takes it online: ask there"),
         );
-        lines.push(Line::styled(
-            format!(" This site is OFFLINE: its tunnels stay down ({how})."),
-            theme::warn(),
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(" This site is OFFLINE: its tunnels stay down ({how})."),
+                theme::warn(),
+            ),
         ));
     }
     // Other sites that are offline (a site that just joined starts so).
@@ -181,46 +223,52 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         .map(|s| s.name.as_str())
         .collect();
     if !offline.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" Offline: {}", offline.join(", ")), theme::warn()),
-            Span::styled("  (o on the site below takes it online)", theme::dim()),
-        ]));
+        lines.push((
+            Weight::Warning,
+            Line::from(vec![
+                Span::styled(format!(" Offline: {}", offline.join(", ")), theme::warn()),
+                Span::styled("  (o on the site below takes it online)", theme::dim()),
+            ]),
+        ));
     }
     if let Some(manager) = app.restricted_by() {
-        lines.push(Line::styled(
+        lines.push((Weight::Info, Line::styled(
             format!(" Only the server {manager} changes the tunnel of this site: VLANs, mappings and online state change there."),
             theme::warn(),
-        ));
+        )));
     }
     let (state, style) = match status.state {
         SiteState::Running => ("running", theme::ok()),
         SiteState::Error => ("error", theme::bad()),
         SiteState::Unconfigured => ("not configured", theme::warn()),
     };
-    lines.push(Line::from(vec![
-        Span::styled(" state ", theme::dim()),
-        Span::styled(state, style),
-        Span::styled("  network revision ", theme::dim()),
-        Span::raw(format!(
-            "{} ({})",
-            status.revision,
-            format::short_fingerprint(&status.fingerprint)
-        )),
-        // The identity of this box (what the other sites know it by).
-        Span::styled("  identity ", theme::dim()),
-        Span::raw(
-            status
-                .site_id
-                .as_deref()
-                .and_then(|t| t.parse::<wanderlan_core::identity::SiteId>().ok())
-                .map_or_else(|| "-".to_string(), |id| id.fingerprint()),
-        ),
-        Span::styled("  daemon ", theme::dim()),
-        Span::raw(status.version.clone()),
-    ]));
+    lines.push((
+        Weight::Info,
+        Line::from(vec![
+            Span::styled(" state ", theme::dim()),
+            Span::styled(state, style),
+            Span::styled("  network revision ", theme::dim()),
+            Span::raw(format!(
+                "{} ({})",
+                status.revision,
+                format::short_fingerprint(&status.fingerprint)
+            )),
+            // The identity of this box (what the other sites know it by).
+            Span::styled("  identity ", theme::dim()),
+            Span::raw(
+                status
+                    .site_id
+                    .as_deref()
+                    .and_then(|t| t.parse::<wanderlan_core::identity::SiteId>().ok())
+                    .map_or_else(|| "-".to_string(), |id| id.fingerprint()),
+            ),
+            Span::styled("  daemon ", theme::dim()),
+            Span::raw(status.version.clone()),
+        ]),
+    ));
     // How far the network signs its changes (see `wanderlan status`).
     if let Some(sig) = &status.signatures
-        && let Some(line) = lines.last_mut()
+        && let Some((_, line)) = lines.last_mut()
     {
         line.spans
             .push(Span::styled("  signed changes ", theme::dim()));
@@ -250,7 +298,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             )));
         }
         spans.push(Span::styled("  (Enter: details)", theme::dim()));
-        lines.push(Line::from(spans));
+        lines.push((Weight::Info, Line::from(spans)));
         // Further trunks (tunnels with a trunk of their own).
         for t in status.trunks.iter().skip(1) {
             let peers: Vec<&str> = status
@@ -264,45 +312,57 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             } else {
                 format!("  segment of {}", peers.join(", "))
             };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" trunk {} ", t.name), theme::dim()),
-                Span::raw(format!(
-                    "in {}bit/s out {}bit/s",
-                    format::rate(t.rx_bps),
-                    format::rate(t.tx_bps)
-                )),
-                Span::styled(of, theme::dim()),
-            ]));
+            lines.push((
+                Weight::Info,
+                Line::from(vec![
+                    Span::styled(format!(" trunk {} ", t.name), theme::dim()),
+                    Span::raw(format!(
+                        "in {}bit/s out {}bit/s",
+                        format::rate(t.rx_bps),
+                        format::rate(t.tx_bps)
+                    )),
+                    Span::styled(of, theme::dim()),
+                ]),
+            ));
         }
     }
     // What the VLAN rules of a trunk dropped (only where they did).
     for t in &status.trunks {
         for note in t.mapped_drops_note().into_iter().chain(t.hop_note()) {
-            lines.push(Line::styled(
-                format!(" Trunk {}: {note}", t.name),
-                theme::dim(),
+            lines.push((
+                Weight::Info,
+                Line::styled(format!(" Trunk {}: {note}", t.name), theme::dim()),
             ));
         }
     }
     if !status.missing_ports.is_empty() {
-        lines.push(Line::styled(
-            format!(
-                " Trunk port {} missing (unplugged?); the other ports keep working",
-                status.missing_ports.join(", ")
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(
+                    " Trunk port {} missing (unplugged?); the other ports keep working",
+                    status.missing_ports.join(", ")
+                ),
+                theme::warn(),
             ),
-            theme::warn(),
         ));
     }
     match (&app.invitation, status.invites) {
         (_, 0) => {}
-        (Some(inv), _) => lines.push(Line::from(vec![
-            Span::styled(" Invitation: ", theme::warn()),
-            Span::styled(inv.command.clone(), theme::bold()),
-        ])),
-        (None, n) => lines.push(Line::from(vec![
-            Span::styled(format!(" {n} open invitation(s)"), theme::warn()),
-            Span::styled("  (Sites: I)", theme::dim()),
-        ])),
+        (Some(inv), _) => lines.push((
+            Weight::Info,
+            Line::from(vec![
+                Span::styled(" Invitation: ", theme::warn()),
+                Span::styled(inv.command.clone(), theme::bold()),
+            ]),
+        )),
+        (None, n) => lines.push((
+            Weight::Info,
+            Line::from(vec![
+                Span::styled(format!(" {n} open invitation(s)"), theme::warn()),
+                Span::styled("  (Sites: I)", theme::dim()),
+            ]),
+        )),
     }
     // Optimizations that run now: about 30 s of full load on the transport.
     for peer in &status.peers {
@@ -318,45 +378,67 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         } else {
             format!(" ⟳ Optimizing the tunnel to {}", peer.name)
         };
-        lines.push(Line::from(vec![
-            Span::styled(who, theme::title().patch(theme::bold())),
-            Span::styled(
-                format!(
-                    ": RPS off/on, both ways, {} s of ~{} s",
-                    t.age_secs,
-                    wanderlan_core::api::TUNING_SECONDS
+        lines.push((
+            Weight::Info,
+            Line::from(vec![
+                Span::styled(who, theme::title().patch(theme::bold())),
+                Span::styled(
+                    format!(
+                        ": RPS off/on, both ways, {} s of ~{} s",
+                        t.age_secs,
+                        wanderlan_core::api::TUNING_SECONDS
+                    ),
+                    theme::title(),
                 ),
-                theme::title(),
+                Span::styled("  (full load on the transport meanwhile)", theme::dim()),
+            ]),
+        ));
+    }
+    // Tunnels not built: an identity collides with another one.
+    for collision in &status.collisions {
+        lines.push((
+            Weight::Critical,
+            Line::styled(
+                format!(" Tunnel not built, its identity collides: {collision}"),
+                theme::bad(),
             ),
-            Span::styled("  (full load on the transport meanwhile)", theme::dim()),
-        ]));
+        ));
     }
     // Tunnel ports are unblocked at their peer row, trunk ports with U.
     let (tunnels, trunks): (Vec<&String>, Vec<&String>) = status
         .blocked
         .iter()
         .partition(|b| status.peers.iter().any(|p| p.port == **b));
-    for (ports, how) in [
-        (tunnels, "  (select the peer, press u)"),
-        (trunks, "  (trunk port: U unblocks)"),
-    ] {
+    for (ports, how) in [(tunnels, "  (peer row: u)"), (trunks, "  (trunk: U)")] {
         if !ports.is_empty() {
             let names: Vec<String> = ports.iter().map(|p| status.blocked_label(p)).collect();
-            lines.push(Line::from(vec![
-                Span::styled(" Blocked by the loop guard: ", theme::bad()),
-                Span::styled(names.join("; "), theme::bad().patch(theme::bold())),
-                Span::styled(how, theme::dim()),
-            ]));
+            lines.push((
+                Weight::Critical,
+                Line::from(vec![
+                    Span::styled(" Blocked by the loop guard: ", theme::bad()),
+                    Span::styled(names.join("; "), theme::bad().patch(theme::bold())),
+                    Span::styled(how, theme::dim()),
+                ]),
+            ));
         }
     }
     if let Some(e) = &status.last_error {
-        lines.push(Line::styled(format!(" Last error: {e}"), theme::bad()));
+        lines.push((
+            Weight::Critical,
+            Line::styled(format!(" Last error: {e}"), theme::bad()),
+        ));
     }
     if let Some(problem) = &status.sync_problem {
-        lines.push(Line::styled(format!(" {problem}"), theme::warn()));
+        lines.push((
+            Weight::Warning,
+            Line::styled(format!(" {problem}"), theme::warn()),
+        ));
     }
     if let Some(problem) = &status.address_problem {
-        lines.push(Line::styled(format!(" {problem}"), theme::warn()));
+        lines.push((
+            Weight::Warning,
+            Line::styled(format!(" {problem}"), theme::warn()),
+        ));
     }
     // WireGuard that does not get through, with the port to open (as a
     // sentence).
@@ -365,25 +447,73 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         .iter()
         .filter_map(PeerStatus::wireguard_problem)
     {
-        lines.push(Line::styled(
-            format!(" {}", wanderlan_core::api::sentence(&problem)),
-            theme::warn(),
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(" {}", wanderlan_core::api::sentence(&problem)),
+                theme::warn(),
+            ),
         ));
     }
+    if let Some(why) = &status.guard_problem {
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(" Other users of the box are not kept from the tunnels: {why}"),
+                theme::warn(),
+            ),
+        ));
+    }
+    // Sites added by hand: the identity their box offers waits for a user
+    // to confirm it; one online without any came from before 1.4.1.
+    for peer in status.peers.iter().filter(|p| p.offered_identity.is_some()) {
+        lines.push((
+            Weight::Warning,
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} offers an identity, not confirmed yet", peer.name),
+                    theme::warn(),
+                ),
+                Span::styled("  (Sites: o shows it)", theme::dim()),
+            ]),
+        ));
+    }
+    for site in status
+        .sites
+        .iter()
+        .filter(|s| s.online && !s.is_self && s.id.is_none())
+    {
+        lines.push((Weight::Warning, Line::styled(
+            format!(
+                " {0} is online without a confirmed identity (`wanderlan online {0} --identity <key>`)",
+                site.name
+            ),
+            theme::warn(),
+        )));
+    }
     for suspect in &status.suspect_macs {
-        lines.push(Line::styled(format!(" {suspect}"), theme::warn()));
+        lines.push((
+            Weight::Warning,
+            Line::styled(format!(" {suspect}"), theme::warn()),
+        ));
     }
     for conflict in &status.conflicts {
-        lines.push(Line::styled(
-            format!(" Left out, another network of this box has it: {conflict}"),
-            theme::warn(),
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(" Left out, another network of this box has it: {conflict}"),
+                theme::warn(),
+            ),
         ));
     }
     for warning in status.shared_switch.iter().filter_map(|s| s.warning()) {
-        lines.push(Line::styled(format!(" {warning}"), theme::warn()));
+        lines.push((
+            Weight::Warning,
+            Line::styled(format!(" {warning}"), theme::warn()),
+        ));
     }
     for note in wanderlan_core::api::SharedSwitch::notes(&status.shared_switch) {
-        lines.push(Line::styled(format!(" {note}"), theme::dim()));
+        lines.push((Weight::Info, Line::styled(format!(" {note}"), theme::dim())));
     }
     lines
 }

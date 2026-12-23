@@ -64,6 +64,7 @@ impl App {
         }
         self.conn = Conn::Down {
             error: error.to_string(),
+            refused: matches!(error, ClientError::Refused(_)),
             retry_in: RETRY_TICKS,
         };
         self.in_flight = InFlight::default();
