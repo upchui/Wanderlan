@@ -1053,14 +1053,18 @@ impl Strict {
         let now = Instant::now();
         let mut done: Vec<(To, Verdict)> = Vec::new();
         let mut spoke: BTreeMap<SiteId, Instant> = BTreeMap::new();
+        let mut gateways = Vec::new();
         for (to, w) in self.hold.awaited() {
             let Some(sent) = self.sent.get(to) else {
                 continue;
             };
             match self.sys.check_probe_answer(&w.flow.key) {
                 Ok(Some(answer)) => {
-                    let verdict = self
-                        .is_answer(to, &w.flow, sent, &answer)
+                    let ours = self.is_answer(to, &w.flow, sent, &answer);
+                    if ours {
+                        gateways.push((to.id, answer.mac));
+                    }
+                    let verdict = ours
                         .then(|| fwcheck::strict_verdict(sent.mode, &w.flow.key, &answer))
                         .flatten();
                     match verdict {
@@ -1088,6 +1092,14 @@ impl Strict {
         }
         for (server, at) in spoke {
             self.spoke(server, Some(at));
+        }
+        for (id, mac) in gateways {
+            let router = self.target(id).map(|t| t.router.clone());
+            if let Some(router) = router
+                && let Some(g) = self.gateways.get_mut(&router)
+            {
+                g.spoke(mac);
+            }
         }
         let mut puts = Vec::new();
         for (to, verdict) in done {
