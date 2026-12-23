@@ -79,6 +79,10 @@ pub struct Actual {
     pub breakout: BreakoutState,
     /// Why they could not be read.
     pub breakout_error: Option<String>,
+    /// The bridge hands its untagged frames to netfilter
+    /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]; read only
+    /// with breakouts).
+    pub bridge_netfilter: bool,
     /// Why this kernel runs no BPF programs of wanderlan
     /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
     /// horizon of a site that passes VLANs on, no splitting of packets, no
@@ -226,6 +230,7 @@ impl Actual {
         let left = links
             .values()
             .any(|l| is_owned(l) && is_breakout_name(&l.name));
+        let bridge_netfilter = breakout.is_some() && net.bridge_netfilter();
         let (breakout, breakout_error) = match breakout {
             Some(sysctls) => net.breakout_state(sysctls).await,
             None if left => net.breakout_state(&[]).await,
@@ -248,6 +253,7 @@ impl Actual {
             nat_error,
             breakout,
             breakout_error,
+            bridge_netfilter,
             bpf_unavailable: net.bpf_unavailable(),
             access: match net.bpf_access().map(|a| a.way) {
                 Some(BpfWay::Direct) => Access::Direct,
@@ -3121,6 +3127,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         nat_error,
         breakout,
         breakout_error,
+        bridge_netfilter: false,
         bpf_unavailable: None,
         access: Access::Helper,
         direct_refused: BTreeSet::new(),

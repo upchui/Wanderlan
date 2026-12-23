@@ -66,6 +66,9 @@ pub struct FakeState {
     pub before: BTreeMap<(u32, Direction), Vec<String>>,
     /// The programs go on TCX links ([`TcOps::tcx`]).
     pub tcx: bool,
+    /// The bridge hands its untagged frames to netfilter
+    /// ([`super::breakout::BreakoutOps::bridge_netfilter`]).
+    pub bridge_netfilter: bool,
     /// Putting a program on a TCX link fails, and the programs go on
     /// cls_bpf from then on (as [`super::tcx::failed`]).
     pub tcx_fails: bool,
@@ -486,6 +489,11 @@ impl FakeNet {
         let s = self.lock();
         let index = s.links.values().find(|l| l.name == name)?.index;
         s.tcx_hooks.get(&(index, direction)).cloned()
+    }
+
+    /// The bridge hands its untagged frames to netfilter (or not).
+    pub fn set_bridge_netfilter(&self, on: bool) {
+        self.lock().bridge_netfilter = on;
     }
 
     /// The programs go on TCX links (or on cls_bpf filters).
@@ -1789,6 +1797,10 @@ impl super::shape::ShapeOps for FakeNet {
 impl super::breakout::BreakoutOps for FakeNet {
     async fn uplinks(&self) -> SysResult<super::breakout::Uplinks> {
         Ok(self.lock().uplinks.clone())
+    }
+
+    fn bridge_netfilter(&self) -> bool {
+        self.lock().bridge_netfilter
     }
 
     async fn breakout_state(

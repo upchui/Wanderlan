@@ -3491,6 +3491,37 @@ async fn without_writable_sysctls_a_family_breaks_out_only_if_forwarding_is_on()
     );
 }
 
+/// Docker loads `br_netfilter` while a breakout runs: from the next
+/// reconcile on the frames of its router have their tag before the bridge
+/// sees them, without another change; without it that goes again.
+#[tokio::test]
+async fn the_tag_of_a_router_follows_the_bridge_netfilter() {
+    let net = fresh();
+    let d = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &breakout_runtime(),
+    );
+    logged(&net, &d).await;
+    let tag = || {
+        net.hook("wlbp20", Direction::Ingress)
+            .and_then(|h| h.breakout.tag)
+    };
+    assert_eq!(tag(), None);
+    for (on, want) in [(true, Some(20)), (false, None)] {
+        net.set_bridge_netfilter(on);
+        let log = logged(&net, &d).await;
+        assert_eq!(tag(), want);
+        assert!(
+            log.iter().all(|c| matches!(
+                c,
+                Change::SetHook { dev, .. } | Change::DelHook { dev, .. } if dev == "wlbp20"
+            )),
+            "{log:?}"
+        );
+        assert!(logged(&net, &d).await.is_empty(), "nothing left to do");
+    }
+}
+
 /// The answers of a strict breakout come in with its mark: the source
 /// checks of the uplink and the router go by it, or the VLAN stays in the
 /// tunnel.

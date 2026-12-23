@@ -368,10 +368,13 @@ each run until the verdict. `check_mode = "strict"` turns that around:
 | The server, or the gateway that decides, does not answer | passes untested | the breakout is **closed** for new connections |
 | Running connections | never tested again | never tested again, also while it is closed |
 
-What strict costs beside that wait: where the processor is the limit (in the
-lab, at tens of Gbit/s), some of the downloads ran about 7 % slower than in
-fast mode and took 7 to 8 % more processor time per gigabyte; uploads and
-connections to known targets showed no clear difference.
+What strict costs beside that wait: nothing that showed in the rate of
+running connections. In the lab (Linux 6.12, at 45 to 90 Gbit/s, where the
+processor is the limit) rate and processor time per gigabyte were those of
+fast mode, to about 3 %; a ping under load took about a microsecond longer.
+Before 1.5.1 downloads in strict mode ran about 4 % slower than in fast mode
+on a box with `br_netfilter` (Docker loads it): see
+[How it works](how-it-works.md#on-each-site).
 
 ```toml
 breakout = { 20 = { check = "firewall", check_mode = "strict", check_gateway = "10.20.0.1" } }
