@@ -68,9 +68,6 @@ mod strict;
 
 /// How often the answers of waiting tests are read.
 const POLL: Duration = Duration::from_millis(5);
-/// A test goes out a second time this long after the first, unless an
-/// answer came: one lost packet makes no verdict.
-const RESEND_AFTER: Duration = Duration::from_millis(300);
 /// How long the NFLOG thread waits for packets before it looks whether it
 /// should stop.
 const NFLOG_WAIT: Duration = Duration::from_millis(500);
@@ -112,7 +109,7 @@ fn is_silence(paused: Option<&str>) -> bool {
 }
 
 /// How long after a tunnel carried first (or again, after its server was
-/// silent) no answer to a test says nothing. The server takes the new run
+/// away) no answer to a test says nothing. The server takes the new run
 /// of this box, and with it its lanes, up to 10 s after the start
 /// (`NONCE_SWITCH` of [`crate::probe`]); the first lane may carry at once.
 const SETTLE: Duration = Duration::from_secs(15);
@@ -133,9 +130,12 @@ impl Carries {
         Self { began, since }
     }
 
-    /// `server` was asked and its tunnel looked at ([`answers`]).
-    fn asked(&mut self, server: SiteId, answer: Answered, now: Instant) {
+    /// `server` was asked and its tunnel looked at ([`answers`]);
+    /// `reachable`: it answers the control probes all the time. A question
+    /// that got no answer then was lost on the way: the server was not away.
+    fn asked(&mut self, server: SiteId, answer: Answered, reachable: bool, now: Instant) {
         let since = match (answer, self.since.get(&server)) {
+            (Err(why), Some(Some(since))) if why == SERVER_SILENT && reachable => Some(*since),
             (Err(_), _) => None,
             (Ok(_), Some(Some(since))) => Some(*since),
             (Ok(_), Some(None)) => Some(now),
@@ -378,6 +378,8 @@ struct Pending {
     vid: u16,
     isn: u32,
     began: Instant,
+    /// How often it went out while it waits, and when it does again.
+    tests: u32,
     resend: Option<Instant>,
     stage: Stage,
     /// The connections that wait for this verdict (none for a destination
@@ -514,6 +516,16 @@ fn answers(
             (Some(rtt), true) => Ok(rtt),
         }
     }
+}
+
+/// True while `server` answers the control probes (three lost in a row: it
+/// does not).
+fn reachable(probes: &ProbeTable, server: SiteId) -> bool {
+    probes
+        .read()
+        .ok()
+        .and_then(|t| t.get(&server).map(|p| p.reachable))
+        .unwrap_or(false)
 }
 
 /// Whether a WireGuard device whose peers received and sent this much (key,
@@ -909,11 +921,7 @@ impl Check {
 
     /// True while `server` answers the control probes.
     fn reachable(&self, server: SiteId) -> bool {
-        self.probes
-            .read()
-            .ok()
-            .and_then(|t| t.get(&server).map(|p| p.reachable))
-            .unwrap_or(false)
+        reachable(&self.probes, server)
     }
 
     /// Takes the breakouts of the controller that are in fast mode: the
@@ -1268,7 +1276,8 @@ impl Check {
                 vid: target.vid,
                 isn,
                 began: now,
-                resend: (RESEND_AFTER < wait).then(|| now + RESEND_AFTER),
+                tests: 1,
+                resend: Some(now + hold::resend_after(1)),
                 stage: Stage::Waiting(now + wait),
                 conns,
                 again,
@@ -1363,11 +1372,13 @@ impl Check {
                 Due::Unanswered => done.push((vk, Verdict::Unanswered)),
                 Due::Ask => {
                     p.stage = Stage::Asking(now);
+                    p.resend = None;
                     let _ = rawframe::send_marked(&p.way.tunnel, &p.frame, PROBE_MARK);
                     ask.insert(p.way.server);
                 }
                 Due::No if p.resend.is_some_and(|at| now >= at) => {
-                    p.resend = None;
+                    p.tests = p.tests.saturating_add(1);
+                    p.resend = Some(now + hold::resend_after(p.tests));
                     let _ = rawframe::send_marked(&p.way.tunnel, &p.frame, PROBE_MARK);
                 }
                 Due::No => {}
@@ -1521,7 +1532,8 @@ impl Check {
             return;
         };
         let now = Instant::now();
-        self.carries.asked(server, rtt, now);
+        let reachable = self.reachable(server);
+        self.carries.asked(server, rtt, reachable, now);
         let mut silent = Vec::new();
         let mut more = false;
         for (vk, p) in &mut self.pending {
@@ -1959,6 +1971,7 @@ mod tests {
             vid: 20,
             isn: 7,
             began: Instant::now(),
+            tests: 1,
             resend: None,
             stage: Stage::Waiting(Instant::now()),
             conns: HashSet::new(),
@@ -2011,27 +2024,36 @@ mod tests {
         let mut carries = Carries::new(start);
         let rtt = Ok(Duration::from_millis(20));
         assert!(!carries.counts(server, later(0)), "never heard of");
-        carries.asked(server, Err(TUNNEL_SILENT), later(0));
+        carries.asked(server, Err(TUNNEL_SILENT), true, later(0));
         assert!(!carries.counts(server, later(60_000)));
         // It carries: a while after that, however often it is asked.
-        carries.asked(server, rtt, later(1000));
-        carries.asked(server, rtt, later(9000));
+        carries.asked(server, rtt, true, later(1000));
+        carries.asked(server, rtt, true, later(9000));
         assert!(!carries.counts(server, later(15_999)));
         assert!(carries.counts(server, later(16_000)));
         assert!(!carries.counts(other, later(16_000)));
+        // One question got lost, the server answers its probes: it counts on.
+        carries.asked(server, Err(SERVER_SILENT), true, later(18_000));
+        assert!(carries.counts(server, later(18_000)) && carries.known(server));
         // The server is silent (it starts anew): from the beginning.
-        carries.asked(server, Err(SERVER_SILENT), later(20_000));
+        carries.asked(server, Err(SERVER_SILENT), false, later(20_000));
         assert!(!carries.counts(server, later(25_000)));
-        carries.asked(server, rtt, later(26_000));
+        // (No question lost on the way makes it known.)
+        carries.asked(server, Err(SERVER_SILENT), true, later(25_000));
+        assert!(!carries.known(server));
+        carries.asked(server, rtt, true, later(26_000));
         assert!(!carries.counts(server, later(40_999)));
         assert!(carries.counts(server, later(41_000)));
+        // Nothing comes out of its tunnel, whatever the probes say.
+        carries.asked(server, Err(TUNNEL_SILENT), true, later(42_000));
+        assert!(!carries.known(server));
         // It carries when it is looked at for the first time: since the
         // start at the earliest, however late the check was set.
-        carries.asked(other, rtt, later(500));
+        carries.asked(other, rtt, true, later(500));
         assert!(!carries.counts(other, later(14_999)));
         assert!(carries.counts(other, later(15_000)));
         let third = SiteId::from_bytes([3; 32]);
-        carries.asked(third, rtt, later(60_000));
+        carries.asked(third, rtt, true, later(60_000));
         assert!(carries.counts(third, later(60_000)));
     }
 

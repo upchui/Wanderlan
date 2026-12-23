@@ -311,12 +311,16 @@ signing key.
 - The breakout check in [strict mode](docs/local-breakout.md#strict-mode) no
   longer refuses an allowed target for 10 s because its test got lost. In the
   first 15 s after the tunnel carried first (or again, after the server was
-  silent) no answer refuses only the connection that waits, and nothing is
+  away) no answer refuses only the connection that waits, and nothing is
   remembered: right after a restart of the box answers to some devices are
-  still lost. And a test without an answer goes out four times within the
-  default `check_wait`, not twice: on a full line two in a row get lost now
-  and then. Nothing leaves untested, as before, and a firewall that drops in
-  silence is noticed after the same time.
+  still lost. Nothing leaves untested, as before.
+- On a line that loses packets the breakout check finds its verdicts more
+  surely, in both modes. A test without an answer goes out five times within
+  the default `check_wait`, not twice, so an allowed connection is cut or
+  refused less often. And one lost question to the server no longer counts as
+  an outage: fast mode let targets the firewall drops in silence pass for
+  15 s after each. A firewall that drops in silence is noticed after the same
+  time; it sees more tests of such a connection.
 
 ### The API
 

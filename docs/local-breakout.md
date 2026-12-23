@@ -307,7 +307,11 @@ anything else is passed over, and the test waits on):
 | TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
 | ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
 | SYN-ACK, echo reply, a UDP answer | passed |
-| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was silent. [Strict mode](#strict-mode) refuses the connection in all these cases, and remembers nothing |
+| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more (in fast mode) and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was away. [Strict mode](#strict-mode) refuses the connection in all these cases, and remembers nothing |
+
+A test without an answer goes out again after 0.3 s and then every 0.175 s, five
+times in all within the default `check_wait`: a full line loses two in a row
+now and then.
 
 A TCP connection that began in the tunnel (before the breakout was in place)
 is tested as well when it comes to the breakout. The firewall may know it and
@@ -374,7 +378,7 @@ each run until the verdict. `check_mode = "strict"` turns that around:
 | A new connection to a target without a verdict | passes at once | its first packet waits in the client, about one round trip through the tunnel |
 | The firewall lets it out | goes on | the packet leaves, the connection runs |
 | The firewall refuses it | is cut at its next packet | is refused at once (TCP reset, ICMP "administratively prohibited"); no packet of it left |
-| No answer within `check_wait` | as `check_silent` says; the test goes out twice | refused; the test goes out up to four times (after 0.3, 0.55 and 0.8 s again) |
+| No answer within `check_wait` | as `check_silent` says | refused |
 | A target with a verdict (`check_remember`) | passes or is refused at once | the same, without waiting |
 | The server, or the gateway that decides, does not answer | passes untested | the breakout is **closed** for new connections |
 | Running connections | never tested again | never tested again, also while it is closed |

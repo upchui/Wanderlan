@@ -1316,7 +1316,8 @@ impl Strict {
         let Some(asked) = self.asking.remove(&server) else {
             return;
         };
-        self.carries.asked(server, rtt, Instant::now());
+        let reachable = super::reachable(&self.probes, server);
+        self.carries.asked(server, rtt, reachable, Instant::now());
         match rtt {
             Ok(_) => {
                 self.spoke(server, Some(asked));
@@ -1436,12 +1437,7 @@ impl Strict {
             .filter_map(|t| Some(t.way.as_ref()?.server))
             .collect();
         for server in servers {
-            let silent = self
-                .probes
-                .read()
-                .ok()
-                .and_then(|p| p.get(&server).map(|p| !p.reachable))
-                .unwrap_or(true);
+            let silent = !super::reachable(&self.probes, server);
             // (The probes take a while to see that it is back.)
             let lately = self
                 .asked

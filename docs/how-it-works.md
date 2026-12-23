@@ -332,10 +332,12 @@ What it does is constants in
   control port whether it is there, and looks whether anything came from it
   through the WireGuard device yet. And only tests count that began 15 s
   after something did or later (`SETTLE`), and again after the server was
-  silent: a server that did not start anew itself spreads its
-  packets over the [WireGuard lanes](#wireguard-lanes) of the run before for
-  up to 10 s, until the box that did has them again, and an answer on such a
-  lane is lost. A TCP connection whose first packet here
+  away (it did not answer, and three of the control probes in a row got lost:
+  one question lost on a full line is not enough): a server that did not
+  start anew itself spreads its packets over the
+  [WireGuard lanes](#wireguard-lanes) of the run before for up to 10 s, until
+  the box that did has them again, and an answer on such a lane is lost. A
+  TCP connection whose first packet here
   is no SYN began in the tunnel: where its test gets no answer, the firewall
   may know it, and only this connection goes into a set of its own (`reset`)
   for a minute, by its addresses and ports; its next packet gets a TCP
@@ -352,11 +354,9 @@ What it does is constants in
   mark `0x574a…` ("held"). To a target in the set `allow` it passes, to one
   in `block` it is refused; any other goes into a queue of the kernel
   (NFQUEUE 22344), which keeps the packet whole and gives the daemon its
-  headers. The daemon sends the test as above, up to four times within the
-  default `check_wait` (after 0.3, 0.55 and 0.8 s again: a full line loses two
-  in a row now and then), and answers the queue. In the 15 s after the tunnel
-  carried first, no answer refuses only what waits; nothing is remembered. The
-  packet runs through the same chain once more, with a mark that lets it
+  headers. The daemon sends the test as above and answers the queue. In the
+  15 s after the tunnel carried first, no answer refuses only what waits;
+  nothing is remembered. The packet runs through the same chain once more, with a mark that lets it
   through (the connection gets the mark of the breakout there) or has it
   refused (a TCP reset or an ICMP message). Datagrams that waited behind the
   first one of their connection keep its port at the uplink

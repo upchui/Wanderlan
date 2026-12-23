@@ -50,17 +50,25 @@ const BURST: Duration = Duration::from_millis(200);
 
 /// A test goes out a second time this long after the first, unless an
 /// answer came: one lost packet makes no verdict.
-pub const RESEND_AFTER: Duration = Duration::from_millis(300);
-/// And two times more, each this much later: on a line that is full two in a
-/// row get lost now and then, and that would refuse an allowed target for
-/// seconds. With the default wait both go out after the server was asked
-/// whether it is there.
-const RESEND_SOON: Duration = Duration::from_millis(250);
-/// The tests at these short distances.
-const TESTS_SOON: u32 = 4;
+const RESEND_AFTER: Duration = Duration::from_millis(300);
+/// And then this often until it went out [`TESTS_SOON`] times (within the
+/// default wait): on a line that is full two in a row get lost now and then,
+/// and that would refuse an allowed target.
+const RESEND_SOON: Duration = Duration::from_millis(175);
+const TESTS_SOON: u32 = 5;
 /// And then this often, as long as it waits: what began while the server
 /// was away for a moment gets its answer once it is back.
 const RESEND_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after a test went out for the `tests`th time it goes out again
+/// (in fast mode too).
+pub fn resend_after(tests: u32) -> Duration {
+    match tests {
+        0 | 1 => RESEND_AFTER,
+        2..TESTS_SOON => RESEND_SOON,
+        _ => RESEND_EVERY,
+    }
+}
 
 /// A packet in the queue of the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,12 +357,7 @@ impl Hold {
     pub fn sent(&mut self, target: &Target, now: Instant) {
         if let Some(w) = self.waiting.get_mut(target) {
             w.tests = w.tests.saturating_add(1);
-            let again = now
-                + match w.tests {
-                    1 => RESEND_AFTER,
-                    2..TESTS_SOON => RESEND_SOON,
-                    _ => RESEND_EVERY,
-                };
+            let again = now + resend_after(w.tests);
             w.again = Some(again).filter(|at| *at < w.until);
             w.sent.get_or_insert(now);
         }
@@ -816,7 +819,7 @@ mod tests {
             }
             for target in hold.tests(at, |_| true) {
                 // (The tunnel is down for one of them.)
-                if ms == 2800 {
+                if ms == 2840 {
                     hold.unsent(target, at);
                 } else {
                     hold.sent(&target, at);
@@ -824,7 +827,7 @@ mod tests {
                 out.push(ms);
             }
         }
-        assert_eq!(out, [0, 300, 550, 800, 1800, 2800, 3800, 4800]);
+        assert_eq!(out, [0, 300, 480, 660, 840, 1840, 2840, 3840, 4840]);
     }
 
     #[test]
