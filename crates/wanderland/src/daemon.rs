@@ -1076,11 +1076,9 @@ pub async fn run(args: Args) -> Result<()> {
     }
     // Local users are kept from the ports the files name before a network
     // binds one (the first reconcile gives the guard all it keeps).
-    crate::guard::hold(
-        found
-            .iter()
-            .flat_map(|(name, _)| crate::guard::ports_in_files(&layout.paths(name))),
-    );
+    crate::guard::hold(found.iter().filter_map(|(name, _)| {
+        crate::guard::in_files(&layout.paths(name)).map(|files| (name.clone(), files))
+    }));
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
@@ -3991,6 +3989,8 @@ impl Controller {
                         .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
                     let why = if report.loop_found && report.storm.is_none() {
                         "several addresses move, but the broadcasts through the port could not be counted; it stays up"
+                    } else if report.loop_found && report.threshold.is_none() {
+                        "several addresses move, a loop? The port stays up: the loop guard only warns (loop_guard is off)"
                     } else if report.loop_found {
                         "several addresses move, but no storm of broadcasts comes with them (forged ones?); the port is blocked once one does"
                     } else {
@@ -4003,23 +4003,34 @@ impl Controller {
                 } else if self.runtime.blocked.insert(report.port.clone()) {
                     // When it comes up on its own, and how to bring it up at
                     // once when the loop is fixed.
-                    let (after, count) = self
-                        .loop_retries
-                        .block(&report.port, std::time::Instant::now());
-                    let again = api::BlockedRetry {
-                        port: report.port.clone(),
-                        seconds: after.as_secs(),
-                        count,
-                    }
-                    .again();
+                    let back = self
+                        .config
+                        .as_ref()
+                        .map(|c| c.local.loop_guard_return)
+                        .unwrap_or_default();
+                    let (after, count) =
+                        self.loop_retries
+                            .block(&report.port, std::time::Instant::now(), back);
+                    let again = after.map(|after| {
+                        api::BlockedRetry {
+                            port: report.port.clone(),
+                            seconds: after.as_secs(),
+                            count,
+                        }
+                        .again()
+                    });
                     let net = if self.network == api::DEFAULT_NETWORK {
                         String::new()
                     } else {
                         format!("--net {} ", self.network)
                     };
                     let what = peer.as_deref().unwrap_or(report.port.as_str());
+                    let up = again.map_or_else(
+                        || "it stays down until".to_string(),
+                        |again| format!("up {again}, at once with"),
+                    );
                     let text = format!(
-                        "{}; up {again}, at once with `wanderlan {net}unblock {what}` once the loop is fixed (or confirm a change)",
+                        "{}; {up} `wanderlan {net}unblock {what}` once the loop is fixed (or confirm a change)",
                         report.message
                     );
                     self.events.emit(Level::Warn, peer.as_deref(), text);
@@ -5033,12 +5044,21 @@ impl Controller {
         }
     }
 
+    /// Whether this network wants other users of the box kept from the
+    /// tunnels ([`crate::guard::want`]).
+    fn want_guard(&self, wanted: Option<config::UserGuard>) {
+        if let Some(said) = crate::guard::want(&self.network, wanted) {
+            self.events.change(said.to_string());
+        }
+    }
+
     async fn reconcile_once(&mut self) -> Result<Vec<Change>, reconcile::ReconcileError> {
         // Loaded by a firewall at any time: looked at before every round.
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
             self.want_congestion(None);
+            self.want_guard(None);
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
@@ -5063,6 +5083,7 @@ impl Controller {
         // The TCP of the box itself, whatever else of the configuration
         // fails (see `congestion`).
         self.want_congestion(Some(cfg.local.tcp_congestion));
+        self.want_guard(Some(cfg.local.user_guard));
         self.follow_own_address(&cfg);
         // What this box offers of WireGuard lanes per tunnel: the peers
         // hear a change with the next probe.
@@ -6290,10 +6311,14 @@ impl Controller {
             .filter(|l| further.contains(l.name.as_str()))
             .map(|l| (l.index, l.name.clone()))
             .collect();
+        let local = self.config.as_ref().map(|cfg| &cfg.local);
         let new = PortMap {
             bridges,
             tunnels,
             trunks,
+            limit: local.map(|l| l.loop_guard).unwrap_or_default(),
+            storm: local
+                .and_then(|l| wanderlan_core::sys::storm::StormLimits::of(l.storm, &l.storm_vlans)),
         };
         self.ports.send_if_modified(|m| {
             let changed = *m != new;

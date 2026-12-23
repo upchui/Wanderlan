@@ -2,14 +2,17 @@
 //! ([`wanderlan_core::sys::sock_guard`]): put in place at the start, before
 //! the daemon binds its sockets, and given the inner addresses, the plain
 //! tunnels' peers and the ports of every network before each reconcile.
-//! Sockets of other users that reach those already are closed.
+//! Sockets of other users that reach those already are closed. The box has
+//! one guard for all its networks: it goes once each of them has
+//! `user_guard = "off"` ([`want`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tracing::{info, warn};
+use wanderlan_core::config::UserGuard;
 use wanderlan_core::merge::Merged;
 use wanderlan_core::sys::sock_guard::{Guard, Wanted};
 
@@ -31,9 +34,60 @@ struct State {
     /// Why the ports are not reserved ([`crate::reserved`]).
     unreserved: Option<String>,
     wanted: Option<Wanted>,
+    /// What the configured networks want of the guard, by name.
+    wishes: BTreeMap<String, UserGuard>,
+    /// It is not in place because every network has it off.
+    off: bool,
 }
 
 impl State {
+    /// Every network that is configured wants it off (none is: it stays).
+    fn all_off(&self) -> bool {
+        !self.wishes.is_empty() && self.wishes.values().all(|w| *w == UserGuard::Off)
+    }
+
+    /// Takes the guard away, or puts it in place again, as the networks
+    /// want it. Returns what it did, in a sentence.
+    fn follow(&mut self) -> Option<&'static str> {
+        let off = self.all_off();
+        if off == self.off {
+            return None;
+        }
+        self.off = off;
+        // (What it kept and what it could not goes with it.)
+        self.guard = None;
+        self.wanted = None;
+        self.left = None;
+        self.partial = None;
+        self.problem = None;
+        if off {
+            return Some(
+                "Other users of the box are not kept from the tunnels any more (user_guard is off)",
+            );
+        }
+        self.attach();
+        self.guard
+            .is_some()
+            .then_some("Other users of the box are kept from the tunnels again")
+    }
+
+    /// Puts the guard in place; why not goes to the log and the status.
+    fn attach(&mut self) {
+        match attached() {
+            Ok((guard, mount)) => {
+                self.guard = Some(guard);
+                self.partial = mount.partial();
+                if let Some(partial) = &self.partial {
+                    warn!("Local users are not kept from the tunnels: {partial}");
+                }
+            }
+            Err(e) => {
+                warn!("Local users are not kept from the tunnels: {e}");
+                self.problem = Some(e);
+            }
+        }
+    }
+
     /// [`set`] has something to do for `wanted`: it is new, or the last
     /// sweep left something.
     fn due(&self, wanted: &Wanted) -> bool {
@@ -47,33 +101,36 @@ fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Puts the guard in place (once, at the start of the daemon).
+/// The guard, attached to the cgroup v2 hierarchy, and where that is
+/// mounted.
+fn attached() -> Result<(Guard, CgroupMount), String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("/proc/self/mountinfo: {e}"))?;
+    let mount =
+        cgroup_mount(&info).ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())?;
+    let netns = crate::sockopt::netns_cookie()
+        .map_err(|e| format!("the cookie of the network namespace: {e}"))?;
+    Ok((Guard::attach(&mount.point, netns)?, mount))
+}
+
+/// Puts the guard in place (once, at the start of the daemon, before it
+/// read any configuration: [`hold`] takes it away where it is not wanted).
 pub fn start() {
-    let mount = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| format!("/proc/self/mountinfo: {e}"))
-        .and_then(|info| {
-            cgroup_mount(&info).ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())
-        });
-    let attached = mount.and_then(|mount| {
-        let netns = crate::sockopt::netns_cookie()
-            .map_err(|e| format!("the cookie of the network namespace: {e}"))?;
-        Ok((Guard::attach(&mount.point, netns)?, mount))
-    });
+    state().get_or_insert_with(State::default).attach();
+}
+
+/// What `network` wants of the guard (`None`: it is not configured). It goes
+/// once every configured network has it off, and comes back with the first
+/// that does not. Returns what changed, in a sentence.
+pub fn want(network: &str, wanted: Option<UserGuard>) -> Option<&'static str> {
     let mut state = state();
-    let state = state.get_or_insert_with(State::default);
-    match attached {
-        Ok((guard, mount)) => {
-            state.guard = Some(guard);
-            state.partial = mount.partial();
-            if let Some(partial) = &state.partial {
-                warn!("Local users are not kept from the tunnels: {partial}");
-            }
-        }
-        Err(e) => {
-            warn!("Local users are not kept from the tunnels: {e}");
-            state.problem = Some(e);
-        }
-    }
+    // (Not started: a test of the daemon without a box.)
+    let state = state.as_mut()?;
+    match wanted {
+        Some(wish) => state.wishes.insert(network.to_string(), wish),
+        None => state.wishes.remove(network),
+    };
+    state.follow()
 }
 
 /// Why local users are not kept from the tunnels, if they are not.
@@ -83,6 +140,9 @@ pub fn problem() -> Option<String> {
 
 /// [`problem`] of `state`.
 fn problem_of(state: &State) -> Option<String> {
+    if state.off {
+        return None;
+    }
     problem_with(state, state.guard.is_some() && state.problem.is_none())
 }
 
@@ -135,12 +195,24 @@ pub fn wanted(merged: &Merged) -> Wanted {
 }
 
 /// Keeps local users from the ports of wanderlan the files of the networks
-/// name (`ports`, [`ports_in_files`]) and from those of the lane relay
+/// name (`files`, by network, [`in_files`]) and from those of the lane relay
 /// until the first reconcile gives the guard all it keeps: from before any
-/// network binds one.
-pub fn hold(ports: impl IntoIterator<Item = u16>) {
-    let mut binds: BTreeSet<u16> = ports.into_iter().collect();
-    binds.extend(wanderlan_core::relay::PORTS);
+/// network binds one. Where the files of every network have it off, the
+/// guard goes.
+pub fn hold(files: impl IntoIterator<Item = (String, InFiles)>) {
+    let mut binds: BTreeSet<u16> = wanderlan_core::relay::PORTS.into_iter().collect();
+    let mut wishes = BTreeMap::new();
+    for (network, files) in files {
+        binds.extend(files.ports);
+        wishes.insert(network, files.user_guard);
+    }
+    let said = state().as_mut().and_then(|state| {
+        state.wishes = wishes;
+        state.follow()
+    });
+    if let Some(said) = said {
+        info!("{said}");
+    }
     reserve(&binds);
     set(Wanted {
         binds,
@@ -163,15 +235,25 @@ pub fn reserve(ports: &BTreeSet<u16>) {
     state.unreserved = unreserved;
 }
 
-/// The ports the files of a network name for its site: none where it is
-/// not configured (or the files do not load).
-pub fn ports_in_files(paths: &crate::files::Paths) -> Vec<u16> {
-    let Ok((network, local)) = paths.read() else {
-        return Vec::new();
-    };
+/// What the files of a network say of the guard, for its site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFiles {
+    /// The ports of its site.
+    pub ports: Vec<u16>,
+    /// Whether it wants the guard.
+    pub user_guard: UserGuard,
+}
+
+/// [`InFiles`] of a network: `None` where it is not configured (or the
+/// files do not load).
+pub fn in_files(paths: &crate::files::Paths) -> Option<InFiles> {
+    let (network, local) = paths.read().ok()?;
     match wanderlan_core::config::load(&network, &local).map(|o| o.loaded) {
-        Ok(wanderlan_core::config::Loaded::Configured(cfg)) => cfg.ports_needed(),
-        _ => Vec::new(),
+        Ok(wanderlan_core::config::Loaded::Configured(cfg)) => Some(InFiles {
+            ports: cfg.ports_needed(),
+            user_guard: cfg.local.user_guard,
+        }),
+        _ => None,
     }
 }
 
@@ -498,16 +580,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wl-guard-files-{}", std::process::id()));
         let paths = crate::files::Paths::new(dir.join("etc"), dir.join("var"));
         std::fs::create_dir_all(&paths.config_dir).unwrap();
-        assert_eq!(ports_in_files(&paths), Vec::<u16>::new(), "no files");
+        assert_eq!(in_files(&paths), None, "no files");
         std::fs::write(
             paths.network(),
             "[network]\nrevision = 1\nvlans = \"20\"\n\n[site.site1]\naddress = \"10.100.1.10\"\ncontrol_port = 51830\n",
         )
         .unwrap();
-        std::fs::write(paths.local(), "self = \"site1\"\ntrunk = \"eth1\"\n").unwrap();
-        let ports = ports_in_files(&paths);
-        assert!(ports.contains(&51830), "{ports:?}");
+        let local = "self = \"site1\"\ntrunk = \"eth1\"\n";
+        std::fs::write(paths.local(), local).unwrap();
+        let files = in_files(&paths).unwrap();
+        assert!(files.ports.contains(&51830), "{files:?}");
+        assert_eq!(files.user_guard, UserGuard::On);
+        std::fs::write(paths.local(), format!("{local}user_guard = \"off\"\n")).unwrap();
+        assert_eq!(in_files(&paths).unwrap().user_guard, UserGuard::Off);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_guard_goes_once_every_configured_network_has_it_off() {
+        let mut state = State {
+            problem: Some("no cgroup v2 hierarchy is mounted".into()),
+            unreserved: Some("unreserved".into()),
+            ..State::default()
+        };
+        assert!(state.follow().is_none(), "no network is configured");
+        state.wishes.insert("default".into(), UserGuard::Off);
+        state.wishes.insert("lab".into(), UserGuard::On);
+        assert!(state.follow().is_none(), "one of two still wants it");
+        assert!(!state.off && problem_of(&state).is_some());
+        state.wishes.insert("lab".into(), UserGuard::Off);
+        assert!(state.follow().is_some_and(|s| s.contains("not kept")));
+        // Wanted so: no problem, and nothing to do for its ports.
+        assert!(state.off && state.guard.is_none());
+        assert_eq!(problem_of(&state), None);
+        assert!(state.follow().is_none(), "said once");
+        // A network that goes has no say any more.
+        state.wishes.clear();
+        assert!(!state.all_off());
     }
 
     #[test]

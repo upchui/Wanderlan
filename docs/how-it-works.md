@@ -3009,13 +3009,20 @@ addresses together 1000 times, it looks at the port it would shut down
 (the tunnel; between trunk ports only the further one, never the main
 trunk port). Only where at least 1000 broadcast and multicast frames come
 in there within a second (the program of every trunk port and tunnel
-counts them as they come in, whatever `storm` says) does it shut the port
-down: a loop sends the broadcasts round as fast as its slowest link takes
-them, and addresses that move without such a storm (forged ones can)
-only give a warning. A port it shut down comes up again on its own after
-a minute, after each further shutdown twice as long, up to an hour; a day
-without one starts at a minute again. While the loop is there the guard
-shuts it down again. It logs it with the command that takes the port up
+counts them as they come in) does it shut the port down: a loop sends the
+broadcasts round as fast as its slowest link takes them, and addresses
+that move without such a storm (forged ones can) only give a warning. With
+too few of them it counts again every few seconds while the addresses
+move, as a loop that only begins grows. A `storm` limit also holds a loop
+down, so at a tunnel half the limit of the VLAN is enough where that is
+less than 1000: round the ring no direction carries more than the lowest
+limit of its boxes, so the box with the lowest one always gets that much
+back and shuts its port. [`loop_guard`](configuration.md) sets another
+number, or `off` for only the warning. A port it shut down comes up again
+on its own after a minute, after each further shutdown twice as long, up
+to an hour; a day without one starts at a minute again
+(`loop_guard_return` sets a fixed time, or `never`). While the loop is
+there the guard shuts it down again. It logs it with the command that takes the port up
 again at once and shows it in the TUI ("vx-lab, again in 4m (3rd)") until
 then, `wanderlan unblock <site|port>` (`u` on the peer in the TUI; a
 blocked trunk port: `U`) or a confirmed change.

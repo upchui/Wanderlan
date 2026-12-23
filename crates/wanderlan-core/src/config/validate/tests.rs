@@ -97,17 +97,24 @@ fn render_roundtrip_is_identical() {
 
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
-    use crate::config::{ConntrackSkip, Priority, RpsMode, Shape, Storm};
+    use crate::config::{
+        ConntrackSkip, LoopLimit, LoopReturn, Priority, RpsMode, Shape, Storm, UserGuard,
+    };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
         .unwrap()
         .local;
     // The defaults are not written.
     let text = render_local(&local, Some(&network));
-    assert!(
-        !text.contains("rps_") && !text.contains("skip_conntrack") && !text.contains("shape"),
-        "{text}"
-    );
+    for key in [
+        "rps_",
+        "skip_conntrack",
+        "shape",
+        "loop_guard",
+        "user_guard",
+    ] {
+        assert!(!text.contains(key), "{key} in {text}");
+    }
     assert_eq!(
         [local.rps_transport, local.rps_trunk, local.rps_tunnel],
         [RpsMode::Auto; 3]
@@ -126,6 +133,9 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.shape = Shape::Rate(1_500_000_000);
     local.storm = Storm::Limit(1000);
     local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
+    local.loop_guard = LoopLimit::Rate(300);
+    local.loop_guard_return = LoopReturn::After(Duration::from_secs(5400));
+    local.user_guard = UserGuard::Off;
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
@@ -136,6 +146,9 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "shape = \"1.5gbit\"",
         "storm = 1000\n",
         "[storm_vlans]\n20 = 5000\n40 = \"off\"\n",
+        "loop_guard = 300\n",
+        "loop_guard_return = \"1h30m\"\n",
+        "user_guard = \"off\"\n",
         "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
@@ -170,7 +183,22 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     let quoted = format!("{EXAMPLE_LOCAL}storm = \"50\"\n");
     let parsed = crate::config::parse_local(&quoted, Some(&network)).unwrap();
     assert_eq!(parsed.local.storm, Storm::Limit(50));
+    let off = format!("{EXAMPLE_LOCAL}loop_guard = \"off\"\nloop_guard_return = \"never\"\n");
+    let parsed = crate::config::parse_local(&off, Some(&network)).unwrap();
+    assert_eq!(
+        (parsed.local.loop_guard, parsed.local.loop_guard_return),
+        (LoopLimit::Off, LoopReturn::Never)
+    );
     for (wrong, says) in [
+        ("loop_guard = 0", "loop_guard: \"0\" is not auto, off or"),
+        (
+            "loop_guard_return = \"1s\"",
+            "loop_guard_return: \"1s\" is not auto, never or a time",
+        ),
+        (
+            "user_guard = \"auto\"",
+            "user_guard: \"auto\" is not on or off",
+        ),
         ("storm = 0", "storm must be between 1 and 100000000, got 0"),
         (
             "storm = \"often\"",

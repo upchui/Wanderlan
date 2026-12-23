@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
-    LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority, RelayQueue, RpsMode,
-    SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN,
-    address_error, family_name, format_rate,
+    LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority,
+    RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin,
+    UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -59,6 +59,12 @@ pub enum Setting {
     Storm,
     /// The limits of single VLANs.
     StormVlans,
+    /// From how many broadcasts a second the loop guard shuts a port down.
+    LoopGuard,
+    /// When such a port comes up again on its own.
+    LoopGuardReturn,
+    /// Whether other users of the box are kept from the tunnels.
+    UserGuard,
     /// The classes of VLANs in the shaper.
     Priority,
     /// How a tunnel without a fixed number of WireGuard lanes finds its
@@ -70,7 +76,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -89,6 +95,9 @@ impl Setting {
         Self::Bridge,
         Self::Storm,
         Self::StormVlans,
+        Self::LoopGuard,
+        Self::LoopGuardReturn,
+        Self::UserGuard,
         Self::Priority,
         Self::LaneCount,
         Self::Lanes(LaneKey::Min),
@@ -120,6 +129,9 @@ impl Setting {
             Self::Bridge => "bridge",
             Self::Storm => "storm",
             Self::StormVlans => "storm_vlans",
+            Self::LoopGuard => "loop_guard",
+            Self::LoopGuardReturn => "loop_guard_return",
+            Self::UserGuard => "user_guard",
             Self::Priority => "priority",
             Self::LaneCount => "lanes",
             Self::Lanes(key) => key.key(),
@@ -143,6 +155,7 @@ impl Setting {
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Lanes(LaneKey::Cpu) => vec!["on", "off"],
             _ => Vec::new(),
         }
@@ -190,6 +203,12 @@ pub enum Value {
     Storm(Storm),
     /// [`Setting::StormVlans`]: all of them.
     StormVlans(BTreeMap<u16, Storm>),
+    /// [`Setting::LoopGuard`].
+    LoopGuard(LoopLimit),
+    /// [`Setting::LoopGuardReturn`].
+    LoopGuardReturn(LoopReturn),
+    /// [`Setting::UserGuard`].
+    UserGuard(UserGuard),
     /// [`Setting::Priority`]: all of them.
     Priority(BTreeMap<u16, Priority>),
     /// [`Setting::Lanes`]: its value as [`LaneSettings::set`] reads it.
@@ -245,6 +264,9 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::Storm => Value::Storm(choice(text, default)?),
         Setting::StormVlans if default || text == "none" => Value::StormVlans(BTreeMap::new()),
         Setting::StormVlans => Value::StormVlans(per_vlan(text, |t| t.parse::<Storm>())?),
+        Setting::LoopGuard => Value::LoopGuard(choice(text, default)?),
+        Setting::LoopGuardReturn => Value::LoopGuardReturn(choice(text, default)?),
+        Setting::UserGuard => Value::UserGuard(choice(text, default)?),
         Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
         Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
         Setting::LaneCount if default || text == "auto" => Value::LaneCount(None),
@@ -454,6 +476,35 @@ pub fn apply(
                 "The VLANs with a storm limit of their own: {}",
                 show_per_vlan(&local.storm_vlans)
             )
+        }
+        Value::LoopGuard(limit) => {
+            local.loop_guard = limit;
+            match limit {
+                LoopLimit::Off => {
+                    "The loop guard only warns: a loop goes on until someone ends it".to_string()
+                }
+                _ => format!(
+                    "The loop guard shuts the port of a loop down: {}",
+                    limit.label()
+                ),
+            }
+        }
+        Value::LoopGuardReturn(back) => {
+            local.loop_guard_return = back;
+            format!(
+                "A port the loop guard shut down comes up again on its own: {}",
+                back.label()
+            )
+        }
+        Value::UserGuard(guard) => {
+            local.user_guard = guard;
+            match guard {
+                UserGuard::On => {
+                    "Other users of this box are kept from the tunnels: only root reaches them"
+                        .to_string()
+                }
+                UserGuard::Off => "Other users of this box are not kept from the tunnels (with several networks once each of them has off)".to_string(),
+            }
         }
         Value::Priority(classes) => {
             local.priority = classes;
@@ -1283,6 +1334,18 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::StormVlans => marked(
             &show_per_vlan(&local.storm_vlans),
             local.storm_vlans.is_empty(),
+        ),
+        Setting::LoopGuard => marked(
+            &local.loop_guard.label(),
+            local.loop_guard == LoopLimit::default(),
+        ),
+        Setting::LoopGuardReturn => marked(
+            &local.loop_guard_return.label(),
+            local.loop_guard_return == LoopReturn::default(),
+        ),
+        Setting::UserGuard => marked(
+            local.user_guard.label(),
+            local.user_guard == UserGuard::default(),
         ),
         Setting::Priority => format!(
             "{}{}",

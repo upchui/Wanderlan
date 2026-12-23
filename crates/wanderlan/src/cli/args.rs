@@ -1366,6 +1366,20 @@ pub enum SettingName {
     /// The limit of one VLAN instead of that of every VLAN: `<vlan>
     /// <frames/s>`, `<vlan> off` (none), `<vlan> default`.
     StormVlan,
+    /// From how many broadcast and multicast frames a second through a port
+    /// the loop guard shuts it down while addresses move there: auto (1000,
+    /// in a VLAN with a storm limit half of it where that is less), off (it
+    /// only warns), or a number.
+    LoopGuard,
+    /// When a port the loop guard shut down comes up again on its own: auto
+    /// (after a minute, then twice as long each time, up to an hour), never
+    /// (only with `wanderlan unblock` or a confirmed change), or a time such
+    /// as 5m (10s to 7days), always the same.
+    LoopGuardReturn,
+    /// Whether other users of this box are kept from the tunnels: on (only
+    /// root sends to the inner addresses and binds a port of wanderlan) or
+    /// off (with several networks once each of them has off).
+    UserGuard,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
     Priority,

@@ -338,8 +338,12 @@
   path between sites, with a storm of broadcasts through the port; remove
   it, then `wanderlan unblock <site>` (or the port; `u` on the peer in the
   terminal UI, `U` for a trunk port). Without that the port comes up again
-  on its own (after a minute, then twice as long each time, up to an hour)
-  and is shut down again while the loop is there.
+  on its own (after a minute, then twice as long each time, up to an hour;
+  `loop_guard_return` sets it otherwise) and is shut down again while the
+  loop is there. A slow line may never carry the 1000 broadcasts a second
+  that shut a port down: the log then keeps saying that addresses move
+  without a storm, and `wanderlan settings loop-guard 200` lowers the
+  number.
 * **"The same MAC address at two sites?"**: one address keeps moving
   between the trunk and a tunnel, the others stay put; usually two devices
   with the same MAC address (a cloned VM), one at each site. Give one of

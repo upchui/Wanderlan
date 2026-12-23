@@ -1865,6 +1865,12 @@ pub struct Local {
     /// VLANs with a limit of their own (`[storm_vlans]`); the others have
     /// `storm`.
     pub storm_vlans: BTreeMap<u16, Storm>,
+    /// From how many broadcasts a second the loop guard shuts a port down.
+    pub loop_guard: super::LoopLimit,
+    /// When such a port comes up again on its own.
+    pub loop_guard_return: super::LoopReturn,
+    /// Whether other users of the box are kept from the tunnels.
+    pub user_guard: super::UserGuard,
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,

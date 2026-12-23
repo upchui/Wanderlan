@@ -2503,7 +2503,8 @@ pub fn sentence(text: &str) -> String {
 }
 
 /// A port the loop guard shut down that comes up again on its own: after
-/// 1 minute the first time, then twice as long each time, up to an hour.
+/// 1 minute the first time, then twice as long each time, up to an hour, or
+/// as the box has it ([`crate::config::LoopReturn`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedRetry {
     /// The port (as in [`Status::blocked`]).
@@ -2519,10 +2520,12 @@ impl BlockedRetry {
     /// When it comes up again, and the how-many-th time it was shut down:
     /// "again in 4m (3rd)".
     pub fn again(&self) -> String {
-        let when = if self.seconds < 60 {
-            format!("{}s", self.seconds)
-        } else {
-            format!("{}m", self.seconds.div_ceil(60))
+        let when = match self.seconds {
+            s @ ..60 => format!("{s}s"),
+            // (An hour and a half as minutes: "90m".)
+            s @ ..7200 => format!("{}m", s.div_ceil(60)),
+            s @ ..172_800 => format!("{}h", s.div_ceil(3600)),
+            s => format!("{}d", s.div_ceil(86_400)),
         };
         format!("again in {when} ({})", self.ordinal())
     }
@@ -5444,9 +5447,6 @@ mod tests {
         );
     }
 
-    /// Older clients reject a status that holds a variant they do not know,
-    /// so new states go into new fields. Each match is exhaustive: a new
-    /// variant fails to compile here.
     #[test]
     fn a_blocked_port_says_when_it_comes_up_again() {
         let retry = |seconds, count| BlockedRetry {
@@ -5458,6 +5458,9 @@ mod tests {
         assert_eq!(retry(45, 1).again(), "again in 45s (1st)");
         assert_eq!(retry(3600, 12).again(), "again in 60m (12th)");
         assert_eq!(retry(60, 22).again(), "again in 1m (22nd)");
+        // (As long as `loop_guard_return` has it.)
+        assert_eq!(retry(7200, 1).again(), "again in 2h (1st)");
+        assert_eq!(retry(604_800, 1).again(), "again in 7d (1st)");
         let json = serde_json::to_value(retry(230, 3)).unwrap();
         assert_eq!(
             json,
@@ -5465,6 +5468,9 @@ mod tests {
         );
     }
 
+    /// Older clients reject a status that holds a variant they do not know,
+    /// so new states go into new fields. Each match is exhaustive: a new
+    /// variant fails to compile here.
     #[test]
     fn status_enums_keep_the_variants_older_clients_read() {
         macro_rules! pinned {

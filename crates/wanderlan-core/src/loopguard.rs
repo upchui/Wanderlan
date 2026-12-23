@@ -36,7 +36,8 @@ pub const LOOP_MACS: usize = 3;
 /// round makes dozens a second, more with each further broadcast.
 pub const STORM: usize = 1000;
 /// The broadcast and multicast frames per second that must come in through
-/// the port a loop is found at for the daemon to shut it down (counted by
+/// the port a loop is found at for the daemon to shut it down, where
+/// nothing else is set ([`crate::config::LoopLimit`]; counted by
 /// its program, [`crate::sys::hook::Count::Flood`]): a loop sends them round
 /// as fast as its slowest link takes them, thousands a second even over a
 /// tunnel of a few Mbit/s, where a LAN without one sends tens. Addresses
@@ -46,6 +47,11 @@ pub const STORM_RATE: u64 = 1000;
 /// After a loop was found, further findings are suppressed for this long so
 /// that the remaining frames of the loop do not shut down more ports.
 pub const HOLD_OFF: Duration = Duration::from_secs(30);
+/// Where too few broadcasts came in through the port of a loop to shut it
+/// down, it is looked at again after this long ([`LoopGuard::look_again`]):
+/// a loop that only begins has few frames going round, and more with each
+/// further broadcast.
+pub const LOOK_AGAIN: Duration = Duration::from_secs(3);
 /// A suspect address is reported again at most this often.
 pub const SUSPECT_HOLD_OFF: Duration = Duration::from_secs(600);
 /// An address not learned anew for this long is forgotten: the deletions
@@ -266,6 +272,12 @@ impl LoopGuard {
             flapping,
             total,
         }))
+    }
+
+    /// The loop found last did not shut its port down: findings count again
+    /// from `at` on, not only after [`HOLD_OFF`].
+    pub fn look_again(&mut self, at: Instant) {
+        self.quiet_until = Some(at);
     }
 
     /// Forgets the eighth of the tracked addresses seen longest ago (and

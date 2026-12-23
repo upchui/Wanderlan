@@ -36,6 +36,8 @@ signing key.
   is mounted, **nothing keeps other users from the tunnels**, and
   `wanderlan status` and `wanderlan check` warn, as they do where the guard
   covers only the cgroup of a container. The unit loads `udp_diag` for this.
+  The new setting `user_guard = "off"` turns this off for a box where a
+  program without root has to reach the inner addresses.
 - When a socket of another user holds a port of wanderlan,
   `wanderlan status` names its protocol, port, uid and socket inode;
   wanderlan cannot take the port back, so close that socket. A sweep that
@@ -239,10 +241,14 @@ signing key.
 
 - The loop guard shuts a tunnel or trunk port down only while at least 1000
   broadcast and multicast frames a second come in through it (the program of
-  every trunk port and tunnel counts them); addresses that move without such
-  a storm, or where that count cannot be read, only give a warning. A port
+  every trunk port and tunnel counts them), at a tunnel half the `storm`
+  limit of the VLAN where that is less. Addresses that move without such a
+  storm, or where that count cannot be read, only give a warning, and the
+  guard counts again after 3 seconds while they move. The new setting
+  `loop_guard` takes another number, or `off` for only the warning. A port
   it shut down comes up again on its own after 1 minute, then twice as long
-  each time up to an hour; `wanderlan unblock` still takes it up at once.
+  each time up to an hour; the new setting `loop_guard_return` takes a fixed
+  time or `never`, and `wanderlan unblock` still takes it up at once.
   `wanderlan status --json` has the new field `blocked_retry`, and the
   overview shows a blocked port on one row.
 - The loop guard tracks at most 65536 addresses per bridge; a flood of new

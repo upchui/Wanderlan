@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 28] = [
+pub const ROWS: [SettingRow; 31] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -149,6 +149,24 @@ pub const ROWS: [SettingRow; 28] = [
         label: "Storm VLANs",
         scope: Scope::Local,
         help: "VLANs with a limit of their own instead of the one above, e.g. 20=5000, 40=off (off: none for that VLAN). Empty: every VLAN has the limit above.",
+    },
+    SettingRow {
+        key: "loop_guard",
+        label: "Loop guard",
+        scope: Scope::Local,
+        help: "Addresses that keep moving between a tunnel and the trunk are a sign of a loop through another path. The guard then counts the broadcast and multicast frames that come in through the port for a second, and shuts it down from this many on; below it only warns, and counts again every few seconds while the addresses move. auto: 1000, in a VLAN with a storm limit half of the limit where that is less. off: it only warns. Or a number of your own, whatever the storm limit is.",
+    },
+    SettingRow {
+        key: "loop_guard_return",
+        label: "Loop guard return",
+        scope: Scope::Local,
+        help: "When a port the loop guard shut down comes up again on its own. auto: after a minute, after each further shutdown twice as long, up to an hour; a day without one starts at a minute again. never: only by hand (u on the peer, U for a trunk port) or with a confirmed change. Or a time like 5m (10s to 7days), always the same.",
+    },
+    SettingRow {
+        key: "user_guard",
+        label: "User guard",
+        scope: Scope::Local,
+        help: "Whether other users of this box are kept from the tunnels. on: only root sends to the inner addresses (240.0.0.0/4) and to the peers of plain tunnels, and only root binds a port of wanderlan; needs cgroup programs in the kernel, else the status says so. off: for a box where a program without root has to reach the inner addresses, such as a monitoring agent. The box has one guard: with several networks it goes once each of them has off.",
     },
     SettingRow {
         key: "priority",

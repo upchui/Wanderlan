@@ -587,6 +587,41 @@ VLANs with a limit of their own instead of `storm`, e.g. `20 = 5000`, \
 `40 = "off"` (no limit for that VLAN). `wanderlan settings storm-vlan`."""
 
 [[table.key]]
+key = "loop_guard"
+type = "\"auto\", \"off\", or frames per second"
+default = "auto"
+meaning = """
+From how many broadcast and multicast frames a second that come in through \
+a port the loop guard shuts it down, while addresses keep moving there: \
+`"auto"` 1000, at a tunnel half the limit of the VLAN (`storm`, \
+`storm_vlans`) where that is less; `"off"`: it only warns; a number: from \
+that many, whatever the limit is. Older versions refuse a local.toml with \
+this key or the two below: set them back to default before a downgrade. \
+`wanderlan settings loop-guard`."""
+
+[[table.key]]
+key = "loop_guard_return"
+type = "\"auto\", \"never\", or a duration (10s to 7days)"
+default = "auto"
+meaning = """
+When a port the loop guard shut down comes up again on its own: `"auto"` \
+after a minute, then twice as long each time, up to an hour; `"never"`: \
+only with `wanderlan unblock` or a confirmed change; a time such as `"5m"`: \
+always after it. `wanderlan settings loop-guard-return`."""
+
+[[table.key]]
+key = "user_guard"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+Whether other users of this box are kept from the tunnels: `"on"` only \
+root sends to the inner addresses (240.0.0.0/4) and to the peers of plain \
+tunnels, and only root binds a port of wanderlan (needs cgroup programs in \
+the kernel). `"off"`: every user can, for a program without root that has \
+to reach the inner addresses. The box has one guard: with several networks \
+it goes once each of them has "off". `wanderlan settings user-guard`."""
+
+[[table.key]]
 key = "priority"
 type = "table: VLAN = \"voice\", \"video\" or \"bulk\""
 meaning = """
