@@ -1744,8 +1744,11 @@ its own for it.
   after 30 minutes, then twice as long each time, up to 8 hours
   (`lanes_retest`); after 5 minutes to an hour where a test had no clear
   result. At once where the line became another one: it has another address,
-  carries half or twice as much, or the send limit was found at a place a
-  quarter higher or a fifth lower.
+  carries half as much or clearly more than after the last test (from a
+  quarter more on, twice as much where its rate varies a lot by itself), or
+  the send limit was found at a place a quarter higher or a fifth lower. A
+  line that limits each lane does not show that it carries more now, so there
+  more lanes are tested every hour at least.
 * More lanes than the relay's running connections have subflows for are tested
   with the next ones: from the first test on that kept the number, the next
   larger one is set up ahead, and connections that begin then can use it.

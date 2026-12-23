@@ -27,7 +27,9 @@
 //!   as long after each one that changes nothing, up to 8 hours ([`HOLD`]);
 //!   5 minutes to an hour after one that was open ([`HOLD_OPEN`]). Each way
 //!   and each kind of result by itself; or as long as is set ([`LaneRetest`]).
-//!   At once where the line became another one ([`Law::line`]).
+//!   At once where the line became another one ([`Law::line`]). Where the line
+//!   limits each lane its rate does not show that it carries more now: then
+//!   more lanes are tested once an hour at least ([`HOLD_FULL`]).
 //! * **Below [`LANES_REST`] lanes** the bounds are stricter and the trials
 //!   longer: what a few percent are worth there is the speed of every
 //!   transfer, and the two lanes saved cost next to nothing.
@@ -105,6 +107,9 @@ const AGAIN: f64 = 20.0;
 /// result, and after one that was open.
 const HOLD: (f64, f64) = (30.0 * 60.0, 8.0 * 60.0 * 60.0);
 const HOLD_OPEN: (f64, f64) = (5.0 * 60.0, 60.0 * 60.0);
+/// The longest time (s) to the next test of more lanes where each lane is full
+/// ([`Law::lanes_full`]).
+const HOLD_FULL: f64 = 60.0 * 60.0;
 /// A core that becomes full brings the test of fewer lanes forward at most
 /// this often (s).
 const FULL_EVERY: f64 = 5.0 * 60.0;
@@ -121,17 +126,24 @@ const SPAN: std::ops::RangeInclusive<f64> = 0.5..=2.5;
 /// The line counts as another one where the rate over this time (s) of load
 /// is this many times the usual one, or that fraction of it, twice in a
 /// row (a cell does it once now and then). It is looked at from so many such
-/// times on, the usual one is the mean of the last of them, and this is the
-/// least time between two (s), twice as long after each, and the longest: a
-/// cell becomes another line all the time.
+/// times on, the usual one is the median of the first of them after a test,
+/// and this is the least time between two (s), twice as long after each, and
+/// the longest: a cell becomes another line all the time.
 const LINE_SPAN: f64 = 30.0;
 const LINE_TIMES: f64 = 2.0;
-const LINE_FIRST: u32 = 3;
-const LINE_MEAN: u32 = 20;
+const LINE_FIRST: usize = 3;
+const LINE_MOST: usize = 20;
 const LINE_EVERY: (f64, f64) = (5.0 * 60.0, 60.0 * 60.0);
 /// ... and where the send limit was found several times at a place this many
 /// times the one before, or that fraction: that varies far less than a rate.
 const LIMIT_TIMES: f64 = 1.25;
+/// Without a send limit a line that carries more shows in the rate only. From
+/// so many spans on that much more is enough there too, where it is so many
+/// times what the spans differ by themselves. (In 46 minutes of uploads over a
+/// mobile cell and 84 of downloads that said nothing that twice the rate did
+/// not say.) One that carries less has too many lanes at worst: that can wait.
+const LINE_KNOWN: usize = 8;
+const LINE_SURE: f64 = 3.0;
 /// The pairs of a trial: from the least on it ends as soon as it is clear, at
 /// the most it ends as open. Below [`LANES_REST`] lanes: the second two.
 const PAIRS: (usize, usize) = (4, 12);
@@ -815,16 +827,47 @@ impl Test {
 }
 
 /// What the tunnel usually carries with the number that holds.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Usual {
-    rate: f64,
-    /// The spans of [`LINE_SPAN`] it is the mean of.
-    spans: u32,
+    /// The rates of the first spans of [`LINE_SPAN`] since the last test (as
+    /// logarithms). (Of the last ones the usual rate would follow a line that
+    /// gets faster slowly.)
+    spans: Vec<f64>,
     /// The last span was far off.
     off: bool,
     /// The bytes and seconds of the span that runs.
     bytes: f64,
     secs: f64,
+}
+
+impl Usual {
+    /// A span with `rate` (as a logarithm) is far off the usual one.
+    fn far(&self, rate: f64) -> bool {
+        if self.spans.len() < LINE_FIRST {
+            return false;
+        }
+        let usual = median(&self.spans);
+        let most = LINE_TIMES.ln();
+        let more = if self.spans.len() < LINE_KNOWN {
+            most
+        } else {
+            let off: Vec<f64> = self.spans.iter().map(|r| (r - usual).abs()).collect();
+            let apart = LINE_SURE * 1.4826 * median(&off);
+            apart.clamp(LIMIT_TIMES.ln(), most)
+        };
+        !(-most..=more).contains(&(rate - usual))
+    }
+
+    /// The span that runs is over, with `rate` (as a logarithm). True where it
+    /// is far off the usual one, as the one before was.
+    fn next(&mut self, rate: f64) -> bool {
+        let far = self.far(rate);
+        if !far && self.spans.len() < LINE_MOST {
+            self.spans.push(rate);
+        }
+        (self.bytes, self.secs) = (0.0, 0.0);
+        std::mem::replace(&mut self.off, far) && far
+    }
 }
 
 /// The law of one tunnel, for what this box sends.
@@ -842,6 +885,10 @@ pub struct Law {
     /// connections that began with them end only by themselves.
     proved: bool,
     ahead: bool,
+    /// The number that holds carried so much more than the one below it that
+    /// each lane was full, or nearly: a line that carries more from now on
+    /// shows neither in the rate nor in the send limit, only on more lanes.
+    lanes_full: bool,
     /// The last test had a result.
     clear: bool,
     /// A change was withheld for lack of stable round trips.
@@ -913,6 +960,7 @@ impl Law {
             trial: None,
             proved: false,
             ahead: false,
+            lanes_full: false,
             clear: false,
             ping_blocked: false,
             kept: 0,
@@ -1338,7 +1386,7 @@ impl Law {
     /// The end of the trial.
     fn end(&mut self, now: f64, verdict: Verdict, middle: f64) -> Option<Change> {
         let mut trial = self.trial.take()?;
-        self.firm = 0.0;
+        (self.usual, self.firm) = (Usual::default(), 0.0);
         let (low, high) = (trial.low, trial.high);
         let told = trial.told.drain(..).map(|t| format!("{low}/{high} {t}"));
         self.told.extend(told);
@@ -1348,6 +1396,8 @@ impl Law {
             middle.exp_m1() * 100.0
         ));
         let change = trial.change();
+        let full = verdict == Verdict::Gain
+            && middle >= (f64::from(high) / f64::from(low) / LIMIT_TIMES).ln();
         let due = match trial.way {
             Way::Down => &mut self.down,
             Way::Up => &mut self.up,
@@ -1369,7 +1419,13 @@ impl Law {
         if verdict != change {
             due.rest(now, self.limits.retest, verdict != Verdict::Open);
             self.kept += 1;
-            self.proved |= trial.way == Way::Down;
+            if trial.way == Way::Down {
+                self.proved = true;
+                self.lanes_full = full;
+            }
+            if self.lanes_full && self.limits.retest == LaneRetest::Auto {
+                self.up.at = self.up.at.min(now + HOLD_FULL);
+            }
             return None;
         }
         if !due.once {
@@ -1377,6 +1433,7 @@ impl Law {
             due.at = now + AGAIN;
             return None;
         }
+        self.lanes_full = full;
         let (to, why) = match trial.way {
             Way::Down if self.full && self.active > self.limits.cores => (trial.low, Why::CpuFull),
             Way::Down => (trial.low, Why::NoGain),
@@ -1440,12 +1497,14 @@ impl Law {
     }
 
     /// Whether the line became another one by itself: what the tunnel
-    /// carries under load with the number that holds is twice or half of
-    /// the usual, or the send limit was found at another place. Then both
-    /// tests are due.
+    /// carries under load with the number that holds is clearly more than the
+    /// usual or half of it, or the send limit was found at another place. Then
+    /// both tests are due.
     fn line(&mut self, now: f64, s: &Second) {
         let tested = self.trial.as_ref().is_some_and(|t| t.pair.is_some());
-        if tested || self.row < RESUME || self.limits.retest != LaneRetest::Auto {
+        let auto = self.limits.retest == LaneRetest::Auto;
+        // (Beside another's upload the rate is what that leaves.)
+        if tested || self.row < RESUME || !auto || !s.free {
             return;
         }
         if self.firm == 0.0 {
@@ -1465,26 +1524,11 @@ impl Law {
         if usual.secs < LINE_SPAN {
             return;
         }
-        let rate = usual.bytes / usual.secs;
-        let times = rate / usual.rate.max(1.0);
-        let off = usual.spans >= LINE_FIRST
-            && !(1.0 / LINE_TIMES..=LINE_TIMES).contains(&times)
-            && now >= self.line_at;
-        if off && !usual.off {
-            (usual.off, usual.bytes, usual.secs) = (true, 0.0, 0.0);
-            return;
-        }
-        if off {
+        let rate = (usual.bytes / usual.secs).max(1.0).ln();
+        if usual.next(rate) && now >= self.line_at {
             self.became_another(now);
-            (self.usual.rate, self.usual.spans) = (rate, 1);
-            return;
+            self.usual.next(rate);
         }
-        let spans = (usual.spans + 1).min(LINE_MEAN);
-        self.usual = Usual {
-            rate: usual.rate + (rate - usual.rate) / f64::from(spans),
-            spans,
-            ..Usual::default()
-        };
     }
 
     /// Both tests are due on the line there is now.
