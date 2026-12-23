@@ -155,6 +155,45 @@ async fn a_client_ahead_of_its_server_takes_the_revision_its_change_got() {
     assert_eq!(client.network().revision, theirs, "{}", client.said());
 }
 
+/// A server restored from an old backup: its client made more changes since
+/// than a push may be ahead ([`view::CLIENT_AHEAD`]). It is refused, asks
+/// why, and takes the state of the backup, at its lower revision; nobody has
+/// to reset it.
+#[tokio::test]
+async fn a_client_far_ahead_of_a_restored_server_takes_the_state_of_the_backup() {
+    let (s, c, network) = boxes("restored");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(|n| {
+        n.site_mut(c.id).unwrap().online = false;
+        n.revision += 4 * view::CLIENT_AHEAD;
+    });
+    let text = client.sends(s.id);
+    let answer = server.ctl.pushed_to_us(c.id, text).await;
+    let sync_net::PushAnswer::Refused(reason) = &answer else {
+        panic!("{answer:?} {}", server.said());
+    };
+    assert!(reason.contains("too far ahead"), "{reason}");
+    client.ctl.push_answered(s.id, Ok(answer));
+    let view = server.view_of(c.id);
+    let backup = config::parse_network(&view).unwrap().network.unwrap();
+    assert!(backup.revision < client.network().revision);
+    client.ctl.fetched(s.id, FetchMode::Resync, Ok(view)).await;
+    let said = client.said();
+    assert!(said.contains("its configuration applies again"), "{said}");
+    // It applies that one: in effect or waiting for its confirmation, or (a
+    // test without rights on the box) tried and to be tried again.
+    let applied = client.ctl.config.as_ref().is_some_and(|c| {
+        c.network.revision == backup.revision
+            && config::fingerprint(&c.network) == config::fingerprint(&backup)
+    });
+    let tried = client.ctl.sync.sync_failed.get(&s.id);
+    assert!(
+        applied || tried.is_some_and(|f| f.revision == backup.revision),
+        "{said}"
+    );
+}
+
 /// The uplink refused the change of this site and has a revision too far
 /// ahead of this one: its network is not taken, but the refusal is learned.
 #[tokio::test]

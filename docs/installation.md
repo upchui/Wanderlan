@@ -349,10 +349,12 @@ the current network from its server, a server from the other servers.
 
 **Total loss of the server.** Has the network another server, a backup of
 the lost one restored on a new box takes the current network from it.
-Was it the only server, the backup counts: its clients have newer
-revisions, the restored server counts its revision on past theirs, and
-they take over the state of the backup. What was changed after the backup
-is lost and has to be made again. Without a backup the clients join a new
+Was it the only server, the backup counts, and its clients take over its
+state by themselves. A client whose own entry was changed after the backup
+sends that change again; the server takes it where the client is at most 64
+revisions ahead, else it refuses it (the log of both says so) and the client
+goes back to the state of the backup too. Everything else that was changed
+after the backup is lost and has to be made again. Without a backup the clients join a new
 network: `wanderlan new` on the new box, then `wanderlan reset` and
 `wanderlan join` with an invitation of it on every client.
 
