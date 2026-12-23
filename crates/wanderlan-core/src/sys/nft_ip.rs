@@ -731,8 +731,13 @@ impl LearnState {
     }
 
     /// [`Self::holds`] but for the rules of [`PmtuGuard`] (a new floor or
-    /// other ports): [`pmtu_script`] writes those alone.
+    /// other ports): [`pmtu_script`] writes those alone. Not where a table
+    /// comes or goes with them (nothing else is in it): that is for the
+    /// whole.
     pub fn holds_but_pmtu(&self, want: &LearnTable) -> bool {
+        if (self.ip, self.ip6) != (want.has_v4(), want.has_v6()) {
+            return false;
+        }
         let mut want = want.clone();
         want.shield.pmtu.clone_from(&self.table.shield.pmtu);
         want.shield.pmtu6.clone_from(&self.table.shield.pmtu6);
@@ -2186,6 +2191,21 @@ mod tests {
         // (The whole writes them too, after the other chains of each table.)
         let whole = shield_script(&table);
         assert!(pmtu_script(&table).lines().all(|l| whole.contains(l)));
+        // The rules alone make the table of a family (no peer over it has
+        // an encrypted tunnel): where they come first or go last, the table
+        // does too, which the whole writes.
+        let mut only6 = LearnTable::default();
+        only6.shield.wireguard = true;
+        let without = LearnState::written(&only6);
+        only6.shield.pmtu6 = Some(guard(Some(1400)));
+        let with = LearnState::written(&only6);
+        assert!(with.ip6 && !without.ip6);
+        assert!(!without.holds_but_pmtu(&only6), "no table ip6 yet");
+        let mut off = only6.clone();
+        off.shield.pmtu6 = None;
+        assert!(!with.holds_but_pmtu(&off), "the table ip6 has to go");
+        only6.shield.pmtu6 = Some(guard(Some(1300)));
+        assert!(with.holds_but_pmtu(&only6));
         // Anything else that differs: the whole.
         let mut more = lower.clone();
         more.shield.plain.insert(51900);
