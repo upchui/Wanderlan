@@ -1865,6 +1865,14 @@ pub trait BreakoutOps: Send + Sync {
     /// The interfaces with their addresses and default routes.
     fn uplinks(&self) -> impl Future<Output = SysResult<Uplinks>> + Send;
 
+    /// True if the bridge hands the untagged IP frames it gets to netfilter
+    /// (`br_netfilter` with `bridge-nf-call-iptables` or `-ip6tables`, as
+    /// Docker sets it): the frames of a router get their tag before
+    /// ([`super::hook::BreakoutHook::tag`]).
+    fn bridge_netfilter(&self) -> bool {
+        false
+    }
+
     /// What is in place, with the values of the sysctls `sysctls`.
     fn breakout_state(
         &self,

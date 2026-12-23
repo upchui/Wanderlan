@@ -1545,6 +1545,8 @@ struct Port<'a> {
 ///   them until it is gone);
 /// * a router gets only the frames for it from a trunk port (and the SSDP
 ///   searches where it answers UPnP): on the way out of its port;
+/// * where the bridge hands its untagged frames to netfilter, those of a
+///   router get their tag on the way in of its port;
 /// * a VLAN with UPnP of its own: the SSDP of the gateway of the network
 ///   does not reach its devices, nor theirs it, and that of its router
 ///   passes, for the routable breakouts (as the table of 1.1.x had all of
@@ -1733,6 +1735,9 @@ pub fn breakout_of(
             mac: spec.mac,
             upnp: upnp_now(spec),
         });
+        if actual.bridge_netfilter {
+            part(&mut out, &spec.port, Direction::Ingress).tag = Some(spec.vid);
+        }
     }
     out.retain(|_, part| *part != BreakoutHook::default());
     out
@@ -2575,6 +2580,30 @@ mod tests {
             BTreeSet::from(["ens19", tunnel.as_str(), "wlbp20", "wlbp30"]),
             "none on the routers, none for the port not there"
         );
+    }
+
+    /// The frames of the routers get their tag at their ports only where the
+    /// bridge hands untagged ones to netfilter, and only at the ports there
+    /// are; nothing else changes with it.
+    #[test]
+    fn the_frames_of_a_router_are_tagged_where_the_bridge_calls_netfilter() {
+        let (d, there) = breakouts();
+        let without = hooks(&d, &there);
+        let mut called = there.clone();
+        called.bridge_netfilter = true;
+        let mut with = hooks(&d, &called);
+        for (port, vid) in [("wlbp20", 20), ("wlbp30", 30)] {
+            let place = (port.to_string(), Direction::Ingress);
+            assert!(!without.contains_key(&place));
+            let spec = with.remove(&place).unwrap();
+            let tag = BreakoutHook {
+                tag: Some(vid),
+                ..BreakoutHook::default()
+            };
+            assert_eq!(spec.breakout, tag);
+            assert!(spec.name().ends_with(&format!(" botag={vid}")));
+        }
+        assert_eq!(with, without);
     }
 
     /// The breakout check of VLAN 30: its divert learns the gateways, the

@@ -107,6 +107,19 @@ impl SysError {
 /// Result type of system operations.
 pub type SysResult<T> = Result<T, SysError>;
 
+/// The sysctls below `net.bridge` with which the bridge hands the IP frames
+/// it gets untagged to netfilter, those that are 1 (`br_netfilter` is loaded,
+/// e.g. by Docker; empty without it).
+pub fn bridge_netfilter() -> Vec<&'static str> {
+    ["bridge-nf-call-iptables", "bridge-nf-call-ip6tables"]
+        .into_iter()
+        .filter(|name| {
+            std::fs::read_to_string(format!("/proc/sys/net/bridge/{name}"))
+                .is_ok_and(|v| v.trim() == "1")
+        })
+        .collect()
+}
+
 /// Bridge options managed by wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BridgeOptions {

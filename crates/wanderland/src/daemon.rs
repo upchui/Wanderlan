@@ -2056,14 +2056,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 /// wanderlan can only add to that, not switch it off, so untagged frames of
 /// the trunk then pass iptables and conntrack.
 fn bridge_netfilter_warning() -> Option<String> {
-    let on = |name: &str| {
-        std::fs::read_to_string(format!("/proc/sys/net/bridge/{name}"))
-            .is_ok_and(|v| v.trim() == "1")
-    };
-    let calls: Vec<&str> = ["bridge-nf-call-iptables", "bridge-nf-call-ip6tables"]
-        .into_iter()
-        .filter(|n| on(n))
-        .collect();
+    let calls = wanderlan_core::sys::bridge_netfilter();
     (!calls.is_empty()).then(|| {
         format!(
             "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput. Set net.bridge.{} = 0 if nothing on this host needs it.",
