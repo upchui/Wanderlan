@@ -248,6 +248,14 @@ pub(super) struct SyncState {
     pub(super) too_long: BTreeSet<SiteId>,
     /// The network this site could not push for its length (said once).
     push_too_long: Option<String>,
+    /// Peers whose newer network a change made here did not wait for, and
+    /// when that was said (see [`Controller::waits_for`]).
+    pub(super) not_waited: BTreeMap<SiteId, Instant>,
+    /// Servers and the uplink whose network, fetched, had a revision too far
+    /// ahead of this one: the revision they announced then, and that one.
+    /// It counts as announced (not fetched again while they announce the
+    /// same).
+    pub(super) ahead: BTreeMap<SiteId, (u64, u64)>,
 }
 
 impl SyncState {
@@ -344,6 +352,8 @@ impl SyncState {
             same_content: BTreeMap::new(),
             too_long: BTreeSet::new(),
             push_too_long: None,
+            not_waited: BTreeMap::new(),
+            ahead: BTreeMap::new(),
         }
     }
 }
@@ -480,6 +490,12 @@ impl Controller {
             .retain(|id, (o, _)| *o == ours.fingerprint && tunnels.iter().any(|(n, _)| n == id));
         let now = Instant::now();
         let table = self.probes.read().map(|t| t.clone()).unwrap_or_default();
+        // A network fetched too far ahead counts as announced while the peer
+        // announces the same (and is one).
+        self.sync.ahead.retain(|id, (at, _)| {
+            tunnels.iter().any(|(n, _)| n == id)
+                && table.get(id).and_then(|p| p.announce).map(|a| a.revision) == Some(*at)
+        });
         let rejected = self.sync.rejected.active(now);
         let mut upstream: Vec<(SiteId, Version)> = Vec::new();
         let mut client_changes: Option<(SiteId, Version)> = None;
@@ -516,9 +532,9 @@ impl Controller {
                 continue;
             }
             // A revision that no network.toml can hold, or a jump far
-            // ahead (written by hand somewhere), is not adopted.
-            if announce.revision > config::MAX_REVISION
-                || announce.revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
+            // ahead (written by hand somewhere), is not adopted: announced,
+            // or fetched while it announced this one.
+            if !within_step(ours.revision, announce.revision) || self.sync.ahead.contains_key(name)
             {
                 continue;
             }
@@ -537,15 +553,29 @@ impl Controller {
                     // Same content, only a newer revision number: no fetch,
                     // unless the peer signs (its signatures come along). A
                     // peer that may have counted on at the same time as this
-                    // site, for signatures too, is asked once.
-                    let signs = probe.signs && self.peer_keys.contains_key(name);
+                    // site, for signatures too, is asked once. What a peer
+                    // whose identity is not known announces proves nothing
+                    // (anyone may send its hello): its revision only with
+                    // its network, fetched (which proves its key), and it
+                    // tells nothing of what this site sent.
+                    let keyed = self.peer_keys.contains_key(name);
+                    let signs = probe.signs && keyed;
                     let bumped = self.signing.bumped == Some(ours.revision)
                         && !self.signing.fetched_same.contains(&(*name, ours.revision));
-                    if theirs.revision > ours.revision && !signs && adopt.is_none() {
+                    // The uplink has the content of this site at a lower
+                    // revision than this site counted on (it counts on by
+                    // one with the same content, see `view::merge`): its
+                    // revision, once the signatures made here went there.
+                    let taken = *kind == TunnelKind::Uplink
+                        && !self.signing.unsent
+                        && !self.signing.bump_wanted;
+                    let lower = taken && theirs.revision < ours.revision;
+                    let higher = theirs.revision > ours.revision && !signs;
+                    if keyed && (lower || higher) && adopt.is_none() {
                         adopt = Some((*name, theirs.revision));
-                    } else if signs
+                    } else if (signs || !keyed)
                         && (theirs.revision > ours.revision
-                            || (theirs.revision == ours.revision && bumped))
+                            || (signs && theirs.revision == ours.revision && bumped))
                         && records_from.is_none()
                     {
                         records_from = Some(*name);
@@ -553,7 +583,7 @@ impl Controller {
                     if signs && self.signing.bump_wanted && theirs.revision <= ours.revision {
                         count_on = true;
                     }
-                    if *kind == TunnelKind::Uplink {
+                    if *kind == TunnelKind::Uplink && keyed {
                         self.sync.diverged_since = None;
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
@@ -671,12 +701,13 @@ impl Controller {
         if republish {
             self.publish();
         }
-        // A newer revision number with the same content, from a peer that
-        // does not sign: taken over without a fetch. Not where a peer that
-        // signs has it too: then its signatures are fetched first (the
-        // revision comes with them, see `take_records`); taken over alone,
-        // this site would have the revision without the signatures numbered
-        // with it, and no peer announces anything newer to fetch them for.
+        // A newer revision number with the same content, from a peer with a
+        // key that does not sign: taken over without a fetch. Not where a
+        // peer that signs has it too: then its signatures are fetched first
+        // (the revision comes with them, see `take_records`); taken over
+        // alone, this site would have the revision without the signatures
+        // numbered with it, and no peer announces anything newer to fetch
+        // them for.
         if let Some((peer, revision)) = adopt.filter(|_| records_from.is_none()) {
             self.adopt_revision(peer, revision);
             return;
@@ -896,6 +927,45 @@ impl Controller {
         })
     }
 
+    /// True if a change made here waits for the network `theirs` that
+    /// `peer`, a peer of the kind `kind` here, announces: one that
+    /// [`Self::maybe_sync`] fetches. Not that of a client with a key (it
+    /// sends its changes itself, which go onto the network here), nor one
+    /// rejected here or beyond the revisions this site takes.
+    pub(super) fn waits_for(&self, peer: SiteId, kind: TunnelKind, theirs: &Version) -> bool {
+        let Some(cfg) = &self.confirmed else {
+            return false;
+        };
+        let fetched = match kind {
+            TunnelKind::Server | TunnelKind::Uplink => true,
+            TunnelKind::Client => !self.peer_keys.contains_key(&peer),
+        };
+        fetched
+            && within_step(cfg.network.revision, theirs.revision)
+            && !self.sync.ahead.contains_key(&peer)
+            && !rejects(&self.sync.rejected.active(Instant::now()), theirs)
+    }
+
+    /// Why the network of `peer` (which announces `announced`) is not taken
+    /// here, for the status: its revision is too far ahead of this one
+    /// (announced, or fetched as announced), or it came and cannot be
+    /// applied here (changes here wait for it).
+    pub(super) fn sync_error(&self, peer: SiteId, announced: Option<u64>) -> Option<String> {
+        let ours = self.confirmed.as_ref()?.network.revision;
+        let ahead = announced
+            .filter(|r| !within_step(ours, *r))
+            .or_else(|| self.sync.ahead.get(&peer).map(|(_, theirs)| *theirs));
+        if let Some(theirs) = ahead {
+            return Some(too_far_ahead(ours, theirs));
+        }
+        self.sync.sync_failed.get(&peer).map(|f| {
+            format!(
+                "its configuration (revision {}) cannot be applied here: {} (changes here wait for it)",
+                f.revision, f.why
+            )
+        })
+    }
+
     /// Takes over a newer revision number with the same content, without a
     /// fetch, an apply or a countdown.
     pub(super) fn adopt_revision(&mut self, peer: SiteId, revision: u64) {
@@ -1093,6 +1163,10 @@ impl Controller {
         let Some(confirmed) = &self.confirmed else {
             return Ok(());
         };
+        // Its network, fetched, was too far ahead: not fetched again.
+        if let Some((_, theirs)) = self.sync.ahead.get(&peer) {
+            return Err(too_far_ahead(confirmed.network.revision, *theirs));
+        }
         let announced = self
             .probes
             .read()
@@ -1472,6 +1546,29 @@ impl Controller {
         config::Limits::for_site_with(self.confirmed.as_ref().map(|c| &c.network))
     }
 
+    /// The network fetched from `peer`, a server or the uplink here, has the
+    /// revision `theirs`, too far ahead of this one (`ours`): it counts as
+    /// announced, not fetched again while the peer announces the same (see
+    /// [`SyncState::ahead`]), and said once.
+    fn fetched_ahead(&mut self, peer: SiteId, ours: u64, theirs: u64) -> TakeOver {
+        let why = too_far_ahead(ours, theirs);
+        let announced = self
+            .probes
+            .read()
+            .ok()
+            .and_then(|t| t.get(&peer).and_then(|p| p.announce))
+            .map_or(theirs, |a| a.revision);
+        if self.sync.ahead.insert(peer, (announced, theirs)).is_none() {
+            let label = self.peer_label(peer);
+            self.events.emit(
+                Level::Warn,
+                Some(&label),
+                format!("Not using the configuration from \"{label}\": {why}"),
+            );
+        }
+        TakeOver::Failed(why)
+    }
+
     /// Takes over a network from `peer` (fetched, or pushed by a client);
     /// `announced_as` is the version it announced (fetched as newer).
     async fn take_over(
@@ -1520,6 +1617,21 @@ impl Controller {
         // As the peer announces it (a merge or an identity claimed here
         // gives the result another one).
         let announced = network.revision;
+        // From a server or the uplink, a revision too far ahead of this one
+        // counts as announced: not taken, whatever the content (a client's
+        // view is held to the same, see `view::merge`).
+        if let Some(ours) = self.confirmed.as_ref().map(|c| c.network.revision)
+            && matches!(mode, FetchMode::Replace | FetchMode::Resync)
+            && !within_step(ours, announced)
+        {
+            // The refusal of this site's change it tells all the same.
+            if mode == FetchMode::Resync
+                && let Some(reason) = self.refusal_of_ours(&text)
+            {
+                self.uplink_refused(&peer, &reason);
+            }
+            return self.fetched_ahead(id, ours, announced);
+        }
         let received = Records::parse(&text);
         let mut lineage = None;
         // This site's change (or a part of it) was lost: what it signed may
@@ -1620,16 +1732,22 @@ impl Controller {
                     }
                     self.signing.fetched_same.retain(|(_, r)| *r >= revision);
                     self.signing.fetched_same.insert((id, revision));
-                    self.take_records(id, network.revision, &received);
+                    self.take_records(id, network.revision, &received, true);
                     return TakeOver::Applied;
                 }
                 // Fetched because it was announced newer: what came must be.
+                // What it announced does not come here: not fetched again
+                // for a while, nor waited for (see `waits_for`).
                 let ours = self.confirmed.as_ref().map(|c| Version::of(&c.network));
                 if ours.is_some_and(|o| !Version::of(&network).is_newer_than(&o)) {
                     debug!("The configuration fetched from \"{peer}\" is not newer; not used");
-                    self.sync
-                        .fetch_backoff
-                        .insert(id, Instant::now() + FETCH_BACKOFF);
+                    let now = Instant::now();
+                    self.sync.fetch_backoff.insert(id, now + FETCH_BACKOFF);
+                    if let Some(v) = announced_as {
+                        self.sync
+                            .rejected
+                            .insert_up_to(v.fingerprint, v.revision, now, false);
+                    }
                     return TakeOver::Applied;
                 }
                 // The uplink refused what this site sent: it learns why.
@@ -1719,7 +1837,7 @@ impl Controller {
                 .is_some_and(|c| config::fingerprint(&c.network) == config::fingerprint(&network))
         {
             self.sync.refused.remove(&id);
-            self.take_records(id, network.revision, &received);
+            self.take_records(id, network.revision, &received, false);
             return TakeOver::Applied;
         }
         // Every change signed by a site that may make it (stage 2: else
@@ -1849,6 +1967,23 @@ impl Controller {
     }
 }
 
+/// True if a site at revision `ours` takes the revision `theirs` of a peer:
+/// one that `network.toml` can hold, at most [`config::MAX_REVISION_STEP`]
+/// above its own (a jump far ahead would leave the sync only the
+/// fingerprint to tell networks apart).
+fn within_step(ours: u64, theirs: u64) -> bool {
+    theirs <= config::MAX_REVISION && theirs <= ours.saturating_add(config::MAX_REVISION_STEP)
+}
+
+/// Why the revision `theirs` of a peer is not taken at a site at `ours`
+/// (see [`within_step`]), and how to go on.
+fn too_far_ahead(ours: u64, theirs: u64) -> String {
+    format!(
+        "its revision {theirs} is more than {} above the one here ({ours}) and is not taken; reset the site whose revision is wrong (`wanderlan reset`) and let it join again",
+        config::MAX_REVISION_STEP
+    )
+}
+
 /// Whether a site with `ours` fetches `theirs`, announced by a server or
 /// its uplink (`kind`), by the rules of `maybe_sync`: newer (from the
 /// uplink a higher revision: this site sends it its own changes), within
@@ -1883,10 +2018,7 @@ fn fetches(
         TunnelKind::Uplink => revision > ours.revision,
         TunnelKind::Server | TunnelKind::Client => theirs.is_newer_than(ours),
     };
-    if !newer
-        || revision > config::MAX_REVISION
-        || revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
-    {
+    if !newer || !within_step(ours.revision, revision) {
         return Err(format!(
             "its network (revision {revision}) does not replace the one here (revision {})",
             ours.revision
@@ -2039,7 +2171,13 @@ fn trusted(
 }
 
 #[cfg(test)]
+mod announce_tests;
+
+#[cfg(test)]
 mod lost_tests;
+
+#[cfg(test)]
+mod signed_tests;
 
 #[cfg(test)]
 mod tests {

@@ -45,6 +45,9 @@ const ADDED: &str = "added ";
 const CHANGED: &str = "changed ";
 /// Before a record a change of this site replaced (in the file).
 const BEFORE: &str = "before ";
+/// Before the highest number of the history this site let go (versions
+/// before leave the line out and write the file without it).
+const PRUNED: &str = "pruned ";
 /// Networks refused for their signatures, remembered at most.
 const REFUSED: usize = 64;
 /// Problems kept for the status.
@@ -144,6 +147,9 @@ pub(super) struct Signing {
     pub(super) refused: BTreeSet<String>,
     /// The names of the network.
     pub(super) names: Names,
+    /// The highest number of the history the records let go (see
+    /// `signed::Change::pruned`).
+    pub(super) pruned: u64,
     /// When each peer was asked for its names last (or told them with its
     /// network), and the version it ran then (after an update it is asked
     /// at once).
@@ -188,6 +194,9 @@ impl Controller {
                     if let Some(record) = line.strip_prefix(BEFORE).and_then(Record::parse_line) {
                         self.signing.before.insert(record);
                     }
+                    if let Some(seq) = line.strip_prefix(PRUNED).and_then(|t| t.parse().ok()) {
+                        self.signing.pruned = seq;
+                    }
                 }
             }
             Err(e) => self.events.error(format!("{e:#}")),
@@ -227,6 +236,9 @@ impl Controller {
             text.push_str(&format!("{CHANGED}{seq} {unit}\n"));
         }
         text.push_str(&self.signing.before.render(BEFORE));
+        if self.signing.pruned > 0 {
+            text.push_str(&format!("{PRUNED}{}\n", self.signing.pruned));
+        }
         text.push_str(&self.signing.records.render(""));
         if let Err(e) = crate::files::write_atomic(&self.paths.signatures(), &text) {
             warn!("{e:#}");
@@ -599,6 +611,7 @@ impl Controller {
             added,
         }) = incoming
         {
+            // On trust only from upstream: a client's is its uplink.
             self.signing.records.take(
                 &records,
                 network,
@@ -606,7 +619,7 @@ impl Controller {
                 network.revision,
                 |r| {
                     checked.as_ref().is_none_or(|c| c.contains(&r.unit))
-                        || signed::may_sign(network, me, r)
+                        || signed::may_sign(network, me, r, upstream)
                 },
             );
             if upstream {
@@ -717,7 +730,8 @@ impl Controller {
         // And all it signed with the name of the network (an older version
         // signs without).
         let renamed = self.name_signatures(network);
-        self.signing.records.settle(network);
+        let pruned = self.signing.records.settle(network);
+        self.signing.pruned = self.signing.pruned.max(pruned);
         // Only what the network has can be set back: the rest goes (but
         // not all of it, else the uplink could not refuse a change that
         // added that many).
@@ -913,6 +927,7 @@ impl Controller {
             changed: &self.signing.changed,
             before: &self.signing.before,
             names: (now_secs() >= signed::NAMED_FROM).then_some(&self.signing.names),
+            pruned: self.signing.pruned,
         });
         self.signing.names_wanted.extend(&found.unnamed);
         // A client's additions this site passes on to its uplink.
@@ -963,40 +978,54 @@ impl Controller {
         })
     }
 
-    /// A network with the content of the one in effect came from `peer`:
-    /// its records are taken over (where they win), its revision if higher.
-    pub(super) fn take_records(&mut self, peer: SiteId, revision: u64, received: &Records) {
-        // Its revision first: the records may be numbered up to it.
-        if self
-            .confirmed
-            .as_ref()
-            .is_some_and(|c| revision > c.network.revision)
-        {
-            self.adopt_revision(peer, revision);
-        }
+    /// A network with the content of the one in effect came from `peer`
+    /// (`upstream`: a server or the uplink here, else a client): its records
+    /// are taken over (where they win). Its revision if higher: that of a
+    /// server or the uplink, whose network it is; that of a client only
+    /// with records taken (refused ones count nothing on). Records a client
+    /// takes on trust come only from its uplink (not from a client below
+    /// it).
+    pub(super) fn take_records(
+        &mut self,
+        peer: SiteId,
+        revision: u64,
+        received: &Records,
+        upstream: bool,
+    ) {
         let Some(cfg) = self.confirmed.clone() else {
             return;
         };
-        let network = &cfg.network;
         let me = cfg.self_id();
+        let uplink = cfg.self_site().and_then(|s| s.uplink) == Some(peer);
+        // The records may be numbered up to its revision.
+        let mut network = cfg.network.clone();
+        network.revision = network.revision.max(revision);
         let names = &self.signing.names;
         let taken = self
             .signing
             .records
-            .take(received, network, names, revision, |r| {
-                signed::may_sign(network, me, r)
+            .take(received, &network, names, revision, |r| {
+                signed::may_sign(&network, me, r, uplink)
             });
-        if taken {
-            // The history stays bounded.
-            self.signing.records.settle(network);
-            debug!(
-                "Took over signatures of the network from \"{}\"",
-                self.peer_label(peer)
-            );
-            self.recount();
-            self.records_changed();
-            self.maybe_enforce();
+        if revision > cfg.network.revision && (upstream || taken) {
+            self.adopt_revision(peer, revision);
         }
+        if !taken {
+            return;
+        }
+        // The history stays bounded, and nothing is numbered after the
+        // revision (where it could not be written).
+        if let Some(cfg) = &self.confirmed {
+            let pruned = self.signing.records.settle(&cfg.network);
+            self.signing.pruned = self.signing.pruned.max(pruned);
+        }
+        debug!(
+            "Took over signatures of the network from \"{}\"",
+            self.peer_label(peer)
+        );
+        self.recount();
+        self.records_changed();
+        self.maybe_enforce();
     }
 
     /// The records a peer gets with `network` (the network in effect, or

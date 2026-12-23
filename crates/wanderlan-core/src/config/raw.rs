@@ -45,6 +45,7 @@ use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
 mod box_interfaces;
+mod nesting;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -591,6 +592,17 @@ fn parse_any(
     context: Option<&Network>,
     limits: Option<Limits>,
 ) -> Result<ParsedNetwork, Vec<Diagnostic>> {
+    // (Before toml reads it, which goes through the levels recursively.)
+    if nesting::nesting(text) > nesting::MAX_DEPTH {
+        return Err(vec![Diagnostic::error(
+            ConfigFile::Network,
+            FieldPath::root(),
+            format!(
+                "the file nests tables, keys and arrays deeper than {} levels",
+                nesting::MAX_DEPTH
+            ),
+        )]);
+    }
     if is_format_1(text) {
         parse_network_1(text, context, limits)
     } else {

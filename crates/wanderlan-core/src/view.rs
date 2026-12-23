@@ -19,8 +19,11 @@ use crate::config::{
 use crate::identity::SiteId;
 use crate::{policy, topology};
 
-/// How far a client's view may count the revision on past its uplink's.
-use crate::config::MAX_REVISION_STEP;
+/// How far a client's view may count the revision on past its uplink's:
+/// the changes it made meanwhile (one revision each). Every push may go as
+/// far, so this keeps the sites that did not fetch for many pushes within
+/// [`crate::config::MAX_REVISION_STEP`] of the network.
+pub const CLIENT_AHEAD: u64 = 64;
 
 /// The part of `network` the site `site` knows: everything for a server; for a
 /// client itself, its uplink (without the uplink's own uplink) and the sites
@@ -139,9 +142,10 @@ fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result
         .iter()
         .find(|(old, _)| *old == from)
         .map_or(from, |(_, new)| *new);
-    // A client counts on from the revision it has; one far ahead is no
-    // honest client (it would end the revisions for the whole network).
-    if view.revision > full.revision.saturating_add(MAX_REVISION_STEP) {
+    // A client counts on from the revision it has, by one with each change
+    // it makes; one far ahead is no honest client (step by step it would
+    // move the network past the sites that did not fetch meanwhile).
+    if view.revision > full.revision.saturating_add(CLIENT_AHEAD) {
         return Err(format!(
             "its revision {} is too far ahead of {}",
             view.revision, full.revision
@@ -149,8 +153,12 @@ fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result
     }
     let mut merged = merge_named(&base, view, from_now)?;
     limits.check(&merged)?;
+    // The same content: one revision on at most (records the client
+    // signed for its own revision, see `crate::signed`); the client takes
+    // the revision of its uplink then.
     merged.revision = if fingerprint(&merged) == fingerprint(full) {
-        full.revision.max(view.revision)
+        full.revision
+            .max(view.revision.min(next_revision(full.revision)))
     } else {
         view.revision.max(next_revision(full.revision))
     };

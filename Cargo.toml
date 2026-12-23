@@ -57,7 +57,10 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util", "fs"] }
-toml = { version = "1.2.2", features = ["preserve_order"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
+# The parser of toml, for how deep a text nests before toml reads it
+# (config/raw/nesting.rs).
+toml_parser = { version = "1.1.7", default-features = false, features = ["alloc"] }
 rtnetlink = "0.24.0"
 tracing = "0.1.44"
 tracing-journald = "0.3.2"

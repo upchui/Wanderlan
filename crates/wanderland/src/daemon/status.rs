@@ -548,12 +548,7 @@ impl Controller {
                     revision: announce.map(|a| a.revision),
                     in_sync,
                     refused: self.sync.refused.get(&id).map(|r| r.reason.clone()),
-                    sync_error: self.sync.sync_failed.get(&id).map(|f| {
-                        format!(
-                            "its configuration (revision {}) cannot be applied here: {}",
-                            f.revision, f.why
-                        )
-                    }),
+                    sync_error: self.sync_error(id, announce.map(|a| a.revision)),
                     identity: t.peer.own_id().map(|id| id.fingerprint()),
                     offered_identity: self.sync.offered.get(&id).map(ToString::to_string),
                     version: self.runtime.peer_versions.get(&id).cloned(),

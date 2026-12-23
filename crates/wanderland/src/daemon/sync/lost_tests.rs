@@ -11,12 +11,12 @@ use super::*;
 use crate::daemon::signing::Incoming;
 
 /// A box with its files.
-struct TestBox {
-    name: &'static str,
+pub(super) struct TestBox {
+    pub(super) name: &'static str,
     dir: std::path::PathBuf,
     paths: Paths,
     shared: Shared,
-    id: SiteId,
+    pub(super) id: SiteId,
 }
 
 impl Drop for TestBox {
@@ -26,7 +26,7 @@ impl Drop for TestBox {
 }
 
 impl TestBox {
-    fn new(test: &str, name: &'static str) -> Self {
+    pub(super) fn new(test: &str, name: &'static str) -> Self {
         let dir =
             std::env::temp_dir().join(format!("wl-lost-{test}-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -41,7 +41,7 @@ impl TestBox {
     }
 
     /// The daemon starts.
-    fn start(&self) -> Daemon {
+    pub(super) fn start(&self) -> Daemon {
         let (mut ctl, ..) = Controller::new(
             api::DEFAULT_NETWORK.into(),
             topology::DEFAULT_TAG,
@@ -53,7 +53,7 @@ impl TestBox {
     }
 
     /// The daemon starts for the first time, with the network `text`.
-    fn first(&self, text: &str) -> Daemon {
+    pub(super) fn first(&self, text: &str) -> Daemon {
         let local = format!("self = \"{}\"\ntrunk = \"eth1\"\n", self.name);
         let cfg = match config::load(text, &local).map(|o| o.loaded) {
             Ok(Loaded::Configured(cfg)) => cfg,
@@ -80,12 +80,12 @@ impl TestBox {
 
 /// The daemon of a box; gone with it (a stop, a crash) is what it has in
 /// memory only.
-struct Daemon {
-    ctl: Controller,
+pub(super) struct Daemon {
+    pub(super) ctl: Controller,
 }
 
 impl Daemon {
-    fn network(&self) -> Network {
+    pub(super) fn network(&self) -> Network {
         self.ctl.confirmed.clone().unwrap().network
     }
 
@@ -117,7 +117,7 @@ impl Daemon {
     }
 
     /// A change made here, confirmed.
-    fn changes(&mut self, change: impl FnOnce(&mut Network)) {
+    pub(super) fn changes(&mut self, change: impl FnOnce(&mut Network)) {
         let mut network = self.network();
         change(&mut network);
         self.pending(network, ChangeSource::Local, None);
@@ -125,7 +125,7 @@ impl Daemon {
     }
 
     /// What it sends its server, which takes it.
-    fn sends(&mut self, server: SiteId) -> String {
+    pub(super) fn sends(&mut self, server: SiteId) -> String {
         let network = self.network();
         self.ctl.sync.pushed = Some(config::fingerprint(&network));
         let ok = Ok(sync_net::PushAnswer::Ok);
@@ -135,12 +135,12 @@ impl Daemon {
     }
 
     /// What the site `site` (a client, another server) fetches.
-    fn view_of(&self, site: SiteId) -> String {
+    pub(super) fn view_of(&self, site: SiteId) -> String {
         self.ctl.offer.borrow().keyed[&site].view.to_string()
     }
 
     /// The change its client sent waits for its confirmation here.
-    fn takes(&mut self, client: &TestBox, text: &str) {
+    pub(super) fn takes(&mut self, client: &TestBox, text: &str) {
         let own = self.network();
         let pushed = config::parse_network(text).unwrap().network.unwrap();
         let known = &self.ctl.sync.known;
@@ -210,7 +210,7 @@ impl Daemon {
         unsent && self.ctl.sync.pushed.is_none()
     }
 
-    fn said(&self) -> String {
+    pub(super) fn said(&self) -> String {
         let (events, _) = self.ctl.events.subscribe();
         let lines: Vec<String> = events.into_iter().map(|e| e.message).collect();
         lines.join("\n")
@@ -218,7 +218,7 @@ impl Daemon {
 }
 
 /// The server s of the client c, and t, another server.
-fn boxes(test: &str) -> (TestBox, TestBox, String) {
+pub(super) fn boxes(test: &str) -> (TestBox, TestBox, String) {
     let (s, c) = (TestBox::new(test, "s"), TestBox::new(test, "c"));
     let t = Identity::from_secret([7; 32]).id();
     let network = format!(
