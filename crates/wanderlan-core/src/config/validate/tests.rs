@@ -134,7 +134,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.storm = Storm::Limit(1000);
     local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
     local.loop_guard = LoopLimit::Rate(300);
-    local.loop_guard_return = LoopReturn::After(Duration::from_secs(5400));
+    local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
     local.user_guard = UserGuard::Off;
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
