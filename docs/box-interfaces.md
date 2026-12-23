@@ -231,6 +231,21 @@ tried again every minute, one from DHCP is refused and the server asked for
 another. If another device takes the address later, the status says so too,
 and the box keeps its own.
 
+Any device in a VLAN can answer as a DHCP server. The box therefore takes no
+address from one that it has or needs elsewhere: that of another interface
+of the box or of its other end (PPP), that of a gateway of the box, that of
+another site, one in `240.0.0.0/5` (the sites have theirs inside WireGuard
+there), and that of the DHCP server itself or of the router it names. Else
+the replies of the box from that address, those of its tunnels too, would
+leave into the VLAN. It declines such an address, asks for another one, and
+says why: `the DHCP server 192.0.2.1 gives 198.51.100.7: refused, it is the
+address of eth0 on this box`. Where another interface gets the address only
+later, the one from DHCP goes at once. An address you enter is up to you.
+
+Only the server that gave the address can take it back, and only when the
+box asks to keep it; at the end of the lease, when all are asked, another
+server can renew it.
+
 **DNS.** The DNS servers of the VLAN are shown, and asked only for the
 domains in `dns_domains`, and only where the box runs systemd-resolved:
 `--dns-domains lab.example`. The DNS of the box itself is never replaced:
@@ -246,7 +261,7 @@ MAC address with its kind, and
 |-------|---------|
 | `ok` (green) | It has its address. |
 | `waiting` (yellow) | `no answer of a DHCP server for 4m, and no tunnel with this VLAN is up`, `is 192.0.2.57 free?` |
-| `error` (red) | With the reason: the address or the MAC address is in use by another device, another program configures the interface, a step failed. |
+| `error` (red) | With the reason: the address or the MAC address is in use by another device, the box has the address elsewhere, another program configures the interface, a step failed. |
 | `idle` (grey) | It is not there because the site has no such VLAN now, or the tunnel whose trunk it is at is not there. |
 
 Notes below it say what else is worth knowing: that another firewall on the

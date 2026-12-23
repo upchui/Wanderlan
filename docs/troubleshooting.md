@@ -56,6 +56,11 @@
   parts it was made from. Renew the reservation, or keep one for good with
   `--mac random` or an address of your own (see [The MAC
   address](box-interfaces.md#the-mac-address)).
+* **"the DHCP server … gives …: refused, it is …"** at a box interface: the
+  box has this address elsewhere already. Either the VLAN and the network of
+  that interface have the same subnet (change one, or
+  [enter a free address](box-interfaces.md#the-address)), or a device in the
+  VLAN that is no DHCP server of yours answers: the message names it.
 * **"another program configures it again and again"** at a box interface: a
   DHCP client or network manager of the box takes hold of `wlh*`; exclude
   it there (see [NetworkManager, systemd-networkd and

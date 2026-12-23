@@ -317,6 +317,40 @@ fn address_of(msg: &AddressMessage) -> Option<(IpNet, bool)> {
     Some((IpNet::new(address, msg.header.prefix_len).ok()?, failed))
 }
 
+/// The IPv4 address of `msg`, and that of the other end where it names one.
+fn ends_of(msg: &AddressMessage) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    let find = |local: bool| {
+        msg.attributes.iter().find_map(|a| match a {
+            AddressAttribute::Local(IpAddr::V4(ip)) if local => Some(*ip),
+            AddressAttribute::Address(IpAddr::V4(ip)) if !local => Some(*ip),
+            _ => None,
+        })
+    };
+    let (local, address) = (find(true), find(false));
+    let own = local.or(address);
+    (own, address.filter(|_| address != own))
+}
+
+/// The IPv4 gateways of a route: one, or one per way.
+fn gateways(msg: &RouteMessage) -> Vec<Ipv4Addr> {
+    let of = |attributes: &[RouteAttribute]| {
+        attributes
+            .iter()
+            .filter_map(|a| match a {
+                RouteAttribute::Gateway(RouteAddress::Inet(g)) => Some(*g),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = of(&msg.attributes);
+    for a in &msg.attributes {
+        if let RouteAttribute::MultiPath(ways) = a {
+            out.extend(ways.iter().flat_map(|w| of(&w.attributes)));
+        }
+    }
+    out
+}
+
 /// The hashes of the tables [`TABLE`] (the one of `netdev` and `inet`: only
 /// with both there, and the one of `arp`) in the output of `nft -j list
 /// tables`.
@@ -414,8 +448,10 @@ impl Netlink {
             .ok_or_else(|| SysError::new(format!("find interface {name}"), "it is not there"))
     }
 
-    /// The links with the names of box interfaces, and the bridges.
-    async fn box_links(&self, state: &mut BoxState) -> SysResult<()> {
+    /// The links with the names of box interfaces, and the bridges; the
+    /// names of the other links by their index.
+    async fn box_links(&self, state: &mut BoxState) -> SysResult<BTreeMap<u32, String>> {
+        let mut others = BTreeMap::new();
         let msg = RouteNetlinkMessage::GetLink(LinkMessage::default());
         for m in self.run_dump("list network interfaces", msg).await? {
             let RouteNetlinkMessage::NewLink(m) = m else {
@@ -433,18 +469,22 @@ impl Netlink {
                 LinkAttribute::IfName(n) => Some(n.clone()),
                 _ => None,
             });
-            if let Some(name) = name.filter(|_| bridge) {
+            let Some(name) = name else {
+                continue;
+            };
+            others.insert(m.header.index, name.clone());
+            if bridge {
                 state.bridges.insert(name, m.header.index);
             }
         }
         if state.links.is_empty() {
-            return Ok(());
+            return Ok(others);
         }
         let mut vlans = self.port_vlans().await?;
         for link in state.links.values_mut() {
             link.vlans = vlans.remove(&link.index).unwrap_or_default();
         }
-        Ok(())
+        Ok(others)
     }
 
     /// The rules and routes of one family, with none for a kernel without
@@ -481,30 +521,45 @@ impl Netlink {
                 state.routes.insert(route);
             } else {
                 state.main.extend(main_net(m, v6));
+                state.gateways.extend(gateways(m));
             }
         }
         Ok(())
     }
 
-    async fn box_addresses(&self, state: &mut BoxState) -> SysResult<()> {
+    /// The addresses of the box interfaces, and the IPv4 ones of the
+    /// `others`.
+    async fn box_addresses(
+        &self,
+        state: &mut BoxState,
+        others: &BTreeMap<u32, String>,
+    ) -> SysResult<()> {
         let hosts: BTreeMap<u32, &String> = state
             .links
             .iter()
             .filter(|(name, _)| !is_port_name(name))
             .map(|(name, link)| (link.index, name))
             .collect();
-        if hosts.is_empty() {
-            return Ok(());
-        }
         let msg = RouteNetlinkMessage::GetAddress(AddressMessage::default());
         for m in self.run_dump("list addresses", msg).await? {
             let RouteNetlinkMessage::NewAddress(m) = m else {
                 continue;
             };
-            if let (Some(name), Some((net, failed))) = (hosts.get(&m.header.index), address_of(&m))
-            {
-                state.addresses.insert(((*name).clone(), net), failed);
+            if let Some(name) = hosts.get(&m.header.index) {
+                if let Some((net, failed)) = address_of(&m) {
+                    state.addresses.insert(((*name).clone(), net), failed);
+                }
+                continue;
             }
+            // (One without a name came after the links were read: its
+            // address counts all the same.)
+            let name = others
+                .get(&m.header.index)
+                .cloned()
+                .unwrap_or_else(|| format!("interface {}", m.header.index));
+            let (own, far) = ends_of(&m);
+            state.others.extend(own.map(|a| (a, name.clone())));
+            state.far_ends.extend(far.map(|a| (a, name)));
         }
         Ok(())
     }
@@ -520,8 +575,8 @@ fn no_family(e: &SysError) -> bool {
 impl BoxOps for LinuxSystem {
     async fn box_state(&self) -> SysResult<BoxState> {
         let mut state = BoxState::default();
-        self.net.box_links(&mut state).await?;
-        self.net.box_addresses(&mut state).await?;
+        let others = self.net.box_links(&mut state).await?;
+        self.net.box_addresses(&mut state, &others).await?;
         self.net.box_routing(false, &mut state).await?;
         self.net.box_routing(true, &mut state).await?;
         for name in state.links.keys().filter(|n| !is_port_name(n)) {
@@ -677,6 +732,7 @@ impl BoxOps for LinuxSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtnetlink::packet_route::route::RouteNextHop;
 
     fn rule() -> BoxRule {
         BoxRule {
@@ -779,6 +835,50 @@ mod tests {
         };
         let msg = route_message(&link_local, Some(7), true);
         assert_eq!(route_of(&msg, true, &links), None);
+    }
+
+    #[test]
+    fn the_addresses_and_gateways_of_other_interfaces_are_found() {
+        let a = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        let message = |local: Option<&str>, address: &str| {
+            let mut m = AddressMessage::default();
+            m.attributes = local
+                .map(|l| AddressAttribute::Local(a(l).into()))
+                .into_iter()
+                .chain([AddressAttribute::Address(a(address).into())])
+                .collect();
+            m
+        };
+        let (own, far) = (a("198.51.100.7"), a("198.51.100.1"));
+        // An Ethernet interface names its address twice, PPP both ends.
+        for (m, ends) in [
+            (
+                message(Some("198.51.100.7"), "198.51.100.7"),
+                (Some(own), None),
+            ),
+            (message(None, "198.51.100.7"), (Some(own), None)),
+            (
+                message(Some("198.51.100.7"), "198.51.100.1"),
+                (Some(own), Some(far)),
+            ),
+            (AddressMessage::default(), (None, None)),
+        ] {
+            assert_eq!(ends_of(&m), ends);
+        }
+        let mut route = RouteMessage::default();
+        assert!(gateways(&route).is_empty());
+        route
+            .attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet(far)));
+        assert_eq!(gateways(&route), [far]);
+        let way = |gateway| {
+            let mut out = RouteNextHop::default();
+            out.attributes
+                .push(RouteAttribute::Gateway(RouteAddress::Inet(gateway)));
+            out
+        };
+        route.attributes = vec![RouteAttribute::MultiPath(vec![way(far), way(own)])];
+        assert_eq!(gateways(&route), [far, own]);
     }
 
     #[test]

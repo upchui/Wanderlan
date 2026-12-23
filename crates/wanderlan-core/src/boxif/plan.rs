@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::net::Ipv4Addr;
 
 use ipnet::IpNet;
 
@@ -75,6 +76,13 @@ pub struct BoxState {
     pub arp: Option<String>,
     /// The networks the main table knows (not its default route).
     pub main: BTreeSet<IpNet>,
+    /// The IPv4 addresses of every other interface of the box, with its
+    /// name.
+    pub others: BTreeMap<Ipv4Addr, String>,
+    /// Those of the other end, where an interface has one (PPP).
+    pub far_ends: BTreeMap<Ipv4Addr, String>,
+    /// The IPv4 gateways of every table but those of the box interfaces.
+    pub gateways: BTreeSet<Ipv4Addr>,
     /// The chains of other programs that drop what they do not accept of
     /// what comes to the box (ufw, the Proxmox firewall).
     pub drops: BTreeSet<String>,
@@ -522,7 +530,19 @@ pub async fn put_in_place<S: BoxOps>(
     common: &Common,
     anew: bool,
 ) -> SysResult<Outcome> {
-    let mut state = sys.box_state().await?;
+    let state = sys.box_state().await?;
+    Ok(put_in_place_from(sys, state, boxes, common, anew).await)
+}
+
+/// [`put_in_place`] on a box that is as `state` says, just read: which
+/// addresses `boxes` may have was decided on it.
+pub async fn put_in_place_from<S: BoxOps>(
+    sys: &S,
+    mut state: BoxState,
+    boxes: &[(&BoxSpec, &Live)],
+    common: &Common,
+    anew: bool,
+) -> Outcome {
     if anew {
         for hash in [&mut state.filter, &mut state.arp].into_iter().flatten() {
             *hash = "?".into();
@@ -606,7 +626,7 @@ pub async fn put_in_place<S: BoxOps>(
         out.notes.push(why);
     }
     out.state = state;
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

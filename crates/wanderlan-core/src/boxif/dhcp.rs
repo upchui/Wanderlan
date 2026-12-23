@@ -10,11 +10,20 @@
 //! The server goes by the MAC address, so it is given no client identifier;
 //! the lease is never given back (that would work against "always the same
 //! address").
+//!
+//! Anyone in the VLAN can answer. So no address is taken that the box has or
+//! needs elsewhere ([`Reserved`], also where that shows only later), and
+//! what a lease in use says of itself comes only from an answer to a
+//! question: from its own server, or from another one that renews the same
+//! address once all are asked. A device that reads the questions along can
+//! still answer as the server: DHCP has nothing against that.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
+
+use super::reserved::Reserved;
 
 /// The UDP ports of the server and the client.
 pub const SERVER_PORT: u16 = 67;
@@ -243,6 +252,15 @@ impl Reply {
             .ok_or_else(|| format!("the DHCP server gives {a} with the subnet mask {mask}"))?;
         let secs = |s: u32| Duration::from_secs(u64::from(s));
         let lasts = secs(self.lease.unwrap_or(3600)).clamp(LEASE_MIN, LEASE_MAX);
+        // (Whoever routes or gives addresses there has one already.)
+        for (is, what) in [
+            (a == server, "its own address"),
+            (self.routers.contains(&a), "the address of the router"),
+        ] {
+            if is {
+                return Err(refusal(server, a, what));
+            }
+        }
         let rebind = self
             .rebind
             .map(secs)
@@ -269,6 +287,11 @@ impl Reply {
             until: now + lasts,
         })
     }
+}
+
+/// Why `address`, which `server` gives, is not taken: it is `what`.
+fn refusal(server: Ipv4Addr, address: Ipv4Addr, what: &str) -> String {
+    format!("the DHCP server {server} gives {address}: refused, it is {what}")
 }
 
 /// What a message of the client says besides its kind.
@@ -408,6 +431,10 @@ pub struct Client {
     last: Option<Ipv4Addr>,
     /// What was wrong with the last answer.
     problem: Option<String>,
+    /// It asked to keep the address it has, and nobody answered yet.
+    asked: bool,
+    /// The addresses it takes from nobody.
+    reserved: Reserved,
 }
 
 impl Client {
@@ -438,6 +465,8 @@ impl Client {
             next: now,
             last,
             problem: None,
+            asked: false,
+            reserved: Reserved::default(),
         }
     }
 
@@ -483,8 +512,62 @@ impl Client {
         }
     }
 
+    /// What the box has and needs elsewhere now. An address among them that
+    /// the client asks for or has goes: it is declined, so that the server
+    /// gives another one.
+    pub fn reserve(&mut self, reserved: Reserved, now: Instant) -> Vec<Action> {
+        self.reserved = reserved;
+        self.last = self.last.filter(|a| self.reserved.what(*a).is_none());
+        let (address, server) = match &self.state {
+            State::Discover { .. } => return Vec::new(),
+            State::Request {
+                address, server, ..
+            } => (*address, *server),
+            State::Check(lease) | State::Bound(lease) => (lease.address.addr(), Some(lease.server)),
+        };
+        if self.reserved.what(address).is_none() {
+            return Vec::new();
+        }
+        let Some(server) = server else {
+            // (Its own from before: nobody gave it yet.)
+            self.discover(now);
+            return Vec::new();
+        };
+        let had = self.lease().is_some();
+        let mut out = self.refuse(address, server, now);
+        if had {
+            self.since = now;
+            out.insert(0, Action::Lost(self.problem.clone().unwrap_or_default()));
+        }
+        out
+    }
+
+    /// Refuses `address`, one of the reserved ones, which `server` gave, and
+    /// looks for another later.
+    fn refuse(&mut self, address: Ipv4Addr, server: Ipv4Addr, now: Instant) -> Vec<Action> {
+        let out = vec![self.decline(address, server, now)];
+        self.last = None;
+        self.discover(now + AFTER_CONFLICT);
+        out
+    }
+
+    /// Tells `server` that the box does not take `address` (it is to give it
+    /// to nobody for now); where it is a reserved one, that is the problem.
+    fn decline(&mut self, address: Ipv4Addr, server: Ipv4Addr, now: Instant) -> Action {
+        if let Some(what) = self.reserved.what(address) {
+            self.problem = Some(refusal(server, address, what));
+        }
+        let decline = Message {
+            wants: Some(address),
+            server: Some(server),
+            ..self.message(Kind::Decline, now)
+        };
+        Action::Send(decline.frame())
+    }
+
     /// Looks for a server from `at` on.
     fn discover(&mut self, at: Instant) {
+        self.asked = false;
         self.state = State::Discover { sent: 0 };
         self.xid = self.xid.wrapping_add(1);
         self.next = at;
@@ -549,6 +632,7 @@ impl Client {
                 if alone {
                     self.next = self.next.min(lease.rebind);
                 }
+                self.asked = true;
                 let m = Message {
                     has: Some(lease.address.addr()),
                     to: alone.then_some((lease.via, lease.server)),
@@ -566,6 +650,10 @@ impl Client {
         }
         match (self.state.clone(), reply.kind) {
             (State::Discover { .. }, Kind::Offer) => match reply.lease(now) {
+                // (The offers of other servers to this question still count.)
+                Ok(lease) if self.reserved.what(lease.address.addr()).is_some() => {
+                    vec![self.decline(lease.address.addr(), lease.server, now)]
+                }
                 Ok(lease) => {
                     self.problem = None;
                     self.state = State::Request {
@@ -585,6 +673,9 @@ impl Client {
                 if server.is_none() || server == reply.server =>
             {
                 match reply.lease(now) {
+                    Ok(lease) if self.reserved.what(lease.address.addr()).is_some() => {
+                        self.refuse(lease.address.addr(), lease.server, now)
+                    }
                     Ok(lease) => {
                         let address = lease.address.addr();
                         self.state = State::Check(lease);
@@ -596,6 +687,8 @@ impl Client {
                     }
                 }
             }
+            // (Without a server it asked all of them for the address from
+            // before, and has none: whichever says no, it looks anew.)
             (State::Request { server, .. }, Kind::Nak)
                 if server.is_none() || server == reply.server =>
             {
@@ -604,18 +697,28 @@ impl Client {
                 self.discover(now + Duration::from_secs(u64::from(server.is_some()) * 10));
                 self.step(now)
             }
-            (State::Bound(has), Kind::Ack) => match reply.lease(now) {
-                Ok(lease) if lease.address == has.address => {
-                    self.next = lease.renew;
-                    self.state = State::Bound(lease.clone());
-                    vec![Action::Bound(lease)]
+            (State::Bound(has), kind) if self.asked => {
+                let own = reply.server == Some(has.server);
+                match (kind, reply.lease(now)) {
+                    // (Another server only where all were asked.)
+                    (Kind::Ack, Ok(lease))
+                        if lease.address == has.address && (own || now >= has.rebind) =>
+                    {
+                        self.asked = false;
+                        self.next = lease.renew;
+                        self.state = State::Bound(lease.clone());
+                        vec![Action::Bound(lease)]
+                    }
+                    // Another address, or one that cannot be used.
+                    (Kind::Ack, _) if own => {
+                        self.lost("the DHCP server gives another address", now)
+                    }
+                    (Kind::Nak, _) if own => {
+                        self.last = None;
+                        self.lost("the DHCP server took the address back", now)
+                    }
+                    _ => Vec::new(),
                 }
-                // Another address, or one that cannot be used.
-                _ => self.lost("the DHCP server gives another address", now),
-            },
-            (State::Bound(_), Kind::Nak) => {
-                self.last = None;
-                self.lost("the DHCP server took the address back", now)
             }
             _ => Vec::new(),
         }
@@ -640,6 +743,7 @@ impl Client {
             None => {
                 self.problem = None;
                 self.last = Some(address);
+                self.asked = false;
                 self.next = lease.renew;
                 self.state = State::Bound(lease.clone());
                 vec![Action::Bound(lease)]
@@ -649,15 +753,7 @@ impl Client {
                     "{address}, which the DHCP server gives, is in use by {}",
                     crate::breakout::mac_text(&mac)
                 ));
-                self.last = None;
-                let decline = Message {
-                    wants: Some(address),
-                    server: Some(lease.server),
-                    ..self.message(Kind::Decline, now)
-                }
-                .frame();
-                self.discover(now + AFTER_CONFLICT);
-                vec![Action::Send(decline)]
+                self.refuse(address, lease.server, now)
             }
         }
     }
@@ -750,13 +846,26 @@ mod tests {
         lease: u32,
         routers: &[Ipv4Addr],
     ) -> Vec<u8> {
+        reply_from(SERVER, kind, xid, address, lease, routers)
+    }
+
+    /// The same from another server.
+    fn reply_from(
+        server: Ipv4Addr,
+        kind: Kind,
+        xid: u32,
+        address: Ipv4Addr,
+        lease: u32,
+        routers: &[Ipv4Addr],
+    ) -> Vec<u8> {
         let mut m = vec![0u8; FIXED];
         m[..3].copy_from_slice(&[2, 1, 6]);
         m[4..8].copy_from_slice(&xid.to_be_bytes());
         m[16..20].copy_from_slice(&address.octets());
         m[28..34].copy_from_slice(&MAC);
         m.extend(COOKIE);
-        m.extend([53, 1, kind.code(), 54, 4, 192, 0, 2, 1]);
+        m.extend([53, 1, kind.code(), 54, 4]);
+        m.extend(server.octets());
         if kind != Kind::Nak {
             m.extend([1, 4, 255, 255, 255, 0]);
             if !routers.is_empty() {
@@ -960,6 +1069,150 @@ mod tests {
                 "{actions:?}"
             );
             assert!(c.lease().is_none());
+        }
+    }
+
+    /// What the box has elsewhere: its uplink's address.
+    fn reserved(address: Ipv4Addr) -> Reserved {
+        let mut out = Reserved::default();
+        out.add(address, "the address of eth0 on this box".into());
+        out
+    }
+
+    /// Why the client has no address.
+    const WHY: &str = "the DHCP server 192.0.2.1 gives 192.0.2.57: refused, it is the address of eth0 on this box";
+
+    #[test]
+    fn an_address_the_box_has_elsewhere_is_never_taken() {
+        let t = Instant::now();
+        // Offered: declined, and the next question comes when it is due.
+        let mut c = Client::new(MAC, "", None, 7, t);
+        assert_eq!(c.reserve(reserved(ADDRESS), t), []);
+        c.step(t);
+        let due = c.wake();
+        let decline = sent(&give(&mut c, Kind::Offer, ADDRESS, t));
+        assert_eq!(
+            (decline.kind, decline.wants, decline.server),
+            (4, Some(ADDRESS), Some(SERVER))
+        );
+        assert_eq!((c.problem(), c.wake()), (Some(WHY), due));
+        // Another offer to the same question still counts.
+        let other = Ipv4Addr::new(192, 0, 2, 58);
+        assert_eq!(
+            sent(&give(&mut c, Kind::Offer, other, t)).wants,
+            Some(other)
+        );
+        assert_eq!(c.problem(), None);
+        // Given, though another one was asked for: the same.
+        assert_eq!(sent(&give(&mut c, Kind::Ack, ADDRESS, t)).kind, 4);
+        assert_eq!(
+            (c.problem(), c.wake()),
+            (Some(WHY), Some(t + AFTER_CONFLICT))
+        );
+        assert_eq!(sent(&c.step(t + AFTER_CONFLICT)).wants, None);
+
+        // The one from before the restart is asked for no more.
+        let mut c = Client::new(MAC, "", Some(ADDRESS), 7, t);
+        assert_eq!(c.reserve(reserved(ADDRESS), t), []);
+        let discover = sent(&c.step(t));
+        assert_eq!((discover.kind, discover.wants), (1, None));
+
+        // That of the router, that of the server itself, one inside
+        // WireGuard.
+        for (address, router, what) in [
+            (ADDRESS, ADDRESS, "the address of the router"),
+            (SERVER, ADDRESS, "its own address"),
+            (Ipv4Addr::new(241, 2, 3, 4), SERVER, "inside WireGuard"),
+        ] {
+            let mut c = Client::new(MAC, "", None, 7, t);
+            c.step(t);
+            let frame = reply_with(Kind::Offer, 7, address, 3600, &[router]);
+            let out = c.answered(&Reply::parse(&frame, MAC).unwrap(), t);
+            assert!(
+                !out.iter()
+                    .any(|a| matches!(a, Action::Send(f) if seen(f).kind == 3)),
+                "{address} is asked for"
+            );
+            assert!(c.problem().unwrap().contains(what), "{:?}", c.problem());
+        }
+    }
+
+    #[test]
+    fn an_address_the_box_gets_elsewhere_later_goes() {
+        // In use already.
+        let (mut c, t) = bound();
+        assert_eq!(
+            c.reserve(reserved(SERVER), t),
+            [],
+            "another one: nothing changes"
+        );
+        assert!(c.lease().is_some());
+        let now = t + secs(100);
+        let actions = c.reserve(reserved(ADDRESS), now);
+        assert_eq!(actions[0], Action::Lost(WHY.into()));
+        assert_eq!(sent(&actions).kind, 4);
+        assert!(c.lease().is_none());
+        assert_eq!((c.problem(), c.since()), (Some(WHY), now));
+        assert_eq!(c.reserve(reserved(ADDRESS), now), [], "said once");
+        assert_eq!(c.step(now), []);
+        assert_eq!(sent(&c.step(now + AFTER_CONFLICT)).wants, None);
+
+        // Asked for, or not in use yet.
+        for given in [false, true] {
+            let mut c = Client::new(MAC, "", None, 7, t);
+            c.step(t);
+            give(&mut c, Kind::Offer, ADDRESS, t);
+            if given {
+                give(&mut c, Kind::Ack, ADDRESS, t);
+            }
+            assert_eq!(sent(&c.reserve(reserved(ADDRESS), t)).kind, 4);
+            assert_eq!(c.problem(), Some(WHY));
+            assert_eq!(c.checked(None, t), [], "that question is over");
+            assert!(c.lease().is_none());
+        }
+    }
+
+    #[test]
+    fn only_its_own_server_takes_an_address_back_and_only_when_asked() {
+        let rogue = Ipv4Addr::new(192, 0, 2, 66);
+        let from = |c: &mut Client, server, kind, address, now| {
+            let frame = reply_from(server, kind, c.xid, address, 3600, &[server]);
+            c.answered(&Reply::parse(&frame, MAC).unwrap(), now)
+        };
+        let other = Ipv4Addr::new(192, 0, 2, 58);
+        let (mut c, t) = bound();
+        let had = c.lease().cloned();
+        // Nobody asked: whoever it comes from.
+        for server in [SERVER, rogue] {
+            for (kind, address) in [
+                (Kind::Nak, ADDRESS),
+                (Kind::Ack, ADDRESS),
+                (Kind::Ack, other),
+            ] {
+                assert_eq!(from(&mut c, server, kind, address, t + secs(9)), []);
+            }
+        }
+        // It asked its own server, then everyone.
+        for (at, everyone) in [(1800, false), (3150, true)] {
+            let now = t + secs(at);
+            c.step(now);
+            for (kind, address) in [(Kind::Nak, ADDRESS), (Kind::Ack, other)] {
+                assert_eq!(from(&mut c, rogue, kind, address, now), [], "{at}");
+            }
+            assert_eq!(c.lease(), had.as_ref(), "{at}");
+            if !everyone {
+                assert_eq!(from(&mut c, rogue, Kind::Ack, ADDRESS, now), []);
+                continue;
+            }
+            // Another server that knows the address renews it, and is its
+            // own from then on.
+            let out = from(&mut c, rogue, Kind::Ack, ADDRESS, now);
+            assert!(matches!(&out[..], [Action::Bound(l)] if l.server == rogue));
+            let now = now + secs(1800);
+            c.step(now);
+            assert_eq!(from(&mut c, SERVER, Kind::Nak, ADDRESS, now), []);
+            let out = from(&mut c, rogue, Kind::Nak, ADDRESS, now);
+            assert!(matches!(&out[..], [Action::Lost(_), Action::Send(_)]));
         }
     }
 

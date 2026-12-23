@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
 
-use super::BoxSpec;
 use super::arp::{self, Arp, Check, CheckStep};
 use super::dhcp::{Action, Client, Reply};
+use super::plan::BoxState;
+use super::reserved::Reserved;
 use super::route::{BoxRoute, Live, MAIN};
 use super::slaac::{Advertisement, Slaac};
 use super::status::{BoxAddress, BoxHealth, BoxInterfaceStatus};
+use super::{BoxSpec, Common};
 use crate::breakout::mac_text;
 use crate::config::{BoxIpv4, BoxIpv6};
 
@@ -218,6 +220,33 @@ impl Iface {
             .gateway6
             .or(out.gateway6)
             .filter(|g| out.v6.is_some() && *g != super::filter::link_local(self.mac));
+        out
+    }
+
+    /// Its IPv4 address, and whether it was entered (then also one it does
+    /// not use yet).
+    fn holds(&self) -> Option<(Ipv4Addr, bool)> {
+        match &self.v4 {
+            V4::Off => None,
+            V4::Static { net, .. } => Some((net.addr(), true)),
+            V4::Dhcp(client) => client.lease().map(|l| (l.address.addr(), false)),
+        }
+    }
+
+    /// The addresses no DHCP server may give it now; the frames to send. One
+    /// of them that it has is given up: [`Self::changed`].
+    fn reserve(&mut self, mut reserved: Reserved, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some(gateway) = self.spec.settings.gateway {
+            reserved.add(gateway, "the gateway entered for it".into());
+        }
+        if let V4::Dhcp(client) = &mut self.v4 {
+            let actions = client.reserve(reserved, now);
+            if !actions.is_empty() {
+                self.check = None;
+            }
+            self.act(actions, now, &mut out);
+        }
         out
     }
 
@@ -626,6 +655,39 @@ impl Iface {
     }
 }
 
+/// Tells `ifaces` which addresses the box has or needs elsewhere, as `state`
+/// (just read) and `common` say: none of them stays on one that has it from
+/// a DHCP server, or comes to it. Of two box interfaces that are given the
+/// same one the first keeps it, and one that was entered goes before both.
+/// The frames to send, by the interface.
+pub fn reserve(
+    ifaces: &mut [&mut Iface],
+    state: &BoxState,
+    common: &Common,
+    now: Instant,
+) -> Vec<(String, Vec<Vec<u8>>)> {
+    let all = Reserved::of(state, common);
+    let mut out = Vec::new();
+    for i in 0..ifaces.len() {
+        let waits = ifaces[i].holds().is_none();
+        let mut reserved = all.clone();
+        for (j, other) in ifaces.iter().enumerate() {
+            if let Some((address, entered)) = other.holds()
+                && j != i
+                && (entered || j < i || waits)
+            {
+                reserved.add(
+                    address,
+                    format!("the address of {} on this box", other.spec.name),
+                );
+            }
+        }
+        let frames = ifaces[i].reserve(reserved, now);
+        out.push((ifaces[i].spec.name.clone(), frames));
+    }
+    out
+}
+
 /// What to say of a route another program led out of an interface; `None`
 /// for one of wanderlan's own.
 pub fn foreign_route(route: &BoxRoute) -> Option<String> {
@@ -883,6 +945,97 @@ mod tests {
             ..stray
         };
         assert_eq!(foreign_route(&own), None);
+    }
+
+    /// An answer of the DHCP server 192.0.2.1 in the VLAN.
+    fn answer(iface: &Iface, kind: u8, xid: u32, address: &str) -> Vec<u8> {
+        let mut m = vec![0u8; 236];
+        m[..3].copy_from_slice(&[2, 1, 6]);
+        m[4..8].copy_from_slice(&xid.to_be_bytes());
+        m[16..20].copy_from_slice(&address.parse::<Ipv4Addr>().unwrap().octets());
+        m[28..34].copy_from_slice(&iface.mac());
+        m.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 192, 0, 2, 1]);
+        m.extend([1, 4, 255, 255, 255, 0, 255]);
+        let mut out = iface.mac().to_vec();
+        out.extend(OTHER);
+        out.extend([8, 0, 0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0]);
+        out.extend([192, 0, 2, 1, 255, 255, 255, 255, 0, 67, 0, 68]);
+        out.extend(u16::try_from(8 + m.len()).unwrap().to_be_bytes());
+        out.extend([0, 0]);
+        out.extend(m);
+        out
+    }
+
+    /// One in VLAN `vid` that a DHCP server gave `address`.
+    fn leased(vid: u16, address: &str, now: Instant) -> Iface {
+        let mut iface = up(BoxInterface::default(), now);
+        iface.spec.name = format!("wlh{vid}");
+        iface.step(now);
+        iface.frame(&answer(&iface, 2, 7, address), now);
+        iface.frame(&answer(&iface, 5, 7, address), now);
+        run(&mut iface, now, now + secs(2));
+        assert_eq!(
+            iface.live().v4.map(|n| n.addr().to_string()).as_deref(),
+            Some(address)
+        );
+        iface
+    }
+
+    #[test]
+    fn no_address_from_dhcp_is_one_the_box_has_elsewhere() {
+        let now = Instant::now();
+        let uplink = BoxState {
+            others: [("192.0.2.57".parse().unwrap(), "eth0".to_string())].into(),
+            ..BoxState::default()
+        };
+        let none = (BoxState::default(), Common::default());
+        // The uplink gets its address after the VLAN.
+        let mut iface = leased(10, "192.0.2.57", now);
+        iface.placed(iface.live(), None, None, Vec::new(), true);
+        let sent = reserve(&mut [&mut iface], &none.0, &none.1, now);
+        assert_eq!(sent, [("wlh10".to_string(), Vec::new())]);
+        let sent = reserve(&mut [&mut iface], &uplink, &none.1, now);
+        assert_eq!(sent[0].1.len(), 1, "it is declined");
+        assert!(iface.changed());
+        assert_eq!(iface.live().v4, None);
+        iface.placed(iface.live(), None, None, Vec::new(), true);
+        let status = iface.status(now);
+        assert_eq!(status.state, BoxHealth::Error);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some(
+                "the DHCP server 192.0.2.1 gives 192.0.2.57: refused, it is the address of eth0 on this box"
+            )
+        );
+
+        // Two box interfaces with the same one: the first keeps it.
+        let (mut one, mut two) = (leased(10, "192.0.2.57", now), leased(20, "192.0.2.57", now));
+        reserve(&mut [&mut one, &mut two], &none.0, &none.1, now);
+        assert!(one.live().v4.is_some() && two.live().v4.is_none());
+        assert!(
+            two.status(now)
+                .reason
+                .unwrap()
+                .ends_with("the address of wlh10 on this box")
+        );
+        // It stays so, whichever comes first in the list later.
+        reserve(&mut [&mut two, &mut one], &none.0, &none.1, now);
+        assert!(one.live().v4.is_some() && two.live().v4.is_none());
+        // One that is entered goes before.
+        let mut entered = up(fixed(), now);
+        reserve(&mut [&mut one, &mut entered], &none.0, &none.1, now);
+        assert!(one.live().v4.is_none());
+
+        // The gateway that is entered.
+        let mut iface = leased(10, "192.0.2.57", now);
+        iface.spec.settings.gateway = Some("192.0.2.57".parse().unwrap());
+        reserve(&mut [&mut iface], &none.0, &none.1, now);
+        assert!(iface.live().v4.is_none());
+        // An address that is entered is up to the user.
+        let mut entered = up(fixed(), now);
+        run(&mut entered, now, now + secs(2));
+        reserve(&mut [&mut entered], &uplink, &none.1, now);
+        assert!(entered.live().v4.is_some());
     }
 
     #[test]

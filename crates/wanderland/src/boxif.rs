@@ -6,8 +6,9 @@
 //! every reconcile ([`BoxIfs::want`]); the task runs DHCP, the question
 //! whether an address is free and the router advertisements over a packet
 //! socket per interface, and puts the interfaces in place
-//! ([`plan::put_in_place`]). It looks again every [`LOOK`], and at once
-//! when another program took the filter away or changed an address.
+//! ([`plan::put_in_place_from`]), but no address the box has elsewhere
+//! ([`iface::reserve`]). It looks again every [`LOOK`], and at once when
+//! another program took the filter away or changed an address.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use wanderlan_core::boxif::iface::{Iface, foreign_route};
-use wanderlan_core::boxif::plan::{self, Outcome, Step};
+use wanderlan_core::boxif::iface::{self, Iface, foreign_route};
+use wanderlan_core::boxif::plan::{self, BoxOps as _, Outcome, Step};
 use wanderlan_core::boxif::route::{self, Live};
 use wanderlan_core::boxif::status::{BoxHealth, BoxInterfaceStatus};
 use wanderlan_core::boxif::{BoxSpec, Boxes, Common, IpNet};
@@ -62,6 +63,8 @@ enum Order {
     Flushed(Heard),
     /// Another program changed a box interface.
     Touched,
+    /// Another interface of the box got this address.
+    Elsewhere(Ipv4Addr),
     /// The user wants the interface to ask for an address now.
     Renew(String),
     /// The daemon stops: everything goes.
@@ -153,6 +156,11 @@ impl BoxIfs {
     /// Another program changed an address or the state of one.
     pub fn touched(&self) {
         self.send(Order::Touched);
+    }
+
+    /// Another interface of the box got `address`: no box interface keeps it.
+    pub fn elsewhere(&self, address: Ipv4Addr) {
+        self.send(Order::Elsewhere(address));
     }
 
     /// The interface `name` asks for an address now; false where there is
@@ -368,6 +376,19 @@ impl Task {
                     self.again = Some(now + AGAIN);
                 }
             }
+            Order::Elsewhere(address) => {
+                if !self.entries.is_empty() {
+                    // (The uplink's gateway comes a moment later.)
+                    self.again = Some(now + AGAIN);
+                }
+                if self
+                    .entries
+                    .iter()
+                    .any(|e| e.iface.live().v4.is_some_and(|n| n.addr() == address))
+                {
+                    self.look = now;
+                }
+            }
             Order::Renew(name) => {
                 if let Some(e) = self
                     .entries
@@ -464,6 +485,12 @@ impl Task {
             return;
         }
         self.look = Instant::now() + LOOK;
+        let state = match tokio::time::timeout(ROUND, self.sys.box_state()).await {
+            Ok(Ok(state)) => state,
+            Ok(Err(e)) => return self.failed(&e.to_string()),
+            Err(_) => return self.failed(&no_answer()),
+        };
+        self.reserve(&state);
         let lives: Vec<Live> = self.entries.iter().map(|e| e.iface.live()).collect();
         let boxes: Vec<(&BoxSpec, &Live)> = self
             .entries
@@ -481,14 +508,10 @@ impl Task {
             ),
             None => {}
         }
-        let round = plan::put_in_place(&self.sys, &boxes, &self.want.common, anew.is_some());
-        let out = match tokio::time::timeout(ROUND, round).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => return self.failed(&lives, &e.to_string()),
-            Err(_) => {
-                let why = format!("the kernel did not answer within {} s", ROUND.as_secs());
-                return self.failed(&lives, &why);
-            }
+        let common = &self.want.common;
+        let round = plan::put_in_place_from(&self.sys, state, &boxes, common, anew.is_some());
+        let Ok(out) = tokio::time::timeout(ROUND, round).await else {
+            return self.failed(&no_answer());
         };
         let (_, doubled) = route::rules(&boxes, &self.want.common);
         self.clean = boxes.is_empty() && out.notes.is_empty() && out.failed.is_empty();
@@ -502,18 +525,28 @@ impl Task {
         self.keep_leases();
     }
 
+    /// No interface has an address from DHCP that the box has elsewhere, as
+    /// `state` says.
+    fn reserve(&mut self, state: &plan::BoxState) {
+        let mut ifaces: Vec<&mut Iface> = self.entries.iter_mut().map(|e| &mut e.iface).collect();
+        let sent = iface::reserve(&mut ifaces, state, &self.want.common, Instant::now());
+        for (name, frames) in sent {
+            send(&name, &frames);
+        }
+    }
+
     /// A round that failed as a whole: every interface says so.
-    fn failed(&mut self, lives: &[Live], why: &str) {
+    fn failed(&mut self, why: &str) {
         self.look = Instant::now() + RETRY;
         if self.entries.is_empty() {
             debug!("Cannot look for box interfaces left over: {why}");
             self.look = Instant::now() + LOOK;
         }
-        for (entry, live) in self.entries.iter_mut().zip(lives) {
-            let up = entry.tap.is_some();
+        for entry in &mut self.entries {
+            let (live, up) = (entry.iface.live(), entry.tap.is_some());
             entry
                 .iface
-                .placed(live.clone(), Some(why.into()), None, Vec::new(), up);
+                .placed(live, Some(why.into()), None, Vec::new(), up);
         }
         self.log_failures();
     }
@@ -734,6 +767,11 @@ impl Task {
             Err(e) => warn!("The box interfaces are not removed entirely: {e:#}"),
         }
     }
+}
+
+/// Why a round failed that took longer than [`ROUND`].
+fn no_answer() -> String {
+    format!("the kernel did not answer within {} s", ROUND.as_secs())
 }
 
 /// Sends `frames` out of the interface `name`.
