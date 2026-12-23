@@ -359,8 +359,14 @@ impl Recovery {
         }
         // The floor of the guard of the path MTU follows the search alone.
         let found = match self.sample_of(&routes) {
-            Some((_, _, size)) => runtime.df_pmtu.insert(peer, size) != Some(size),
-            None => runtime.df_pmtu.remove(&peer).is_some(),
+            Some((to, _, size)) => {
+                let moved = runtime.df_address.insert(peer, to.ip()) != Some(to.ip());
+                runtime.df_pmtu.insert(peer, size) != Some(size) || moved
+            }
+            None => {
+                runtime.df_address.remove(&peer);
+                runtime.df_pmtu.remove(&peer).is_some()
+            }
         };
         (changed || found, v.again)
     }
@@ -1051,6 +1057,9 @@ mod tests {
         let done = state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, at(4));
         assert_eq!(done, (true, false));
         assert_eq!(runtime.df_pmtu.get(&peer), Some(&1500));
+        assert_eq!(runtime.df_address.get(&peer), Some(&target(1).ip()));
+        let guard = derive(&cfg, &runtime).learn.shield.pmtu.unwrap();
+        assert!(guard.peers.contains(&target(1).ip()), "{guard:?}");
         let done = state.apply(&mut runtime, peer, routes(1, &[1500; 4]), V4, at(5));
         assert_eq!(done, (false, false));
         assert_eq!(sizes(&cfg, &runtime, peer), (1386, 1346, 1440));

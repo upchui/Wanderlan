@@ -222,16 +222,16 @@ signing key.
 - ICMP "fragmentation needed" and "packet too big" messages that report a
   path MTU more than 80 bytes below the narrowest measured path to a peer
   are dropped where they quote a UDP packet of a port of wanderlan, a ping of
-  the box, or a UDP packet with IP options or extension headers. Before, a
+  the box, a UDP packet with IP options or extension headers, or any packet to
+  the address of a peer. Before, a
   forged message from anywhere lowered the path MTU towards a peer for ten
   minutes. Messages for other tunnels of the box (IPsec, GRE, 6in4), for TCP
-  and for other UDP ports pass.
+  and for other UDP ports pass where those go to other addresses.
   The floor is never above the measured path, and a peer without a
   measurement keeps the default (1280 bytes, 1281 over IPv6). The rules are
   in a chain of their own, `wl-pmtu`, written in a transaction of their own.
   When such a message is dropped, the paths are measured again, at most once
-  in five minutes. A message that quotes the port of another service on the
-  box is not covered. The new setting `pmtu_guard = "off"` turns this off for
+  in five minutes. The new setting `pmtu_guard = "off"` turns this off for
   a path whose MTU often changes.
 - A copied old message of the compression table or of the send limit no
   longer disturbs the current one.

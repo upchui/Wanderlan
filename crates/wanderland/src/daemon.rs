@@ -3062,6 +3062,9 @@ impl Controller {
         self.runtime
             .df_pmtu
             .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
+            .df_address
+            .retain(|peer, _| new_peers.contains_key(peer));
         self.path_mtus
             .retain(|peer, _| new_peers.contains_key(peer));
         self.control_endpoints

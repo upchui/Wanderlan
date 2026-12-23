@@ -874,11 +874,14 @@ the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
 narrowest path the probes measured (at least 553 bytes, over IPv6 1281,
 never above the path itself; 1280 before a measurement, and with a fixed
 `mss` at most that) is dropped in the chain `wl-pmtu` (comments `wl pmtu
-<floor> ports` and `wl pmtu <floor> other`; a new floor writes this chain
+<floor> ports`, `wl pmtu <floor> other` and `wl pmtu <floor> peers`; a new
+floor writes this chain
 alone, in a transaction of its own) where it quotes a UDP packet
 from a port of wanderlan (control, tunnel, WireGuard, lanes), a ping of
-the box, or UDP behind IP options or extension headers:
-the kernel keeps the path MTU per destination, and such a message from
+the box, UDP behind IP options or extension headers, or any packet to the
+address of a peer:
+the kernel keeps the path MTU per destination, whatever the packet was,
+and such a message from
 anywhere would lower it towards a peer for ten minutes. (So `ping -M do`
 on the box gets no answer instead of the size where a path takes less than
 the floor.) What the kernel keeps for a route does not lower the floor.
@@ -886,7 +889,8 @@ It moves
 only by 8 bytes or more. Where the rules drop one, the daemon measures
 the paths again (at most once in 5 minutes): a path that really got
 narrower is found that way. Messages about other tunnels of the box
-(IPsec, GRE, 6in4), about TCP and about other UDP ports pass. TCP SYNs
+(IPsec, GRE, 6in4), about TCP and about other UDP ports pass where those
+go to other addresses than the peers'. TCP SYNs
 (and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 

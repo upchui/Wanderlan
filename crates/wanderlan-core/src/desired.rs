@@ -532,6 +532,8 @@ pub struct Runtime {
     /// of the two): the floor below which no ICMP message lowers the latter
     /// comes from this alone.
     pub df_pmtu: BTreeMap<SiteId, u16>,
+    /// The address of the peer that search went to.
+    pub df_address: BTreeMap<SiteId, IpAddr>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
@@ -995,6 +997,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let collided = collisions(cfg, runtime, inner);
     let mut tunnels: Vec<TunnelSpec> = Vec::new();
     let mut wg_peers: Vec<WgPeerSpec> = Vec::new();
+    // Where the box sends to its peers (for the guard of the path MTU).
+    let mut outer: BTreeSet<IpAddr> = BTreeSet::new();
     // The peers of the lane devices, by lane, and the tunnels with lanes.
     let mut lane_peers: BTreeMap<u8, Vec<WgPeerSpec>> = BTreeMap::new();
     let mut lane_tunnels: Vec<LaneTunnelSpec> = Vec::new();
@@ -1090,6 +1094,15 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // packets there.
         let mode = runtime.mode(&t, &cfg.local);
         has_clients |= t.kind == TunnelKind::Client;
+        outer.extend(match t.kind {
+            TunnelKind::Client => runtime
+                .direct
+                .get(&peer)
+                .copied()
+                .or_else(|| runtime.endpoints.get(&peer).map(SocketAddr::ip)),
+            _ => Some(at),
+        });
+        outer.extend(runtime.df_address.get(&peer));
         let alias = match &scope.name {
             Some(network) => tunnel_alias(&format!("{network}/{label}")),
             None => tunnel_alias(&label),
@@ -1452,7 +1465,15 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .filter_map(|t| t.remote)
         .collect();
     let guarded = !tunnels.is_empty() && cfg.local.pmtu_guard == PathGuard::On;
-    let pmtu = guarded.then_some(PmtuGuard { ports, floor });
+    let pmtu = guarded.then(|| PmtuGuard {
+        ports,
+        peers: outer
+            .iter()
+            .map(IpAddr::to_canonical)
+            .filter(|p| p.is_ipv6() == v6)
+            .collect(),
+        floor,
+    });
     let (pmtu, pmtu6) = if family.is_v6() {
         (None, pmtu)
     } else {
@@ -3129,6 +3150,9 @@ mod tests {
                     .collect(),
                 pmtu: Some(PmtuGuard {
                     ports: [51821, 51822].into(),
+                    peers: ["10.8.0.2", "10.8.0.11", "10.8.0.12"]
+                        .map(|p| p.parse().unwrap())
+                        .into(),
                     floor: None,
                 }),
                 ..Shield::default()

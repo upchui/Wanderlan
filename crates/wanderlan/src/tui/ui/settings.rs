@@ -172,7 +172,7 @@ pub const ROWS: [SettingRow; 33] = [
         key: "pmtu_guard",
         label: "Path MTU guard",
         scope: Scope::Local,
-        help: "Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. on: they are, so a forged one cannot slow the tunnels down; where one is dropped the paths are measured again. off: every such message counts, for a path whose MTU often changes. Other tunnels of the box (IPsec, GRE, 6in4) are never affected.",
+        help: "Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. on: they are, so a forged one cannot slow the tunnels down; where one is dropped the paths are measured again. off: every such message counts, for a path whose MTU often changes. Messages about other traffic (IPsec, GRE, 6in4, TCP) are affected only where it goes to the address of a peer.",
     },
     SettingRow {
         key: "relay_share",

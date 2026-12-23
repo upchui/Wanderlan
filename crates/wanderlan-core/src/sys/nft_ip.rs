@@ -372,11 +372,14 @@ impl Senders {
 /// what anyone can make up to the same end, since the kernel takes it
 /// without a look at a socket's sequence numbers or keys: a ping of the box
 /// (ICMP), and UDP behind IP options or extension headers, where the rule
-/// would not find the port. What quotes anything else passes: other tunnels
-/// of the box (ESP, AH, GRE, 6in4, IP in IP), TCP, other UDP ports. The
-/// kernel keeps the path MTU per destination: a forged message from
-/// anywhere would lower it towards a peer for every tunnel there for ten
-/// minutes. Each dropped message is
+/// would not find the port. The kernel keeps the path MTU per destination,
+/// whatever the quoted packet was: a forged message from anywhere would
+/// lower it towards a peer for every tunnel there for ten minutes. So one
+/// that quotes any packet to one of `peers` is dropped too: many a socket
+/// or module of the box takes it with no more proof (a UDP socket open to
+/// everyone, GRE). What quotes something else to other addresses passes:
+/// other tunnels of the box (ESP, AH, GRE, 6in4, IP in IP), TCP, other UDP
+/// ports. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
 /// dropped too, so the daemon measures the paths again (at most once in a
 /// few minutes).
@@ -385,6 +388,9 @@ pub struct PmtuGuard {
     /// The UDP ports of the box's sockets of wanderlan: the control, tunnel,
     /// WireGuard and lane ports of each network.
     pub ports: BTreeSet<u16>,
+    /// Where this box sends to its peers, as far as it knows (outer
+    /// addresses, of the family of the table).
+    pub peers: BTreeSet<std::net::IpAddr>,
     /// The floor from the smallest path MTU the DF probes found to a peer
     /// ([`pmtu_floor`]); `None` before they found one (1280 bytes, 1281
     /// over IPv6). Never from what the kernel keeps for a route: a message
@@ -399,16 +405,27 @@ impl PmtuGuard {
     }
 
     /// The rules (after `add rule <table> wl-pmtu`): what quotes a ping or
-    /// UDP with options, then what quotes the ports. In the message: the
-    /// reported MTU, then the quoted IP header at byte 8 (version and
-    /// length, protocol at byte 17, the next header at byte 14 over IPv6),
-    /// its UDP source port at byte 28 (48; behind a fragment header, whose
-    /// next header is at byte 48, 56).
+    /// UDP with options, then what quotes the ports, then what quotes a
+    /// packet to a peer. In the message: the reported MTU, then the quoted
+    /// IP header at byte 8 (version and length, protocol at byte 17, the
+    /// next header at byte 14 over IPv6; the destination at byte 24, over
+    /// IPv6 at 32), its UDP source port at byte 28 (48; behind a fragment
+    /// header, whose next header is at byte 48, 56).
     fn rules(&self, v6: bool) -> Vec<String> {
         let floor = self.floor(v6);
         let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
         let ports = ports.join(", ");
         let comment = |kind: &str| format!("counter drop comment \"{PMTU_PREFIX}{floor} {kind}\"");
+        let peers: Vec<String> = self.peers.iter().filter_map(|p| quoted(*p, v6)).collect();
+        let to_peers = |head: &str| {
+            let at = if v6 {
+                "@th,256,32 . @th,288,32 . @th,320,32 . @th,352,32"
+            } else {
+                "@th,192,32"
+            };
+            let to = (!peers.is_empty()).then(|| peers.join(", "));
+            to.map(|to| format!("{head} {at} {{ {to} }} {}", comment("peers")))
+        };
         if v6 {
             let head = format!("icmpv6 type packet-too-big icmpv6 mtu < {floor}");
             // Hop-by-hop options, a routing header and destination options,
@@ -420,7 +437,7 @@ impl PmtuGuard {
                 .filter(|pair| *pair != (44, 17))
                 .map(|(first, next)| format!("{first} . {next}"))
                 .collect();
-            vec![
+            let mut out = vec![
                 format!("{head} @th,112,8 58 {}", comment("other")),
                 format!(
                     "{head} @th,112,8 . @th,384,8 {{ {} }} {}",
@@ -435,7 +452,9 @@ impl PmtuGuard {
                     "{head} @th,112,8 44 @th,384,8 17 @th,448,16 {{ {ports} }} {}",
                     comment("ports")
                 ),
-            ]
+            ];
+            out.extend(to_peers(&head));
+            out
         } else {
             let head = format!(
                 "icmp type destination-unreachable icmp code frag-needed icmp mtu < {floor}"
@@ -447,7 +466,7 @@ impl PmtuGuard {
                 .filter(|pair| *pair != (0x45, 17))
                 .map(|(first, protocol)| format!("{first} . {protocol}"))
                 .collect();
-            vec![
+            let mut out = vec![
                 format!(
                     "{head} @th,64,8 . @th,136,8 {{ {} }} {}",
                     quoted.join(", "),
@@ -457,18 +476,37 @@ impl PmtuGuard {
                     "{head} @th,136,8 17 @th,224,16 {{ {ports} }} {}",
                     comment("ports")
                 ),
-            ]
+            ];
+            out.extend(to_peers(&head));
+            out
         }
     }
 
-    /// Takes over the ports of `other` (another network, over IPv6 with
-    /// `v6`) and its floor where that is lower; one without a measurement
-    /// counts with the default.
+    /// Takes over the ports and peers of `other` (another network, over
+    /// IPv6 with `v6`) and its floor where that is lower; one without a
+    /// measurement counts with the default.
     fn extend(&mut self, other: &Self, v6: bool) {
         self.ports.extend(&other.ports);
+        self.peers.extend(&other.peers);
         if self.floor.is_some() || other.floor.is_some() {
             self.floor = Some(self.floor(v6).min(other.floor(v6)));
         }
+    }
+}
+
+/// The address `peer` as the destination in a quoted IP header, the way
+/// [`PmtuGuard::rules`] compares it (32 bits, over IPv6 four times); `None`
+/// where it is of the other family.
+fn quoted(peer: std::net::IpAddr, v6: bool) -> Option<String> {
+    match peer {
+        std::net::IpAddr::V4(ip) if !v6 => Some(u32::from(ip).to_string()),
+        std::net::IpAddr::V6(ip) if v6 => {
+            let all = u128::from(ip);
+            // (32 bits at a time, by design.)
+            let words = [96, 64, 32, 0].map(|by| ((all >> by) & 0xffff_ffff).to_string());
+            Some(words.join(" . "))
+        }
+        _ => None,
     }
 }
 
@@ -550,7 +588,7 @@ impl Shield {
     }
 
     /// Takes the floors of `written` where the wanted ones are within
-    /// [`PMTU_STEP`] of them (the same ports): such a rule stays.
+    /// [`PMTU_STEP`] of them (the same ports and peers): such rules stay.
     fn keep_floors(&mut self, written: &Self) {
         let pairs = [
             (&mut self.pmtu, &written.pmtu, false),
@@ -559,6 +597,7 @@ impl Shield {
         for (want, have, v6) in pairs {
             if let (Some(want), Some(have)) = (want.as_mut(), have)
                 && want.ports == have.ports
+                && want.peers == have.peers
                 && want.floor(v6).abs_diff(have.floor(v6)) < PMTU_STEP
             {
                 want.floor = have.floor;
@@ -1303,8 +1342,10 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 read.floors
                     .insert(parts.next().and_then(|f| f.parse().ok()));
                 let kind = parts.next().unwrap_or_default();
-                if kind == "ports" {
-                    read.ports.extend(quoted_ports(rule));
+                match kind {
+                    "ports" => read.ports.extend(quoted_ports(rule)),
+                    "peers" => read.peers.extend(quoted_peers(rule)),
+                    _ => {}
                 }
                 read.kinds.insert(kind.to_string());
             } else if [FORWARD, OPTIONS].contains(&comment) && !v6 {
@@ -1347,13 +1388,16 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
         }
     }
     state.empty_chain = !base.is_subset(&used);
-    // Both rules with one floor, else written anew (never wanted: no
+    // All rules with one floor, else written anew (never wanted: no
     // ports).
-    for (v6, read) in pmtu {
-        let both = read.kinds.iter().eq(["other", "ports"]);
+    for (v6, mut read) in pmtu {
+        // (Those of the peers only where there are some.)
+        let peers = read.kinds.remove("peers") != read.peers.is_empty();
+        let both = read.kinds.iter().eq(["other", "ports"]) && peers;
         let guard = match read.floors.into_iter().collect::<Vec<_>>().as_slice() {
             [Some(floor)] if both => PmtuGuard {
                 ports: read.ports,
+                peers: read.peers,
                 floor: Some(*floor),
             },
             _ => PmtuGuard::default(),
@@ -1373,6 +1417,7 @@ struct PmtuRead {
     floors: BTreeSet<Option<u16>>,
     kinds: BTreeSet<String>,
     ports: BTreeSet<u16>,
+    peers: BTreeSet<std::net::IpAddr>,
 }
 
 /// The quoted source ports a rule of [`PmtuGuard`] matches, as nftables
@@ -1423,6 +1468,27 @@ fn set_of(
         Some(set) => set.as_array().cloned().unwrap_or_default(),
         None => right.cloned().into_iter().collect(),
     }
+}
+
+/// The quoted destinations a rule of [`PmtuGuard`] matches ([`quoted`]).
+fn quoted_peers(rule: &serde_json::Value) -> BTreeSet<std::net::IpAddr> {
+    let word = |v: &serde_json::Value| u32::try_from(v.as_u64()?).ok();
+    set_of(rule, |l| {
+        let len = l.get("payload").and_then(|p| p.get("len"));
+        l.get("concat").is_some() || len.and_then(serde_json::Value::as_u64) == Some(32)
+    })
+    .iter()
+    .filter_map(|e| match e.get("concat").and_then(|c| c.as_array()) {
+        None => Some(std::net::Ipv4Addr::from(word(e)?).into()),
+        Some(words) if words.len() == 4 => {
+            let all = words
+                .iter()
+                .try_fold(0u128, |all, w| Some((all << 32) | u128::from(word(w)?)))?;
+            Some(std::net::Ipv6Addr::from(all).into())
+        }
+        Some(_) => None,
+    })
+    .collect()
 }
 
 /// The peers a rule of [`PEERS`] keeps (address and port).
@@ -1886,10 +1952,16 @@ mod tests {
                 senders: [senders()].into(),
                 pmtu: Some(PmtuGuard {
                     ports: [51821, 51822, 51823, 51825].into(),
+                    peers: ["192.0.2.7", "198.51.100.9"]
+                        .map(|p| p.parse().unwrap())
+                        .into(),
                     floor: Some(1420),
                 }),
                 pmtu6: Some(PmtuGuard {
                     ports: [52821, 52822].into(),
+                    peers: ["2001:db8::7", "2001:db8:1::9"]
+                        .map(|p| p.parse().unwrap())
+                        .into(),
                     floor: None,
                 }),
             },
@@ -1934,6 +2006,7 @@ mod tests {
              flush chain ip wanderlan wl-pmtu\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 { 69 . 1, 70 . 1, 70 . 17, 71 . 1, 71 . 17, 72 . 1, 72 . 17, 73 . 1, 73 . 17, 74 . 1, 74 . 17, 75 . 1, 75 . 17, 76 . 1, 76 . 17, 77 . 1, 77 . 17, 78 . 1, 78 . 17, 79 . 1, 79 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,192,32 { 3221225991, 3325256713 } counter drop comment \"wl pmtu 1420 peers\"\n\
              add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
@@ -1948,7 +2021,8 @@ mod tests {
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 58 counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 . @th,384,8 { 0 . 0, 0 . 17, 0 . 43, 0 . 44, 0 . 58, 0 . 60, 43 . 0, 43 . 17, 43 . 43, 43 . 44, 43 . 58, 43 . 60, 44 . 0, 44 . 43, 44 . 44, 44 . 58, 44 . 60, 60 . 0, 60 . 17, 60 . 43, 60 . 44, 60 . 58, 60 . 60 } counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n\
-             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 44 @th,384,8 17 @th,448,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 44 @th,384,8 17 @th,448,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,256,32 . @th,288,32 . @th,320,32 . @th,352,32 { 536939960 . 0 . 0 . 7, 536939960 . 65536 . 0 . 9 } counter drop comment \"wl pmtu 1281 peers\"\n"
         );
         // No rule asks for the user of a socket: the tunnel packets have
         // that of the packet inside them.
@@ -1973,6 +2047,7 @@ mod tests {
             "wl senders 51824",
             "wl pmtu 1420 ports",
             "wl pmtu 1420 other",
+            "wl pmtu 1420 peers",
         ] {
             assert_eq!(LearnRule::from_comment(comment), None);
             assert_eq!(Guard::from_comment(comment), None);
@@ -2103,6 +2178,7 @@ mod tests {
         let guard = |floor| PmtuGuard {
             ports: [51822].into(),
             floor,
+            ..PmtuGuard::default()
         };
         assert_eq!(
             (guard(None).floor(false), guard(None).floor(true)),
@@ -2152,14 +2228,31 @@ mod tests {
         both.extend(
             &PmtuGuard {
                 ports: [51832].into(),
+                peers: ["192.0.2.7".parse().unwrap()].into(),
                 floor: Some(1300),
             },
             false,
         );
         assert_eq!(
-            (both.ports, both.floor),
-            ([51822, 51832].into(), Some(1300))
+            (both.ports, both.peers.len(), both.floor),
+            ([51822, 51832].into(), 1, Some(1300))
         );
+        // A peer that comes or goes: written anew, those rules alone.
+        let mut moved = table.clone();
+        let peers = &mut moved.shield.pmtu.as_mut().unwrap().peers;
+        peers.remove(&"192.0.2.7".parse::<std::net::IpAddr>().unwrap());
+        assert!(!read.holds(&moved) && read.holds_but_pmtu(&moved));
+        // Without one there is no rule for them, and none is missed.
+        let mut none = guard(Some(1420));
+        assert!(none.rules(false).iter().all(|r| !r.contains("peers")));
+        assert_eq!((none.rules(false).len(), none.rules(true).len()), (2, 4));
+        // (One of the other family is none.)
+        none.peers = ["2001:db8::7".parse().unwrap()].into();
+        assert_eq!((none.rules(false).len(), none.rules(true).len()), (2, 5));
+        let bare = ip.replace("wl pmtu 1420 peers", "wl other");
+        assert_ne!(bare, ip);
+        let bare = parse_state(&bare).unwrap().table.shield.pmtu.unwrap();
+        assert!(bare.peers.is_empty() && bare.floor == Some(1420));
         let mut first = guard(None);
         first.extend(&guard(Some(1400)), false);
         assert_eq!(first.floor, Some(1280));
@@ -2486,6 +2579,7 @@ mod tests {
         let guard = |port, floor| PmtuGuard {
             ports: [port].into(),
             floor,
+            ..PmtuGuard::default()
         };
         let mut a = Shield {
             pmtu: Some(guard(51821, Some(pmtu_floor(1500, false)))),
