@@ -129,23 +129,27 @@ pub fn site_name_error(name: &str) -> Option<String> {
     None
 }
 
-/// Checks whether a string is a usable network interface name.
+/// Checks whether a string is a usable network interface name. Linux takes
+/// nearly every character; here only those of the names in use count: such a
+/// name goes into nftables scripts (where a quote or a semicolon would end
+/// it, and `*` stands for more than one interface) and file names, and that
+/// of an uplink comes from the configuration of the network, which other
+/// sites write too.
 pub fn ifname_error(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("interface name is empty".into());
     }
     if name.len() > IFNAME_MAX {
         return Some(format!(
-            "interface name \"{name}\" is longer than {IFNAME_MAX} characters"
+            "interface name {name:?} is longer than {IFNAME_MAX} characters"
         ));
     }
-    if name == "."
-        || name == ".."
-        || name
-            .chars()
-            .any(|c| c == '/' || c == ':' || c.is_whitespace())
-    {
-        return Some(format!("\"{name}\" is not a valid interface name"));
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@');
+    if name == "." || name == ".." || !name.chars().all(safe) {
+        // (Escaped: the name may hold what a terminal acts on.)
+        return Some(format!(
+            "{name:?} is not a valid interface name (letters a to z, digits, \".\", \"-\", \"_\" and \"@\")"
+        ));
     }
     None
 }

@@ -1,6 +1,6 @@
 use crate::config::{
     Changes, ConfigFile, Diagnostic, Loaded, Network, Severity, check, fingerprint, has_errors,
-    load, parse_network, render_local, render_network,
+    ifname_error, load, parse_network, render_local, render_network,
 };
 
 const EXAMPLE_NETWORK: &str = include_str!("../testdata/network-v1.toml");
@@ -698,6 +698,61 @@ fn trunk_is_checked() {
         "self = \"haus2\"\ntrunk = \"a-very-long-ifname\"\n",
     );
     assert!(err.message.contains("longer than 15"));
+}
+
+#[test]
+fn interface_names_have_safe_characters_only() {
+    for name in [
+        "eth0",
+        "enp3s0f1np1",
+        "enx02005e005301",
+        "eth0.100",
+        "br-lan",
+        "tun_home",
+        "wan@if2",
+        "He-ipv6",
+    ] {
+        assert_eq!(ifname_error(name), None, "{name}");
+    }
+    for name in [
+        "",
+        ".",
+        "..",
+        "a b",
+        "a/b",
+        "a:b",
+        "a\"b",
+        "a'b",
+        "a;b",
+        "{a}",
+        "a*",
+        "a$b",
+        "a\\b",
+        "a#b",
+        "a,b",
+        "ä0",
+        "a\n",
+        "a\u{1b}[2J",
+        "\u{1b}[2J and more than 15",
+    ] {
+        let msg = ifname_error(name).expect(name);
+        assert!(!msg.contains(char::is_control), "{msg:?}");
+    }
+    // That of an uplink comes with the network, from any site: none ends
+    // the name in the rules of the box.
+    let network = |uplink: &str| {
+        format!(
+            "[network]\nvlans = \"10-20\"\n\n[site.site1]\naddress = \"192.0.2.3\"\n\n[site.site2]\naddress = \"192.0.2.4\"\nserver = \"site1\"\nbreakout = {{ 20 = {{ uplink = '{uplink}' }} }}\n"
+        )
+    };
+    let local = "self = \"site2\"\ntrunk = \"ens19\"\n";
+    assert!(load(&network("wan@if2"), local).is_ok());
+    let err = single_error(&network("e\"accept;#"), local);
+    assert!(
+        err.message
+            .contains("uplink: \"e\\\"accept;#\" is not a valid interface name"),
+        "{err}"
+    );
 }
 
 #[test]
