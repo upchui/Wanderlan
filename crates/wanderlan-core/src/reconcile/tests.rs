@@ -1581,12 +1581,11 @@ async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
     let all = |pmtu: u16| {
         let mut runtime = Runtime::default();
         for peer in ["buero", "haus2", "haus3"] {
-            runtime.pmtu.insert(peer.into(), pmtu);
+            runtime.df_pmtu.insert(peer.into(), pmtu);
         }
         derive(&config_from(NETWORK, "heim"), &runtime)
     };
-    // (The clamping of the MSS follows the paths too: only the changes of
-    // the tables count here.)
+    // (Only the changes of the tables count here.)
     let tables = |changes: Vec<Change>| -> Vec<Change> {
         changes
             .into_iter()
@@ -1633,14 +1632,12 @@ async fn mss_clamping_follows_measurements() {
         6,
         "both ways on each of the three tunnels: {text:#?}"
     );
-    // Nothing in the table bridge wanderlan; the floor of the path MTU
-    // (80 bytes below the path) in the table ip wanderlan.
+    // Nothing in the table bridge wanderlan, nor in the others (the floor of
+    // the path MTU follows the search with DF alone).
     assert!(
-        changes.iter().all(|c| match c {
-            Change::SetLearn { table } =>
-                table.shield.pmtu.as_ref().and_then(|g| g.floor) == Some(1320),
-            c => matches!(c, Change::AddClsact { .. } | Change::SetHook { .. }),
-        }),
+        changes
+            .iter()
+            .all(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. })),
         "{text:#?}"
     );
     assert!(!net.state().nft_table);

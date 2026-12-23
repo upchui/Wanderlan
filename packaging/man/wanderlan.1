@@ -762,6 +762,15 @@ The most broadcast and multicast frames per second of a VLAN into each tunnel (t
 \fBstorm\-vlan\fR
 The limit of one VLAN instead of that of every VLAN: \fB<vlan> <frames/s>\fR, \fB<vlan> off\fR (none), \fB<vlan> default\fR.
 .TP
+\fBloop\-guard\fR
+From how many broadcast and multicast frames a second through a port the loop guard shuts it down while addresses move there: auto (1000, in a VLAN with a storm limit half of it where that is less), off (it only warns), or a number.
+.TP
+\fBloop\-guard\-return\fR
+When a port the loop guard shut down comes up again on its own: auto (after a minute, then twice as long each time, up to an hour), never (only with \fBwanderlan unblock\fR or a confirmed change), or a time such as 5m (10s to 7days), always the same.
+.TP
+\fBuser\-guard\fR
+Whether other users of this box are kept from the tunnels: on (only root sends to the inner addresses and binds a port of wanderlan) or off (with several networks once each of them has off).
+.TP
 \fBpriority\fR
 The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
 .TP
@@ -1484,6 +1493,15 @@ The most broadcast and multicast frames per second of a VLAN that go into each t
 .TP
 \fBstorm_vlans\fR = \fItable: VLAN = frames per second, or "off"\fR
 VLANs with a limit of their own instead of \fBstorm\fR, e.g. \fB20 = 5000\fR, \fB40 = "off"\fR (no limit for that VLAN). \fBwanderlan settings storm\-vlan\fR.
+.TP
+\fBloop_guard\fR = \fI"auto", "off", or frames per second\fR
+From how many broadcast and multicast frames a second that come in through a port the loop guard shuts it down, while addresses keep moving there: \fB"auto"\fR 1000, at a tunnel half the limit of the VLAN (\fBstorm\fR, \fBstorm_vlans\fR) where that is less; \fB"off"\fR: it only warns; a number: from that many, whatever the limit is. Older versions refuse a local.toml with this key or the two below: set them back to default before a downgrade. \fBwanderlan settings loop\-guard\fR. Default: \fBauto\fR.
+.TP
+\fBloop_guard_return\fR = \fI"auto", "never", or a duration (10s to 7days)\fR
+When a port the loop guard shut down comes up again on its own: \fB"auto"\fR after a minute, then twice as long each time, up to an hour; \fB"never"\fR: only with \fBwanderlan unblock\fR or a confirmed change; a time such as \fB"5m"\fR: always after it. \fBwanderlan settings loop\-guard\-return\fR. Default: \fBauto\fR.
+.TP
+\fBuser_guard\fR = \fI"on" or "off"\fR
+Whether other users of this box are kept from the tunnels: \fB"on"\fR only root sends to the inner addresses (240.0.0.0/4) and to the peers of plain tunnels, and only root binds a port of wanderlan (needs cgroup programs in the kernel). \fB"off"\fR: every user can, for a program without root that has to reach the inner addresses. The box has one guard: with several networks it goes once each of them has "off". \fBwanderlan settings user\-guard\fR. Default: \fBon\fR.
 .TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.

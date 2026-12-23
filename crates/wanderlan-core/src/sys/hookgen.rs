@@ -2180,7 +2180,7 @@ mod tests {
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x404a_ffa0, 502, 1_014_412));
+        assert_eq!(relay_off_digest(), (0x10b5_842e, 502, 1_013_978));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
