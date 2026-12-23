@@ -198,6 +198,9 @@ pub struct App {
     apply_when_settled: bool,
     /// What the apply that runs changes (see [`Review::label`]).
     applying: Option<String>,
+    /// The identity a user confirmed for a site added by hand: sent with
+    /// the next apply, which takes that site online.
+    confirming: Option<wanderlan_core::api::SiteIdentity>,
     /// The answer to the last apply from here, as a review in the state
     /// Applied: `a` shows it again while the change waits.
     unconfirmed: Option<Review>,
@@ -280,6 +283,7 @@ impl App {
             restore_draft: None,
             apply_when_settled: false,
             applying: None,
+            confirming: None,
             unconfirmed: None,
             unconfirmed_runs: None,
             join_ended: None,

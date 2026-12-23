@@ -33,8 +33,14 @@ the sites that are offline.
 
 **Add or remove a site by hand.** Sites, `n` (a client of this site unless
 "Server" says otherwise) or `d` (not while it has clients). CLI:
-`wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20`,
-`wanderlan site remove lab`. A server that is gone for good goes with its
+`wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20 --identity
+<key>`, `wanderlan site remove lab`. The key is the identity of the box of
+`lab`: `wanderlan status` there shows it, also before that box is
+configured. Without it the site starts offline, and no key is taken for
+it on trust: once its box answers, `wanderlan status` here shows the key
+it offers in full; compare it with the one its box shows, then `wanderlan
+online lab --identity <key>` (or `o` on it in Sites, which shows the key
+and asks). A server that is gone for good goes with its
 clients: `wanderlan site remove <server> --with-clients` (see
 [Troubleshooting](troubleshooting.md#server-gone)).
 
@@ -197,8 +203,10 @@ that this site may not sign is refused (see
 bridges, tunnels, all rules, the configuration and the invitations are
 removed and the site is unconfigured again, like after the installation.
 Join again with a new
-invitation; a client that joins through another site becomes that site's
-client. If the site leaves for good, delete it on its server (Sites, `d`).
+invitation that names the site (`wanderlan invite --name <site>`): only
+such an invitation lets the new box take over the entry, with its rules
+and the role of a server where it was one; a client that joins through
+another site becomes that site's client. If the site leaves for good, delete it on its server (Sites, `d`).
 
 **Edit the files by hand.** Edit `/etc/wanderlan/network.toml` or `local.toml`,
 check with `wanderlan validate /etc/wanderlan/network.toml --local

@@ -13,8 +13,12 @@ check "the status tells the stage" x site1 "wanderlan status | grep -q '^Signed 
 check "site3 keeps the signatures and the stage in its state directory" \
   x site3 "grep -qx 'stage 2' /var/lib/wanderlan/signatures && grep -q '^sig ' /var/lib/wanderlan/signatures"
 id3=$(jqs site3 .site_id)
+# (Written with the identities of the boxes, the network has site3 with
+# its key from the start: site3 claims none, and its ports are signed by
+# the site that added them, which may; a box that claims its identity signs
+# them itself. Either signature travels.)
 check "the network travels with the signatures (site1 has the one of site3's ports)" \
-  x site1 "awk -v id='$id3' '\$1 == \"sig\" && \$3 == id && \$5 == \"ports\" && \$6 == id { found = 1 } END { exit !found }' /var/lib/wanderlan/signatures"
+  x site1 "awk -v id='$id3' '\$1 == \"sig\" && \$5 == \"ports\" && \$6 == id { found = 1 } END { exit !found }' /var/lib/wanderlan/signatures"
 # The names of the network: site5 signs with the one its server site1 gave.
 id1=$(jqs site1 .site_id)
 id5=$(jqs site5 .site_id)

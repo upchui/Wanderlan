@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
-use wanderlan_core::api::{ConfigTexts, Request};
+use wanderlan_core::api::{ConfigTexts, Request, SiteIdentity, Status};
 use wanderlan_core::config;
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -29,8 +29,62 @@ pub(crate) async fn set_online(
         if entry.online == online {
             return Ok(Edit::Nothing(format!("{site} is already {word}.")));
         }
+        // No box has joined as it: the key of its box first.
+        if online && !entry.has_identity() {
+            bail!(
+                "site \"{site}\" has no confirmed identity: compare the key it offers (`wanderlan status` here) with the identity `wanderlan status` shows on its box, then take it online with it: {}",
+                wl(&format!("online {site} --identity <key>"))
+            );
+        }
         entry.online = online;
         Ok(Edit::Done(format!("{site} is {word}")))
+    })
+    .await
+}
+
+/// `wanderlan online <site> --identity <key>`: a site added by hand goes
+/// online with the key of its box, which a user confirms here (told
+/// whether it is the one the site offers). The daemon takes the network
+/// and the tunnels of that site only from the box that holds the key.
+pub(crate) async fn confirm_identity(
+    socket: &Path,
+    site: &str,
+    key: SiteId,
+    mut change: ChangeArgs,
+) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let status: Status = client.call(Request::Status).await?;
+    let offered = status
+        .peers
+        .iter()
+        .find(|p| p.name == site)
+        .and_then(|p| p.offered_identity.as_deref())
+        .and_then(|k| k.parse::<SiteId>().ok());
+    match offered {
+        Some(o) if o == key => println!("Site {site} offers this identity."),
+        Some(o) => eprintln!(
+            "Site {site} offers another identity:\n    {o}\nIts tunnels come up only with the box that holds the identity confirmed here."
+        ),
+        None => println!("Site {site} has offered no identity yet."),
+    }
+    change.identity = Some(SiteIdentity {
+        site: site.to_string(),
+        identity: key.to_string(),
+    });
+    edit_site(socket, site, change, |entry, _| {
+        if entry.has_identity() && entry.id != key {
+            bail!(
+                "site \"{site}\" has identity {} already: it changes only when another box joins as it with an invitation for it",
+                entry.id
+            );
+        }
+        if entry.id == key && entry.online {
+            return Ok(Edit::Nothing(format!(
+                "{site} is online with this identity already."
+            )));
+        }
+        entry.online = true;
+        Ok(Edit::Done(format!("{site} is online with identity {key}")))
     })
     .await
 }
@@ -263,6 +317,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
             server,
             vlans,
             plain,
+            identity,
             change,
         } => {
             if let Some(msg) = config::site_name_error(&name) {
@@ -288,13 +343,18 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                     None => Some(known.me),
                 };
                 let role = role_text(uplink.map(|up| known.label(up)).as_deref(), false);
+                let placeholder = config::Site::new(&name, address);
+                // Online with the key of its box only: no key is taken for
+                // it without one confirmed.
                 let site = config::Site {
+                    id: identity.unwrap_or(placeholder.id),
                     vlans: vlans.clone(),
+                    online: identity.is_some(),
                     // Like an invitation: its server changes its tunnel.
                     changes: config::Changes::Server,
                     uplink,
                     encrypted: uplink.is_some() && !plain,
-                    ..config::Site::new(&name, address)
+                    ..placeholder
                 };
                 let id = site.id;
                 network.sites.push(site);
@@ -302,9 +362,15 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                     network.make_server(id, !plain);
                 }
                 let how = if plain { "plain" } else { "encrypted" };
-                Ok(Edit::Done(format!(
-                    "Site \"{name}\" ({address}, {role}, {how}) is added"
-                )))
+                Ok(Edit::Done(match identity {
+                    Some(key) => {
+                        format!("Site \"{name}\" ({address}, {role}, {how}) is added with identity {key}")
+                    }
+                    None => format!(
+                        "Site \"{name}\" ({address}, {role}, {how}) is added, offline until the identity of its box is confirmed ({}, with the key `wanderlan status` shows there)",
+                        wl(&format!("online {name} --identity <key>"))
+                    ),
+                }))
             })
             .await
         }

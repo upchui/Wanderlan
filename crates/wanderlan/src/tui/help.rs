@@ -102,6 +102,7 @@ pub const SECTIONS: &[Section] = &[
             ("i", "invite a new site with its own rules (code + command)"),
             ("I", "open invitations: show, delete"),
             ("o", "take the site online / offline (in the draft)"),
+            ("", "added by hand: with the identity its box offers"),
             ("n", "new site by hand"),
             ("Enter", "details: role, VLANs, tunnels, mappings, rights"),
             ("e", "edit the site; \"Changes\": who changes its tunnel"),

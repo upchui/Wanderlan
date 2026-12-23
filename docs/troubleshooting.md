@@ -127,10 +127,14 @@
   lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on
   "lab" says what is missing)" instead of asking for a port. "waiting for
   the WireGuard key of site "hq" (its encrypted control probes)": its probes
-  have not arrived yet (see [below](#control-probes)). "its inner address
-  24x.… is that of site "hq" too (re-join one of them)": two sites got
-  the same inner address by chance; `wanderlan reset` and a new join of
-  one of them gives it another identity and address.
+  have not arrived yet (see [below](#control-probes)). **CRITICAL: an
+  identity collides** ("its inner address 24x.… is that of site "hq" too",
+  "the same VNI", "announces the WireGuard key of …"): two identities meet
+  where one of them would take the traffic of the other, by chance or
+  chosen so; neither tunnel is built. `wanderlan reset` and a new join of
+  the box that should not have it gives it another identity. "network …
+  has it on this box": another network of the box has that inner address;
+  the network added first keeps it.
 * **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
   `native` (the default "all" does), or put its untagged traffic into a VLAN
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
@@ -210,8 +214,24 @@
   (see [above](#control-probes)), or the neighbour runs an older version (update it).
 * **"answers with another key"** / **"wrong key"**: another box answers at
   the neighbour's address, e.g. one that was reset or a second box behind
-  the same NAT. A reset box joins again with an invitation; every box needs
-  its own address in the transport network.
+  the same NAT. A reset box joins again with an invitation that names its
+  site (`wanderlan invite --name <site>`); every box needs its own address
+  in the transport network.
+* **"belongs to another box; a box takes it over only with an invitation
+  for it"** when joining: the box joins at the address of a site that has
+  another box's key, with an invitation that does not name that site. If
+  the box takes the place of that site (it was reset or replaced), create
+  an invitation for it: `wanderlan invite --name <site>`; it takes the entry
+  with the rules it has (and the role of a server where it is one), so it
+  carries no other options.
+* **"offers an identity that is not confirmed here"** in `wanderlan status`
+  (`offers identity …` in the log): a site added by hand, whose box
+  answered with the key shown in full. No key is taken on trust: compare
+  it with the identity `wanderlan status` shows on that box, then
+  `wanderlan online <site> --identity <key>` (or `o` on it in Sites). A
+  key that differs is another box at its address. **"is online without a
+  confirmed identity"**: a site added by hand before 1.4.1; its tunnels
+  come up once its key is confirmed the same way.
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.
@@ -223,7 +243,8 @@
   remove them with it. Then reset each of those clients (`wanderlan reset`)
   and let it join again, through any server, with an invitation: it is a
   new site. A reset server joins again the same way, or through another
-  server that takes over its entry with its clients (the joining box
+  server that takes over its entry with its clients, with an invitation
+  that names it (`wanderlan invite --name <server>`; the joining box
   consents with its new key).
 * **"not signed as it must be"** in the log or `wanderlan status`
   (`Signed changes: stage 1`): a change came without the signature of a

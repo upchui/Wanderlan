@@ -202,6 +202,14 @@ pub enum AskAction {
     /// Let every tunnel this site may change run through WireGuard
     /// (`true`) or in the clear, in the draft.
     EncryptAll(bool),
+    /// Take a site added by hand online with the identity its box offers
+    /// (at once, see `App::confirm_identity`).
+    ConfirmIdentity {
+        /// The site (its placeholder).
+        site: SiteId,
+        /// The identity.
+        key: SiteId,
+    },
     /// Remove everything wanderlan set up on this site.
     Reset,
     /// Roll the pending change back now.

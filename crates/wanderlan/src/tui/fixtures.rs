@@ -141,6 +141,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         refused: None,
         sync_error: None,
         identity: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
+        offered_identity: None,
         identity_state: Some(wanderlan_core::api::IdentityState::Confirmed),
         version: Some("0.1.0".into()),
         down_reason: None,
@@ -218,7 +219,7 @@ pub fn summary(name: &str, address: &str, vlans: &str) -> SiteSummary {
         direct: name != "hq",
         uplink: (name == "shop").then(|| "hq".to_string()),
         via: None,
-        id: None,
+        id: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
     }
 }
 
@@ -254,6 +255,7 @@ pub fn status() -> Status {
         tag: 'x',
         networks: vec!["default".into()],
         conflicts: Vec::new(),
+        collisions: Vec::new(),
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,
@@ -359,6 +361,7 @@ pub fn unconfigured_status() -> Status {
         tag: 'x',
         networks: vec!["default".into()],
         conflicts: Vec::new(),
+        collisions: Vec::new(),
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,

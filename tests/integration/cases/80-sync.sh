@@ -116,6 +116,8 @@ check "site1 adds the site lab (a client of site1)" \
 wait_for 90 "site3 knows lab (synced)" eval 'entry_of site3 lab | grep -Eq "^server = \".*\"  # site1\$"'
 check "lab has a placeholder, not its name, as its key" \
   eval 'entry_of site3 lab | head -n 1 | grep -q "^\[site\.\".*\"\]  # no box has joined as this site yet\$"'
+check "lab starts offline: no identity is confirmed for it" \
+  eval 'entry_of site3 lab | grep -q "^online = false"'
 check "lab cannot be added twice" \
   x site1 "! wanderlan site add lab 10.100.1.98 2>/tmp/add.err && grep -q 'already a site' /tmp/add.err"
 check "site1 maps source VLAN 20 to VLAN 120 at lab" x site1 "wanderlan map add lab 20 120 --confirm"

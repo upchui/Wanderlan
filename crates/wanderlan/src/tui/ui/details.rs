@@ -581,6 +581,25 @@ fn identity_line(peer: &PeerStatus, own: &str) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The identity the box of a site added by hand offers, in full on a line
+/// of its own, and what to do with it.
+fn offered_lines(offered: Option<&str>, width: usize) -> Vec<Line<'static>> {
+    let Some(key) = offered else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::from(vec![
+        label("Offered"),
+        Span::styled(key.to_string(), theme::warn()),
+    ])];
+    lines.extend(labelled(
+        "",
+        "not confirmed: compare it with the identity `wanderlan status` shows on that box; o in Sites takes the site online with it",
+        width,
+        theme::dim(),
+    ));
+    lines
+}
+
 /// How the tunnel runs (found out by the daemons) and why, its VNI and
 /// where a client's packets come from.
 fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
@@ -1163,8 +1182,12 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll:
     lines.push(rtt_line(peer));
     lines.extend(probes_lines(app, peer));
     lines.extend(ports_lines(app, peer, width));
+    lines.push(identity_line(
+        peer,
+        app.status.as_ref().map_or("", |s| s.version.as_str()),
+    ));
+    lines.extend(offered_lines(peer.offered_identity.as_deref(), width));
     lines.extend([
-        identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
         mode_line(peer),
         Line::from(vec![
@@ -1428,6 +1451,17 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
             label("Clients"),
             Span::raw(clients.join(", ")),
         ]));
+    }
+    // Added by hand: the identity its box offers.
+    if !site.has_identity() {
+        let name = network.label(id);
+        let offered = app
+            .status
+            .as_ref()
+            .and_then(|s| s.peers.iter().find(|p| p.name == name))
+            .and_then(|p| p.offered_identity.as_deref());
+        let width = usize::from(area.width.saturating_sub(16)).max(20);
+        lines.extend(offered_lines(offered, width));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Tunnels", theme::header()));

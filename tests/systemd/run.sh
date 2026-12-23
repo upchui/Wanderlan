@@ -457,8 +457,9 @@ check "no bridge and no tunnels are left" \
 check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/dev/null"
 # (The lane relay takes its record and the rest out a few seconds after its
 # last network with lanes.)
-wait_for 30 "the state directory exists and is empty" \
-  x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan)\" ]"
+# (The status of a box not configured shows the identity it makes.)
+wait_for 30 "the state directory exists and holds nothing but a new identity" \
+  x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan | grep -vx identity)\" ]"
 if [ "$RELAY" = 1 ]; then
   expect_none "alpha: nothing of the lane relay is left (rules, routes, endpoints, limits, resend time, blackhole_timeout, veths, pins)" \
     relay_left alpha

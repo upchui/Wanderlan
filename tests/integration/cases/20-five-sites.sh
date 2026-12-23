@@ -4,6 +4,7 @@
 
 begin "Five sites: servers connected with each other, split horizon"
 
+identities site3 site4 site5
 network_toml "10-50" site1 site2 site3 site4 site5 >"$RUN_DIR/network-5.toml"
 for s in site1 site2 site3 site4 site5; do
   configure "$s" "$RUN_DIR/network-5.toml"

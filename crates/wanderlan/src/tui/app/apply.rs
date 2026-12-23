@@ -1,7 +1,7 @@
 //! Applying a change, confirming it or rolling it back; the settings of
 //! this host are applied at once.
 
-use wanderlan_core::api::{ApplyParams, ChangeSource, ConfigInput, Request};
+use wanderlan_core::api::{ApplyParams, ChangeSource, ConfigInput, Request, SiteIdentity};
 use wanderlan_core::policy;
 
 use super::*;
@@ -300,7 +300,50 @@ impl App {
             config: ConfigInput { network, local },
             base_revision: Some(base_revision),
             timeout_secs: None,
+            identity: self.confirming.take(),
         })));
+    }
+
+    /// Takes the site `id` added by hand online with the identity `key` its
+    /// box offers, which the user confirmed (like `wanderlan online <site>
+    /// --identity <key>`): at once, from the running configuration (the
+    /// draft keeps its own edits). It must be confirmed (c) like every
+    /// change.
+    pub(super) fn confirm_identity(&mut self, id: SiteId, key: SiteId, fx: &mut Vec<Effect>) {
+        if self.refuse_offline() {
+            return;
+        }
+        if let Some(p) = self.pending() {
+            let text = format!(
+                "A change is waiting for confirmation ({} s left): confirm it (c) or roll it back (r), then take the site online.",
+                p.remaining_secs
+            );
+            self.say(MessageKind::Error, text);
+            return;
+        }
+        if self.busy.is_some() {
+            self.say(MessageKind::Info, "Still busy; try again in a moment.");
+            return;
+        }
+        let Some(mut new) = self.running.as_ref().and_then(Draft::from_running) else {
+            return;
+        };
+        let Some(site) = new.network.site_mut(id) else {
+            return;
+        };
+        site.online = true;
+        let name = site.name.clone();
+        self.confirming = Some(SiteIdentity {
+            site: name.clone(),
+            identity: key.to_string(),
+        });
+        self.send_apply(
+            new.network_text(),
+            new.local_text(),
+            new.base_revision,
+            format!("{name} online with the identity of its box"),
+            fx,
+        );
     }
 
     /// Applies a setting of this host at once (like `wanderlan settings`):

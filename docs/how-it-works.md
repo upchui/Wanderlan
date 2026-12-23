@@ -49,7 +49,8 @@ once more before every start in case that could not run):
   240.0.0.0/5, derived from its identity: a reserved range no LAN,
   provider or CGNAT uses, which never leaves the box but encrypted) and a
   route (/32, `proto static`) to the inner address of every encrypted
-  peer. Its private key is derived from the identity; each peer has the
+  peer, added only where the box has no route to that address through
+  another interface (it replaces only one of its own). Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
@@ -76,8 +77,15 @@ once more before every start in case that could not run):
   it decrypts (comment `wl guard 51824 wlgx`, `wl guard 51824
   wlgx,wlgx1,wlgx2`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
   off (`ipv6.disable=1`, or `disable_ipv6` and a read-only /proc/sys)
-  runs it. Two peers with one inner address (by chance): the tunnel to
-  the second stays down and says so;
+  runs it. Two peers with one inner address, one VNI or one WireGuard
+  key, or a peer with those of this box (by chance, or an identity chosen
+  for it): neither tunnel is built, and the status says so as CRITICAL
+  (`collisions`). Between the networks of a box the inner addresses of the
+  network added first stay its own: a later one loses the tunnels to them.
+  A server refuses a join, a site added with `--identity` and a confirmed
+  identity whose inner address a site has or whose tunnel to it would get
+  the VNI of another of its tunnels; a peer that announces the WireGuard
+  key of another peer or of this box gets no tunnel;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
@@ -581,14 +589,18 @@ channel encrypted between the two identities (Noise XX: `WLC1`, then the
 handshake; the identity a peer names must be the key it holds), with an
 authenticated exchange (`SYNC`): a site gives it to a neighbour whose
 identity it knows, which proves it holds its key. A site that does not
-know the identity of the neighbour yet (one written by hand with its name)
-takes the one the neighbour answers with; and a neighbour that a site
-knows only by its name gets what it may see from that site when it asks
-from its address, with the identity it claims (a key that no site of the
-network has, which it proves; the address is all such a site is known
-by). So two sites that know each other only by their names (the start of
-a network written by hand) exchange their claims; there is no
-unauthenticated request any more. Only a client sends its network to its
+know the identity of the neighbour yet (one added or written by hand with
+its name) learns the one the neighbour proves, and takes its network only
+where a user confirmed that identity (`wanderlan online <site> --identity
+<key>`); otherwise it only shows it (the log, the status) and asks again
+after a while. A neighbour that a site knows only by its name gets what it
+may see from that site when it asks from its address, with the identity
+it claims (a key that no site of the network has, which it proves; the
+address is all such a site is known by). So a network written by hand
+names the sites with the identities of their boxes (`[site."<key>"]`,
+which `wanderlan status` shows on each box before it is configured), or
+each site confirms those of its neighbours; there is no unauthenticated
+request any more. Only a client sends its network to its
 server (a client known only by its name sends nothing). Each
 neighbour is told the version it should have: servers and the uplink the
 whole configuration of this site, a client only its own part. A site that sees a newer version fetches it over

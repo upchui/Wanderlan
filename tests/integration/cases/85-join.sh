@@ -19,7 +19,9 @@ check "site5 is unconfigured" x site5 "wanderlan status --json | jq -e '.state =
 check "no bridge, no tunnels and no nftables table are left" \
   x site5 "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx' && ! nft list table bridge wanderlan 2>/dev/null"
 check "no tc rules are left on the trunk" x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(wl-hooks trunk0 ingress)\" ]"
-check "the identity is gone (the box is a new box now)" x site5 "[ ! -e /var/lib/wanderlan/identity ]"
+# (Asked for its status, a box not configured makes an identity of its own.)
+check "the identity is gone (the box is a new box now)" \
+  test "$(jqs site5 .site_id)" != "$old_id"
 
 # The other sites remove site5 (and its VLAN mappings).
 network_toml "10-50" site1 site2 site3 site4 >"$RUN_DIR/network-4.toml"
@@ -177,7 +179,9 @@ want=$(jqs site2 .revision)
 wait_eq 60 "site1 has the network of site2 (revision $want)" "$want" jqs site1 .revision
 rev=$(jqs site1 .revision)
 check "reset site5" x site5 "wanderlan reset --yes"
-code3=$(x site1 "wanderlan invite" | code_of)
+check "an invitation for site5 that carries other rules is refused" \
+  x site1 "! wanderlan invite --name site5 --plain"
+code3=$(x site1 "wanderlan invite --name site5" | code_of)
 out=$(x site5 "wanderlan join 10.100.1.10 $code3" 2>&1)
 if grep -q 'Done: "site5" is part of the network' <<<"$out"; then
   pass "site5 joined again via site1"
@@ -243,6 +247,7 @@ begin "Join: a copy of a running machine is refused"
 check "reset site5" x site5 "wanderlan reset --yes"
 x site4 "cat /var/lib/wanderlan/identity" | put site5 /var/lib/wanderlan/identity
 x site5 "chmod 600 /var/lib/wanderlan/identity"
+# Taking over the entry of site5 needs an invitation for it.
 code4=$(x site1 "wanderlan invite" | code_of)
 out=$(x site5 "wanderlan join 10.100.1.10 $code4" 2>&1)
 if grep -q 'has the identity of site "site4", which is still running' <<<"$out"; then
@@ -253,11 +258,21 @@ fi
 check "site5 is still unconfigured" x site5 "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 check "a reset gives site5 its own identity" x site5 "wanderlan reset --yes"
 out=$(x site5 "wanderlan join 10.100.1.10 $code4" 2>&1)
-if grep -q 'Done: "site5" is part of the network' <<<"$out"; then
-  pass "with its own identity site5 joins again (the code still works)"
+if grep -q 'a box takes it over only with an invitation for it: `wanderlan invite --name site5`' <<<"$out"; then
+  pass "an invitation that does not name site5 does not let the new box take it over"
 else
   fail "unexpected join output: $out"
 fi
+check "site1 names the way in its log" \
+  x site1 "wanderlan log | grep -q 'wanderlan invite --name site5'"
+code5=$(x site1 "wanderlan invite --name site5" | code_of)
+out=$(x site5 "wanderlan join 10.100.1.10 $code5" 2>&1)
+if grep -q 'Done: "site5" is part of the network' <<<"$out"; then
+  pass "with its own identity and an invitation for it site5 joins again"
+else
+  fail "unexpected join output: $out"
+fi
+x site1 "wanderlan invite delete $code4" >/dev/null
 check "site1 says that a new box took over site5" \
   x site1 "wanderlan log | grep -q 'takes over site \"site5\"'"
 wait_for 30 "site5's tunnel to site1 is up again" \

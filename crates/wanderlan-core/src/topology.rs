@@ -191,6 +191,17 @@ pub fn peer_of<'a>(network: &'a Network, tag: char, ifname: &str) -> Option<&'a 
     network.sites.iter().find(|s| tunnel_name(tag, s) == ifname)
 }
 
+/// The site of `network` other than `id` that has the inner address `id`
+/// gives a site ([`inner_address`]): a site with that identity would take
+/// its traffic in WireGuard.
+pub fn inner_twin(network: &Network, id: SiteId) -> Option<&Site> {
+    let address = inner_address(&id);
+    network
+        .sites
+        .iter()
+        .find(|s| s.id != id && s.has_identity() && inner_address(&s.id) == address)
+}
+
 /// True for a server (a site without uplink).
 pub fn is_server(site: &Site) -> bool {
     site.uplink.is_none()

@@ -164,6 +164,7 @@ pub(crate) async fn apply(
             config,
             base_revision: Some(running.revision),
             timeout_secs,
+            identity: None,
         })
     };
     match client.call::<Applied>(request).await {

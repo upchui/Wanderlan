@@ -39,6 +39,38 @@ impl App {
         if !self.may_change(id) {
             return;
         }
+        // No box has joined as it: online only with the identity its box
+        // offers, shown and confirmed.
+        let waits_for_key = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.network.site(id))
+            .is_some_and(|s| !s.online && !s.has_identity());
+        if waits_for_key {
+            let name = self
+                .draft
+                .as_ref()
+                .map(|d| d.network.label(id))
+                .unwrap_or_default();
+            match self.offered_identity(&name) {
+                Some(key) => {
+                    self.modal = Some(Modal::Ask(Ask {
+                        title: "Confirm identity".into(),
+                        text: format!(
+                            "Take {name} online with the identity its box offers?\n\n{key}\n\nCompare it with the identity `wanderlan status` shows on that box: the network and the tunnels of {name} come only from the box that holds it."
+                        ),
+                        action: AskAction::ConfirmIdentity { site: id, key },
+                    }));
+                }
+                None => self.say(
+                    MessageKind::Error,
+                    format!(
+                        "{name} has offered no identity yet: it goes online with the key of its box (`wanderlan online {name} --identity <key>`, the key `wanderlan status` shows there)."
+                    ),
+                ),
+            }
+            return;
+        }
         let Some(draft) = &mut self.draft else { return };
         let name = draft.network.label(id);
         let Some(site) = draft.network.site_mut(id) else {
@@ -51,6 +83,20 @@ impl App {
             MessageKind::Info,
             format!("{name} goes {state} when the draft is applied (a)."),
         );
+    }
+
+    /// The identity the box of the site `name` (known by its name only)
+    /// offers, as the status of the daemon tells it.
+    pub(super) fn offered_identity(&self, name: &str) -> Option<SiteId> {
+        self.status
+            .as_ref()?
+            .peers
+            .iter()
+            .find(|p| p.name == name)?
+            .offered_identity
+            .as_deref()?
+            .parse()
+            .ok()
     }
 
     pub(super) fn on_global_key(&mut self, key: &KeyEvent, fx: &mut Vec<Effect>) -> bool {

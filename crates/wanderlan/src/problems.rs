@@ -66,6 +66,16 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             .unwrap_or_else(|| "the site is in error".into());
         out.push(Problem::new(Critical, "error", why));
     }
+    if !status.collisions.is_empty() {
+        out.push(Problem::new(
+            Critical,
+            format!("{} collision", status.collisions.len()),
+            format!(
+                "identities that collide, their tunnels not built: {}",
+                status.collisions.join("; ")
+            ),
+        ));
+    }
     if !status.blocked.is_empty() {
         out.push(Problem::new(
             Critical,
@@ -173,6 +183,31 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!(
                 "sync failed (changes here wait for it): {}",
                 not_applied.join("; ")
+            ),
+        ));
+    }
+    // Sites added by hand: a box offers an identity, or one is online
+    // without one confirmed (added before 1.4.1).
+    let unconfirmed: Vec<String> = status
+        .peers
+        .iter()
+        .filter(|p| p.offered_identity.is_some())
+        .map(|p| format!("{} offers an identity", p.name))
+        .chain(
+            status
+                .sites
+                .iter()
+                .filter(|s| s.online && !s.is_self && s.id.is_none())
+                .map(|s| format!("{} is online without one", s.name)),
+        )
+        .collect();
+    if !unconfirmed.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} identity not confirmed", unconfirmed.len()),
+            format!(
+                "sites added by hand without a confirmed identity: {} (`wanderlan status` shows the key; `wanderlan online <site> --identity <key>`)",
+                unconfirmed.join("; ")
             ),
         ));
     }
@@ -385,6 +420,22 @@ mod tests {
         assert_eq!(
             failed.text,
             "sync failed (changes here wait for it): office: its configuration (revision 8) cannot be applied here: no module vxlan"
+        );
+    }
+
+    #[test]
+    fn an_identity_offered_by_a_site_added_by_hand_is_a_problem() {
+        let mut status = fixtures::status();
+        status.peers[0].offered_identity =
+            Some("YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DQ=".into());
+        let offered = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "1 identity not confirmed")
+            .expect("a problem");
+        assert_eq!(offered.severity, Severity::Warning);
+        assert!(
+            offered.text.contains("office offers an identity"),
+            "{offered:?}"
         );
     }
 

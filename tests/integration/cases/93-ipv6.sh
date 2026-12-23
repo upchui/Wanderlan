@@ -16,8 +16,10 @@ begin "IPv6: two servers at IPv6 addresses build their tunnel over IPv6"
 
 # v6s2 written in another form of its address: the daemons write the
 # canonical one (RFC 5952).
-printf '[network]\nrevision = 1\nvlans = "20"\nmtu_probe_interval = "15s"\ncommit_timeout = "60s"\n\n[[site]]\nname = "v6s1"\naddress = "2001:db8:60::10"\n\n[[site]]\nname = "v6s2"\naddress = "2001:DB8:60:0:0::20"\n' \
-  >"$RUN_DIR/network-v6.toml"
+# (With the identities of their boxes.)
+identities v6s1 v6s2
+printf '[network]\nrevision = 1\nvlans = "20"\nmtu_probe_interval = "15s"\ncommit_timeout = "60s"\n\n[[site]]\nname = "v6s1"\naddress = "2001:db8:60::10"\nid = "%s"\n\n[[site]]\nname = "v6s2"\naddress = "2001:DB8:60:0:0::20"\nid = "%s"\n' \
+  "${IDS[v6s1]}" "${IDS[v6s2]}" >"$RUN_DIR/network-v6.toml"
 for s in v6s1 v6s2; do
   configure "$s" "$RUN_DIR/network-v6.toml"
   x "$s" "wl-daemon start"

@@ -30,8 +30,8 @@ use cmd::measure::{perf, speedtest, tune};
 use cmd::networks::{add_chosen_network, networks, remove_added_network};
 use cmd::settings::{set_trunk, settings};
 use cmd::sites::{
-    encrypt, manage, map_command, rename, set_network_vlans, set_online, set_own_vlans, set_role,
-    set_tunnel_vlans, site_command,
+    confirm_identity, encrypt, manage, map_command, rename, set_network_vlans, set_online,
+    set_own_vlans, set_role, set_tunnel_vlans, site_command,
 };
 use cmd::support::support;
 use cmd::system::{kernel, reset};
@@ -192,7 +192,14 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             json,
         }) => speedtest(&socket, &site, seconds, json).await,
         Some(Command::Invite { action, rules }) => invite(&socket, action, rules).await,
-        Some(Command::Online { site, change }) => set_online(&socket, &site, true, change).await,
+        Some(Command::Online {
+            site,
+            identity,
+            change,
+        }) => match identity {
+            Some(key) => confirm_identity(&socket, &site, key, change).await,
+            None => set_online(&socket, &site, true, change).await,
+        },
         Some(Command::Offline { site, change }) => set_online(&socket, &site, false, change).await,
         Some(Command::Role {
             site,

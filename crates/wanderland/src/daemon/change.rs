@@ -41,6 +41,8 @@ pub(super) struct WaitingApply {
     until: Instant,
     /// The peer and the revision it waits for, once it was said.
     newer: Option<(SiteId, u64)>,
+    /// The identity a user confirms with it (see [`Controller::confirm_key`]).
+    confirming: Option<(SiteId, SiteId)>,
 }
 
 /// Why a local change is outdated (see [`Controller::outdated`]).
@@ -202,6 +204,53 @@ impl Controller {
         .find_map(|p| Some((p, taken.get(&p)?.clone())))
     }
 
+    /// The identity a user confirms for a site added by hand (`wanderlan
+    /// online <site> --identity <key>`), checked: the site, known by its
+    /// name only, with the identity to take from its box (none: the site
+    /// has it already).
+    pub(super) fn confirmed_key(
+        &self,
+        confirming: &api::SiteIdentity,
+    ) -> Result<Option<(SiteId, SiteId)>, String> {
+        let Some(c) = &self.confirmed else {
+            return Err("this site is not part of a network".into());
+        };
+        let key = confirming
+            .identity
+            .parse::<SiteId>()
+            .ok()
+            .filter(|k| !k.is_provisional() && wanderlan_core::xeddsa::is_key(k.as_bytes()))
+            .ok_or_else(|| {
+                format!(
+                    "\"{}\" is not the identity of a box (44 characters of base64, as `wanderlan status` shows it there)",
+                    confirming.identity
+                )
+            })?;
+        let site = c.network.find(&confirming.site)?;
+        let name = c.network.label(site.id);
+        if site.id == key {
+            return Ok(None);
+        }
+        if site.has_identity() {
+            return Err(format!(
+                "site \"{name}\" has identity {} already: it changes only when another box joins as it with an invitation for it",
+                site.id
+            ));
+        }
+        if let Some(other) = c.network.site(key) {
+            return Err(format!(
+                "identity {key} is that of site \"{}\"",
+                c.network.label(other.id)
+            ));
+        }
+        let mut keyed = c.network.clone();
+        keyed.rekey(site.id, key);
+        if let Some(why) = self.collision(&keyed, key) {
+            return Err(why);
+        }
+        Ok(Some((site.id, key)))
+    }
+
     /// What refuses `cfg` as a change made here (its identities kept, see
     /// [`Self::apply`]), the same for a dry run: who may change what, what
     /// this site could not sign, what another network of the box has. A
@@ -210,6 +259,14 @@ impl Controller {
     async fn refuse_local(&self, cfg: &mut Config, announce: bool) -> Result<(), String> {
         if let Some(confirmed) = &self.confirmed {
             policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())?;
+            // A site added with an identity that collides with another.
+            let me = confirmed.self_id();
+            let mut new = cfg.network.sites.iter().filter(|s| {
+                s.has_identity() && s.id != me && confirmed.network.site(s.id).is_none()
+            });
+            if let Some(why) = new.find_map(|s| self.collision(&cfg.network, s.id)) {
+                return Err(why);
+            }
             // A larger network the others would not take.
             config::Limits::for_site_with(Some(&confirmed.network)).check(&cfg.network)?;
             // What it could not sign the others would refuse.
@@ -552,6 +609,7 @@ impl Controller {
         &self,
         input: &ConfigInput,
         base_revision: Option<u64>,
+        identity: Option<&api::SiteIdentity>,
     ) -> Validation {
         let known = self.confirmed.as_ref().map(|c| &c.network);
         match self.load_input(&input.network, &input.local, known) {
@@ -585,9 +643,15 @@ impl Controller {
                         ),
                     ));
                 }
-                let refused = match bridge {
-                    Err(e) => Some(e),
-                    Ok(()) => self
+                let confirmed = identity.map(|c| self.confirmed_key(c)).transpose();
+                let refused = match (bridge, confirmed) {
+                    (Err(e), _) => Some(e),
+                    (Ok(()), Err(why)) => Some(Diagnostic::error(
+                        ConfigFile::Network,
+                        config::FieldPath::root(),
+                        why,
+                    )),
+                    (Ok(()), Ok(_)) => self
                         .refuse_dry_run(&mut cfg, base_revision)
                         .await
                         .err()
@@ -987,6 +1051,16 @@ impl Controller {
             )));
             return;
         }
+        // The identity a user confirms with it, checked now and taken once
+        // the change is.
+        let confirming = match params.identity.as_ref().map(|c| self.confirmed_key(c)) {
+            Some(Err(why)) => {
+                let _ = reply.send(Err(ApiError::new(why)));
+                return;
+            }
+            Some(Ok(confirming)) => confirming,
+            None => None,
+        };
         let cfg = match self.candidate(&params.config) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1015,6 +1089,9 @@ impl Controller {
                 )
                 .await;
             self.api_user = None;
+            if applied.is_ok() {
+                self.confirm_key(confirming);
+            }
             let _ = reply.send(applied.and_then(|a| to_value(&a)));
             return;
         };
@@ -1026,6 +1103,7 @@ impl Controller {
             reply,
             until: Instant::now() + NEWER_WAIT,
             newer: None,
+            confirming,
         });
         self.retry_apply(None).await;
     }
@@ -1147,9 +1225,29 @@ impl Controller {
                     )
                     .await;
                 self.api_user = None;
+                if applied.is_ok() {
+                    self.confirm_key(w.confirming);
+                }
                 let _ = w.reply.send(applied.and_then(|a| to_value(&a)));
             }
         }
+    }
+
+    /// Takes the identity a user confirmed for a site known by its name
+    /// only (`placeholder`, `key`), with a change that was applied: from now
+    /// on the network of that site is taken from the box that proves it.
+    /// A refused change confirms nothing.
+    fn confirm_key(&mut self, confirming: Option<(SiteId, SiteId)>) {
+        let Some((placeholder, key)) = confirming else {
+            return;
+        };
+        let label = self.peer_label(placeholder);
+        self.sync.confirmed_keys.insert(placeholder, key);
+        // Asked at once, not after the pause of an earlier offer.
+        self.sync.ask_again(placeholder);
+        self.events.info(format!(
+            "Identity {key} confirmed for site \"{label}\": its network and its tunnels are taken from the box that holds it"
+        ));
     }
 
     /// Makes the pending change permanent.
@@ -2278,5 +2376,70 @@ mod tests {
         assert_eq!(new_port_clash(Some(&clash), &clash), None);
         // The first configuration of site a, which joined it.
         assert_eq!(new_port_clash(None, &clash), None);
+    }
+
+    /// A change that is refused (here: another one waits for its
+    /// confirmation) confirms no identity either: the user sees the
+    /// refusal, and nothing of the site may be taken from that box.
+    #[tokio::test]
+    async fn a_refused_change_confirms_no_identity() {
+        let mut site = TestBox::new("refused-identity", &load(5, false, ""), ChangeSource::Local);
+        let key = Identity::from_secret([42; 32]).id();
+        let b = SiteId::provisional("b");
+        assert!(
+            site.ctl
+                .confirmed
+                .as_ref()
+                .unwrap()
+                .network
+                .site(b)
+                .is_some()
+        );
+        let (reply, answer) = oneshot::channel();
+        let params = ApplyParams {
+            config: api::ConfigInput {
+                network: "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nonline = true\n".into(),
+                local: "self = \"a\"\ntrunk = \"eth1\"\n".into(),
+            },
+            base_revision: None,
+            timeout_secs: None,
+            identity: Some(api::SiteIdentity {
+                site: "b".into(),
+                identity: key.to_string(),
+            }),
+        };
+        site.ctl.start_apply(params, reply, None).await;
+        let refused = answer.await.unwrap();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(
+            site.ctl.sync.confirmed_keys.get(&b),
+            None,
+            "a refused change left identity {key} confirmed for b"
+        );
+    }
+
+    /// A WireGuard key that another peer holds is not taken; once that
+    /// peer announces another one, or leaves the network, the peer that
+    /// was refused gets its key.
+    #[tokio::test]
+    async fn a_refused_wireguard_key_is_taken_once_its_holder_lets_it_go() {
+        let mut site = TestBox::new("wg-keys", &load(5, true, ""), ChangeSource::Local);
+        let (b, c) = (SiteId::provisional("b"), SiteId::provisional("c"));
+        let wg = |peer, n| Input::Probe(ProbeEvent::WireguardKey { peer, key: [n; 32] });
+        site.ctl.handle(wg(c, 7)).await;
+        site.ctl.handle(wg(b, 7)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), None, "c holds it");
+        // c moves to another key.
+        site.ctl.handle(wg(c, 8)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), Some(&[7; 32]));
+        assert!(!site.ctl.wg_key_refused.contains_key(&b));
+        // c announces b's again: refused; c leaves the network.
+        site.ctl.handle(wg(c, 9)).await;
+        site.ctl.handle(wg(b, 9)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), None, "c holds 9");
+        site.ctl.config = Some(load(5, false, ""));
+        site.ctl.update_keys();
+        assert_eq!(site.ctl.runtime.wg_keys.get(&c), None, "gone");
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), Some(&[9; 32]));
     }
 }

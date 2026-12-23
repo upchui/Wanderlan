@@ -196,6 +196,14 @@ pub enum Input {
         /// The network text or an error.
         result: Result<String, String>,
     },
+    /// A peer known by its name only proved an identity that no user
+    /// confirmed for it: nothing of its network is taken.
+    Offered {
+        /// The peer.
+        peer: SiteId,
+        /// The identity it proved.
+        key: SiteId,
+    },
     /// The loop guard detected a loop, or an address that is most likely
     /// at two sites (only a warning).
     Loop(LoopReport),
@@ -563,6 +571,14 @@ struct Controller {
     segments: BTreeMap<String, String>,
     /// What this network lost to another one on the box.
     conflicts: Vec<String>,
+    /// Of those, the inner addresses an earlier network of the box has.
+    box_collisions: Vec<String>,
+    /// The keys of their WireGuard devices the peers announced last
+    /// ([`Self::settle_wg_keys`] takes them).
+    wg_announced: BTreeMap<SiteId, wanderlan_core::sys::WgKey>,
+    /// The peers whose WireGuard key was not taken (another peer, or this
+    /// box, has it), with why.
+    wg_key_refused: BTreeMap<SiteId, String>,
     /// The ids of this network's local breakouts that run on the box, as
     /// applied last (`None`: nothing was applied yet): those of one
     /// network do, and the routers of another network's may have the same
@@ -1405,6 +1421,9 @@ impl Controller {
             bridges: Vec::new(),
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
+            box_collisions: Vec::new(),
+            wg_announced: BTreeMap::new(),
+            wg_key_refused: BTreeMap::new(),
             breakouts: None,
             breakouts_lost_to: None,
             waiting: false,
@@ -2201,6 +2220,30 @@ fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     }
 }
 
+/// Gives the sites that had no identity in `old` and got one in the files
+/// (`new`, edited by hand) their placeholders back: no edit gives a site a
+/// key (see [`wanderlan_core::policy::check_edit`]); a user confirms the one of its box
+/// (`wanderlan online <site> --identity <key>`). Not the entry of this box
+/// (`me`), which claims its own. Returns their names with the keys written.
+fn unconfirmed_keys(
+    old: &Network,
+    new: &mut Network,
+    local: &mut config::Local,
+    me: Option<SiteId>,
+) -> Vec<(String, SiteId)> {
+    let mut out = Vec::new();
+    for (from, to) in wanderlan_core::rename::rekeys(old, new) {
+        let placeholder = old.site(from).is_some_and(|s| !s.has_identity());
+        if Some(to) == me || to.is_provisional() || !placeholder {
+            continue;
+        }
+        new.rekey(to, from);
+        local.rekey(to, from);
+        out.push((old.label(from), to));
+    }
+    out
+}
+
 fn api_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(e.to_string())
 }
@@ -2261,6 +2304,7 @@ impl Controller {
             let before = cfg.clone();
             if let Some(saved) = &saved {
                 keep_ids(saved, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(saved, cfg);
                 edit = self.edited_by_hand(saved, &mut cfg.network);
             }
             // As written by the daemon: else the identities that were
@@ -2376,6 +2420,17 @@ impl Controller {
         }
     }
 
+    /// The keys files edited by hand give sites known by their names only
+    /// are not taken ([`unconfirmed_keys`]), with a warning.
+    fn no_keys_by_hand(&self, confirmed: &Network, cfg: &mut Config) {
+        let me = self.own_id();
+        for (site, key) in unconfirmed_keys(confirmed, &mut cfg.network, &mut cfg.local, me) {
+            self.events.warn(format!(
+                "The files give site \"{site}\" identity {key}: not taken, no edit gives a site a key; a user confirms the one of its box: `wanderlan online {site} --identity <key>`"
+            ));
+        }
+    }
+
     /// True if `network` (the files) is `confirmed` edited by hand: another
     /// content with its revision (then it gets the next one: else the sync
     /// takes it for an older one and replaces it) or a higher one. A file
@@ -2488,6 +2543,33 @@ impl Controller {
             }
         }
         self.identity.clone()
+    }
+
+    /// Why the identity `id`, new in `network`, may not be taken there:
+    /// another site has its inner address, or the tunnel of this site to
+    /// it would get the VNI of another of its tunnels. Either would let it
+    /// take the traffic of the other (see `desired::collisions`).
+    fn collision(&self, network: &Network, id: SiteId) -> Option<String> {
+        if let Some(twin) = topology::inner_twin(network, id) {
+            return Some(format!(
+                "identity {} gives the inner address {} of site \"{}\"; a `wanderlan reset` on its box gives it another identity",
+                id.fingerprint(),
+                topology::inner_address(&id),
+                network.label(twin.id)
+            ));
+        }
+        let me = self.own_id()?;
+        topology::tunnel_between(network, me, id)?;
+        let vni = self.identity.as_ref()?.pair(&id)?.vni();
+        let other = topology::tunnels_for(network, me)
+            .into_iter()
+            .map(|t| t.peer.id)
+            .find(|p| *p != id && self.runtime.vnis.get(p) == Some(&vni))?;
+        Some(format!(
+            "identity {} gives the tunnel of this site to it the VNI {vni} of the one to \"{}\"; a `wanderlan reset` on its box gives it another identity",
+            id.fingerprint(),
+            network.label(other)
+        ))
     }
 
     /// The identity of this box, if it has one.
@@ -2826,6 +2908,7 @@ impl Controller {
             let mut edit = false;
             if let Some(old) = &known {
                 keep_ids(old, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(old, &mut cfg);
                 edit = self.edited_by_hand(old, &mut cfg.network);
             }
             // Written back as the daemon writes them (with the identities
@@ -3073,6 +3156,61 @@ impl Controller {
             .collect();
         self.runtime.wg_private = wg_private;
         self.peer_keys = keys;
+        // Peers that left give their WireGuard keys free (this box's own
+        // may have changed too).
+        self.settle_wg_keys();
+    }
+
+    /// The WireGuard keys of the peers, one peer per key, from those they
+    /// announced: a key this box has goes to none, one that another peer
+    /// holds stays with it until it announces another one or leaves the
+    /// network; then the next peer that announced it gets it. The tunnel of
+    /// a peer without its key is not built, and the status says why. The
+    /// peers that left are forgotten. True if the keys changed.
+    fn settle_wg_keys(&mut self) -> bool {
+        if let Some(cfg) = &self.config {
+            let network = &cfg.network;
+            self.wg_announced.retain(|p, _| network.site(*p).is_some());
+        }
+        let own = self.runtime.wg_private.as_ref().map(WgSecret::public_key);
+        let before = std::mem::take(&mut self.runtime.wg_keys);
+        // Those that hold their key keep it, the others come after them.
+        let mut order: Vec<(SiteId, wanderlan_core::sys::WgKey)> =
+            self.wg_announced.iter().map(|(p, k)| (*p, *k)).collect();
+        order.sort_by_key(|(p, k)| before.get(p) != Some(k));
+        let mut holder: BTreeMap<wanderlan_core::sys::WgKey, SiteId> = BTreeMap::new();
+        let mut refused = BTreeMap::new();
+        for (peer, key) in order {
+            let of = if own == Some(key) {
+                Some("this box".to_string())
+            } else {
+                holder
+                    .get(&key)
+                    .map(|h| format!("site \"{}\"", self.peer_label(*h)))
+            };
+            match of {
+                Some(of) => {
+                    refused.insert(
+                        peer,
+                        format!(
+                            "it announces the WireGuard key of {of}: not taken, no tunnel with that key is built"
+                        ),
+                    );
+                }
+                None => {
+                    holder.insert(key, peer);
+                    self.runtime.wg_keys.insert(peer, key);
+                }
+            }
+        }
+        for (peer, why) in &refused {
+            if self.wg_key_refused.get(peer) != Some(why) {
+                let label = self.peer_label(*peer);
+                self.error_once(format!("Site \"{label}\": {why}"));
+            }
+        }
+        self.wg_key_refused = refused;
+        self.runtime.wg_keys != before
     }
 
     /// `peer` started again, with a new WireGuard device: its peer in the
@@ -3707,11 +3845,13 @@ impl Controller {
                 }
             }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
-                if self.runtime.wg_keys.insert(peer, key) != Some(key) {
+                if self.wg_announced.insert(peer, key) != Some(key) {
                     debug!(
                         "\"{}\" told the key of its WireGuard device",
                         self.peer_label(peer)
                     );
+                }
+                if self.settle_wg_keys() {
                     self.reconcile().await;
                 }
             }
@@ -3751,6 +3891,7 @@ impl Controller {
                 self.maybe_sync();
             }
             Input::Fetched { peer, mode, result } => self.fetched(peer, mode, result).await,
+            Input::Offered { peer, key } => self.offered(peer, key).await,
             Input::SyncServed { text } => self.fetched_from_here(&text),
             Input::SyncPush { peer, text, reply } => {
                 let answer = self.pushed_to_us(peer, text).await;
@@ -4374,10 +4515,21 @@ impl Controller {
 
     async fn api(&mut self, request: Request) -> Result<serde_json::Value, ApiError> {
         match request {
-            Request::Status => to_value(&self.status().await),
+            Request::Status => {
+                // A box not configured yet shows its identity too: a site
+                // added by hand elsewhere takes it (`--identity`).
+                if self.config.is_none() {
+                    self.ensure_identity();
+                }
+                to_value(&self.status().await)
+            }
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
-            Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
+            Request::Validate(p) => to_value(
+                &self
+                    .validate(&p.config, p.base_revision, p.identity.as_ref())
+                    .await,
+            ),
             Request::ApplyFiles(params) => {
                 let (network, local) = self.paths.read().map_err(api_err)?;
                 let files = (network.clone(), local.clone());
@@ -4549,10 +4701,22 @@ impl Controller {
                 format!("wanderlan {net}join {target} {}", invite.code)
             })
             .unwrap_or_default();
-        // A private address: where a box outside the LAN or VPN joins.
+        // An existing site it names: that the box takes it over. A private
+        // address: where a box outside the LAN or VPN joins.
         let note = self.confirmed.as_ref().and_then(|c| {
             let own = c.self_site()?;
-            wanderlan_core::join::invitation_note(own.address, c.control_port(), c.tunnel_port())
+            let notes: Vec<String> = [
+                wanderlan_core::join::takeover_note(&c.network, &invite.rules),
+                wanderlan_core::join::invitation_note(
+                    own.address,
+                    c.control_port(),
+                    c.tunnel_port(),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (!notes.is_empty()).then(|| notes.join(" "))
         });
         Invitation {
             code: invite.code.clone(),
@@ -4930,6 +5094,7 @@ impl Controller {
             ));
         }
         self.conflicts = applied.conflicts;
+        self.box_collisions = applied.collisions;
         self.bridges = applied.bridges;
         self.segments = applied.segments;
         self.breakouts = Some(applied.breakouts.clone());

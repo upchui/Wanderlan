@@ -158,7 +158,8 @@ fn field_value(field: &Field, focused: bool, width: usize) -> (Vec<Span<'static>
 }
 
 pub fn ask(frame: &mut Frame, ask: &Ask, area: Rect) {
-    let lines = format::wrap(&ask.text, 56);
+    // Each line of the text wrapped on its own (a key on a line of its own).
+    let lines: Vec<String> = ask.text.lines().flat_map(|l| format::wrap(l, 56)).collect();
     let height = u16::try_from(lines.len() + 4).unwrap_or(u16::MAX);
     let popup = area.centered(Constraint::Max(60), Constraint::Max(height));
     super::clear_around(frame, popup);
