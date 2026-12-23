@@ -157,7 +157,7 @@ note in the status names its chain).
 
 Does another program empty the rules of the box (`nft flush ruleset`, a
 restart of `nftables.service`), wanderlan hears it and puts the filter back
-at once.
+at once, as [all its tables](how-it-works.md#nftables-watch).
 
 ## The MAC address
 

@@ -827,6 +827,7 @@ impl Check {
         taken.send_replace(first);
         let mut look = tokio::time::interval_at(tokio::time::Instant::now() + LOOK, LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut firewall = crate::firewall::looks();
         // When the waiting tests are read next (`None`: none waits): that
         // moment stays, however many connections are reported before it.
         let mut next: Option<Instant> = None;
@@ -874,6 +875,7 @@ impl Check {
                     self.poll().await;
                 }
                 _ = look.tick() => self.look().await,
+                _ = firewall.next() => self.look().await,
                 () = sleep_until(self.rebind) => {
                     self.rebind = None;
                     let list = self.targets.clone();
@@ -903,7 +905,9 @@ impl Check {
             match wanderlan_core::sys::fwcheck::table_there().await {
                 Ok(true) => {}
                 Ok(false) => {
-                    warn!("breakout check: its nftables table is gone, it is written again");
+                    warn!(
+                        "breakout check: its nftables table is gone or changed, it is written again"
+                    );
                     self.written = None;
                 }
                 Err(e) => debug!("breakout check: {e}"),

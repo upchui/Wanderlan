@@ -410,9 +410,9 @@ wait_for 60 "the two connections that ran before lost nothing" streamed 8103 810
 load 40
 for what in "delete table inet wanderlan-strict" "delete table inet wanderlan-breakout" "flush ruleset"; do
   x site3 "nft $what"
-  sleep 1
-  wait_for 45 "nft $what: the tables come back, TCP 8080 passes" \
-    eval 'x site3 "nft list table inet wanderlan-strict && nft list table inet wanderlan-breakout" && opens 8080 3'
+  wait_for 10 "nft $what: the tables come back at once" \
+    x site3 "nft list table inet wanderlan-strict && nft list table inet wanderlan-breakout"
+  wait_for 45 "TCP 8080 passes" opens 8080 3
   no_leak "after nft $what"
 done
 check "nothing left unmasked either" eval '[ "$(strict_seen unmasked)" = 0 ]'

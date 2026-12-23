@@ -515,6 +515,7 @@ impl Strict {
         taken.send_replace(first);
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut firewall = crate::firewall::looks();
         let mut next: Option<Instant> = None;
         loop {
             // (A moment once set stays, however much arrives before it.)
@@ -563,6 +564,7 @@ impl Strict {
                     self.look_after();
                 }
                 _ = tick.tick() => self.tick().await,
+                _ = firewall.next() => self.look(Instant::now()).await,
                 () = sleep_until(self.rebind) => {
                     self.rebind = None;
                     self.follow_queue().await;
@@ -1466,24 +1468,7 @@ impl Strict {
         self.doors();
         self.renew_closed();
         if now >= self.looked + LOOK {
-            self.looked = now;
-            match wanderlan_core::sys::fwcheck::strict_table_there().await {
-                Ok(true) if self.written.is_some() => {}
-                Ok(there) => {
-                    if !there && self.written.is_some() {
-                        warn!(
-                            "strict breakout check: its nftables table is gone, it is written again"
-                        );
-                    }
-                    self.write_table(now).await;
-                    self.follow_queue().await;
-                    self.doors();
-                }
-                Err(e) => debug!("strict breakout check: {e}"),
-            }
-            if self.reader.is_none() && self.rebind.is_none() {
-                self.follow_queue().await;
-            }
+            self.look(now).await;
         }
         let looked_at = epoch() < ASKED.load(Ordering::Relaxed) + 10;
         if now >= self.counted + if looked_at { COUNT_SOON } else { COUNT } {
@@ -1492,6 +1477,32 @@ impl Strict {
         }
         for t in self.targets.clone() {
             self.publish(&t, now);
+        }
+    }
+
+    /// Looks whether the table is there as it was written, and reads the
+    /// queue: what is missing comes back.
+    async fn look(&mut self, now: Instant) {
+        if self.targets.is_empty() {
+            return;
+        }
+        self.looked = now;
+        match wanderlan_core::sys::fwcheck::strict_table_there().await {
+            Ok(true) if self.written.is_some() => {}
+            Ok(there) => {
+                if !there && self.written.is_some() {
+                    warn!(
+                        "strict breakout check: its nftables table is gone or changed, it is written again"
+                    );
+                }
+                self.write_table(now).await;
+                self.follow_queue().await;
+                self.doors();
+            }
+            Err(e) => debug!("strict breakout check: {e}"),
+        }
+        if self.reader.is_none() && self.rebind.is_none() {
+            self.follow_queue().await;
         }
     }
 

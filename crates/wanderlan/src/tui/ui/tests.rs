@@ -72,20 +72,23 @@ fn overview() {
 }
 
 /// The overview names every problem of the site: identities that
-/// collide, other users the box does not keep from the tunnels, and
-/// identities a box offers that are not confirmed yet.
+/// collide, other users the box does not keep from the tunnels, a program
+/// that takes wanderlan's rules away, and identities a box offers that are
+/// not confirmed yet.
 #[test]
 fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
     let mut app = connected();
     let mut status = fixtures::status();
     status.collisions = vec!["\"lab\": the VNI of \"office\"".into()];
     status.guard_problem = Some("no cgroup v2 hierarchy".into());
+    status.firewall_problem = Some("another program (nft) takes the rules away".into());
     status.peers[0].offered_identity = Some("x".repeat(44));
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     let screen = render_size(&app, 160, 40);
     for text in [
         "Tunnel not built, its identity collides: \"lab\": the VNI of \"office\"",
         "Other users of the box are not kept from the tunnels: no cgroup v2 hierarchy",
+        "Another program (nft) takes the rules away",
         "office offers an identity, not confirmed yet",
     ] {
         assert!(screen.contains(text), "{text}\n{screen}");

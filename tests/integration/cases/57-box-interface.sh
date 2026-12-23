@@ -209,10 +209,16 @@ x site2 "echo 0 >/proc/sys/net/ipv4/ip_forward"
 check "no rule of it uses connection tracking" \
   x site2 "for f in netdev inet; do nft list table \$f wanderlan-box; done >/tmp/box.nft && grep -q tcp /tmp/box.nft && ! grep -qw ct /tmp/box.nft"
 # Another program empties the whole ruleset: back at once, not with the next
-# look.
+# look, and so is every other table of wanderlan (the guard of the inner
+# ports in `ip wanderlan` among them).
+own_tables() { x site2 "nft list tables | grep wanderlan | sort"; }
+tables=$(own_tables)
 x site2 "nft flush ruleset"
 wait_for 3 "the filter is back after somebody flushed the ruleset" \
   x site2 "nft list table netdev wanderlan-box | grep -q 'policy drop'"
+wait_eq 3 "all its tables are" "$tables" own_tables
+check "the log says who changed the firewall" \
+  bash -c 'grep -q "Another program changed the firewall (nft)"' <<<"$(daemon_log_plain site2 1)"
 # So many changes at once that the kernel drops the news of them (the daemon
 # stands still meanwhile, so that it surely does): the filter is written
 # again, but nobody is said to have changed it.

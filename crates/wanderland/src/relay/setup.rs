@@ -305,6 +305,15 @@ impl Setup {
         self.checked = complete.then(Instant::now);
     }
 
+    /// The next [`Self::apply`] compares with the kernel whatever it
+    /// compared last, and writes the guards anew where `anew`.
+    pub fn look_again(&mut self, anew: bool) {
+        self.checked = None;
+        if anew {
+            self.nft = None;
+        }
+    }
+
     /// This box announced its ports, and a leg has a lane there still (as
     /// far as the kernel tells).
     fn joined(&self, own: Ipv4Addr) -> bool {

@@ -25,8 +25,8 @@ use wanderlan_core::boxif::route::{self, Live};
 use wanderlan_core::boxif::status::{BoxHealth, BoxInterfaceStatus};
 use wanderlan_core::boxif::{BoxSpec, Boxes, Common, IpNet};
 use wanderlan_core::sys::linux::LinuxSystem;
-use wanderlan_core::sys::nft_watch::{self, Heard};
 
+use crate::firewall::Looks;
 use crate::logging::log_change;
 use crate::rawframe::{self, BOX_SNAP, BoxTap};
 
@@ -49,8 +49,6 @@ const ROUND: Duration = Duration::from_secs(60);
 const STOP: Duration = Duration::from_secs(5);
 /// Frames waiting for the task (more are dropped: a storm).
 const FRAMES: usize = 256;
-/// The wait until the watch of nftables is tried again.
-const WATCH_AGAIN: Duration = Duration::from_secs(60);
 /// How long one call of `resolvectl` may take.
 const RESOLVE: Duration = Duration::from_secs(5);
 
@@ -59,8 +57,6 @@ enum Order {
     /// What the networks want now; `true`: the reconcile changed the box (a
     /// bridge made anew has lost its ports).
     Want(Boxes, bool),
-    /// Another program took something out of the filter, or may have.
-    Flushed(Heard),
     /// Another program changed a box interface.
     Touched,
     /// Another interface of the box got this address.
@@ -142,7 +138,7 @@ impl BoxIfs {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(order);
-        let task = Task::new(self, tx.clone());
+        let task = Task::new(self);
         tokio::spawn(task.run(rx));
         *sender = Sender::Runs(tx);
     }
@@ -253,8 +249,8 @@ struct Task {
     state_file: PathBuf,
     shown: Arc<Mutex<Shown>>,
     changed: Arc<dyn Fn() + Send + Sync>,
-    /// For the watch of nftables.
-    orders: mpsc::UnboundedSender<Order>,
+    /// When another program changed the firewall.
+    firewall: Looks,
     frames: mpsc::Sender<Frame>,
     frames_in: mpsc::Receiver<Frame>,
     taps: u64,
@@ -267,11 +263,11 @@ struct Task {
     look: Instant,
     /// And once more.
     again: Option<Instant>,
-    /// The filter is to be written anew, whatever its hash says, and why.
-    flushed: Option<Heard>,
+    /// The filter is to be written anew, whatever its hash says: another
+    /// program took something out of it, or may have.
+    flushed: bool,
     /// Nothing of a box interface is in the kernel.
     clean: bool,
-    watch: Option<JoinHandle<()>>,
     /// The interfaces whose failure was logged, with it.
     logged: BTreeMap<String, String>,
 }
@@ -289,7 +285,7 @@ fn random() -> u32 {
 }
 
 impl Task {
-    fn new(shared: &BoxIfs, orders: mpsc::UnboundedSender<Order>) -> Self {
+    fn new(shared: &BoxIfs) -> Self {
         let (frames, frames_in) = mpsc::channel(FRAMES);
         let leased = std::fs::read_to_string(&shared.state_file)
             .ok()
@@ -300,7 +296,7 @@ impl Task {
             state_file: shared.state_file.clone(),
             shown: Arc::clone(&shared.shown),
             changed: Arc::clone(&shared.changed),
-            orders,
+            firewall: crate::firewall::looks(),
             frames,
             frames_in,
             taps: 0,
@@ -310,9 +306,8 @@ impl Task {
             entries: Vec::new(),
             look: Instant::now(),
             again: None,
-            flushed: None,
+            flushed: false,
             clean: false,
-            watch: None,
             logged: BTreeMap::new(),
         }
     }
@@ -333,12 +328,13 @@ impl Task {
                 Some((name, number, frame)) = self.frames_in.recv() => {
                     self.frame(&name, number, &frame);
                 }
+                _ = self.firewall.next(), if !self.entries.is_empty() => {
+                    self.flushed = true;
+                    self.look = Instant::now();
+                }
                 () = tokio::time::sleep_until(wake.into()) => {}
             }
             self.work().await;
-        }
-        if let Some(watch) = self.watch.take() {
-            watch.abort();
         }
     }
 
@@ -359,14 +355,6 @@ impl Task {
                     self.take(boxes, now);
                     self.look = now;
                 } else if changed {
-                    self.look = now;
-                }
-            }
-            Order::Flushed(heard) => {
-                if !self.entries.is_empty() {
-                    if self.flushed != Some(Heard::Taken) {
-                        self.flushed = Some(heard);
-                    }
                     self.look = now;
                 }
             }
@@ -498,18 +486,12 @@ impl Task {
             .map(|e| e.iface.spec())
             .zip(&lives)
             .collect();
-        let anew = self.flushed.take();
-        match anew {
-            Some(Heard::Taken) => log_change!(
-                "Another program changed the firewall: the filter of the box interfaces is put in place again"
-            ),
-            Some(Heard::Lost) => debug!(
-                "The firewall changed more at once than this daemon could follow: the filter of the box interfaces is written again, to be sure"
-            ),
-            None => {}
+        let anew = std::mem::take(&mut self.flushed);
+        if anew {
+            debug!("The firewall changed: the filter of the box interfaces is written again");
         }
         let common = &self.want.common;
-        let round = plan::put_in_place_from(&self.sys, state, &boxes, common, anew.is_some());
+        let round = plan::put_in_place_from(&self.sys, state, &boxes, common, anew);
         let Ok(out) = tokio::time::timeout(ROUND, round).await else {
             return self.failed(&no_answer());
         };
@@ -521,7 +503,6 @@ impl Task {
         }
         self.placed(lives, &out, &doubled);
         self.resolver().await;
-        self.watch();
         self.keep_leases();
     }
 
@@ -626,44 +607,6 @@ impl Task {
             }
         });
         Ok(Reader { tap, number, task })
-    }
-
-    /// Hears when another program takes the filter away, while there are
-    /// interfaces.
-    fn watch(&mut self) {
-        if self.entries.is_empty() {
-            if let Some(watch) = self.watch.take() {
-                watch.abort();
-            }
-            return;
-        }
-        if self.watch.as_ref().is_some_and(|w| !w.is_finished()) {
-            return;
-        }
-        let orders = self.orders.clone();
-        self.watch = Some(tokio::spawn(async move {
-            loop {
-                // (The first call says only that it listens now: the look
-                // after it sees whether the filter is there.)
-                let first = std::sync::atomic::AtomicBool::new(true);
-                let ended = nft_watch::watch(|heard| {
-                    let order = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                        Order::Touched
-                    } else {
-                        Order::Flushed(heard)
-                    };
-                    let _ = orders.send(order);
-                })
-                .await;
-                if let Err(e) = ended {
-                    debug!(
-                        "{e}; a filter taken away by another program comes back within {} s",
-                        LOOK.as_secs()
-                    );
-                }
-                tokio::time::sleep(WATCH_AGAIN).await;
-            }
-        }));
     }
 
     /// Keeps the addresses DHCP gave.

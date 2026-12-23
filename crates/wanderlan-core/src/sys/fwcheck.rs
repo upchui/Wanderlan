@@ -336,17 +336,23 @@ pub async fn apply_verdicts(script: &str) -> SysResult<()> {
     super::nft_ip::apply_script("put verdicts of the breakout check", script).await
 }
 
-/// True while the table of the check is there (a `nft flush ruleset` of
-/// someone else takes it away).
+/// True while the table of the check is there as it was written (a `nft
+/// flush ruleset` of someone else takes it away, `nft flush table` its
+/// rules).
 pub async fn table_there() -> SysResult<bool> {
-    parse_table(&super::nft_ip::list_tables().await?, crate::fwcheck::TABLE)
+    whole(crate::fwcheck::TABLE).await
 }
 
 /// [`table_there`] for the table of strict mode
 /// ([`crate::fwcheck::strict::TABLE`]).
 pub async fn strict_table_there() -> SysResult<bool> {
-    let tables = super::nft_ip::list_tables().await?;
-    parse_table(&tables, crate::fwcheck::strict::TABLE)
+    whole(crate::fwcheck::strict::TABLE).await
+}
+
+/// The table `name` is there, and nobody took something out of it.
+async fn whole(name: &str) -> SysResult<bool> {
+    let there = parse_table(&super::nft_ip::list_tables().await?, name)?;
+    Ok(there && !super::nft_ip::is_touched(name))
 }
 
 /// Removes the table of strict mode (also when there is none).

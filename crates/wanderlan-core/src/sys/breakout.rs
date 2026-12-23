@@ -71,7 +71,7 @@ pub const REFLECT_PRIORITY: u32 = RULE_PRIORITY - 1;
 /// too).
 pub const TABLE: &str = "wanderlan-breakout";
 /// Start of the comment of the table; the hash of its rules follows.
-const COMMENT_PREFIX: &str = "wanderlan breakout ";
+pub(super) const COMMENT_PREFIX: &str = "wanderlan breakout ";
 /// Name of the flowtable of the fast path in the table.
 const FLOWTABLE: &str = "ft";
 /// Name of the table [`probe_fastpath`] makes and removes again.

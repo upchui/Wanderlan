@@ -672,6 +672,24 @@ impl Relay {
             .await;
     }
 
+    /// Another program changed the firewall, and the reconcile put the table
+    /// of the guards back: they are compared now and not within
+    /// [`setup::CHECK_EVERY`]; where it took something out (`taken`), they
+    /// are written anew (a chain may be there without its rules).
+    pub async fn firewall_changed(&self, taken: bool) {
+        let mut setup = self.inner.setup.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(input) = self.applied().clone() else {
+            return;
+        };
+        setup.look_again(taken);
+        setup
+            .apply(&self.inner.net, &self.inner.record, Some(&input))
+            .await;
+    }
+
     /// The bridge learned a MAC at its tunnel port `port`: where the relay
     /// splits into that tunnel, the mirror of the FDBs is read again now and
     /// not at the next tick ([`intercept::Intercept::mirror`]). Until then a

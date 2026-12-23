@@ -58,7 +58,7 @@
 //!
 //! The table is written in the syntax of `nft -f`; it is read back as JSON.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -1206,12 +1206,117 @@ const TABLES_TTL: Duration = Duration::from_secs(2);
 /// The list of the tables as last read: when, and the count of the writes
 /// ([`WRITES`]) it was read after.
 static TABLES: Mutex<Option<(Instant, u64, String)>> = Mutex::new(None);
-/// Writes through [`apply_script`] (begun): a list read before one is old.
+/// Writes through [`apply_script`] (begun) and changes of other programs
+/// ([`forget`]): a list read before one is old.
 static WRITES: AtomicU64 = AtomicU64::new(0);
+/// Changes of other programs that may be some of the tables [`TABLE`]
+/// ([`forget`]): what [`LearnCli`] remembers of them from before is old.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// The tables another program took something out of, which this process did
+/// not write anew since: each with the count of [`WRITES`] at that.
+static TOUCHED: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+/// The last runs of `nft` that change something: their processes, and when
+/// they began.
+static RUNS: Mutex<VecDeque<(u32, Instant)>> = Mutex::new(VecDeque::new());
+/// How many of them are kept, and how long one is taken for this process's
+/// ([`NFT_TIMEOUT`] and the moment the watch takes to hear of it): the
+/// number may be another's later.
+const RUNS_KEPT: usize = 64;
+const RUN_COUNTS: Duration = Duration::from_secs(40);
+
+fn touched_lock() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, u64>> {
+    TOUCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What was read of the tables is old: another program changed something.
+/// Where it is known what, those `tables` count as changed until they are
+/// written anew ([`apply_script`]), also where the table itself is there
+/// still: what is judged by the hash in its comment ([`list_tables`]) or by
+/// its presence ([`is_touched`]) lacks a chain or a rule.
+pub(super) fn forget(tables: Option<&BTreeSet<&'static str>>) {
+    let now = WRITES.fetch_add(1, Ordering::SeqCst);
+    if tables.is_none_or(|t| t.contains(TABLE)) {
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+    let mut touched = touched_lock();
+    for table in tables.into_iter().flatten() {
+        // (The rules of these are read one by one.)
+        if *table != TABLE {
+            touched.insert(*table, now);
+        }
+    }
+}
+
+/// Another program took something out of the table `name`, which was not
+/// written anew since.
+pub(super) fn is_touched(name: &str) -> bool {
+    touched_lock().contains_key(name)
+}
+
+/// A script that began at the count `began` and went through: the tables it
+/// makes anew are as they should be, but for what was taken since.
+fn written_anew(touched: &mut BTreeMap<&'static str, u64>, script: &str, began: u64) {
+    touched.retain(|table, at| {
+        *at >= began
+            || !script.lines().any(|line| {
+                line.strip_prefix("delete table ")
+                    .and_then(|rest| rest.split_once(' '))
+                    .is_some_and(|(_, name)| name == *table)
+            })
+    });
+}
+
+/// True if the process `pid` is a run of `nft` of this process that changes
+/// something, or was one a moment ago.
+pub(super) fn is_own_run(pid: u32) -> bool {
+    RUNS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(p, began)| *p == pid && began.elapsed() < RUN_COUNTS)
+}
+
+fn own_run(pid: u32) {
+    let mut runs = RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    runs.truncate(RUNS_KEPT - 1);
+    runs.push_front((pid, Instant::now()));
+}
+
+/// The list of the tables `json` with those of `touched` shown as changed:
+/// their comment, which has the hash of their rules, is not wanderlan's.
+fn with_touched(json: String, touched: &BTreeMap<&'static str, u64>) -> String {
+    if touched.is_empty() {
+        return json;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return json;
+    };
+    let objects = value.get_mut("nftables").and_then(|n| n.as_array_mut());
+    for table in objects
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get_mut("table")?.as_object_mut())
+    {
+        let name = table.get("name").and_then(|n| n.as_str());
+        if name.is_some_and(|n| touched.contains_key(n)) {
+            table.insert("comment".into(), "changed by another program".into());
+        }
+    }
+    value.to_string()
+}
 
 /// `nft -j list tables`: at most one run within [`TABLES_TTL`] and none
-/// after a write of this process ([`apply_script`]).
+/// after a write of this process ([`apply_script`]) or a change of another
+/// program ([`forget`]), whose tables have another comment than theirs.
 pub(crate) async fn list_tables() -> SysResult<String> {
+    let json = read_list().await?;
+    Ok(with_touched(json, &touched_lock()))
+}
+
+async fn read_list() -> SysResult<String> {
     let lock = || {
         TABLES
             .lock()
@@ -1233,9 +1338,12 @@ pub(crate) async fn list_tables() -> SysResult<String> {
 
 /// Runs `nft -f -` with `script`.
 pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
-    WRITES.fetch_add(1, Ordering::SeqCst);
+    let began = WRITES.fetch_add(1, Ordering::SeqCst);
     let result = run_script(what, script, &["-f", "-"]).await;
     WRITES.fetch_add(1, Ordering::SeqCst);
+    if result.is_ok() {
+        written_anew(&mut touched_lock(), script, began);
+    }
     result
 }
 
@@ -1249,6 +1357,10 @@ async fn run_script(what: &str, script: &str, args: &[&str]) -> SysResult<()> {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
+        // (Before it has its script: its changes are known as its own.)
+        if let Some(pid) = child.id() {
+            own_run(pid);
+        }
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(script.as_bytes()).await?;
         }
@@ -1561,9 +1673,17 @@ const STATE_TTL: Duration = Duration::from_secs(120);
 /// flush ruleset` (a reload of nftables.service) removes it.
 const CHECK_TTL: Duration = Duration::from_secs(5);
 
-/// The state as last read or written (`None`: no table), when, and when it
-/// was last seen that the tables are there (or not) as it says.
-type CachedState = (Instant, Instant, Option<LearnState>);
+/// The state as last read or written (`None`: no table).
+#[derive(Debug, Clone)]
+struct CachedState {
+    /// When, and when it was last seen that the tables are there (or not)
+    /// as it says.
+    full_at: Instant,
+    checked_at: Instant,
+    /// The count of [`CHANGES`] before that.
+    changes: u64,
+    state: Option<LearnState>,
+}
 
 /// The tables there are, as a state says: (`ip`, `ip6`).
 fn presence(state: Option<&LearnState>) -> (bool, bool) {
@@ -1573,7 +1693,7 @@ fn presence(state: Option<&LearnState>) -> (bool, bool) {
 /// The tables with the `nft` binary ([`LearnOps`] but the map). The state
 /// is remembered for a while (every reconcile asks for it, and a read runs
 /// `nft` twice), with a look at the list of the tables (one run of `nft`)
-/// every few seconds.
+/// every few seconds; not beyond a change of another program ([`forget`]).
 #[derive(Debug, Clone, Default)]
 pub struct LearnCli {
     cache: std::sync::Arc<std::sync::Mutex<Option<CachedState>>>,
@@ -1586,41 +1706,71 @@ impl LearnCli {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn store(&self, state: Option<Option<LearnState>>) {
+    /// Remembers `state`, read or written after the count `changes`.
+    fn store(&self, changes: u64, state: Option<LearnState>) {
         let now = Instant::now();
-        *self.lock() = state.map(|s| (now, now, s));
+        *self.lock() = Some(CachedState {
+            full_at: now,
+            checked_at: now,
+            changes,
+            state,
+        });
+    }
+
+    fn forget(&self) {
+        *self.lock() = None;
+    }
+
+    /// What is remembered, unless another program changed something since.
+    fn remembered(&self) -> Option<CachedState> {
+        let changes = CHANGES.load(Ordering::SeqCst);
+        self.lock().clone().filter(|c| c.changes == changes)
     }
 
     /// What the tables hold, or `None` without either.
     pub async fn learn_state(&self) -> SysResult<Option<LearnState>> {
         let now = Instant::now();
-        let cached = self.lock().clone();
-        let there = match cached {
-            Some((_, checked_at, state)) if now.duration_since(checked_at) < CHECK_TTL => {
-                return Ok(state);
-            }
-            Some((full_at, _, state)) => {
+        let changes = CHANGES.load(Ordering::SeqCst);
+        let there = match self.remembered() {
+            Some(c) if now.duration_since(c.checked_at) < CHECK_TTL => return Ok(c.state),
+            Some(c) => {
                 let there = present().await?;
-                if there == presence(state.as_ref()) && now.duration_since(full_at) < STATE_TTL {
+                if there == presence(c.state.as_ref()) && now.duration_since(c.full_at) < STATE_TTL
+                {
                     // (Unless it was read or written meanwhile.)
-                    if let Some((at, checked_at, _)) = self.lock().as_mut()
-                        && *at == full_at
+                    if let Some(kept) = self.lock().as_mut()
+                        && kept.full_at == c.full_at
                     {
-                        *checked_at = now;
+                        kept.checked_at = now;
                     }
-                    return Ok(state);
+                    return Ok(c.state);
                 }
                 there
             }
             None => present().await?,
         };
         let state = read_tables(there).await?;
-        self.store(Some(state.clone()));
+        self.store(changes, state.clone());
         Ok(state)
     }
 
     /// See [`LearnOps::set_learn`].
     pub async fn set_learn(&self, table: &LearnTable) -> SysResult<()> {
+        let result = self.write_learn(table).await;
+        // Another program may delete the tables between the two
+        // transactions of a write: then the whole goes in once more.
+        if result.is_err()
+            && present()
+                .await
+                .is_ok_and(|(ip, ip6)| (table.has_v4() && !ip) || (table.has_v6() && !ip6))
+        {
+            return self.write_learn(table).await;
+        }
+        result
+    }
+
+    async fn write_learn(&self, table: &LearnTable) -> SysResult<()> {
+        let changes = CHANGES.load(Ordering::SeqCst);
         let left = read_tables(present().await?).await?.unwrap_or_default();
         let script = learn_script(table, &left);
         let what = if table.has_v6() || left.ip6 {
@@ -1629,7 +1779,7 @@ impl LearnCli {
             "apply nftables table ip wanderlan"
         };
         if let Err(e) = apply_script(what, &script).await {
-            self.store(None);
+            self.forget();
             return Err(e);
         }
         // Where nftables refuses the whole, what it takes goes in all the
@@ -1646,7 +1796,10 @@ impl LearnCli {
                 }
             }
         }
-        self.store(shielded.is_ok().then(|| Some(LearnState::written(table))));
+        match &shielded {
+            Ok(()) => self.store(changes, Some(LearnState::written(table))),
+            Err(_) => self.forget(),
+        }
         shielded
     }
 
@@ -1657,18 +1810,19 @@ impl LearnCli {
         let result = apply_script(what, &pmtu_script(table)).await;
         match &result {
             Ok(()) => {
-                if let Some((_, _, Some(state))) = self.lock().as_mut() {
+                if let Some(state) = self.lock().as_mut().and_then(|c| c.state.as_mut()) {
                     state.table.shield.pmtu.clone_from(&table.shield.pmtu);
                     state.table.shield.pmtu6.clone_from(&table.shield.pmtu6);
                 }
             }
-            Err(_) => self.store(None),
+            Err(_) => self.forget(),
         }
         result
     }
 
     /// Deletes the tables (`ip wanderlan` also where neither seems there).
     pub async fn delete_learn(&self) -> SysResult<()> {
+        let changes = CHANGES.load(Ordering::SeqCst);
         let (ip, ip6) = present().await?;
         let mut script = String::new();
         if ip || !ip6 {
@@ -1678,7 +1832,10 @@ impl LearnCli {
             let _ = writeln!(script, "delete table ip6 {TABLE}");
         }
         let result = apply_script("delete nftables table ip wanderlan", &script).await;
-        self.store(result.is_ok().then_some(None));
+        match &result {
+            Ok(()) => self.store(changes, None),
+            Err(_) => self.forget(),
+        }
         result
     }
 }
@@ -1761,6 +1918,70 @@ pub async fn check_relay(what: &str, script: &str) -> SysResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table another program took a rule out of keeps its comment with
+    /// the hash: it counts as changed until it is written anew, by a script
+    /// that began after that.
+    #[test]
+    fn a_table_another_program_changed_is_written_anew() {
+        use crate::sys::breakout;
+        let hash = "0123456789abcdef";
+        let json = format!(
+            r#"{{"nftables": [{{"metainfo": {{}}}},
+            {{"table": {{"family": "inet", "name": "wanderlan-breakout", "handle": 1, "comment": "{}{hash}"}}}},
+            {{"table": {{"family": "inet", "name": "firewalld", "handle": 2, "comment": "theirs"}}}}]}}"#,
+            breakout::COMMENT_PREFIX,
+        );
+        let judged = |touched: &BTreeMap<&'static str, u64>| {
+            breakout::parse_tables(&with_touched(json.clone(), touched)).unwrap()
+        };
+        let mut touched = BTreeMap::new();
+        assert_eq!(judged(&touched).as_deref(), Some(hash));
+        touched.insert(breakout::TABLE, 7);
+        assert_eq!(judged(&touched).as_deref(), Some("?"), "there, not its own");
+        assert!(with_touched(json.clone(), &touched).contains("theirs"));
+        // Not by a script for another table, nor by one that began before.
+        let script = breakout::delete_script(false);
+        written_anew(&mut touched, "delete table inet wanderlan-box\n", 8);
+        written_anew(
+            &mut touched,
+            "add element inet wanderlan-breakout a { 1 }",
+            8,
+        );
+        written_anew(&mut touched, &script, 7);
+        assert_eq!(touched.len(), 1);
+        written_anew(&mut touched, &script, 8);
+        assert!(touched.is_empty());
+        assert_eq!(judged(&touched).as_deref(), Some(hash));
+        assert_eq!(
+            with_touched("no json".into(), &[("a", 1)].into()),
+            "no json"
+        );
+    }
+
+    /// Every reconcile asks for the state, mostly from memory: after another
+    /// program took something out of the tables it is read again at once.
+    /// (The reconcile after a second `nft flush ruleset` within 5 s took the
+    /// tables for there, and they stayed away until the next.)
+    #[test]
+    fn what_is_remembered_of_the_tables_ends_with_a_change_of_another_program() {
+        let cli = LearnCli::default();
+        let changes = || CHANGES.load(Ordering::SeqCst);
+        cli.store(changes(), Some(LearnState::written(&table())));
+        assert!(cli.remembered().is_some());
+        // Another table of wanderlan is none of it.
+        forget(Some(&[crate::boxif::filter::TABLE].into()));
+        assert!(cli.remembered().is_some());
+        forget(Some(&[TABLE].into()));
+        assert!(cli.remembered().is_none());
+        // Nor may a write be trusted that began before the change.
+        let before = changes();
+        forget(None);
+        cli.store(before, None);
+        assert!(cli.remembered().is_none());
+        cli.store(changes(), None);
+        assert!(cli.remembered().is_some_and(|c| c.state.is_none()));
+    }
 
     fn table() -> LearnTable {
         LearnTable {

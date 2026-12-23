@@ -19,6 +19,7 @@ mod direct;
 mod events;
 mod fdb_guard;
 mod files;
+mod firewall;
 mod former;
 mod fwcheck;
 mod guard;

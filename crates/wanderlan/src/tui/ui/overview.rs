@@ -464,6 +464,15 @@ fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
             ),
         ));
     }
+    if let Some(problem) = &status.firewall_problem {
+        lines.push((
+            Weight::Warning,
+            Line::styled(
+                format!(" {}", wanderlan_core::api::sentence(problem)),
+                theme::warn(),
+            ),
+        ));
+    }
     // Sites added by hand: the identity their box offers waits for a user
     // to confirm it; one online without any came from before 1.5.2.
     for peer in status.peers.iter().filter(|p| p.offered_identity.is_some()) {

@@ -3416,6 +3416,11 @@ pub struct Status {
     /// cgroup programs); none where they are, or from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_problem: Option<String>,
+    /// The program that takes wanderlan's rules out of nftables again and
+    /// again, and which tables (none while no one does, or from an older
+    /// daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_problem: Option<String>,
 }
 
 /// The TCP congestion control of the box (`tcp_congestion`): the default

@@ -316,6 +316,7 @@ impl Controller {
                 tcp_congestion: crate::congestion::status(&self.network),
                 box_interfaces: Vec::new(),
                 guard_problem: crate::guard::problem(),
+                firewall_problem: crate::firewall::problem(),
             };
         };
         let desired = derived
@@ -792,6 +793,7 @@ impl Controller {
             tcp_congestion: crate::congestion::status(&self.network),
             box_interfaces: self.box_status(),
             guard_problem: crate::guard::problem(),
+            firewall_problem: crate::firewall::problem(),
         }
     }
 

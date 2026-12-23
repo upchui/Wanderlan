@@ -129,6 +129,9 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("other users of the box are not kept from the tunnels: {why}"),
         ));
     }
+    if let Some(problem) = &status.firewall_problem {
+        out.push(Problem::new(Warning, "firewall", problem.clone()));
+    }
     if !status.file_problems.is_empty() {
         out.push(Problem::new(
             Warning,

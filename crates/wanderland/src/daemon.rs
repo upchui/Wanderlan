@@ -633,6 +633,9 @@ struct Controller {
     /// What keeps local users from the tunnels and cannot, as told last
     /// ([`crate::guard::problem`]).
     guard_told: Option<String>,
+    /// The program that takes wanderlan's rules out of nftables again and
+    /// again, as told ([`crate::firewall::problem`]).
+    firewall_told: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
     /// does instead (see [`Self::follow_own_address`]).
     address_problem: Option<String>,
@@ -1083,6 +1086,9 @@ pub async fn run(args: Args) -> Result<()> {
     let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
     host.set_file_problems(problems);
+    // Before the first table is written: what another program takes out of
+    // them comes back at once.
+    tasks.push(("nftables watch", crate::firewall::spawn()));
     // One for the box: a new uplink makes every network reconcile.
     tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
     if let Some(hold) = &ack_hold {
@@ -1485,6 +1491,7 @@ impl Controller {
             applied_key: None,
             last_error: None,
             guard_told: None,
+            firewall_told: None,
             address_problem: None,
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
@@ -1648,6 +1655,7 @@ impl Controller {
         second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
+        let mut firewall = crate::firewall::looks();
         loop {
             let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
@@ -1664,6 +1672,8 @@ impl Controller {
                 // An interface or an address of the box changed (a new
                 // uplink, say): what follows from it, now.
                 Ok(()) = links.changed() => self.reconcile().await,
+                // Another program changed the firewall.
+                look = firewall.next() => self.firewall_changed(look).await,
                 _ = second.tick() => self.every_second().await,
                 () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
@@ -4895,6 +4905,19 @@ impl Controller {
         }
     }
 
+    /// Another program changed the firewall: the tables of the network come
+    /// back now, the guards of the lane relay after them (they are in a
+    /// table of the reconcile).
+    async fn firewall_changed(&mut self, look: crate::firewall::Look) {
+        if let Some(said) = look.said.as_deref().filter(|_| self.config.is_some()) {
+            self.events.change(said);
+        }
+        self.reconcile().await;
+        if let Some(relay) = self.relay.clone() {
+            relay.firewall_changed(look.taken).await;
+        }
+    }
+
     /// Tells a new reason why local users are not kept from the tunnels
     /// (a failed sweep, a port another user holds, ports not reserved), as a
     /// warning; the status has it ([`crate::guard::problem`]).
@@ -4909,6 +4932,14 @@ impl Controller {
             ));
         }
         self.guard_told = problem;
+        let problem = crate::firewall::problem();
+        if let Some(p) = problem
+            .as_ref()
+            .filter(|p| self.firewall_told.as_ref() != Some(*p))
+        {
+            self.events.warn(api::sentence(p));
+        }
+        self.firewall_told = problem;
     }
 
     /// The slots of the table of the compression

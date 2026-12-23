@@ -342,7 +342,7 @@ What it does is constants in
   may know it, and only this connection goes into a set of its own (`reset`)
   for a minute, by its addresses and ports; its next packet gets a TCP
   reset. A table that is gone (a `nft flush
-  ruleset`) is written again within half a minute. The maps are the
+  ruleset`) is [written again at once](#nftables-watch). The maps are the
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;
@@ -396,6 +396,16 @@ What it does is constants in
   `wl learn` with their sets `ep-<tunnel>` and gates, `wl fixed` for the
   source port) goes with the next reconcile, after the programs that do it
   now are in place;
+* <a id="nftables-watch"></a>a watch over all its nftables tables (`ip`
+  and `ip6 wanderlan`, `inet wanderlan-breakout`, `wanderlan-upnp`,
+  `wanderlan-fwcheck` and `wanderlan-strict`, and those of the box
+  interfaces, `wanderlan-box`): the kernel tells of every change of
+  nftables, and what another program takes out of them (`nft flush
+  ruleset`, a restart of `nftables.service`, a single rule) comes back at
+  once, not with the next look half a minute later. A program that does so
+  all the time is not raced: after six looks, 0.25 s apart at least, there
+  is one every 5 s, and the status names the program. One that does so
+  every 5 s or less often is answered at once each time;
 * with `shape` on an encrypted tunnel (see [The send
   limit](performance.md#the-send-limit)): a block at the end of the program
   on the way out of the network's WireGuard device and of each of its lane
