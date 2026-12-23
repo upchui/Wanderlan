@@ -5262,6 +5262,10 @@ impl Controller {
                     .map(|t| crate::fwcheck::Way {
                         tunnel: t.name.clone(),
                         server: t.peer,
+                        wireguard: desired.wireguard.iter().find_map(|w| {
+                            let peer = w.peer(t.peer)?;
+                            Some((w.name.clone(), peer.set.public_key))
+                        }),
                     }),
                 source,
                 check: b.check,

@@ -20,7 +20,19 @@
 //! is gone for a moment. So before it counts as refused, the test goes out
 //! once more and the server is asked whether it answers
 //! ([`crate::probe::Asker`]): where it does not, the test says nothing and
-//! the connection passes (unchecked).
+//! the connection passes (unchecked). The same where nothing came through
+//! the tunnel from it yet: the server answers beside it, and after a start
+//! before it carries. That something came does not say that the answers of
+//! the firewall do (after a start the server may send them for some seconds
+//! in the short form of the compression, for the run before): so no answer
+//! counts only from the first test that passed on, or [`PROOF`] after the
+//! tunnel carried first ([`Proof`]).
+//!
+//! A TCP connection that ran already when it came here (it began in the
+//! tunnel) may get no answer because the firewall knows it
+//! ([`wanderlan_core::fwcheck`]). Nothing is remembered then, and only that
+//! connection is reset; a new one to the same destination that comes
+//! meanwhile gets a test of its own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -38,10 +50,10 @@ use wanderlan_core::fwcheck::{
     ProbeKey, Put, VERDICTS_MAX, Verdict, VerdictKey,
 };
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::sys::SysResult;
 use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::fwcheck::{Conn, Logged, Nflog};
 use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::{SysResult, WgKey};
 
 use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
@@ -82,6 +94,49 @@ const FORGET_WAIT: Duration = Duration::from_secs(10);
 
 /// Why connections pass untested while the server is silent.
 const SERVER_SILENT: &str = "the server does not answer";
+/// The same after a start, before the tunnel carries.
+const TUNNEL_SILENT: &str = "nothing came through the tunnel from the server yet";
+
+/// The same a little longer: it carries, but no test passed yet.
+const UNPROVEN: &str = "no test through the tunnel to the server was answered yet";
+
+/// Whether `paused` is one of these three.
+fn is_silence(paused: Option<&str>) -> bool {
+    paused.is_some_and(|why| [SERVER_SILENT, TUNNEL_SILENT, UNPROVEN].contains(&why))
+}
+
+/// How long after a tunnel carried first (or again, after its server was
+/// silent) no answer to a test counts even if none passed: a firewall that
+/// lets nothing out has no longer.
+const PROOF: Duration = Duration::from_secs(10);
+
+/// From when on a test without an answer says something, by the server at
+/// the other end of its tunnel.
+#[derive(Debug, Default)]
+struct Proof(HashMap<SiteId, Instant>);
+
+impl Proof {
+    /// A test through the tunnel to `server` passed. (One that was refused
+    /// says less: a TCP reset comes where an ICMP message does not.)
+    fn passed(&mut self, server: SiteId, now: Instant) {
+        let from = self.0.entry(server).or_insert(now);
+        *from = now.min(*from);
+    }
+
+    /// `server` was asked and its tunnel looked at ([`answers`]).
+    fn asked(&mut self, server: SiteId, answer: Answered, now: Instant) {
+        if answer.is_ok() {
+            self.0.entry(server).or_insert(now + PROOF);
+        } else {
+            self.0.remove(&server);
+        }
+    }
+
+    /// Whether no answer to a test that began at `began` says something.
+    fn counts(&self, server: SiteId, began: Instant) -> bool {
+        self.0.get(&server).is_some_and(|from| began >= *from)
+    }
+}
 
 /// One breakout with the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +165,9 @@ pub struct Way {
     pub tunnel: String,
     /// The server at its other end.
     pub server: SiteId,
+    /// The WireGuard device it runs in, and the key of the server there;
+    /// `None`: it is not encrypted.
+    pub wireguard: Option<(String, WgKey)>,
 }
 
 /// The breakouts with the check of a network, from its controller.
@@ -299,6 +357,7 @@ struct Pending {
     gateway: [u8; 6],
     vid: u16,
     isn: u32,
+    began: Instant,
     resend: Option<Instant>,
     stage: Stage,
     /// The connections that wait for this verdict (none for a destination
@@ -314,6 +373,27 @@ impl Pending {
     fn answered_by(&self, answer: &ProbeAnswer) -> bool {
         answer.is_about(&self.key, self.isn)
             && index_of(&self.way.tunnel).is_ok_and(|index| index == answer.tunnel)
+    }
+
+    /// Its connections pass untested: why no answer to it says nothing.
+    fn unchecked(&self, why: &str) {
+        with_status(&self.router, |s| {
+            s.paused = Some(why.to_string());
+            if !self.again {
+                s.checked = s.checked.saturating_sub(1);
+                s.unchecked += 1;
+            }
+        });
+    }
+
+    /// Whether `verdict` says nothing about the destination: no answer to
+    /// the test of a connection that ran already, which the firewall may
+    /// know.
+    fn says_nothing(&self, verdict: &Verdict) -> bool {
+        *verdict == Verdict::Unanswered
+            && self.silent == CheckSilent::Block
+            && self.flow.running
+            && !self.again
     }
 }
 
@@ -354,20 +434,73 @@ impl Stage {
     }
 
     /// The stage after the server, asked at `asked`, answered within `rtt`
-    /// (`None`: did not); `Err`: the test says nothing. One that went out
-    /// after that waits for the next question.
-    fn heard(self, asked: Instant, rtt: Option<Duration>, now: Instant) -> Result<Self, ()> {
+    /// (`Err`: did not, why); `Err`: the test says nothing. One that went
+    /// out after that waits for the next question.
+    fn heard(self, asked: Instant, rtt: Answered, now: Instant) -> Result<Self, &'static str> {
         match (self, rtt) {
             (Self::Asking(sent), _) if sent > asked => Ok(self),
-            (Self::Asking(_), Some(rtt)) => Ok(Self::Last(now + rtt.max(LAST))),
-            (Self::Asking(_), None) => Err(()),
+            (Self::Asking(_), Ok(rtt)) => Ok(Self::Last(now + rtt.max(LAST))),
+            (Self::Asking(_), Err(why)) => Err(why),
             (other, _) => Ok(other),
         }
     }
 }
 
-/// The answer of a server: its round trip, `None`: none came.
-type Heard = (SiteId, Option<Duration>);
+/// The answer of a server: its round trip, or why a test into the tunnel to
+/// it says nothing.
+type Answered = Result<Duration, &'static str>;
+type Heard = (SiteId, Answered);
+
+/// Whether something came through the tunnel `way` from the server (a
+/// handshake of WireGuard counts). Where that cannot be told, it did.
+async fn carried(sys: &LinuxSystem, way: &Way) -> bool {
+    let Some((device, key)) = &way.wireguard else {
+        return true;
+    };
+    let counts = match index_of(device) {
+        Ok(index) => sys.net.wg_counts(index).await.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("{device}: {e}")),
+    };
+    match counts {
+        Ok(peers) => came_from(&peers, key),
+        Err(e) => {
+            debug!("breakout check: {e}");
+            true
+        }
+    }
+}
+
+/// Asks `server` whether it answers, and looks whether its tunnel (that of
+/// one of `targets`) carries ([`carried`]).
+fn answers(
+    asker: &Asker,
+    sys: &LinuxSystem,
+    targets: &[Target],
+    server: SiteId,
+) -> impl Future<Output = Answered> + use<> {
+    let (asker, sys) = (asker.clone(), sys.clone());
+    let mut ways = targets.iter().filter_map(|t| t.way.as_ref());
+    let way = ways.find(|w| w.server == server).cloned();
+    async move {
+        let carries = async {
+            match &way {
+                Some(way) => carried(&sys, way).await,
+                None => true,
+            }
+        };
+        match tokio::join!(asker.ask(server), carries) {
+            (None, _) => Err(SERVER_SILENT),
+            (Some(_), false) => Err(TUNNEL_SILENT),
+            (Some(rtt), true) => Ok(rtt),
+        }
+    }
+}
+
+/// Whether a WireGuard device whose peers received and sent this much (key,
+/// bytes from it, bytes to it) got anything from `key`.
+fn came_from(peers: &[(WgKey, u64, u64)], key: &WgKey) -> bool {
+    peers.iter().any(|(k, rx, _)| k == key && *rx > 0)
+}
 
 /// Who answered for the gateways of a breakout (its router, the setting
 /// they are from): by address; `None`: they could not be asked.
@@ -578,6 +711,7 @@ struct Check {
     heard: mpsc::UnboundedSender<Heard>,
     /// The servers asked whether they answer, and when.
     asking: HashMap<SiteId, Instant>,
+    proof: Proof,
     targets: Vec<Target>,
     /// The routers of the table as written, with their `check_remember`.
     written: Option<Vec<(String, u32)>>,
@@ -620,6 +754,7 @@ impl Check {
             asker,
             heard,
             asking: HashMap::new(),
+            proof: Proof::default(),
             targets: Vec::new(),
             written: None,
             table: Leftover::new(Table::Fast, wanted),
@@ -712,7 +847,7 @@ impl Check {
         for t in &self.targets {
             if t.way.as_ref().is_some_and(|w| self.reachable(w.server)) {
                 with_status(&t.router, |s| {
-                    if s.paused.as_deref() == Some(SERVER_SILENT) {
+                    if is_silence(s.paused.as_deref()) {
                         s.paused = None;
                     }
                 });
@@ -731,6 +866,21 @@ impl Check {
         if self.written.is_none() || self.reader.is_none() {
             let list = self.targets.clone();
             self.update(Targets { list }).await;
+        }
+        self.prove();
+    }
+
+    /// Asks the servers whose tunnel is not known to carry: the time until
+    /// no answer counts ([`PROOF`]) does not wait for the first test that
+    /// gets none.
+    fn prove(&mut self) {
+        let ways = self.targets.iter().filter_map(|t| t.way.as_ref());
+        let servers: BTreeSet<SiteId> = ways
+            .map(|w| w.server)
+            .filter(|s| !self.proof.0.contains_key(s))
+            .collect();
+        for server in servers {
+            self.ask(server);
         }
     }
 
@@ -773,6 +923,7 @@ impl Check {
             }
         }
         self.targets = list;
+        self.prove();
         self.follow_gateways();
         self.routers.clear();
         for t in &self.targets {
@@ -977,8 +1128,17 @@ impl Check {
         };
         let vk = flow.verdict_key();
         let conn = conn_of(&flow);
-        // A test of the same destination waits: this one waits with it.
-        if let Some(p) = self.pending.get_mut(&vk) {
+        // A test of the same destination waits: this one waits with it. But
+        // where that is made of a connection that ran already, no answer to
+        // it would say nothing about this new one, which gets its own (and
+        // the others wait for that).
+        let own = !again && !flow.running;
+        let before = (self.pending.get(&vk))
+            .filter(|p| own && p.flow.running && !p.again)
+            .map(|p| p.key);
+        if before.is_none()
+            && let Some(p) = self.pending.get_mut(&vk)
+        {
             if !again && p.conns.len() < CONNS {
                 p.conns.insert(conn);
             }
@@ -1054,6 +1214,14 @@ impl Check {
         };
         let isn = crate::random::bytes::<4>().map_or(0x5748_0000, u32::from_ne_bytes);
         let frame = fwcheck::probe_frame(&flow, device_mac, gateway, target.vid, ttl, isn);
+        let mut conns: HashSet<Conn> = (!again).then_some(conn).into_iter().collect();
+        if let Some(key) = before {
+            let _ = self.sys.check_probe_remove(&key);
+            if let Some(p) = self.pending.remove(&vk) {
+                conns.extend(p.conns);
+            }
+            with_status(&router, |s| s.checked = s.checked.saturating_sub(1));
+        }
         if let Err(e) = self.sys.check_probe_add(&flow.key) {
             debug!("breakout check: {e}");
             unchecked();
@@ -1076,9 +1244,10 @@ impl Check {
                 gateway,
                 vid: target.vid,
                 isn,
+                began: now,
                 resend: (RESEND_AFTER < wait).then(|| now + RESEND_AFTER),
                 stage: Stage::Waiting(now + wait),
-                conns: (!again).then_some(conn).into_iter().collect(),
+                conns,
                 again,
             },
         );
@@ -1093,7 +1262,7 @@ impl Check {
                     s.checked += 1;
                 }
                 // (Whether the server answers, its answers say.)
-                if s.paused.as_deref().is_some_and(|p| p != SERVER_SILENT) {
+                if !is_silence(s.paused.as_deref()) {
                     s.paused = None;
                 }
             }),
@@ -1155,7 +1324,11 @@ impl Check {
             let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
                 Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
-                    done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
+                    let verdict = fwcheck::verdict(p.mode, &p.key, &answer);
+                    if verdict == Verdict::Passed {
+                        self.proof.passed(p.way.server, now);
+                    }
+                    done.push((vk, verdict));
                     continue;
                 }
                 // Not to this test: it waits on, its entry anew (the
@@ -1189,6 +1362,7 @@ impl Check {
         }
         let mut script = Vec::new();
         let mut cuts = Vec::new();
+        let mut resets = Vec::new();
         for (vk, verdict) in done {
             let Some(p) = self.pending.remove(&vk) else {
                 continue;
@@ -1199,9 +1373,30 @@ impl Check {
             {
                 g.doubt(now);
             }
+            if verdict == Verdict::Unanswered
+                && p.silent == CheckSilent::Block
+                && !self.proof.counts(p.way.server, p.began)
+            {
+                p.unchecked(UNPROVEN);
+                continue;
+            }
             if p.mode == CheckMode::Destination && p.key.proto == fwcheck::PROTO_TCP {
                 let reset = fwcheck::reset_frame(&p.flow, p.device_mac, p.gateway, p.vid, p.isn);
                 let _ = rawframe::send_marked(&p.way.tunnel, &reset, PROBE_MARK);
+            }
+            if p.says_nothing(&verdict) {
+                info!(
+                    "Breakout check: {} to {} ({}) ran before it came to the breakout, and its test got no answer: reset, nothing is remembered",
+                    vk.device,
+                    vk.destination(),
+                    fwcheck::proto_name(vk.proto),
+                );
+                with_status(&p.router, |s| {
+                    s.checked = s.checked.saturating_sub(1);
+                    s.cut += p.conns.len() as u64;
+                });
+                resets.extend(p.conns);
+                continue;
             }
             let (allow, answer) = match &verdict {
                 Verdict::Passed => (true, None),
@@ -1213,7 +1408,7 @@ impl Check {
             };
             if verdict != Verdict::Unanswered {
                 with_status(&p.router, |s| {
-                    if s.paused.as_deref() == Some(SERVER_SILENT) {
+                    if is_silence(s.paused.as_deref()) {
                         s.paused = None;
                     }
                 });
@@ -1273,6 +1468,8 @@ impl Check {
         self.set_pending().await;
         // The elements first: what the cut sends anew meets the block.
         put_verdicts(&script).await;
+        reset(&resets).await;
+        cuts.extend(resets);
         if !cuts.is_empty() {
             cut(cuts).await;
         }
@@ -1284,20 +1481,22 @@ impl Check {
             return;
         }
         self.asking.insert(server, Instant::now());
-        let (asker, heard) = (self.asker.clone(), self.heard.clone());
+        let answers = answers(&self.asker, &self.sys, &self.targets, server);
+        let heard = self.heard.clone();
         tokio::spawn(async move {
-            let rtt = asker.ask(server).await;
-            let _ = heard.send((server, rtt));
+            let _ = heard.send((server, answers.await));
         });
     }
 
-    /// `server` answered within `rtt`, or (`None`) did not: then the tests
-    /// that wait for it say nothing, and their connections pass.
-    async fn heard(&mut self, server: SiteId, rtt: Option<Duration>) {
+    /// `server` answered within a round trip, or (`Err`) a test into the
+    /// tunnel to it says nothing: then those that wait for it say none, and
+    /// their connections pass.
+    async fn heard(&mut self, server: SiteId, rtt: Answered) {
         let Some(asked) = self.asking.remove(&server) else {
             return;
         };
         let now = Instant::now();
+        self.proof.asked(server, rtt, now);
         let mut silent = Vec::new();
         let mut more = false;
         for (vk, p) in &mut self.pending {
@@ -1306,22 +1505,16 @@ impl Check {
             }
             match p.stage.heard(asked, rtt, now) {
                 Ok(stage) => p.stage = stage,
-                Err(()) => silent.push(*vk),
+                Err(why) => silent.push((*vk, why)),
             }
             more |= matches!(p.stage, Stage::Asking(sent) if sent > asked);
         }
-        for vk in silent {
+        for (vk, why) in silent {
             let Some(p) = self.pending.remove(&vk) else {
                 continue;
             };
             let _ = self.sys.check_probe_remove(&p.key);
-            with_status(&p.router, |s| {
-                s.paused = Some(SERVER_SILENT.to_string());
-                if !p.again {
-                    s.checked = s.checked.saturating_sub(1);
-                    s.unchecked += 1;
-                }
-            });
+            p.unchecked(why);
         }
         if more {
             self.ask(server);
@@ -1479,6 +1672,29 @@ async fn put_verdicts(script: &[(VerdictKey, Put, u32)]) {
     }
 }
 
+/// Has the table reset `conns` when their next packets come ([`cut`] makes
+/// them come through it).
+async fn reset(conns: &[Conn]) {
+    if conns.is_empty() {
+        return;
+    }
+    let keys: Vec<ProbeKey> = conns
+        .iter()
+        .map(|c| ProbeKey {
+            family: fwcheck::family_of(c.src),
+            proto: c.proto,
+            device_port: c.sport,
+            remote_port: c.dport,
+            device: c.src,
+            remote: c.dst,
+        })
+        .collect();
+    let script = fwcheck::reset_script(&keys);
+    if let Err(e) = wanderlan_core::sys::fwcheck::apply_verdicts(&script).await {
+        warn!("breakout check: {e}");
+    }
+}
+
 /// Cuts `conns` (off the runtime's threads).
 async fn cut(conns: Vec<Conn>) {
     let n = conns.len();
@@ -1627,24 +1843,27 @@ mod tests {
         assert_eq!(waiting.due(CheckSilent::Block, later(1000)), Due::Ask);
         let asking = Stage::Asking(later(1000));
         assert_eq!(asking.due(CheckSilent::Block, later(9000)), Due::No);
-        // The server does not answer either: the test says nothing.
-        assert_eq!(asking.heard(later(1000), None, later(3000)), Err(()));
+        // The server does not answer either, or nothing came through the
+        // tunnel from it yet: the test says nothing.
+        for why in [SERVER_SILENT, TUNNEL_SILENT] {
+            assert_eq!(asking.heard(later(1000), Err(why), later(3000)), Err(why));
+        }
         // It does: the test has a little longer, at least the round trip.
         let rtt = Duration::from_millis(20);
-        let last = asking.heard(later(1000), Some(rtt), later(1020));
+        let last = asking.heard(later(1000), Ok(rtt), later(1020));
         assert_eq!(last, Ok(Stage::Last(later(1120))));
         let last = Stage::Last(later(1120));
         assert_eq!(last.due(CheckSilent::Block, later(1119)), Due::No);
         assert_eq!(last.due(CheckSilent::Block, later(1120)), Due::Unanswered);
         let slow = Duration::from_millis(600);
         assert_eq!(
-            asking.heard(later(1000), Some(slow), later(1600)),
+            asking.heard(later(1000), Ok(slow), later(1600)),
             Ok(Stage::Last(later(2200)))
         );
         // A test that went out after the server was asked waits for the
         // next answer, whatever this one was; one that still waits for its
         // own answer does not care.
-        for rtt in [None, Some(rtt)] {
+        for rtt in [Err(SERVER_SILENT), Ok(rtt)] {
             assert_eq!(asking.heard(later(990), rtt, later(1020)), Ok(asking));
             assert_eq!(waiting.heard(later(990), rtt, later(1020)), Ok(waiting));
         }
@@ -1673,11 +1892,13 @@ mod tests {
             way: Way {
                 tunnel: "lo".into(),
                 server: SiteId::from_bytes([1; 32]),
+                wireguard: None,
             },
             device_mac: [2, 0, 0, 0, 0, 3],
             gateway: [2, 0, 0, 0, 0, 1],
             vid: 20,
             isn: 7,
+            began: Instant::now(),
             resend: None,
             stage: Stage::Waiting(Instant::now()),
             conns: HashSet::new(),
@@ -1705,6 +1926,60 @@ mod tests {
             ..answer
         };
         assert!(!test.answered_by(&elsewhere), "another tunnel");
+        // (Without its flags it is no SYN: a connection that ran already.)
+        assert!(test.flow.running);
+        assert!(test.says_nothing(&Verdict::Unanswered));
+        assert!(!test.says_nothing(&Verdict::Refused("tcp reset".into())));
+        assert!(!test.says_nothing(&Verdict::Passed));
+        // About a new connection no answer says something, and so it does
+        // about a destination that is blocked already.
+        let mut new = test;
+        new.flow.running = false;
+        assert!(!new.says_nothing(&Verdict::Unanswered));
+        (new.flow.running, new.again) = (true, true);
+        assert!(!new.says_nothing(&Verdict::Unanswered));
+        // Where no answer lets it pass, it passes.
+        (new.again, new.silent) = (false, CheckSilent::Allow);
+        assert!(!new.says_nothing(&Verdict::Unanswered));
+    }
+
+    #[test]
+    fn no_answer_counts_once_a_test_passed_or_the_tunnel_carries_for_a_while() {
+        let start = Instant::now();
+        let later = |ms| start + Duration::from_millis(ms);
+        let (server, other) = (SiteId::from_bytes([1; 32]), SiteId::from_bytes([2; 32]));
+        let mut proof = Proof::default();
+        let rtt = Ok(Duration::from_millis(20));
+        assert!(!proof.counts(server, later(0)), "never heard of");
+        proof.asked(server, Err(TUNNEL_SILENT), later(0));
+        assert!(!proof.counts(server, later(60_000)));
+        // It carries: a while after that, however often it is asked.
+        proof.asked(server, rtt, later(1000));
+        proof.asked(server, rtt, later(9000));
+        assert!(!proof.counts(server, later(10_999)));
+        assert!(proof.counts(server, later(11_000)));
+        assert!(!proof.counts(other, later(11_000)));
+        // A test passed: those that begin from then on, not one before (its
+        // answer went the way of the others).
+        proof.passed(server, later(3000));
+        assert!(!proof.counts(server, later(2999)));
+        assert!(proof.counts(server, later(3000)));
+        proof.passed(server, later(5000));
+        assert!(proof.counts(server, later(3000)), "it counted already");
+        // The server is silent (it starts anew): from the beginning.
+        proof.asked(server, Err(SERVER_SILENT), later(20_000));
+        assert!(!proof.counts(server, later(25_000)));
+        proof.asked(server, rtt, later(26_000));
+        assert!(!proof.counts(server, later(35_999)));
+        assert!(proof.counts(server, later(36_000)));
+    }
+
+    #[test]
+    fn a_tunnel_carries_once_something_came_from_the_server() {
+        let (server, other) = ([1; 32], [2; 32]);
+        assert!(!came_from(&[], &server), "no such peer yet");
+        assert!(!came_from(&[(server, 0, 148), (other, 92, 148)], &server));
+        assert!(came_from(&[(other, 0, 0), (server, 92, 148)], &server));
     }
 
     /// The breakouts of two networks of the box have routers of the same

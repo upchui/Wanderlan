@@ -38,8 +38,8 @@ use wanderlan_core::sys::nfqueue::{Held, Judge, Queue, Verdict as Give, taken as
 
 use super::hold::{Arrived, Due, Hold, TOTAL_PACKETS, Times};
 use super::{
-    Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway, index_of, recv_found,
-    set_share, sleep_until, statuses, with_status,
+    Answered, Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway, index_of,
+    recv_found, set_share, sleep_until, statuses, with_status,
 };
 use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
@@ -407,9 +407,9 @@ pub(super) struct Strict {
     /// The closed breakouts: why, and since when.
     shut: HashMap<u16, (Shut, Instant, u64)>,
     renewed: Option<Instant>,
-    /// Servers that did not answer a question; those being asked, since
-    /// when.
-    away: HashSet<SiteId>,
+    /// Servers that did not answer a question, or whose tunnel does not
+    /// carry yet (why); those being asked, since when.
+    away: HashMap<SiteId, &'static str>,
     asking: HashMap<SiteId, Instant>,
     asked: HashMap<SiteId, Instant>,
     /// When they were heard of last: an answer of their own, or one to a
@@ -469,7 +469,7 @@ impl Strict {
             remembered: Remembered::default(),
             shut: HashMap::new(),
             renewed: None,
-            away: HashSet::new(),
+            away: HashMap::new(),
             asking: HashMap::new(),
             asked: HashMap::new(),
             spoke: HashMap::new(),
@@ -818,7 +818,10 @@ impl Strict {
                 continue;
             }
             let addresses = g.ask();
-            let there = |w: &Way| !self.away.contains(&w.server);
+            // (Also while the tunnel does not carry yet: the first answer
+            // shows that it does.)
+            let away = |w: &Way| self.away.get(&w.server).copied();
+            let there = |w: &Way| away(w).is_none_or(|why| why == super::TUNNEL_SILENT);
             let Some(way) = t.way.clone().filter(there) else {
                 g.heard(None, now);
                 continue;
@@ -1287,27 +1290,33 @@ impl Strict {
         let now = Instant::now();
         self.asking.insert(server, now);
         self.asked.insert(server, now);
-        let (asker, heard) = (self.asker.clone(), self.heard.clone());
+        let answers = super::answers(&self.asker, &self.sys, &self.targets, server);
+        let heard = self.heard.clone();
         tokio::spawn(async move {
-            let rtt = asker.ask(server).await;
-            let _ = heard.send((server, rtt));
+            let _ = heard.send((server, answers.await));
         });
     }
 
-    /// `server` answered, or (`None`) did not.
-    fn heard(&mut self, server: SiteId, rtt: Option<Duration>) {
+    /// `server` answered, or (`Err`) a test into the tunnel to it says
+    /// nothing.
+    fn heard(&mut self, server: SiteId, rtt: Answered) {
         let Some(asked) = self.asking.remove(&server) else {
             return;
         };
-        if rtt.is_some() {
-            self.spoke(server, Some(asked));
-            // Tests that went out after the question want to know as well.
-            let of = self.behind(server);
-            if self.hold.unheard(|id| of.contains(&id)) {
-                self.ask(server);
+        match rtt {
+            Ok(_) => {
+                self.spoke(server, Some(asked));
+                // Tests that went out after the question want to know as
+                // well.
+                let of = self.behind(server);
+                if self.hold.unheard(|id| of.contains(&id)) {
+                    self.ask(server);
+                }
             }
-        } else if self.spoke.get(&server).is_none_or(|at| *at < asked) {
-            self.away.insert(server);
+            Err(why) if self.spoke.get(&server).is_none_or(|at| *at < asked) => {
+                self.away.insert(server, why);
+            }
+            Err(_) => {}
         }
         self.doors();
         self.send_tests();
@@ -1323,8 +1332,8 @@ impl Strict {
                 "no tunnel to the server carries the VLAN".into(),
             ));
         };
-        if self.away.contains(&way.server) {
-            return Some(Shut::ServerAway(super::SERVER_SILENT.into()));
+        if let Some(why) = self.away.get(&way.server) {
+            return Some(Shut::ServerAway((*why).into()));
         }
         if let Some((until, why)) = self.tunnel_down.get(&t.id) {
             if now < *until || !is_up(&way.tunnel) {
@@ -1424,7 +1433,7 @@ impl Strict {
                 .asked
                 .get(&server)
                 .is_some_and(|at| now < *at + Duration::from_secs(5));
-            if self.away.contains(&server) || (silent && !lately) {
+            if self.away.contains_key(&server) || (silent && !lately) {
                 self.ask(server);
             }
         }

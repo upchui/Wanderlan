@@ -296,6 +296,13 @@ pub fn wlr_name(k: u8) -> String {
     format!("wlr{k}")
 }
 
+/// True for the name of a relay veth in the box's namespace
+/// ([`wlr_name`]).
+pub fn is_wlr_name(name: &str) -> bool {
+    name.strip_prefix("wlr")
+        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The name of its peer in the relay's namespace.
 pub fn rv_name(k: u8) -> String {
     format!("rv{k}")
@@ -1816,6 +1823,10 @@ mod tests {
         assert_eq!(wlr[0] & 3, 2, "locally administered, unicast");
         assert!(!crate::desired::is_owner_alias(Some(VETH_ALIAS)));
         assert!(!crate::topology::is_tunnel_name(&wlr_name(0)));
+        assert!((0..VETHS_MAX).all(|k| is_wlr_name(&wlr_name(k))));
+        for name in ["wlr", "wlrest", "wlr0x", "wlp3s0", "rv0"] {
+            assert!(!is_wlr_name(name), "{name}");
+        }
     }
 
     #[test]
