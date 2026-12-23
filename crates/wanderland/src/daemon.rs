@@ -20,7 +20,7 @@ mod status;
 mod sync;
 mod taken;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -232,6 +232,14 @@ pub enum Input {
     /// The exchange over an invitation code failed after this site
     /// answered: a wrong code (or a box that gave up), counted as one.
     JoinFailed {
+        /// Source address of the connection.
+        from: IpAddr,
+    },
+    /// A peer whose identity this site knows asked in the channel, which
+    /// proved its identity.
+    Channel {
+        /// Its identity.
+        id: SiteId,
         /// Source address of the connection.
         from: IpAddr,
     },
@@ -711,8 +719,11 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
-    /// Wrong invitation codes by where they came from ([`join_source`]).
-    join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
+    /// The join attempts that did not prove their code, by the network
+    /// they came from ([`join::attempts`]).
+    join_attempts: crate::rate::SourceLimits,
+    /// The exchanges over a code from everywhere ([`join::exchanges`]).
+    join_exchanges: crate::rate::Buckets<()>,
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
@@ -737,6 +748,12 @@ struct Controller {
     /// Where the control traffic of the clients comes from (confirmed by a
     /// challenge): the address their tunnel packets must come from too.
     control_endpoints: BTreeMap<SiteId, SocketAddr>,
+    /// Where the channels of the peers came from last (the handshake proved
+    /// their identity), and the addresses of the endpoints WireGuard
+    /// learned for them: their probes from there are challenged first
+    /// ([`probe::Vouched`]).
+    channel_from: BTreeMap<SiteId, IpAddr>,
+    wg_endpoints: BTreeMap<SiteId, IpAddr>,
     /// When to read the learned tunnel endpoints of the clients next.
     learn_next: Instant,
     /// When the last keepalive came from the endpoint each client uses
@@ -1488,7 +1505,8 @@ impl Controller {
             reload_wanted: false,
             generation: 0,
             invites,
-            join_failures: BTreeMap::new(),
+            join_attempts: join::attempts(),
+            join_exchanges: join::exchanges(),
             join_refused: (None, 0),
             joining: false,
             last_repeated: None,
@@ -1498,6 +1516,8 @@ impl Controller {
             keyring: None,
             peer_keys: BTreeMap::new(),
             control_endpoints: BTreeMap::new(),
+            channel_from: BTreeMap::new(),
+            wg_endpoints: BTreeMap::new(),
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
@@ -1729,15 +1749,6 @@ async fn remove_network(
 /// Warnings about wrong invitation codes come at most this often (with how
 /// many came since).
 const JOIN_WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// Where wrong invitation codes are counted: by address, an IPv6 address by
-/// its /64 (one host may have all of it).
-fn join_source(from: IpAddr) -> IpAddr {
-    match from.to_canonical() {
-        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
-}
 
 impl Controller {
     /// A join with a wrong invitation code from `from`: a warning, at most
@@ -3672,7 +3683,8 @@ impl Controller {
             } => {
                 let _ = reply.send(self.join_code(from, selector));
             }
-            Input::JoinFailed { from } => self.join_wrong(from),
+            Input::JoinFailed { from } => self.join_failed(from),
+            Input::Channel { id, from } => self.channel_seen(id, from),
             Input::JoinAnswer {
                 params,
                 result,
@@ -4230,23 +4242,37 @@ impl Controller {
         );
     }
 
+    /// A peer with the identity `id` asked in the channel from `from`.
+    fn channel_seen(&mut self, id: SiteId, from: IpAddr) {
+        let from = from.to_canonical();
+        let peer = self.peer_keys.iter().find(|(_, k)| k.id == id);
+        if let Some((peer, _)) = peer
+            && self.channel_from.insert(*peer, from) != Some(from)
+        {
+            self.publish();
+        }
+    }
+
     /// A direct peer sends the probes of an older version, in the clear
     /// (`version`: the one they say it runs, where this site could read
     /// it): they are never answered, so the sync and the tunnels with it
-    /// stay stopped. Said once (again only with another version), and kept
-    /// for the status, where the problems name it.
+    /// stay stopped. Said once (again only with another version), and a
+    /// version read kept for the status, where the problems name it. A
+    /// probe that says none proves nothing (anyone may send it from the
+    /// address of the peer): it is said, but never taken for the version
+    /// of the peer.
     fn peer_older(&mut self, peer: SiteId, version: Option<String>) {
-        let version = version.unwrap_or_default();
-        let before = self.runtime.peer_versions.insert(peer, version.clone());
-        if before.as_ref() == Some(&version) {
-            return;
+        if let Some(version) = &version {
+            let before = self.runtime.peer_versions.insert(peer, version.clone());
+            if before.as_ref() == Some(version) {
+                return;
+            }
         }
         let label = self.peer_label(peer);
-        let theirs = if version.is_empty() {
-            "an older wanderlan".to_string()
-        } else {
-            format!("wanderlan {version}")
-        };
+        let theirs = version.map_or_else(
+            || "an older wanderlan".to_string(),
+            |version| format!("wanderlan {version}"),
+        );
         self.events.emit(
             Level::Warn,
             Some(&label),
@@ -7220,22 +7246,6 @@ mod tests {
     }
 
     #[test]
-    fn wrong_invitation_codes_count_per_ipv6_network() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(
-            join_source(ip("2001:db8:1:2:aaaa::1")),
-            join_source(ip("2001:db8:1:2:bbbb::7"))
-        );
-        assert_eq!(join_source(ip("2001:db8:1:2::1")), ip("2001:db8:1:2::"));
-        assert_ne!(
-            join_source(ip("2001:db8:1:2::1")),
-            join_source(ip("2001:db8:1:3::1"))
-        );
-        assert_eq!(join_source(ip("192.0.2.7")), ip("192.0.2.7"));
-        assert_eq!(join_source(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
-    }
-
-    #[test]
     fn a_file_without_ids_keeps_the_identities() {
         let text = "[network]\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\nid = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\n[site.b]\naddress = \"10.0.0.2\"\nid = \"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"\n";
         let old = config::parse_network(text).unwrap().network.unwrap();
@@ -7730,5 +7740,33 @@ mod tests {
         let status = ctl.breakout_status(&cfg, &lab, &[], &|_| true, &rates, &[]);
         assert!(status[0].ready);
         assert_eq!(status[0].rx_bps, 1000);
+    }
+}
+
+#[cfg(test)]
+mod older_tests {
+    use super::*;
+
+    /// Probes of an older version that say no version never make the
+    /// version of a peer empty: anyone may send them from its address.
+    #[tokio::test]
+    async fn older_probes_without_a_version_never_make_the_version_empty() {
+        let dir = std::env::temp_dir().join(format!("wl-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new("lab".into(), 'a', paths, &shared);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (known, unknown) = (SiteId::from_bytes([9; 32]), SiteId::from_bytes([10; 32]));
+        ctl.peer_version(known, "1.4.0 (e666b68)".into());
+        ctl.peer_older(known, None);
+        ctl.peer_older(unknown, None);
+        let version = |ctl: &Controller, peer| ctl.runtime.peer_versions.get(&peer).cloned();
+        assert_eq!(version(&ctl, known).as_deref(), Some("1.4.0 (e666b68)"));
+        assert_eq!(version(&ctl, unknown), None);
+        // One that says its version (with the tag of the peer's key) is
+        // told.
+        ctl.peer_older(unknown, Some("1.1.5 (c463aa1)".into()));
+        assert_eq!(version(&ctl, unknown).as_deref(), Some("1.1.5 (c463aa1)"));
     }
 }

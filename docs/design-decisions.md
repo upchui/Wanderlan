@@ -79,8 +79,9 @@
   network with its key and its signatures. The first two characters of the
   code go in the clear and choose the invitation (a site may have several
   open ones); the exchange runs over the whole code, and the 40 bits beyond
-  those two are plenty with one guess per attempt and 5 wrong codes per
-  minute and address.
+  those two are plenty with one guess per attempt and 5 attempts per
+  minute and address (an IPv6 /64; 20 per IPv6 /48) that do not prove the
+  code, each counted from its start.
 * <a id="one-family-per-network"></a>**One address family per network.** A site has one
   address in the transport network, IPv4 or IPv6, and both ends of every
   tunnel must have the same family: the servers share one, and the

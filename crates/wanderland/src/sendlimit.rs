@@ -518,7 +518,6 @@ struct Live {
     /// What had left, over the last moments (s, bytes).
     path: VecDeque<(f64, u64)>,
     asked: VecDeque<Asked>,
-    seq: u32,
     /// Since when it is busy, when the last answer came, and the devices
     /// that counted.
     busy: Option<f64>,
@@ -543,7 +542,6 @@ impl Live {
             passed: Passed::default(),
             path: VecDeque::new(),
             asked: VecDeque::new(),
-            seq: 0,
             busy: None,
             answered: None,
             set: None,
@@ -629,6 +627,10 @@ struct Core {
     written_at: f64,
     /// When the last answer went to each peer (ns).
     answers: BTreeMap<Key, u64>,
+    /// The number of the last question to any peer: one never comes twice
+    /// in a run, also where a tunnel is fed anew (an answer to a question
+    /// before matches none of its new ones).
+    seq: u32,
 }
 
 /// Seconds of the monotonic clock.
@@ -714,6 +716,7 @@ impl Core {
             kept,
             written_at: 0.0,
             answers: BTreeMap::new(),
+            seq: 0,
         }
     }
 
@@ -1083,8 +1086,8 @@ impl Core {
                 *here = read;
                 live.asked.clear();
             }
-            live.seq = live.seq.wrapping_add(1);
-            let seq = live.seq;
+            self.seq = self.seq.wrapping_add(1);
+            let seq = self.seq;
             let left = Arc::new(AtomicU64::new(0));
             let gone = maps.sent(live.limit.slot).unwrap_or_default();
             live.asked.push_back(Asked {

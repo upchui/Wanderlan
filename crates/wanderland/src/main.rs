@@ -34,6 +34,7 @@ mod pacer;
 mod perf;
 mod probe;
 mod random;
+mod rate;
 mod rawframe;
 mod reasm;
 mod relay;

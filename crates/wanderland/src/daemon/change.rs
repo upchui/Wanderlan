@@ -340,13 +340,15 @@ impl Controller {
         self.revisions.clear();
         self.flushes.clear();
         self.invites.clear();
-        self.join_failures.clear();
+        self.join_attempts = join::attempts();
+        self.join_exchanges = join::exchanges();
         self.reload_wanted = false;
         self.last_repeated = None;
         self.forward_drops.clear();
         // Where the clients are. (A fetch, a push or a join still running
         // answers into the flags; they stay.)
         self.control_endpoints.clear();
+        self.channel_from.clear();
         self.endpoint_seen.clear();
         // Nothing that ran before the start applies any more.
         self.direct_before = None;

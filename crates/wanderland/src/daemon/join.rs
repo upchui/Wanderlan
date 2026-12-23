@@ -14,6 +14,8 @@ use wanderlan_core::signed::{self, Records, Unit};
 use wanderlan_core::sync;
 
 use super::*;
+use crate::net::Prefix;
+use crate::rate::{Buckets, Rate, SourceLimits};
 
 /// How long a client that admits a new site waits for its server to take it
 /// (the joining site waits 30 s for the answer).
@@ -24,59 +26,88 @@ const JOIN_UPLINK_TIMEOUT: Duration = Duration::from_secs(20);
 const JOIN_TAKEOVER_RETRY: Duration = Duration::from_secs(30);
 /// How long a joining site retries while the inviting site is busy.
 const JOIN_BUSY_RETRY: Duration = Duration::from_secs(60);
-/// Wrong invitation codes allowed per address within [`JOIN_FAILURE_WINDOW`].
-const JOIN_MAX_FAILURES: usize = 5;
-/// Window for counting wrong invitation codes.
-const JOIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Join attempts that did not prove their code per minute at most from one
+/// source ([`Prefix::HOST`]: an IPv4 address, an IPv6 /64).
+const JOIN_ATTEMPTS: Rate = Rate::per_minute(5);
+/// The same from one IPv6 /48.
+const JOIN_ATTEMPTS_PER_SITE: Rate = Rate::per_minute(20);
+/// Sources whose join attempts are counted at most.
+const JOIN_SOURCES: usize = 4096;
+/// Why a join gets nothing beyond them.
+const TOO_MANY_ATTEMPTS: &str = "too many join attempts from this network; try again in a minute";
+/// Exchanges over a code that did not prove it per minute at most from
+/// everywhere together: each costs curve math. (A box with the code gets
+/// its exchange back, as its attempt.)
+const JOIN_EXCHANGES: Rate = Rate::per_minute(120);
+/// Why a join gets nothing beyond them.
+const TOO_MANY_EXCHANGES: &str = "too many join attempts right now; try again in a minute";
+
+/// The limits of the join attempts that did not prove their code. Each
+/// counts from its start, before any curve math, and a box with the code
+/// gets it back once the exchange proved it: attempts at once from one
+/// network get no more than one after the other.
+pub(super) fn attempts() -> SourceLimits {
+    SourceLimits::new(
+        &[
+            (Prefix::HOST, JOIN_ATTEMPTS),
+            (Prefix::SITE, JOIN_ATTEMPTS_PER_SITE),
+        ],
+        None,
+        JOIN_SOURCES,
+    )
+}
+
+/// The limit of the exchanges over a code from everywhere together
+/// ([`JOIN_EXCHANGES`]). Characters no open invitation begins with cost no
+/// curve math and do not count here (else they would keep every box out).
+pub(super) fn exchanges() -> Buckets<()> {
+    Buckets::new(JOIN_EXCHANGES, 1)
+}
 
 impl Controller {
-    /// True if `from` sent too many wrong invitation codes lately (the
-    /// addresses without recent ones are forgotten).
-    fn join_blocked(&mut self, from: IpAddr) -> bool {
-        let now = Instant::now();
-        self.join_failures.retain(|_, f| {
-            f.back()
-                .is_some_and(|t| now.duration_since(*t) <= JOIN_FAILURE_WINDOW)
-        });
-        let failures = self.join_failures.entry(join_source(from)).or_default();
-        while failures
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > JOIN_FAILURE_WINDOW)
-        {
-            failures.pop_front();
-        }
-        failures.len() >= JOIN_MAX_FAILURES
-    }
-
     /// A wrong invitation code from `from`: counted, and told.
     pub(super) fn join_wrong(&mut self, from: IpAddr) {
         let from = from.to_canonical();
-        self.join_failures
-            .entry(join_source(from))
-            .or_default()
-            .push_back(Instant::now());
+        self.join_attempts.take(from, std::time::Instant::now());
         self.wrong_invitation(from);
+    }
+
+    /// The exchange over the code of an attempt from `from` failed after
+    /// this site answered: a wrong code (or a box that gave up), counted
+    /// from its start ([`Self::join_code`]), and told.
+    pub(super) fn join_failed(&mut self, from: IpAddr) {
+        self.wrong_invitation(from.to_canonical());
     }
 
     /// A box at `from` begins to join with a code that begins with
     /// `chars`: the code of the invitation they choose, to run the exchange
     /// over, or why there is none (said in the clear). Checked before any
-    /// curve math: an address with too many wrong codes gets nothing, and
-    /// characters no open invitation begins with count as a wrong code.
+    /// curve math: a network with too many attempts that did not prove
+    /// their code gets nothing ([`attempts`]), the attempt counts from
+    /// here, and characters no open invitation begins with count as a
+    /// wrong code.
     pub(super) fn join_code(
         &mut self,
         from: IpAddr,
         chars: [u8; wanderlan_core::channel::SELECTOR_LEN],
     ) -> Result<String, String> {
         let from = from.to_canonical();
-        if self.join_blocked(from) {
-            return Err("too many wrong invitation codes from this address; wait a minute".into());
+        let now = std::time::Instant::now();
+        if !self.join_attempts.allows(from, now) {
+            return Err(TOO_MANY_ATTEMPTS.into());
         }
         if self.confirmed.is_none() {
             return Err("this site is not part of a network".into());
         }
         match self.invites.chosen(chars, now_secs()) {
-            crate::invites::Chosen::One(invite) => Ok(invite.code.clone()),
+            // (Given back once the exchange proves the code, see `admit`.)
+            crate::invites::Chosen::One(invite) => {
+                if !self.join_exchanges.take((), now) {
+                    return Err(TOO_MANY_EXCHANGES.into());
+                }
+                self.join_attempts.take(from, now);
+                Ok(invite.code.clone())
+            }
             crate::invites::Chosen::None => {
                 self.join_wrong(from);
                 Err("unknown, expired or already used invitation code".into())
@@ -93,19 +124,18 @@ impl Controller {
     /// answers probes, or rolled back after `commit_timeout`.
     ///
     /// The connection proved that the joining box holds the code and the
-    /// key of `request.id` (see [`crate::sync_net`]).
+    /// key of `request.id` (see [`crate::sync_net`]): its attempt does not
+    /// count (also where the answer is busy, or to try again).
     pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
         let from = from.to_canonical();
         let error = |message: String| JoinReply::Error { message };
-        if self.join_blocked(from) {
-            return error(
-                "too many wrong invitation codes from this address; wait a minute".into(),
-            );
-        }
+        let now = std::time::Instant::now();
+        self.join_attempts.give_back(from, now);
+        self.join_exchanges.give_back((), now);
         if let Some(why) = join::protocol_error(request.protocol) {
             return error(format!(
                 "this site (wanderland {}): {why}",
-                wanderlan_core::version_line()
+                wanderlan_core::release(wanderlan_core::version_line())
             ));
         }
         let Some(confirmed) = self.confirmed.clone() else {
@@ -299,7 +329,7 @@ impl Controller {
                 site: admission.name,
                 via,
                 network,
-                version: Some(wanderlan_core::version_line().into()),
+                version: Some(wanderlan_core::release(wanderlan_core::version_line()).into()),
             };
         }
         // The new site gets its view of the network only, in the form every
@@ -376,7 +406,7 @@ impl Controller {
                     site,
                     via,
                     network,
-                    version: Some(wanderlan_core::version_line().into()),
+                    version: Some(wanderlan_core::release(wanderlan_core::version_line()).into()),
                 }
             }
             Err(e) => error(format!("cannot add the site here: {}", e.message)),
@@ -516,13 +546,20 @@ impl Controller {
             proof: None,
             takeover: None,
         };
+        // What the probes of this box say the site there runs (a box that
+        // joins again knows it).
+        let version = self
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.network.sites.iter().find(|s| s.address == target.ip()))
+            .and_then(|s| self.runtime.peer_versions.get(&s.id).cloned());
         let inputs = self.inputs.clone();
         let mut request = request;
         tokio::spawn(async move {
             let start = Instant::now();
             let mut proved = false;
             let result = loop {
-                match sync_net::join(target, &identity, &request).await {
+                match sync_net::join(target, &identity, &request, version.as_deref()).await {
                     // The box would take over the entry of another identity:
                     // its consent, with its key (once).
                     Ok((
@@ -785,4 +822,109 @@ fn inviter_named(answer: &JoinReply, inviter: SiteId, me: SiteId) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use wanderlan_core::api::SiteRules;
+    use wanderlan_core::config::Loaded;
+
+    use super::*;
+
+    /// The daemon of a site alone in its network, with one invitation: its
+    /// code and its first characters.
+    fn inviting(
+        test: &str,
+    ) -> (
+        Controller,
+        String,
+        [u8; wanderlan_core::channel::SELECTOR_LEN],
+    ) {
+        let dir = std::env::temp_dir().join(format!("wl-join-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let id = paths.create_identity().unwrap().id();
+        let text = format!(
+            "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\nid = \"{id}\"\naddress = \"192.0.2.1\"\n"
+        );
+        let cfg = match config::load(&text, "self = \"s\"\ntrunk = \"eth1\"\n").map(|o| o.loaded) {
+            Ok(Loaded::Configured(cfg)) => cfg,
+            other => panic!("not a configuration: {other:?}"),
+        };
+        paths.write_files(&cfg).unwrap();
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new(
+            api::DEFAULT_NETWORK.into(),
+            topology::DEFAULT_TAG,
+            paths,
+            &shared,
+        );
+        ctl.startup();
+        let _ = std::fs::remove_dir_all(&dir);
+        let invite = ctl
+            .invites
+            .create(now_secs(), SiteRules::default(), 3600)
+            .unwrap();
+        let chars = wanderlan_core::channel::selector(&invite.code).unwrap();
+        (ctl, invite.code, chars)
+    }
+
+    /// An exchange over the code counts from its start: exchanges that run
+    /// at once from one address get no more than wrong codes would.
+    #[tokio::test]
+    async fn join_attempts_count_from_the_start_of_the_exchange() {
+        let (mut ctl, _, chars) = inviting("start");
+        let from = IpAddr::from([198, 51, 100, 7]);
+        for _ in 0..5 {
+            assert!(ctl.join_code(from, chars).is_ok());
+        }
+        assert_eq!(
+            ctl.join_code(from, chars),
+            Err("too many join attempts from this network; try again in a minute".into())
+        );
+    }
+
+    /// Join attempts from many networks together count against a limit for
+    /// all of them: each costs curve math.
+    #[tokio::test]
+    async fn join_attempts_from_many_networks_have_a_limit_together() {
+        let (mut ctl, _, chars) = inviting("all");
+        let from = |i: u16| IpAddr::from([0x2001, 0xdb8, i, 0, 0, 0, 0, 1]);
+        let taken = (0..200)
+            .filter(|i| ctl.join_code(from(*i), chars).is_ok())
+            .count();
+        assert_eq!(taken, 120);
+        assert_eq!(
+            ctl.join_code(from(300), chars),
+            Err("too many join attempts right now; try again in a minute".into())
+        );
+    }
+
+    /// A box whose exchange proved the code gets its attempt back, also
+    /// where the answer is no.
+    #[tokio::test]
+    async fn an_attempt_that_proved_the_code_does_not_count() {
+        let (mut ctl, code, chars) = inviting("proved");
+        let from = IpAddr::from([198, 51, 100, 7]);
+        for _ in 0..5 {
+            assert!(ctl.join_code(from, chars).is_ok());
+        }
+        assert!(ctl.join_code(from, chars).is_err());
+        let request = JoinRequest {
+            protocol: wanderlan_core::join::PROTOCOL,
+            code,
+            name: "x".into(),
+            name_is_default: false,
+            version: "1.4.1".into(),
+            id: String::new(),
+            proof: None,
+            takeover: None,
+        };
+        assert!(matches!(
+            ctl.admit(from, request).await,
+            JoinReply::Error { .. }
+        ));
+        assert!(ctl.join_code(from, chars).is_ok());
+        assert!(ctl.join_code(from, chars).is_err());
+    }
 }

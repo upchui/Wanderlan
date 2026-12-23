@@ -151,7 +151,6 @@ where
         }
     }
     let (sealer, opener, remote) = handshake.finish()?;
-    // (A peer whose key is no identity has no `remote` above.)
     if let Some(check) = check.take() {
         check(remote)?;
     }

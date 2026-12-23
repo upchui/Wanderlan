@@ -109,13 +109,14 @@ pub fn verify(public: &[u8; 32], message: &[&[u8]], signature: &Signature) -> bo
 }
 
 /// True if `public` is a key a box can hold: an X25519 public key below the
-/// field prime whose Edwards point is not of small order (anyone could sign
-/// for such a point, and it gives no tunnel keys).
+/// field prime whose Edwards point is in the subgroup of prime order. A
+/// point of small order would let anyone sign and gives no tunnel keys; one
+/// with a torsion part is an alias of another key.
 pub fn is_key(public: &[u8; 32]) -> bool {
     canonical(public)
         && MontgomeryPoint(*public)
             .to_edwards(0)
-            .is_some_and(|p| !p.is_small_order())
+            .is_some_and(|p| !p.is_small_order() && p.is_torsion_free())
 }
 
 #[cfg(test)]
@@ -230,5 +231,19 @@ mod tests {
         }));
         assert!(!verify(&[0xff; 32], &[b"x"], &sig));
         assert!(!verify(&[0; 32], &[b"x"], &sig));
+    }
+
+    /// A key with a torsion part is no identity: X25519 drops that part,
+    /// so the holder of one key could pass for up to eight sites.
+    #[test]
+    fn a_key_with_a_torsion_part_is_no_identity() {
+        use curve25519_dalek::constants::EIGHT_TORSION;
+        let me = Identity::from_secret([7; 32]);
+        let point = MontgomeryPoint(*me.id().as_bytes()).to_edwards(0).unwrap();
+        assert!(is_key(&point.to_montgomery().to_bytes()));
+        for torsion in &EIGHT_TORSION[1..] {
+            let mixed = (point + torsion).to_montgomery().to_bytes();
+            assert!(!is_key(&mixed), "{mixed:02x?}");
+        }
     }
 }

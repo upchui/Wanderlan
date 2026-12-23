@@ -1272,16 +1272,12 @@ impl Controller {
         TakeOver::Refused(reason)
     }
 
-    /// `error` of an exchange with `peer`, with the version its probes say
-    /// it runs where it closed the connection at the start of the
-    /// encrypted exchange (an older version, see [`sync_net::OLDER`]).
+    /// `error` of an exchange with `peer`, which says that it runs an older
+    /// version where it closed the connection at once and its probes say so
+    /// ([`sync_net::with_version`]).
     pub(super) fn with_version(&self, peer: SiteId, error: String) -> String {
-        match self.runtime.peer_versions.get(&peer) {
-            Some(version) if !version.is_empty() && error.ends_with(sync_net::OLDER) => {
-                format!("{error} ({version})")
-            }
-            _ => error,
-        }
+        let version = self.runtime.peer_versions.get(&peer);
+        sync_net::with_version(error, version.map(String::as_str))
     }
 
     /// The uplink answered the push of this site's network.

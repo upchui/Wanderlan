@@ -1046,6 +1046,10 @@ impl Controller {
         ) else {
             self.wg_ready.clear();
             self.wg_watch.feed(&[]);
+            if !self.wg_endpoints.is_empty() {
+                self.wg_endpoints.clear();
+                self.publish();
+            }
             if let Some(relay) = &self.relay {
                 relay.feed(&self.network, None);
             }
@@ -1125,6 +1129,19 @@ impl Controller {
             });
         }
         self.wg_ready = ready;
+        // Where WireGuard found the peers (their handshakes prove their
+        // keys): their probes from there are challenged first.
+        let endpoints: BTreeMap<SiteId, std::net::IpAddr> = seen
+            .iter()
+            .filter_map(|s| {
+                let at = s.wg.endpoint.as_deref()?.parse::<std::net::SocketAddr>();
+                Some((s.peer, at.ok()?.ip().to_canonical()))
+            })
+            .collect();
+        if endpoints != self.wg_endpoints {
+            self.wg_endpoints = endpoints;
+            self.publish();
+        }
         for news in self.wg_watch.feed(&seen) {
             let level = if news.warn { Level::Warn } else { Level::Info };
             self.events.emit(level, Some(&news.peer), news.text);

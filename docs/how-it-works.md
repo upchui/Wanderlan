@@ -502,7 +502,14 @@ the version of wanderlan it runs (the status shows it per neighbour and
 warns where one runs another version). An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
-is asked there and answers its server from there.
+is asked there and answers its server from there. A copy of a request may
+come from anywhere: a server challenges a client at once where its
+requests come from, with a probe no larger than the request (at most once
+a second per address, and four times a second per client at addresses
+that do not vouch for it; the endpoint WireGuard learned for it and the
+source of its last channel do), and tests its tunnel only where it
+answered. Once a neighbour answered a probe, only the requests of the run
+of its daemon that answered count (its answers carry a tag of the run).
 
 A neighbour whose identity a site does not know yet (a site written by
 hand with its name, until the sites have exchanged their claims; one that
@@ -522,7 +529,20 @@ of a neighbour, it sends it requests with a tag only; a request with a
 tag of a neighbour whose identity the receiver does not know yet is
 answered with the keys of the identity it claims, and of it too only what
 it announces counts (anyone may send one from the neighbour's address,
-with a key of its own).
+with a key of its own). The keys of a new claimed identity cost curve
+math: a site derives them at most 8 times a second per network of the
+source (an IPv4 /24, an IPv6 /64) and 64 times in all, and keeps those of
+the last 64. A site answers what proves nothing of its source (a hello, a
+request that does not open, a copy of one, a request of a neighbour whose
+identity it does not know, anything at a former control port) at most 4
+times a second per network of the source (an IPv4 /24, an IPv6 /64 and
+/48) and 256 times in all: no box gets a flood of answers to what others
+sent in its name. The identity that answered a hello of the site at the
+address of such a neighbour (it got the hello there) is not limited: its
+keys are always derived and its requests answered, so others who claim
+identities from that address do not keep it out. At a former control
+port only hellos count against the limit; a request that opens with the
+key of a neighbour is answered.
 
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and
@@ -556,7 +576,10 @@ fingerprint of the configuration.
 Older versions (`WLP1` to `WLP3`) do not read them, and a site of this
 version answers none of theirs: it reads only the version a `WLP3` probe
 names, for the status and the log ("… runs wanderlan 1.1.N, which sends
-its control traffic in the clear …"). A request counts only if it is
+its control traffic in the clear …"). Anyone may send such a probe from
+the address of a neighbour: while the probes of version 4 of a neighbour
+count (one counted within the last minute), those of an older version
+say nothing of it, and one that names no version is only logged. A request counts only if it is
 newer than every one of the same run of the peer before it (nonce and
 sequence number), so a copy sent again changes nothing; after a change of
 the control port the old socket answers on and sends the peer a request
@@ -613,6 +636,15 @@ with them in effect. A newer revision with the same content (a change
 elsewhere in the network that does not concern this site) is taken over
 without applying anything.
 
+A site serves 64 connections at its control port at once (with the former
+ports): 8 from one source (an IPv4 address, an IPv6 /64), 32 from one IPv6
+/48, and the last 16 only for connections from the address of a known
+peer. Until it named its request in the channel (or sent the first message
+of a join), a connection has 5 s; a site closes one beyond the limits at
+once and logs that once a minute. A site that finds the connection closed
+at once says so ("… closed the connection at once (busy or a firewall)"),
+or that the peer runs an older wanderlan where its probes say so.
+
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
 extensions, which its peers would not know). A client whose address is not
@@ -627,9 +659,11 @@ over IPv4 and IPv6 alike. Only the first two characters of the code go
 in the clear (they choose the invitation); the exchange runs over the
 whole code, so only a box with the code gets through the handshake, and
 a wrong code counts like one typed wrong ("… did not accept the
-invitation code: wrong, expired or already used"). An inviting site of
-an older version closes the connection ("… runs an older wanderlan that
-does not join encrypted (join protocol 5); update it first"); an
+invitation code: wrong, expired or already used"). An inviting site that
+closes the connection at once is busy or behind a firewall ("… closed the
+connection at once (busy or a firewall)"), or, where the probes of the
+joining box say so, runs an older wanderlan ("… runs an older wanderlan
+that does not join encrypted (join protocol 5); update it first"); an
 inviting site refuses a joining box of an older version (it asks in the
 clear) and an identity of the joining box that is no key (the
 placeholder of a site named by hand, a point of small order).
