@@ -395,7 +395,8 @@ What it does is constants in
   their own before connection tracking (`wl-fragments`). Its first rules
   (comments `wl way …`) lead a packet to the chain for its kind: `wl-local`
   (IP options, or to the box itself), `wl-input` (the inner port),
-  `wl-pmtu` (ICMP to the box) and those of the lane relay, `wl-relay-pre`
+  `wl-pmtu` (ICMP to the box, over IPv6 also to a multicast or anycast
+  address) and those of the lane relay, `wl-relay-pre`
   and `wl-relay-out` (TCP). WireGuard's own packets match
   none of them and meet one rule for all its ports. With plain tunnels, a rule
   in the chain `wl-local` drops what the box sends to itself at their

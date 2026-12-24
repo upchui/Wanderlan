@@ -1046,13 +1046,15 @@ fn ways(table: &LearnTable, v6: bool) -> Vec<Way> {
     let pmtu = if v6 { &shield.pmtu6 } else { &shield.pmtu };
     if pmtu.as_ref().is_some_and(|g| !g.ports.is_empty()) {
         // (By number: the name takes a list of protocols on the box. What
-        // the box forwards is not its own.)
-        let icmp = if v6 {
-            "meta l4proto 58 fib daddr type local goto"
+        // the box forwards is not its own. IPv6 takes such a message at a
+        // multicast address and at the anycast address of a prefix too,
+        // IPv4 at no broadcast or multicast address.)
+        let (icmp, kind) = if v6 {
+            ("meta l4proto 58 fib daddr type != unicast goto", "icmpv6")
         } else {
-            "ip protocol 1 fib daddr type local goto"
+            ("ip protocol 1 fib daddr type local goto", "icmp")
         };
-        way(CHAIN, icmp.into(), PMTU_CHAIN, "icmp".into());
+        way(CHAIN, icmp.into(), PMTU_CHAIN, kind.into());
     }
     out
 }
@@ -2395,7 +2397,7 @@ mod tests {
         // tracking are of UDP).
         for v6 in [false, true] {
             for way in ways(&table, v6) {
-                let own = way.kind == "tcp" || way.kind == "icmp";
+                let own = ["tcp", "icmp", "icmpv6"].contains(&way.kind.as_str());
                 assert_eq!(way.rule.ends_with(" goto"), own, "{}", way.label());
             }
         }
@@ -2701,7 +2703,7 @@ mod tests {
              add chain ip6 wanderlan wl-pmtu\n\
              delete chain ip6 wanderlan wl-in\n\
              add rule ip6 wanderlan out oifname \"lo\" jump wl-local comment \"wl way out lo\"\n\
-             add rule ip6 wanderlan pre meta l4proto 58 fib daddr type local goto wl-pmtu comment \"wl way pre icmp\"\n"
+             add rule ip6 wanderlan pre meta l4proto 58 fib daddr type != unicast goto wl-pmtu comment \"wl way pre icmpv6\"\n"
         );
         assert_eq!(
             shield_script(&table),
