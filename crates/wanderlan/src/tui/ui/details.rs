@@ -1707,9 +1707,7 @@ fn left(expires_secs: Option<u64>) -> String {
     let Some(at) = expires_secs else {
         return String::new();
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = format::now();
     if at <= now {
         "EXPIRED  ".into()
     } else {

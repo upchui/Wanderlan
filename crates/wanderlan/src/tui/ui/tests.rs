@@ -1864,9 +1864,8 @@ fn a_breakout_check_is_shown_and_kept() {
     }
     texts.network = render_network(&network);
     reply(&mut app, Request::GetConfig, Reply::Config(texts));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     if let Some(status) = app.status.as_mut() {
         status.breakout[1].check = Some(BreakoutCheckStatus {
             mode: "behind".into(),
@@ -1928,9 +1927,8 @@ fn a_breakout_check_is_shown_and_kept() {
 fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
     use wanderlan_core::api::{BreakoutCheckStatus, CheckClosed, CheckHeld, CheckRefused};
     use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckPace};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     let closed = BreakoutCheckStatus {
         mode: "firewall".into(),
         check_mode: Some("strict".into()),
@@ -2028,9 +2026,7 @@ fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
     };
     set(&mut app, closed.clone());
     key(&mut app, KeyCode::Char(View::Breakout.key()));
-    // (The clock goes on meanwhile.)
-    let text = render(&app).replace(" for 13s: ", " for 12s: ");
-    insta::assert_snapshot!(text);
+    insta::assert_snapshot!(render(&app));
     // Open again: strict in the column. One that reports no mode (or fast)
     // stands out.
     let open = BreakoutCheckStatus {
@@ -2061,9 +2057,8 @@ fn upnp_ports_window() {
     use wanderlan_core::api::{UpnpDevice, UpnpStatus};
     use wanderlan_core::upnp::{PortMapping, Proto, Via};
     let mut app = with_breakouts();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     let device: std::net::Ipv4Addr = "10.10.0.23".parse().unwrap();
     let mapping = |proto, external, via| PortMapping {
         proto,

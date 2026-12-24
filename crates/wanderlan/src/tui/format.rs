@@ -5,6 +5,30 @@ use std::time::{Duration, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use wanderlan_core::identity::SiteId;
 
+#[cfg(test)]
+thread_local! {
+    /// The time of the views in a test ([`set_now`]); none: the real one.
+    static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The views of this test (its thread) have the time `now` from here on, so
+/// that no second passes between what it shows and what it expects.
+#[cfg(test)]
+pub fn set_now(now: u64) {
+    NOW.set(Some(now));
+}
+
+/// The time now, in seconds since the epoch.
+pub fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = NOW.get() {
+        return now;
+    }
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// An age in seconds: `12s`, `5m`, `3h`, `2d`.
 pub fn age(secs: u64) -> String {
     match secs {
