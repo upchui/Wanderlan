@@ -254,14 +254,17 @@ signing key.
   sends into its own tunnel: from its inner address with the VNI of the
   tunnel to it (chain `wl-input` of the table `ip wanderlan`). Before, a
   member of the network could send into the tunnel between this box and
-  another peer. A packet in fragments needs the VNI in the first of them.
-  Where nftables refuses the rule, the other chains go in all the same and the
+  another peer. A packet that comes in fragments needs the VNI in the first of
+  them, else it is dropped; what wanderlan sends always has it there. Where
+  nftables refuses the rule, the other chains go in all the same and the
   reconcile reports the error.
 - ICMP "fragmentation needed" and "packet too big" messages that report a
   path MTU more than 80 bytes below the narrowest measured path to a peer
   are dropped where they quote a UDP packet of a port of wanderlan, a ping of
   the box, a UDP packet with IP options or extension headers, or any packet to
-  the address of a peer. Before, a
+  the address of a peer. ICMP "fragmentation needed" (ICMPv6 "packet too big")
+  to the box that comes in fragments itself is dropped whatever it quotes; no
+  router sends one so. Before, a
   forged message from anywhere lowered the path MTU towards a peer for ten
   minutes. Messages for other tunnels of the box (IPsec, GRE, 6in4), for TCP
   and for other UDP ports pass where those go to other addresses.
@@ -298,11 +301,14 @@ signing key.
 - The accept tasks and the splice workers of the lane relay end with their
   listener and engine.
 - The relay's nftables chains `relay-pre` and `relay-out` are now
-  `wl-relay-pre` and `wl-relay-out`, behind the chains `pre` and `out`, and the
-  rule of `relay-in` (`wl relay join`) is in `wl-relay-pre`: a packet passes one
-  base chain of wanderlan at prerouting, at output and where the box forwards
-  it, none at input, and only what a set of rules is about gets to it. Only
-  scripts of your own that read these chains need a change.
+  `wl-relay-pre` and `wl-relay-out`, behind the chains `pre` and `out`.
+  `relay-in` is gone; its rule (`wl relay join`) is in `wl-relay-pre`. The
+  rules for the ports that skip connection tracking are one each way now, with
+  all ports in it (comments `wl notrack local ports` and `wl notrack out
+  ports`). So a packet passes one base chain of wanderlan at prerouting, at
+  output and where the box forwards it, none at input, and only what a set of
+  rules is about gets to it. Only scripts of your own that read these chains
+  need a change.
 - The lane relay takes the answer of a server only where it goes to the MAC
   address of the device that asked. Before, a device could open connections
   through the relay with the IP address of another device of its VLAN, whose
