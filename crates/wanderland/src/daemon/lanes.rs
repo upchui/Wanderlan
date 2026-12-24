@@ -549,7 +549,7 @@ impl Controller {
             self.reconcile().await;
             // (The lanes get their ports with a look at them: now, not only
             // when that is due without lanes.)
-            self.look_at_lanes().await;
+            self.look_at_lanes_of(peer).await;
         }
     }
 

@@ -3549,7 +3549,7 @@ impl Controller {
                         }
                     }
                     next => {
-                        shook |= next == ShakeNext::Shook;
+                        shook |= next == ShakeNext::Shook && !self.tunnel_comes_first(peer);
                         self.shakes.remove(&(peer, *lane));
                     }
                 }
@@ -3570,6 +3570,24 @@ impl Controller {
         if !self.shakes.is_empty() {
             self.shakes_next = Some(next);
         }
+    }
+
+    /// The tunnel to `peer` is still to come up: its identity is not proved
+    /// yet.
+    fn tunnel_comes_first(&self, peer: SiteId) -> bool {
+        self.peer_keys.contains_key(&peer)
+            && self.runtime.identity.get(&peer) != Some(&PeerIdentity::Confirmed)
+    }
+
+    /// [`Self::look_at_lanes`], for something of the lanes to `peer`. Where
+    /// its tunnel is still to come up, that goes first: the lanes and the
+    /// relay take a moment to be made, and the tunnel would wait for them
+    /// ([`Self::peer_identity`] looks at them right after it).
+    async fn look_at_lanes_of(&mut self, peer: SiteId) {
+        if self.tunnel_comes_first(peer) {
+            return;
+        }
+        self.look_at_lanes().await;
     }
 
     /// Looks at the WireGuard lanes now, not only when that is due: something
@@ -4008,7 +4026,7 @@ impl Controller {
                     self.reconcile().await;
                     // (Its lanes, agreed before the key came, get their
                     // ports with a look at them.)
-                    self.look_at_lanes().await;
+                    self.look_at_lanes_of(peer).await;
                 }
             }
             Input::Probe(ProbeEvent::Restarted { peer, asked }) => {
@@ -4263,9 +4281,10 @@ impl Controller {
         }
         self.reconcile().await;
         // The tunnel to the uplink just came up: its keepalive at once, so
-        // that the uplink learns where this site is.
+        // that the uplink learns where this site is. And now its lanes.
         if state == PeerIdentity::Confirmed {
             self.keepalive.send_modify(|k| k.kick += 1);
+            self.look_at_lanes().await;
         }
     }
 
