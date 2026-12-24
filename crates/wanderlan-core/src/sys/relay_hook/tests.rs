@@ -12,15 +12,14 @@ fn flow() -> Flow {
     }
 }
 
-/// No pin stays behind: neither that of [`PAST_MAP`], which came later than
-/// the others, nor one of a version that has other maps.
+/// No pin stays behind, nor one of a version that pins other maps.
 #[test]
 fn every_pin_goes_with_its_directory() {
     let dir = std::env::temp_dir().join(format!("wl-relay-pins-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!remove_pins(&dir), "there is none");
     std::fs::create_dir_all(&dir).unwrap();
-    for name in [DIV_MAP, CNT_MAP, PAST_MAP, "wl_rl_of_later"] {
+    for name in [DIV_MAP, CNT_MAP, "wl_rl_of_another"] {
         std::fs::write(dir.join(name), "").unwrap();
     }
     assert!(remove_pins(&dir));

@@ -1720,8 +1720,11 @@ impl RelayMaps {
         }
     }
 
-    /// The maps with their names.
-    fn named(&self) -> [(&'static str, &Map); 10] {
+    /// The maps that are pinned, with their names: all but [`PAST_MAP`]. It
+    /// sends connections past the relay, so there is nothing in it for the
+    /// cleanup to empty, and that of a version before 1.5.2 would leave its
+    /// pin (a downgrade).
+    fn named(&self) -> [(&'static str, &Map); 9] {
         [
             (DIV_MAP, &self.div),
             (INJ_MAP, &self.inj),
@@ -1732,7 +1735,6 @@ impl RelayMaps {
             (DIV6_MAP, &self.div6),
             (INJ6_MAP, &self.inj6),
             (READY6_MAP, &self.ready6),
-            (PAST_MAP, &self.past),
         ]
     }
 
@@ -2182,8 +2184,8 @@ pub fn clear_pinned(dir: &Path) -> usize {
 }
 
 /// Removes the pins of the relay's maps (the cleanup, a stop) with their
-/// directory `dir`, whatever their names (a version with other maps may have
-/// left them): whether there were any.
+/// directory `dir`, whatever their names (a version that pins other maps may
+/// have left them): whether there were any.
 pub fn remove_pins(dir: &Path) -> bool {
     let pins: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().collect();
     let mut any = false;
