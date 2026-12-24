@@ -34,7 +34,9 @@
 //!   of an upload the other way), nothing is cut for it. Where no limit is known
 //!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
 //!   where the loss goes on for [`LASTS`] the path may carry so much less by now
-//!   ([`Tunnel::not_of_rate`]). The ACKs of an upload that lose little say nothing
+//!   ([`Tunnel::not_of_rate`]), or at once where a queue stands beside it or it is
+//!   lost as a full path loses: all that is too much, no more and no less
+//!   ([`Tunnel::goes_by_rate`]). The ACKs of an upload that lose little say nothing
 //!   of the rate however long it lasts ([`Tunnel::acks_find_room`]). What they
 //!   lost is the path's own as soon as far more gets through
 //!   ([`Tunnel::note_acks`]).
@@ -125,8 +127,10 @@ const LOST_FIRST: f64 = 25.0;
 const LATE_FIRST: f64 = 0.25;
 const LATE_MIN: f64 = 0.3;
 const LATE_MAX: f64 = 1.6;
-/// What was seen of that counts this much less each second.
+/// What was seen of that counts this much less each second, and on the way back up
+/// after a cut ([`Tunnel::lag`]).
 const LATE_FADES: f64 = 0.99;
+const LATE_FADES_BACK: f64 = 0.4;
 /// After a change of the limit: how long what left before it may still
 /// wait in fq, and on the way, at least ([`Tunnel::settles`]).
 const SETTLE: f64 = 0.15;
@@ -171,6 +175,22 @@ const GOES_ON: usize = 3;
 /// then on, and the upload got 44 instead of 60 Mbit/s.)
 const LITTLE: f64 = 0.5;
 const LASTS: f64 = 5.0;
+/// What says before that time that the loss does come of the rate
+/// ([`Tunnel::goes_by_rate`]), of so many packets at least: where more is sent, more
+/// than this share of what was added is lost, which is so many times what chance
+/// makes of it; ...
+const FULL_LOST: f64 = 10.0;
+const FULL_ADDED: f64 = 0.5;
+const FULL_SURE: f64 = 4.0;
+/// ... or in so many rounds with so many packets lost the share scatters by less than
+/// this much of what chance does; ...
+const FULL_ROUNDS: usize = 13;
+const FULL_LOST_EVENLY: f64 = 40.0;
+const FULL_EVENLY: f64 = 0.1;
+/// ... or it scatters by more than this many times of that, with a queue of so much
+/// (s) at least.
+const FULL_HEAPS: f64 = 3.0;
+const FULL_QUEUE: f64 = 0.015;
 /// Rounds with a loss belong together with no more than this from one to the next
 /// ([`Tunnel::sent_where_lost`]).
 const RUN_GAP: u64 = 3;
@@ -635,6 +655,8 @@ pub struct Tunnel {
     before: [Option<(u64, Left, f64)>; limit::ROUNDS],
     /// How much later than a question the packets came lately (s).
     late: f64,
+    /// ... and lately ([`LATE_FADES_BACK`]).
+    late_now: f64,
     /// Rounds that began before this do not count.
     since: f64,
     /// Why the limit was cut last.
@@ -732,6 +754,12 @@ pub struct Tunnel {
     /// The round in which a loss far below the known rate first showed
     /// ([`Tunnel::not_of_rate`]).
     little: Option<u64>,
+    /// ... but that loss is the one of a full path: what came through is all it
+    /// carries.
+    full: bool,
+    /// When packets last came long after a question that had left behind them, and
+    /// how long (s).
+    passed: Option<(f64, f64)>,
     /// What the ACKs of the last upload lost while they found room, and how much
     /// they were (bytes/s): not known yet to be the path's own.
     acks: Option<(f64, f64)>,
@@ -758,6 +786,7 @@ impl Tunnel {
             rounds: VecDeque::new(),
             before: [None; limit::ROUNDS],
             late: LATE_FIRST,
+            late_now: LATE_FIRST,
             since: now,
             cause: None,
             dropped_at: 0.0,
@@ -815,6 +844,8 @@ impl Tunnel {
             outage: None,
             fell: None,
             little: None,
+            full: false,
+            passed: None,
             acks: None,
             weak: None,
             back: None,
@@ -911,6 +942,7 @@ impl Tunnel {
         self.waits = old.waits;
         self.said = old.said;
         self.late = old.late;
+        self.late_now = old.late_now;
         self.along = old.along;
         self.free = old.free;
         self.used = old.used;
@@ -1211,6 +1243,8 @@ impl Tunnel {
     /// What was counted so far says nothing about what is counted next.
     fn forget(&mut self) {
         self.little = None;
+        self.full = false;
+        self.passed = None;
         self.samples.clear();
         self.behind.clear();
         self.rounds.clear();
@@ -1285,7 +1319,9 @@ impl Tunnel {
     fn count(&mut self, s: &Sample) {
         let asked = self.samples.back().map(|l| l.sent);
         if let Some(asked) = asked {
-            self.late *= LATE_FADES.powf((s.sent - asked).max(0.0));
+            let secs = (s.sent - asked).max(0.0);
+            self.late *= LATE_FADES.powf(secs);
+            self.late_now *= LATE_FADES_BACK.powf(secs);
         }
         let oldest = (s.round + AHEAD + 1).saturating_sub(NUMBERS);
         while self.rounds.front().is_some_and(|r| r.n < oldest) {
@@ -1323,7 +1359,14 @@ impl Tunnel {
                     if round.got - old.got > (packets * 0.001).max(1.5)
                         && let Some(asked) = asked
                     {
-                        self.late = self.late.max((asked - old.gone()).min(LATE_MAX));
+                        let by = (asked - old.gone()).min(LATE_MAX);
+                        self.late = self.late.max(by);
+                        self.late_now = self.late_now.max(by);
+                        // (The longest of the last second.)
+                        let longer = |(at, was): (f64, f64)| by >= was || asked - at > 1.0;
+                        if self.passed.is_none_or(longer) {
+                            self.passed = Some((asked, by));
+                        }
                     }
                     self.rounds[i] = round;
                 }
@@ -1367,9 +1410,16 @@ impl Tunnel {
     }
 
     /// How long after a question the packets that left before it may still
-    /// come (s).
+    /// come (s). (On the way back up after a cut what came late at the lower rate
+    /// counts for a moment only: a step that fills the buffer shows that itself. With
+    /// the 1.6 s that a queue at 3 Mbit/s left behind each step took two seconds, and
+    /// a line that was back at 100 Mbit/s was used after ten.)
     fn lag(&self) -> f64 {
-        (self.late * 1.3 + 0.1).clamp(LATE_MIN, LATE_MAX)
+        let late = match self.back {
+            Some(_) => self.late_now,
+            None => self.late,
+        };
+        (late * 1.3 + 0.1).clamp(LATE_MIN, LATE_MAX)
     }
 
     /// The rounds that count and had their time to arrive, as the last
@@ -1528,9 +1578,10 @@ impl Tunnel {
         };
         // (With a queue beside the loss the path is full. That of the ACKs of an
         // upload may be of the upload.)
-        let full =
-            !self.only_acks(self.busiest().0) && self.over(now, QUEUE_STANDS.max(self.noise()));
-        if !little || full {
+        let queue = QUEUE_STANDS.max(self.noise());
+        let stands = self.over(now, queue) || self.passes(now, queue);
+        self.full = false;
+        if !little || stands && !self.only_acks(self.busiest().0) {
             self.little = None;
             return false;
         }
@@ -1539,7 +1590,51 @@ impl Tunnel {
             return true;
         }
         let first = *self.little.get_or_insert(last);
-        (last.saturating_sub(first) as f64) * ROUND < LASTS
+        // (Of all the loss that goes on, or since it is that far below: what came
+        // before may have been another one.)
+        self.full =
+            self.goes_by_rate(self.lossy_since(first), now) || self.goes_by_rate(first, now);
+        !self.full && (last.saturating_sub(first) as f64) * ROUND < LASTS
+    }
+
+    /// The first of the rounds with a loss that follow each other up to number
+    /// `last`.
+    fn lossy_since(&self, last: u64) -> u64 {
+        let rounds = self.lost();
+        let before = rounds.iter().rev().filter(|r| r.n <= last);
+        let run = before.take_while(|r| self.lossy(r));
+        run.last().map_or(last, |r| r.n)
+    }
+
+    /// What was lost since round `first` is what a full path loses. It lets the same
+    /// through whatever is sent, so all that is too much is missing: with each packet
+    /// more one more, where chance takes its share of it; the same in every round as
+    /// long as the same is sent, where chance scatters; or in heaps, with a queue
+    /// beside them. (Of 144,000 moments with a loss far below the known rate each of
+    /// these was there in no more than 0.1 % of those where it came by chance. Of the
+    /// lines that carried less they showed 78 to 94 %, half of them within 0.6 s.)
+    fn goes_by_rate(&self, first: u64, now: f64) -> bool {
+        let rounds = self.lost();
+        let rounds: Vec<&Round> = rounds.iter().filter(|r| r.n >= first).collect();
+        let sum = |of: &dyn Fn(&Round) -> f64| rounds.iter().map(|r| of(r)).sum::<f64>();
+        let (n, sent, lost) = (rounds.len() as f64, sum(&|r| r.packets), sum(&Round::lost));
+        let lossy = rounds.iter().filter(|r| self.lossy(r)).count();
+        if rounds.len() <= GOES_ON || lossy < GOES_ON || lost < FULL_LOST {
+            return false;
+        }
+        let share = lost / sent;
+        // (By how much one round differs from the next by chance.)
+        let chance = sent / n * share * (1.0 - share);
+        let more = |r: &Round| r.packets - sent / n;
+        let wide = sum(&|r| more(r).powi(2)).max(1e-9);
+        let added = sum(&|r| more(r) * (r.lost() - lost / n)) / wide;
+        let off = sum(&|r| (r.lost() - lost / n - added * more(r)).powi(2)) / (n - 2.0);
+        let blur = (off.max(chance) / wide).sqrt();
+        let scatter = sum(&|r| (r.lost() - share * r.packets).powi(2)) / (n * chance).max(0.1);
+        let evenly = rounds.len() >= FULL_ROUNDS && lost >= FULL_LOST_EVENLY;
+        added > FULL_ADDED && added - share > FULL_SURE * blur
+            || evenly && scatter < FULL_EVENLY
+            || scatter > FULL_HEAPS && self.over(now, FULL_QUEUE.max(2.0 * self.noise()))
     }
 
     /// It sends (`sent` per second) the ACKs of an upload and nothing else, and
@@ -1613,9 +1708,19 @@ impl Tunnel {
         self.little.is_some() && !self.only_acks(self.busiest().0) && self.over(now, self.noise())
     }
 
-    /// The queue of the last second is longer than `least` (s).
+    /// The queue of the last second is longer than `least` (s), as far as that is
+    /// known: the questions of the last second have no answer yet where it is long.
     fn over(&self, now: f64, least: f64) -> bool {
-        self.queue(now - 1.0, now).is_some_and(|q| q > least)
+        let until = self.samples.back().map_or(now, |s| s.sent.min(now));
+        self.queue(until - 1.0, until).is_some_and(|q| q > least)
+    }
+
+    /// Packets came more than `least` (s) after a question that had left behind them
+    /// a moment ago: the queue, where the questions pass it. (What is lost never
+    /// comes, however late that shows.)
+    fn passes(&self, now: f64, least: f64) -> bool {
+        self.passed
+            .is_some_and(|(at, by)| now - at < 1.0 + self.trip && by > least)
     }
 
     /// What it sends (`sent` per second) is little but the ACKs of what it got
@@ -2026,7 +2131,7 @@ impl Tunnel {
             (self.peak * PEAK_LEAST).max(out)
         } else if self.new {
             self.peak * PEAK_LEAST
-        } else if self.steady(rounds) {
+        } else if self.full || self.steady(rounds) {
             0.0
         } else {
             self.shown.min(self.limit.unwrap_or(f64::INFINITY))

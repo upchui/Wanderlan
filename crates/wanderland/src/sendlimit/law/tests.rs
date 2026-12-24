@@ -1495,8 +1495,10 @@ fn a_path_that_carries_less_by_now_is_found_by_loss_in_waves_too() {
 fn a_transfer_is_soon_back_after_a_line_that_stood() {
     // (After 5 s the limit was cut already: what is lost far below it on the
     // way up again is no reason for the next cut either. And after 2 s no queue
-    // stands beside the loss: what it was cut for is over.)
-    for (secs, least) in [(2.0, 60.0), (5.0, 50.0)] {
+    // stands beside the loss: what it was cut for is over. In 5 s at 3 Mbit/s the
+    // cut comes as soon as the queue shows, and the way back takes some of the 10 s
+    // that are left: 60 where nothing was cut for so long, 11 without a way back.)
+    for (secs, least) in [(2.0, 60.0), (5.0, 35.0)] {
         let mut rate = 0.0;
         for seed in 1..=4 {
             let mut p = Path::new(100.0, 600e3, 0.0)
@@ -1585,6 +1587,97 @@ fn what_is_lost_after_an_outage_is_no_limit() {
             }
         }
     }
+}
+
+/// How long it takes until the limit is that of a line of `rate` (s, 40 at most).
+fn found_in(p: &mut Path, rate: f64) -> f64 {
+    let began = p.now;
+    while p.now < began + 40.0 && p.limit(1) >= Some(rate * 1.15) {
+        p.step();
+    }
+    p.now - began
+}
+
+/// The line carries less from one moment to the next, and for good. The transfer
+/// that runs falls far below the limit by itself, and how it loses then says at
+/// once that the path is full. (With a loss that had to go on for 5 s it took 2 to 4 s
+/// longer. Connections of the relay find most by themselves and lose little, so it
+/// takes a while all the same.)
+#[test]
+fn a_line_that_carries_less_for_good_is_found_at_once() {
+    for (wants, rate, most) in [
+        (Wants::Tcp, 3.0, 12.5),
+        (Wants::Tcp, 10.0, 6.5),
+        (Wants::Relay(1), 40.0, 17.5),
+        (Wants::Relay(4), 40.0, 15.5),
+    ] {
+        let mut found = 0.0;
+        for buffer in [50e3, 300e3, 1.2e6] {
+            for seed in 1..=4_u32 {
+                let mut p = after_a_download(buffer, seed);
+                p.begin(1, wants);
+                p.run(8.0 + f64::from(seed) * 0.37);
+                p.rate = rate * MBIT;
+                found += found_in(&mut p, rate) / 12.0;
+            }
+        }
+        println!("{wants:?} {rate}: {found:.2} s");
+        assert!(found < most, "{wants:?} {rate}: {found}");
+    }
+}
+
+/// The same while an upload runs: its ACKs do not show it, but the transfer that
+/// begins after it does as soon.
+#[test]
+fn a_line_that_got_slower_during_an_upload_is_found_at_once() {
+    for (wants, rate, most) in [
+        (Wants::Tcp, 10.0, 6.5),
+        (Wants::Tcp, 40.0, 6.0),
+        (Wants::Relay(1), 10.0, 23.5),
+        (Wants::Relay(4), 10.0, 21.5),
+    ] {
+        let mut found = 0.0;
+        for buffer in [15e3, 50e3, 300e3, 1.2e6] {
+            for seed in 1..=4 {
+                let mut p = after_a_download(buffer, seed);
+                p.begin(1, Wants::Steady(2.4));
+                (p.size, p.gets) = (130.0, 60.0 * MBIT);
+                p.run(5.0);
+                p.rate = rate * MBIT;
+                p.run(20.0);
+                (p.size, p.gets) = (PACKET, 0.0);
+                p.begin(1, wants);
+                found += found_in(&mut p, rate) / 16.0;
+            }
+        }
+        println!("{wants:?} {rate}: {found:.2} s");
+        assert!(found < most, "{wants:?} {rate}: {found}");
+    }
+}
+
+/// What came late by the queue of a slow line counts for a moment only on the way
+/// back up: each step would wait for that long.
+#[test]
+fn a_long_queue_does_not_hold_up_the_way_back() {
+    let mut t = lost_of(&[(100.0, 0.0)]);
+    (t.late, t.late_now) = (1.5, 1.5);
+    for sent in [101.5, 103.0] {
+        t.sample(
+            Sample {
+                sent,
+                came: sent + 0.03,
+                at: sent,
+                ..Sample::default()
+            },
+            sent + 0.05,
+        );
+    }
+    assert!(t.lag() > 1.5, "{}", t.lag());
+    t.back = Some(Back {
+        to: 95.0 * MBIT,
+        early: false,
+    });
+    assert!(t.lag() < 0.31, "{}", t.lag());
 }
 
 /// Where that goes on for longer, the limit is cut all the same, as the path may
@@ -1793,6 +1886,7 @@ fn what_a_transfer_loses_at_its_start_is_no_limit() {
                             lanes: 0.004,
                             passes: seed % 2 == 0,
                         });
+                    p.whole = true;
                     p.seed = seed * 77;
                     p.run(3.0 + seed as f64 * 0.21);
                     p.begin(1, wants);
@@ -2400,6 +2494,95 @@ fn lost_of(rounds: &[(f64, f64)]) -> Tunnel {
         ..Sample::default()
     });
     t
+}
+
+/// A path that is full lets the same through whatever is sent, and all that is too
+/// much is missing. What is lost by chance goes by what is sent, and scatters.
+#[test]
+fn a_full_path_shows_by_how_it_loses() {
+    let of = |rounds: &[(f64, f64)]| lost_of(rounds).goes_by_rate(10, 100.0);
+    // 380 get through.
+    let sent = [400.0, 800.0, 500.0, 700.0, 600.0];
+    let full = sent.map(|sent| (sent, sent - 380.0));
+    assert!(of(&full));
+    // (Two rounds may be anything.)
+    assert!(!of(&full[..2]));
+    // A fifth of them by chance, of the same rounds and of even ones.
+    let chance = [83.0, 155.0, 104.0, 138.0, 118.0];
+    let chance: Vec<_> = sent.into_iter().zip(chance).collect();
+    assert!(!of(&chance));
+    let off = [4, -9, 12, -3, 8, -14, 6, 1, -7, 11, -5, 9, -12, 2, -1, 10];
+    let chance = off.map(|off| (600.0, 120.0 + f64::from(off)));
+    assert!(!of(&chance));
+    // A steady stream into a full path: every round loses the same.
+    let full = off.map(|off| (600.0, 120.0 + f64::from(off) / 8.0));
+    assert!(of(&full));
+    assert!(!of(&full[..FULL_ROUNDS - 1]));
+}
+
+/// The loss comes in heaps, and that alone is no sign: a line that drops all for a
+/// moment does the same. With a queue beside it, it is one.
+#[test]
+fn heaps_of_loss_beside_a_queue_are_a_full_path() {
+    let lost = [0.0, 40.0, 2.0, 0.0, 55.0, 1.0, 38.0, 0.0];
+    let mut t = lost_of(&lost.map(|lost| (300.0, lost)));
+    t.samples.clear();
+    for (n, waits) in (0..10).zip([0.0, 0.02, 0.05].into_iter().cycle()) {
+        let sent = 100.0 - f64::from(n) * 0.1;
+        t.samples.push_front(Sample {
+            sent,
+            came: sent + 0.03 + waits,
+            ..Sample::default()
+        });
+    }
+    t.floor = Some((0.03, 100.0));
+    assert!(t.goes_by_rate(10, 100.0));
+    t.floor = Some((0.06, 100.0));
+    assert!(!t.goes_by_rate(10, 100.0));
+}
+
+/// All of a loss that goes on says that the path is full, also what came before the
+/// wait began. And then the cut goes to what came through, not to what the path has
+/// shown before.
+#[test]
+fn a_full_path_ends_the_wait_and_says_what_it_carries() {
+    let known = |sent: &[f64]| {
+        // 380 get through.
+        let rounds: Vec<_> = sent
+            .iter()
+            .map(|sent| (*sent, (sent - 380.0).max(0.0)))
+            .collect();
+        let mut t = lost_of(&rounds);
+        (t.limit, t.shown, t.new) = (Some(95.0 * MBIT), 95.0 * MBIT, false);
+        t
+    };
+    let mut t = known(&[400.0, 800.0, 500.0, 700.0, 600.0, 650.0]);
+    t.little = Some(14);
+    assert!(!t.not_of_rate(0.0, 100.0) && t.full);
+    // (Not in each round.)
+    let mut t = known(&[300.0, 800.0, 500.0, 320.0, 700.0, 600.0]);
+    t.little = Some(11);
+    assert!(!t.not_of_rate(0.0, 100.0) && t.full);
+    let carries = t.carries(&t.lost()).unwrap() / MBIT;
+    assert!((22.0..23.0).contains(&carries), "{carries}");
+}
+
+/// Of a long queue the questions of the last second have no answer yet: those that
+/// were answered last tell of it.
+#[test]
+fn a_queue_shows_before_the_last_questions_are_answered() {
+    let mut t = lost_of(&[]);
+    t.samples.clear();
+    for n in 0..10 {
+        let sent = 95.0 + f64::from(n) * 0.1;
+        t.samples.push_back(Sample {
+            sent,
+            came: sent + 2.0,
+            ..Sample::default()
+        });
+    }
+    t.floor = Some((0.03, 100.0));
+    assert!(t.over(98.0, QUEUE_STANDS));
 }
 
 /// Packets lost by chance are lost of each round, and as much of one that is
