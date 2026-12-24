@@ -1511,6 +1511,7 @@ begin "apt-get remove (not purge) on beta, with its mapping and split on; then a
 check "beta still has its BPF programs" x beta "wl-state --bpf | grep -q '^prog'"
 apt_get "beta: apt-get remove wanderlan" beta remove wanderlan
 check "beta: the package is removed" x beta "! test -x /usr/bin/wanderland"
+check "beta: no unit of wanderlan counts as failed" x beta "! systemctl list-units --all --state=failed --plain --no-legend | grep wanderland"
 nothing_left "beta: nothing of wanderlan is left" beta alpha
 check "beta: the configuration is kept" x beta "grep -q '^self' /etc/wanderlan/local.toml"
 x alpha "systemctl stop wanderland"

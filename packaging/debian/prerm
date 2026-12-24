@@ -5,7 +5,8 @@ set -e
 
 # Ends the unit that waits for the end of the pause of the local breakouts,
 # which a stop of the service starts: it goes with this version, and what it
-# waits for the cleanup below takes away.
+# waits for the cleanup below takes away. (It is started without waiting for
+# it: once the program is gone it would only fail, and stay listed so.)
 no_wait() {
     if [ -d /run/systemd/system ]; then
         systemctl stop wanderland-pause.service >/dev/null 2>&1 || true
@@ -20,6 +21,7 @@ case "$1" in
         # /run/wanderlan (systemd removed the directory with the service,
         # the cleanup makes it again); if it got it, no daemon runs and the
         # lock file goes too, with the directory if that is empty.
+        no_wait
         if [ -x /usr/bin/wanderland ] && /usr/bin/wanderland --cleanup; then
             rm -f /run/wanderlan/wanderland.lock
             rmdir /run/wanderlan 2>/dev/null || true
