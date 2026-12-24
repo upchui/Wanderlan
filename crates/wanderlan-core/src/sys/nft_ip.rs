@@ -80,20 +80,27 @@ const CHAIN: &str = "pre";
 const LEARN_CHAIN: &str = "wl-learn";
 /// The base chain of the packets this site sends (output), for `notrack`.
 const OUT_CHAIN: &str = "out";
-/// The base chain of what comes in to the box, after the reassembly of
-/// fragments (input).
+/// The base chain at input that builds between 1.5.2 and 1.5.3 had: it goes.
+/// Nothing is there now: a base chain at that hook costs every packet to the
+/// box a call, those of WireGuard and those out of it.
 const IN_CHAIN: &str = "wl-in";
+/// The chain of the lane relay behind [`IN_CHAIN`]: it goes with it.
+const RELAY_IN_CHAIN: &str = "wl-relay-in";
 /// Comment prefix of the rules that lead from a base chain to the rules for
 /// one kind of packet ([`Way`]).
 const WAY_PREFIX: &str = "wl way ";
-/// Comment of the rules that exempt the tunnel packets from tracking, and
-/// the tunnel port. Tunnel packets to the box itself skip connection
-/// tracking (forwarded ones, of a local breakout, keep it: they are
-/// masqueraded).
+/// Comment of the rules that exempt the tunnel packets from tracking, then
+/// [`PORTS`] (older versions: the tunnel port, a rule for each). Tunnel
+/// packets to the box itself skip connection tracking (forwarded ones, of a
+/// local breakout, keep it: they are masqueraded).
 const NOTRACK: &str = "wl notrack local";
 /// Comment of the rules that exempt the tunnel packets a server sends to
-/// the tunnel port of a peer (from a port per flow), and the port.
+/// the tunnel port of a peer (from a port per flow), then [`PORTS`] (or
+/// the port).
 const NOTRACK_OUT: &str = "wl notrack out ";
+/// The end of the comment of a rule for all its ports: they are read from
+/// the rule itself (a comment holds 127 bytes).
+const PORTS: &str = "ports";
 /// Comment prefix of the rules of older versions that set the source port:
 /// port and VNI.
 const FIXED_PREFIX: &str = "wl fixed ";
@@ -130,15 +137,16 @@ const PEER_OPTIONS: &str = "wl peer options";
 /// but the limited broadcast, which is no address of a tunnel (as for the
 /// cgroup programs of [`super::sock_guard`]).
 const INNER: &str = "240.0.0.0-255.255.255.254";
-/// The chain of [`Senders`], behind [`IN_CHAIN`].
+/// The chain of [`Senders`], behind [`CHAIN`].
 const INPUT_CHAIN: &str = "wl-input";
 /// Comment prefix of the rule of [`Senders`]: the inner port.
 const SENDERS_PREFIX: &str = "wl senders ";
-/// The chain of [`PmtuGuard`], behind [`IN_CHAIN`]: its rules alone, so that
+/// Comment of the rule after those of [`Senders`]: what is left goes.
+const OTHERS: &str = "wl others";
+/// The chain of [`PmtuGuard`], behind [`CHAIN`]: its rules alone, so that
 /// a new floor rewrites them alone ([`pmtu_script`]).
 const PMTU_CHAIN: &str = "wl-pmtu";
-/// Comment prefix of the rules of [`PmtuGuard`]: the floor, then `ports`
-/// or `other`.
+/// Comment prefix of the rules of [`PmtuGuard`]: the floor, then the kind.
 const PMTU_PREFIX: &str = "wl pmtu ";
 /// How far the floor of [`PmtuGuard`] stays below the smallest path MTU
 /// measured to a peer.
@@ -293,59 +301,85 @@ impl FragGuard {
 }
 
 /// Who sends to an inner port (table `ip wanderlan`, chain
-/// [`INPUT_CHAIN`]): the packets to it pass where they come to the box's
-/// inner address from the inner address of a peer with the VNI of the
-/// tunnel to that peer (in the VXLAN header, 12 bytes into UDP); all
-/// others are dropped. WireGuard lets a peer send only from its own inner
-/// address, and the guard of the port ([`Guard`]) only what came out of
-/// WireGuard; without this a peer could still send into the tunnel to
-/// another peer, whose VNI the VXLAN socket takes from anyone. Checked
-/// after the reassembly (in fragments of a few bytes the VNI is past the
-/// first one); the relay's legs (TCP) and ICMP pass.
+/// [`INPUT_CHAIN`]): the packets to it pass where they come out of a
+/// WireGuard device of the network to the box's inner address, from the
+/// inner address of a peer with the VNI of the tunnel to that peer (in the
+/// VXLAN header, 12 bytes into UDP); all others to the box are dropped.
+/// WireGuard lets a peer send only from its own inner address, and the guard
+/// of the port ([`Guard`]) only what came out of WireGuard; without this a
+/// peer could still send into the tunnel to another peer, whose VNI the
+/// VXLAN socket takes from anyone. The relay's legs (TCP) and ICMP pass.
+///
+/// What the rule knows leaves the base chain there: a packet of a tunnel
+/// meets no other. It is made before the box puts
+/// fragments together (unless connection tracking did): the first fragment
+/// has the VNI or is dropped, as one too short to have it matches nothing,
+/// and the kernel throws a packet away whose fragments overlap, so no later
+/// one brings another VNI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Senders {
     /// The inner port of a network.
     pub port: u16,
     /// The inner address of the box in it.
     pub address: Ipv4Addr,
+    /// The devices its packets come in by: those of the [`Guard`] of the
+    /// port.
+    pub devices: BTreeSet<String>,
     /// The inner address of each peer with an encrypted tunnel, and the
     /// VNI of that tunnel (never empty: a network without one has none).
     pub peers: BTreeMap<Ipv4Addr, u32>,
+    /// They skip connection tracking too: the port is in
+    /// [`LearnTable::notrack`] ([`LearnTable::exceptions`] sets it).
+    pub notrack: bool,
 }
 
 impl Senders {
-    /// The rule (after `add rule <table> wl-input`).
+    /// The rule (after `add rule <table> wl-input`). (Device and port are not
+    /// in the set: nft 1.0.6 to 1.1.3 take one of all five fields, but stop
+    /// with an assertion at every list of a table that has it.)
     fn rule(&self) -> String {
-        let elements: Vec<String> = self
-            .peers
-            .iter()
+        let devices: Vec<String> = self.devices.iter().map(|d| format!("\"{d}\"")).collect();
+        let elements: Vec<String> = (self.peers.iter())
             .map(|(peer, vni)| format!("{} . {peer} . {vni}", self.address))
             .collect();
         format!(
-            "udp dport {port} ip daddr . ip saddr . @th,96,24 != {{ {} }} drop comment \"{SENDERS_PREFIX}{port}\"",
+            "udp dport {port} iifname {} ip daddr . ip saddr . @th,96,24 {{ {} }} {}accept comment \"{SENDERS_PREFIX}{port}\"",
+            one_or_set(&devices),
             elements.join(", "),
-            port = self.port
+            if self.notrack { "notrack " } else { "" },
+            port = self.port,
         )
     }
 
     /// The senders of the inner port `port` (the comment of a rule) as
-    /// nftables lists that rule (JSON): its set of address, peer and VNI.
-    /// Anything else gives senders that are never wanted (no peers), so
-    /// that the rule is written anew.
+    /// nftables lists that rule (JSON): its devices, and its set of address,
+    /// peer and VNI. Anything else (a rule of an older version) gives
+    /// senders that are never wanted (no peers), so that the rule is written
+    /// anew.
     fn from_rule(port: u16, rule: &serde_json::Value) -> Self {
         let read = || {
-            let right = rule.get("expr")?.as_array()?.iter().find_map(|e| {
-                let m = e.get("match")?;
-                (m.get("op")?.as_str()? == "!=" && m.get("left")?.get("concat").is_some())
-                    .then(|| m.get("right"))?
-            })?;
-            let elements = match right.get("set") {
-                Some(set) => set.as_array()?.iter().collect(),
-                None => vec![right],
+            let expr = rule.get("expr")?.as_array()?;
+            // What a match for these fields lets through.
+            let values = |field: &dyn Fn(&serde_json::Value) -> bool| {
+                let right = expr.iter().find_map(|e| {
+                    let m = e.get("match")?;
+                    (m.get("op")?.as_str()? != "!=" && field(m.get("left")?))
+                        .then(|| m.get("right"))?
+                })?;
+                Some(match right.get("set") {
+                    Some(set) => set.as_array()?.iter().collect::<Vec<_>>(),
+                    None => vec![right],
+                })
             };
+            let device = |l: &serde_json::Value| {
+                l.get("meta").and_then(|m| m.get("key")?.as_str()) == Some("iifname")
+            };
+            let devices: Option<BTreeSet<String>> = (values(&device)?.into_iter())
+                .map(|d| d.as_str().map(str::to_string))
+                .collect();
             let mut address = None;
             let mut peers = BTreeMap::new();
-            for element in elements {
+            for element in values(&|l| l.get("concat").is_some())? {
                 let [to, from, vni] = element.get("concat")?.as_array()?.as_slice() else {
                     return None;
                 };
@@ -362,13 +396,17 @@ impl Senders {
             Some(Self {
                 port,
                 address: address?,
+                devices: devices?,
                 peers,
+                notrack: expr.iter().any(|e| e.get("notrack").is_some()),
             })
         };
         read().unwrap_or(Self {
             port,
             address: Ipv4Addr::UNSPECIFIED,
+            devices: BTreeSet::new(),
             peers: BTreeMap::new(),
+            notrack: false,
         })
     }
 }
@@ -390,7 +428,10 @@ impl Senders {
 /// ports. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
 /// dropped too, so the daemon measures the paths again (at most once in a
-/// few minutes).
+/// few minutes). The rules see the messages to the box before it puts
+/// fragments together: one that comes in fragments is dropped whole, or what
+/// it quotes would be past the first of them (no router sends one so: they
+/// hold 576 bytes at most, over IPv6 1280).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PmtuGuard {
     /// The UDP ports of the box's sockets of wanderlan: the control, tunnel,
@@ -412,7 +453,8 @@ impl PmtuGuard {
         self.floor.unwrap_or(if v6 { 1281 } else { 1280 })
     }
 
-    /// The rules (after `add rule <table> wl-pmtu`): what quotes a ping or
+    /// The rules (after `add rule <table> wl-pmtu`): a message in
+    /// fragments, what quotes a ping or
     /// UDP with options, then what quotes the ports, then what quotes a
     /// packet to a peer. In the message: the reported MTU, then the quoted
     /// IP header at byte 8 (version and length, protocol at byte 17, the
@@ -446,6 +488,10 @@ impl PmtuGuard {
                 .map(|(first, next)| format!("{first} . {next}"))
                 .collect();
             let mut out = vec![
+                format!(
+                    "exthdr frag exists icmpv6 type packet-too-big {}",
+                    comment("fragments")
+                ),
                 format!("{head} @th,112,8 58 {}", comment("other")),
                 format!(
                     "{head} @th,112,8 . @th,384,8 {{ {} }} {}",
@@ -475,6 +521,10 @@ impl PmtuGuard {
                 .map(|(first, protocol)| format!("{first} . {protocol}"))
                 .collect();
             let mut out = vec![
+                format!(
+                    "ip frag-off & 0x3fff != 0 icmp type destination-unreachable icmp code frag-needed {}",
+                    comment("fragments")
+                ),
                 format!(
                     "{head} @th,64,8 . @th,136,8 {{ {} }} {}",
                     quoted.join(", "),
@@ -697,8 +747,18 @@ impl LearnTable {
     }
 
     /// What goes into the table: the exceptions of connection tracking,
-    /// the guards of the inner ports and the shield.
+    /// the guards of the inner ports and the shield (its [`Senders`] with
+    /// their exception).
     pub fn exceptions(&self) -> LearnTable {
+        let mut shield = self.shield.clone();
+        shield.senders = shield
+            .senders
+            .into_iter()
+            .map(|s| Senders {
+                notrack: self.notrack.contains(&s.port),
+                ..s
+            })
+            .collect();
         LearnTable {
             notrack: self.notrack.clone(),
             notrack_out: self.notrack_out.clone(),
@@ -706,7 +766,7 @@ impl LearnTable {
             notrack_out6: self.notrack_out6.clone(),
             guards: self.guards.clone(),
             frag_guards: self.frag_guards.clone(),
-            shield: self.shield.clone(),
+            shield,
             ..LearnTable::default()
         }
     }
@@ -741,7 +801,8 @@ pub struct LearnState {
     pub learn_chain: bool,
     /// A base chain or a chain of the shield without rules is there (older
     /// versions kept both `pre` and `out` while the table was there; another
-    /// program may flush one).
+    /// program may flush one), or a rule in the form of an older version: to
+    /// be written anew.
     pub empty_chain: bool,
     /// The chain of the guards of the fragments is there.
     pub frag_chain: bool,
@@ -911,7 +972,9 @@ pub trait LearnOps: Send + Sync {
 /// without IP options), which no rule behind a way is for: so there is one
 /// base chain at each hook, also for the rules of [`Shield`] and of the lane
 /// relay ([`crate::relay::nft_script`]), and such a packet passes it after a
-/// few comparisons.
+/// few comparisons. At input there is none: what comes in is looked at
+/// where it comes in, at prerouting, where the exceptions of connection
+/// tracking need a base chain anyway.
 struct Way {
     /// The base chain.
     base: &'static str,
@@ -935,7 +998,7 @@ impl Way {
 /// `v6`), those of a base chain in their order.
 fn ways(table: &LearnTable, v6: bool) -> Vec<Way> {
     let shield = &table.shield;
-    let [relay_pre, relay_out, relay_in] = crate::relay::NFT_CHAINS;
+    let [relay_pre, relay_out] = crate::relay::NFT_CHAINS;
     let mut out = Vec::new();
     let mut way = |base, rule: String, to, kind: String| {
         out.push(Way {
@@ -945,6 +1008,18 @@ fn ways(table: &LearnTable, v6: bool) -> Vec<Way> {
             kind,
         });
     };
+    // First what comes out of the tunnels. (Back here where the chain has no
+    // rules, as nftables refuses them, or none for the packet: the guard of
+    // the port is after it.)
+    for s in shield.senders.iter().filter(|s| !v6 && !s.peers.is_empty()) {
+        let port = s.port;
+        way(
+            CHAIN,
+            format!("udp dport {port} jump"),
+            INPUT_CHAIN,
+            format!("udp {port}"),
+        );
+    }
     // (The legs of the relay run inside WireGuard: where a network has the
     // guard of its inner port.)
     let relay = !v6 && !table.guards.is_empty();
@@ -969,26 +1044,17 @@ fn ways(table: &LearnTable, v6: bool) -> Vec<Way> {
     }
     if relay {
         way(OUT_CHAIN, tcp(), relay_out, "tcp".into());
-        way(IN_CHAIN, tcp(), relay_in, "tcp".into());
     }
     let pmtu = if v6 { &shield.pmtu6 } else { &shield.pmtu };
     if pmtu.as_ref().is_some_and(|g| !g.ports.is_empty()) {
-        // (By number: the name takes a list of protocols on the box.)
+        // (By number: the name takes a list of protocols on the box. What
+        // the box forwards is not its own.)
         let icmp = if v6 {
-            "meta l4proto 58 goto"
+            "meta l4proto 58 fib daddr type local goto"
         } else {
-            "ip protocol 1 goto"
+            "ip protocol 1 fib daddr type local goto"
         };
-        way(IN_CHAIN, icmp.into(), PMTU_CHAIN, "icmp".into());
-    }
-    for s in shield.senders.iter().filter(|s| !v6 && !s.peers.is_empty()) {
-        let port = s.port;
-        way(
-            IN_CHAIN,
-            format!("udp dport {port} goto"),
-            INPUT_CHAIN,
-            format!("udp {port}"),
-        );
+        way(CHAIN, icmp.into(), PMTU_CHAIN, "icmp".into());
     }
     out
 }
@@ -1015,7 +1081,7 @@ fn behind_of(table: &LearnTable) -> BTreeMap<(bool, String), bool> {
 
 /// The chains behind the base chains that a table can have.
 fn is_behind(name: &str) -> bool {
-    [LOCAL_CHAIN, INPUT_CHAIN, PMTU_CHAIN].contains(&name)
+    [LOCAL_CHAIN, INPUT_CHAIN, PMTU_CHAIN, RELAY_IN_CHAIN].contains(&name)
         || crate::relay::NFT_CHAINS.contains(&name)
 }
 
@@ -1055,6 +1121,19 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
         let _ = writeln!(out, "delete table ip6 {TABLE}");
     }
     out
+}
+
+/// Ports as nftables writes them in a rule.
+fn ports_of(ports: &[u16]) -> String {
+    one_or_set(&ports.iter().map(u16::to_string).collect::<Vec<_>>())
+}
+
+/// Values as nftables writes them in a rule: one, or an anonymous set.
+fn one_or_set(values: &[String]) -> String {
+    match values {
+        [one] => one.clone(),
+        _ => format!("{{ {} }}", values.join(", ")),
+    }
 }
 
 /// The part of [`learn_script`] for the table of `family` (`ip`, `ip6`),
@@ -1148,7 +1227,7 @@ fn family_script(
     if !leads(IN_CHAIN) {
         let _ = writeln!(out, "delete chain {t} {IN_CHAIN}");
     }
-    // First: what a way takes with `goto` needs no look at the rest.
+    // First: what a way takes needs no look at the rest.
     for way in ways {
         let (base, rule, to, label) = (way.base, &way.rule, way.to, way.label());
         let _ = writeln!(
@@ -1156,20 +1235,25 @@ fn family_script(
             "add rule {t} {base} {rule} {to} comment \"{WAY_PREFIX}{label}\""
         );
     }
-    for port in &local {
+    // (All ports in one lookup: a packet of WireGuard meets one rule here,
+    // however many lanes there are.)
+    if !local.is_empty() {
+        let ports = ports_of(&local);
         let _ = writeln!(
             out,
-            "add rule {t} {CHAIN} udp dport {port} fib daddr type local notrack comment \"{NOTRACK} {port}\""
+            "add rule {t} {CHAIN} udp dport {ports} fib daddr type local notrack comment \"{NOTRACK} {PORTS}\""
         );
         let _ = writeln!(
             out,
-            "add rule {t} {OUT_CHAIN} udp sport {port} notrack comment \"{NOTRACK} {port}\""
+            "add rule {t} {OUT_CHAIN} udp sport {ports} notrack comment \"{NOTRACK} {PORTS}\""
         );
     }
-    for port in notrack_out {
+    if !notrack_out.is_empty() {
+        let ports: Vec<u16> = notrack_out.iter().copied().collect();
         let _ = writeln!(
             out,
-            "add rule {t} {OUT_CHAIN} udp dport {port} notrack comment \"{NOTRACK_OUT}{port}\""
+            "add rule {t} {OUT_CHAIN} udp dport {} notrack comment \"{NOTRACK_OUT}{PORTS}\"",
+            ports_of(&ports)
         );
     }
     // (Of UDP alone, as are the exceptions.)
@@ -1195,6 +1279,14 @@ pub fn shield_script(table: &LearnTable) -> String {
 /// base chains lead to for `table`.
 fn shield_text(table: &LearnTable, shield: &Shield) -> String {
     let mut out = String::new();
+    let senders: BTreeSet<Senders> = (table.exceptions().shield.senders)
+        .into_iter()
+        .filter(|s| shield.senders.iter().any(|w| w.port == s.port))
+        .collect();
+    let shield = &Shield {
+        senders,
+        ..shield.clone()
+    };
     for (family, there) in [("ip", table.has_v4()), ("ip6", table.has_v6())] {
         if there {
             let ways = ways(table, family == "ip6");
@@ -1269,8 +1361,15 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield, behind: &BTree
             "add rule {t} {LOCAL_CHAIN} oifname \"lo\" udp dport {port} drop comment \"{PLAIN_PREFIX}{port}\""
         );
     }
-    for s in senders {
+    // (What none of them knows goes, unless the box forwards it.)
+    for s in &senders {
         let _ = writeln!(out, "add rule {t} {INPUT_CHAIN} {}", s.rule());
+    }
+    if !senders.is_empty() {
+        let _ = writeln!(
+            out,
+            "add rule {t} {INPUT_CHAIN} fib daddr type {{ local, broadcast, multicast }} drop comment \"{OTHERS}\""
+        );
     }
     pmtu_family(out, family, shield);
 }
@@ -1549,6 +1648,8 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
     // The rules of the guard of the path MTU by family (IPv6 or not): their
     // floors, kinds and ports.
     let mut pmtu: BTreeMap<bool, PmtuRead> = BTreeMap::new();
+    // The rule after those of the senders is there.
+    let mut others = false;
     for object in value.get("nftables")?.as_array()? {
         if let Some(table) = object.get("table")
             && table.get("name").and_then(|n| n.as_str()) == Some(TABLE)
@@ -1582,15 +1683,28 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 } else {
                     &mut state.table.notrack_out
                 };
-                ports.extend(port.trim().parse::<u16>().ok());
+                if port == PORTS {
+                    ports.extend(udp_ports(rule));
+                } else {
+                    // (A rule for each port, as older versions wrote them:
+                    // written anew.)
+                    state.empty_chain = true;
+                    ports.extend(port.trim().parse::<u16>().ok());
+                }
             } else if let Some(rest) = comment.strip_prefix(NOTRACK) {
-                // Without a port: written by a version before networks.
                 let ports = if v6 {
                     &mut state.table.notrack6
                 } else {
                     &mut state.table.notrack
                 };
-                ports.insert(rest.trim().parse().unwrap_or(0));
+                if rest.trim() == PORTS {
+                    ports.extend(udp_ports(rule));
+                } else {
+                    // (The same. Without a port: of a version before
+                    // networks.)
+                    state.empty_chain = true;
+                    ports.insert(rest.trim().parse().unwrap_or(0));
+                }
             } else if let Some(rest) = comment.strip_prefix(FIXED_PREFIX) {
                 let mut parts = rest.split_whitespace();
                 if let (Some(port), Some(vni)) = (
@@ -1607,6 +1721,8 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             {
                 let senders = Senders::from_rule(port, rule);
                 state.table.shield.senders.insert(senders);
+            } else if comment == OTHERS && !v6 {
+                others = true;
             } else if let Some(rest) = comment.strip_prefix(PMTU_PREFIX) {
                 // (Built before the rules had a chain of their own: written
                 // anew.)
@@ -1666,14 +1782,15 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
         shield.contains(&name.as_str()) && !used.contains(&(family.to_string(), name.clone()))
     });
     state.empty_chain |= unfilled;
+    state.empty_chain |= others == state.table.shield.senders.is_empty();
     // All rules with one floor, else written anew (never wanted: no
     // ports).
     for (v6, mut read) in pmtu {
         // (Those of the peers only where there are some.)
         let peers = read.kinds.remove("peers") != read.peers.is_empty();
-        let both = read.kinds.iter().eq(["other", "ports"]) && peers;
+        let all = read.kinds.iter().eq(["fragments", "other", "ports"]) && peers;
         let guard = match read.floors.into_iter().collect::<Vec<_>>().as_slice() {
-            [Some(floor)] if both => PmtuGuard {
+            [Some(floor)] if all => PmtuGuard {
                 ports: read.ports,
                 peers: read.peers,
                 floor: Some(*floor),
@@ -1696,6 +1813,20 @@ struct PmtuRead {
     kinds: BTreeSet<String>,
     ports: BTreeSet<u16>,
     peers: BTreeSet<std::net::IpAddr>,
+}
+
+/// The UDP ports a rule of the exceptions of connection tracking matches,
+/// as nftables lists it (JSON).
+fn udp_ports(rule: &serde_json::Value) -> BTreeSet<u16> {
+    set_of(rule, |l| {
+        let field = l.get("payload").and_then(|p| p.get("field"));
+        field
+            .and_then(|f| f.as_str())
+            .is_some_and(|f| f.ends_with("port"))
+    })
+    .iter()
+    .filter_map(|p| u16::try_from(p.as_u64()?).ok())
+    .collect()
 }
 
 /// The quoted source ports a rule of [`PmtuGuard`] matches, as nftables
@@ -2081,7 +2212,7 @@ fn relay_chains_of(json: &str) -> RelayChains {
         .filter_map(|o| text(o.get("chain")?, "name"))
         .filter(|n| NFT_CHAINS_OLD.contains(&n.as_str()));
     RelayChains {
-        led: [CHAIN, OUT_CHAIN, IN_CHAIN]
+        led: [CHAIN, OUT_CHAIN]
             .iter()
             .all(|base| ways.contains(&format!("{base} tcp"))),
         chains: rules()
@@ -2229,7 +2360,7 @@ mod tests {
                 1,
             );
             assert!(relay_chains_of(&filled).chains.iter().eq(["wl-relay-out"]));
-            let cut = ip.replace("wl way wl-in tcp", "wl other");
+            let cut = ip.replace("wl way pre tcp", "wl other");
             assert!(!relay_chains_of(&cut).led);
         }
     }
@@ -2242,28 +2373,33 @@ mod tests {
         let table = shielded();
         let whole = learn_script(&table, &LearnState::default()) + &shield_script(&table);
         for family in ["ip", "ip6"] {
+            // (One that is made to be deleted, for older builds, is none.)
             let hooks = |hook: &str| {
                 let hook = format!("hook {hook} ");
-                let base = format!("add chain {family} ");
+                let base = format!("add chain {family} wanderlan ");
                 whole
                     .lines()
-                    .filter(|l| l.starts_with(&base) && l.contains(&hook))
+                    .filter_map(|l| l.strip_prefix(&base).filter(|l| l.contains(&hook)))
+                    .filter_map(|l| l.split_once(' '))
+                    .filter(|(name, _)| {
+                        !whole.contains(&format!("delete chain {family} wanderlan {name}\n"))
+                    })
                     .count()
             };
             // (The fragments need one before connection tracking.)
             let fragments = usize::from(family == "ip");
             assert_eq!(
                 ["prerouting", "input", "output", "forward"].map(hooks),
-                [1 + fragments, 1, 1, 1],
+                [1 + fragments, 0, 1, 1],
                 "{family}"
             );
         }
         // `goto` leaves out what comes after it: only for what no rule there
         // is for (TCP and ICMP; the guards, the exceptions of connection
-        // tracking are of UDP), or by the port of the one it leads to.
+        // tracking are of UDP).
         for v6 in [false, true] {
             for way in ways(&table, v6) {
-                let own = way.kind == "tcp" || way.kind == "icmp" || way.kind == "udp 51824";
+                let own = way.kind == "tcp" || way.kind == "icmp";
                 assert_eq!(way.rule.ends_with(" goto"), own, "{}", way.label());
             }
         }
@@ -2298,7 +2434,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{line}: {script}"))
         };
         assert!(
-            at("flush chain ip wanderlan wl-in\n") < at("flush chain ip wanderlan wl-pmtu\n")
+            at("flush chain ip wanderlan pre\n") < at("flush chain ip wanderlan wl-pmtu\n")
                 && at("delete chain ip wanderlan wl-pmtu\n")
                     < at("add chain ip wanderlan wl-pmtu\n")
                 && at("add chain ip wanderlan wl-pmtu\n") < at("goto wl-pmtu")
@@ -2355,10 +2491,10 @@ mod tests {
             "add chain ip wanderlan out { type filter hook output priority -300; policy accept; }",
             "flush chain ip wanderlan pre",
             "flush chain ip wanderlan out",
-            "add rule ip wanderlan pre udp dport 51822 fib daddr type local notrack comment \"wl notrack local 51822\"",
-            "add rule ip wanderlan out udp sport 51822 notrack comment \"wl notrack local 51822\"",
+            "add rule ip wanderlan pre udp dport 51822 fib daddr type local notrack comment \"wl notrack local ports\"",
+            "add rule ip wanderlan out udp sport 51822 notrack comment \"wl notrack local ports\"",
             // To the tunnel ports of the peers (a server's own flows).
-            "add rule ip wanderlan out udp dport 51900 notrack comment \"wl notrack out 51900\"",
+            "add rule ip wanderlan out udp dport { 51822, 51900 } notrack comment \"wl notrack out ports\"",
             // What 1.1.x learned with: emptied, then gone.
             "flush chain ip wanderlan wl-learn\ndelete chain ip wanderlan wl-learn\ndelete set ip wanderlan ep-lab",
         ] {
@@ -2461,19 +2597,19 @@ mod tests {
     ];
 
     fn shielded() -> LearnTable {
-        let wlgx = || "wlgx".to_string();
+        let [wlgx, lane] = [0, 1].map(|n| move || devices()[n].clone());
         LearnTable {
-            notrack: [51824].into(),
+            notrack: [51823, 51824, 51825].into(),
             guards: [Guard {
                 port: 51824,
                 dev: wlgx(),
-                lanes: Vec::new(),
+                lanes: vec![lane()],
             }]
             .into(),
             frag_guards: [FragGuard {
                 address: "240.1.2.3".parse().unwrap(),
                 dev: wlgx(),
-                lanes: Vec::new(),
+                lanes: vec![lane()],
             }]
             .into(),
             shield: Shield {
@@ -2506,16 +2642,23 @@ mod tests {
         }
     }
 
+    /// The WireGuard device of the network and a lane of it.
+    fn devices() -> [String; 2] {
+        ["wlgx".to_string(), "wlgx1".to_string()]
+    }
+
     /// Two peers at the inner port 51824, one with the largest VNI.
     fn senders() -> Senders {
         Senders {
             port: 51824,
             address: "240.1.2.3".parse().unwrap(),
+            devices: devices().into(),
             peers: [
                 ("240.0.0.2".parse().unwrap(), 100),
                 ("247.1.2.3".parse().unwrap(), 0xff_ffff),
             ]
             .into(),
+            notrack: true,
         }
     }
 
@@ -2536,22 +2679,21 @@ mod tests {
              add chain ip wanderlan wl-input\n\
              add chain ip wanderlan wl-local\n\
              add chain ip wanderlan wl-pmtu\n\
-             add chain ip wanderlan wl-relay-in\n\
              add chain ip wanderlan wl-relay-out\n\
              add chain ip wanderlan wl-relay-pre\n\
              flush chain ip wanderlan wl-fragments\n\
-             add rule ip wanderlan wl-fragments ip daddr 240.1.2.3 ip frag-off & 0x3fff != 0 iifname != \"wlgx\" drop comment \"wl fguard 240.1.2.3 wlgx\"\n\
+             add rule ip wanderlan wl-fragments ip daddr 240.1.2.3 ip frag-off & 0x3fff != 0 iifname != { \"wlgx\", \"wlgx1\" } drop comment \"wl fguard 240.1.2.3 wlgx,wlgx1\"\n\
+             delete chain ip wanderlan wl-in\n\
+             add rule ip wanderlan pre udp dport 51824 jump wl-input comment \"wl way pre udp 51824\"\n\
              add rule ip wanderlan pre ip protocol tcp goto wl-relay-pre comment \"wl way pre tcp\"\n\
              add rule ip wanderlan pre ip saddr 248.0.0.0/5 jump wl-relay-pre comment \"wl way pre short\"\n\
              add rule ip wanderlan out ip hdrlength != 5 jump wl-local comment \"wl way out options\"\n\
              add rule ip wanderlan out oifname \"lo\" jump wl-local comment \"wl way out lo\"\n\
              add rule ip wanderlan out ip protocol tcp goto wl-relay-out comment \"wl way out tcp\"\n\
-             add rule ip wanderlan wl-in ip protocol tcp goto wl-relay-in comment \"wl way wl-in tcp\"\n\
-             add rule ip wanderlan wl-in ip protocol 1 goto wl-pmtu comment \"wl way wl-in icmp\"\n\
-             add rule ip wanderlan wl-in udp dport 51824 goto wl-input comment \"wl way wl-in udp 51824\"\n\
-             add rule ip wanderlan pre udp dport 51824 fib daddr type local notrack comment \"wl notrack local 51824\"\n\
-             add rule ip wanderlan out udp sport 51824 notrack comment \"wl notrack local 51824\"\n\
-             add rule ip wanderlan pre udp dport 51824 iifname != \"wlgx\" fib daddr type { local, broadcast, multicast } drop comment \"wl guard 51824 wlgx\"\n\
+             add rule ip wanderlan pre ip protocol 1 fib daddr type local goto wl-pmtu comment \"wl way pre icmp\"\n\
+             add rule ip wanderlan pre udp dport { 51823, 51824, 51825 } fib daddr type local notrack comment \"wl notrack local ports\"\n\
+             add rule ip wanderlan out udp sport { 51823, 51824, 51825 } notrack comment \"wl notrack local ports\"\n\
+             add rule ip wanderlan pre udp dport 51824 iifname != { \"wlgx\", \"wlgx1\" } fib daddr type { local, broadcast, multicast } drop comment \"wl guard 51824 wlgx,wlgx1\"\n\
              add table ip6 wanderlan\n\
              add chain ip6 wanderlan pre { type filter hook prerouting priority -300; policy accept; }\n\
              add chain ip6 wanderlan out { type filter hook output priority -300; policy accept; }\n\
@@ -2561,9 +2703,9 @@ mod tests {
              flush chain ip6 wanderlan wl-in\n\
              add chain ip6 wanderlan wl-local\n\
              add chain ip6 wanderlan wl-pmtu\n\
-             delete chain ip6 wanderlan pre\n\
+             delete chain ip6 wanderlan wl-in\n\
              add rule ip6 wanderlan out oifname \"lo\" jump wl-local comment \"wl way out lo\"\n\
-             add rule ip6 wanderlan wl-in meta l4proto 58 goto wl-pmtu comment \"wl way wl-in icmp\"\n"
+             add rule ip6 wanderlan pre meta l4proto 58 fib daddr type local goto wl-pmtu comment \"wl way pre icmp\"\n"
         );
         assert_eq!(
             shield_script(&table),
@@ -2577,8 +2719,10 @@ mod tests {
              add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
              add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } ip hdrlength != 5 drop comment \"wl peer options\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
-             add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
+             add rule ip wanderlan wl-input udp dport 51824 iifname { \"wlgx\", \"wlgx1\" } ip daddr . ip saddr . @th,96,24 { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\n\
+             add rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n\
              flush chain ip wanderlan wl-pmtu\n\
+             add rule ip wanderlan wl-pmtu ip frag-off & 0x3fff != 0 icmp type destination-unreachable icmp code frag-needed counter drop comment \"wl pmtu 1420 fragments\"\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 { 69 . 1, 70 . 1, 70 . 17, 71 . 1, 71 . 17, 72 . 1, 72 . 17, 73 . 1, 73 . 17, 74 . 1, 74 . 17, 75 . 1, 75 . 17, 76 . 1, 76 . 17, 77 . 1, 77 . 17, 78 . 1, 78 . 17, 79 . 1, 79 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
              add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,192,32 { 3221225991, 3325256713 } counter drop comment \"wl pmtu 1420 peers\"\n\
@@ -2589,6 +2733,7 @@ mod tests {
              add rule ip6 wanderlan wl-forward ip6 daddr . udp dport { 2001:db8::7 . 52822 } drop comment \"wl peers\"\n\
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
              flush chain ip6 wanderlan wl-pmtu\n\
+             add rule ip6 wanderlan wl-pmtu exthdr frag exists icmpv6 type packet-too-big counter drop comment \"wl pmtu 1281 fragments\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 58 counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 . @th,384,8 { 0 . 0, 0 . 17, 0 . 43, 0 . 44, 0 . 58, 0 . 60, 43 . 0, 43 . 17, 43 . 43, 43 . 44, 43 . 58, 43 . 60, 44 . 0, 44 . 43, 44 . 44, 44 . 58, 44 . 60, 60 . 0, 60 . 17, 60 . 43, 60 . 44, 60 . 58, 60 . 60 } counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n\
@@ -2616,6 +2761,8 @@ mod tests {
             PEER_OPTIONS,
             "wl plain 51822",
             "wl senders 51824",
+            OTHERS,
+            "wl pmtu 1420 fragments",
             "wl pmtu 1420 ports",
             "wl pmtu 1420 other",
             "wl pmtu 1420 peers",
@@ -2667,11 +2814,12 @@ mod tests {
     #[test]
     fn a_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
         let table = shielded();
-        // One rule per inner port: to the box's inner address, from a peer's
-        // with the VNI of its tunnel; anything else at the port drops.
+        // One rule per inner port: out of a WireGuard device of the network,
+        // to the box's inner address, from a peer's with the VNI of its
+        // tunnel; anything else at the port drops.
         let script = shield_script(&table);
         assert!(
-            script.contains("add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n"),
+            script.contains("add rule ip wanderlan wl-input udp dport 51824 iifname { \"wlgx\", \"wlgx1\" } ip daddr . ip saddr . @th,96,24 { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\nadd rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n"),
             "{script}"
         );
         assert!(
@@ -2703,20 +2851,39 @@ mod tests {
             s.peers.insert("240.0.0.2".parse().unwrap(), 101);
         })));
         assert!(!read.holds(&other(|s| s.address = "240.1.2.4".parse().unwrap())));
+        assert!(!read.holds(&other(|s| {
+            s.devices.remove("wlgx1");
+        })));
+        // Tracked connections: written anew without the exception.
+        let tracked = LearnTable {
+            notrack: BTreeSet::new(),
+            ..table.clone()
+        };
+        assert!(!read.holds(&tracked));
+        assert!(!shield_script(&tracked).contains("notrack"));
+        // Without the rule after it the rest would only meet the guard.
+        let mut open = parse_state(&ip.replace(OTHERS, "wl other")).unwrap();
+        open.absorb(parse_state(ip6).unwrap());
+        assert!(open.empty_chain && !open.holds(&table));
         let listed = r#"{"nftables": [
             {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
-            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders 51824", "expr": [{"match": {"op": "!=", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}]}},
-            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 3, "comment": "wl senders 51834", "expr": [{"drop": null}]}}
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders 51824", "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wlgx"}}, {"match": {"op": "==", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}, {"accept": null}]}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 3, "comment": "wl senders 51834", "expr": [{"match": {"op": "!=", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}, {"drop": null}]}}
         ]}"#;
         let read = parse_state(listed).unwrap().table.shield.senders;
         let one = Senders {
+            devices: ["wlgx".to_string()].into(),
             peers: [("240.0.0.2".parse().unwrap(), 100)].into(),
+            notrack: false,
             ..senders()
         };
+        // (As 1.5.2 wrote it: written anew.)
         let unknown = Senders {
             port: 51834,
             address: Ipv4Addr::UNSPECIFIED,
+            devices: BTreeSet::new(),
             peers: BTreeMap::new(),
+            notrack: false,
         };
         assert_eq!(read, [one, unknown].into());
         // Where nftables refuses the rule, the rest of the shield goes in
@@ -2813,10 +2980,10 @@ mod tests {
         // Without one there is no rule for them, and none is missed.
         let mut none = guard(Some(1420));
         assert!(none.rules(false).iter().all(|r| !r.contains("peers")));
-        assert_eq!((none.rules(false).len(), none.rules(true).len()), (2, 4));
+        assert_eq!((none.rules(false).len(), none.rules(true).len()), (3, 5));
         // (One of the other family is none.)
         none.peers = ["2001:db8::7".parse().unwrap()].into();
-        assert_eq!((none.rules(false).len(), none.rules(true).len()), (2, 5));
+        assert_eq!((none.rules(false).len(), none.rules(true).len()), (3, 6));
         let bare = ip.replace("wl pmtu 1420 peers", "wl other");
         assert_ne!(bare, ip);
         let bare = parse_state(&bare).unwrap().table.shield.pmtu.unwrap();
@@ -2897,9 +3064,9 @@ mod tests {
             "delete table ip wanderlan\n",
             "add table ip6 wanderlan",
             "add chain ip6 wanderlan pre { type filter hook prerouting priority -300; policy accept; }",
-            "add rule ip6 wanderlan pre udp dport 52822 fib daddr type local notrack comment \"wl notrack local 52822\"",
+            "add rule ip6 wanderlan pre udp dport 52822 fib daddr type local notrack comment \"wl notrack local ports\"",
             "add rule ip6 wanderlan out udp sport 52822 notrack",
-            "add rule ip6 wanderlan out udp dport 52900 notrack comment \"wl notrack out 52900\"",
+            "add rule ip6 wanderlan out udp dport 52900 notrack comment \"wl notrack out ports\"",
         ] {
             assert!(script.contains(needle), "{needle} not in\n{script}");
         }
@@ -2997,10 +3164,11 @@ mod tests {
             "{without}"
         );
         assert!(!script.contains("wl-fragments"), "never there: {script}");
-        // Each base chain leads to the relay's rules, so all stay; one that
-        // gets no rules goes in the same transaction (whether it was there
-        // or not), after its flush.
-        assert_eq!(script.matches("delete chain").count(), 0, "{script}");
+        // Each base chain leads to the relay's rules, so all stay but that
+        // of input; one that gets no rules goes in the same transaction
+        // (whether it was there or not), after its flush.
+        let gone: Vec<_> = script.lines().filter(|l| l.starts_with("delete")).collect();
+        assert_eq!(gone, ["delete chain ip wanderlan wl-in"], "{script}");
         let peers = learn_script(
             &LearnTable {
                 notrack_out: [51900].into(),
@@ -3035,8 +3203,10 @@ mod tests {
         let json = r#"{"nftables": [
             {"table": {"family": "ip6", "name": "wanderlan", "handle": 4}},
             {"table": {"family": "bridge", "name": "wanderlan", "handle": 5}},
-            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local 52822", "expr": []}},
-            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out 52900", "expr": []}}
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local ports", "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 52822}}, {"notrack": null}]}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out ports", "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 52900}}, {"notrack": null}]}}
         ]}"#;
         let read = parse_state(json).unwrap();
         assert_eq!((read.ip, read.ip6), (false, true));
@@ -3046,8 +3216,10 @@ mod tests {
         assert_eq!(tables_there(json), (false, true));
         let stale = r#"{"nftables": [
             {"table": {"family": "ip6", "name": "wanderlan", "handle": 4}},
-            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local 52822", "expr": []}},
-            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out 52900", "expr": []}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local ports", "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 52822}}, {"notrack": null}]}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out ports", "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 52900}}, {"notrack": null}]}},
             {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 10, "comment": "wl guard 51824 wlgx", "expr": []}}
         ]}"#;
         let read = parse_state(stale).unwrap();

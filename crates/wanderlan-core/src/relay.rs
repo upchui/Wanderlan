@@ -1526,10 +1526,10 @@ pub fn leg_mtu_short(mtu: u16) -> u16 {
 
 // --- nftables -----------------------------------------------------------------
 
-/// The chains of the relay in the table `ip wanderlan`: what comes in, goes
-/// out, and the join guard. The base chains there, the reconcile's, lead the
-/// TCP to them ([`crate::sys::nft_ip`]).
-pub const NFT_CHAINS: [&str; 3] = ["wl-relay-pre", "wl-relay-out", "wl-relay-in"];
+/// The chains of the relay in the table `ip wanderlan`: what comes in (with
+/// the join guard) and goes out. The base chains there, the reconcile's,
+/// lead the TCP to them ([`crate::sys::nft_ip`]).
+pub const NFT_CHAINS: [&str; 2] = ["wl-relay-pre", "wl-relay-out"];
 /// The base chains older versions had instead: every packet of the box
 /// passed them.
 pub const NFT_CHAINS_OLD: [&str; 3] = ["relay-pre", "relay-out", "relay-in"];
@@ -1548,7 +1548,7 @@ pub const NFT_COMMENT: &str = "wl relay";
 /// - the join guard: a SYN from a peer this box is the lane client of
 ///   ([`Guards::clients_of`]) to a lane port of `own` is reset (`reject`;
 ///   else dropped), so that only the lane client's joins survive on every
-///   leg, one subflow per number. Without such peers its chain is empty;
+///   leg, one subflow per number. Without such peers there is no such rule;
 /// - where a leg may have more than [`SUBFLOWS_OLD`] subflows
 ///   ([`Guards::announce`]), the box announces its endpoints to no peer it is
 ///   the lane client of (whose joins it resets: while they are under way
@@ -1566,7 +1566,7 @@ pub const NFT_COMMENT: &str = "wl relay";
 ///   subflow, whichever version opened it, runs without them.
 pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> String {
     let t = "ip wanderlan";
-    let [pre, out, input] = NFT_CHAINS;
+    let [pre, out] = NFT_CHAINS;
     let ports = ports_from(0);
     let lanes = ports_from(1);
     let verdict = if reject {
@@ -1667,7 +1667,7 @@ pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> 
     if !guards.clients_of.is_empty() {
         let _ = writeln!(
             s,
-            "add rule {t} {input} ip daddr {own} ip saddr {} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
+            "add rule {t} {pre} ip daddr {own} ip saddr {} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
             set(&guards.clients_of)
         );
     }
@@ -2486,8 +2486,7 @@ mod tests {
         assert!(s.contains(&format!("add rule ip wanderlan wl-relay-out ip saddr 241.1.2.3 tcp dport {all} oifname != \"wlg*\" drop")));
         assert!(s.contains("add rule ip wanderlan wl-relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" reject with tcp reset comment \"wl relay out\""));
         assert!(s.contains("add rule ip wanderlan wl-relay-out ip daddr 240.0.0.0/5 ip saddr != 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" reject with tcp reset comment \"wl relay out\""));
-        assert!(s.contains("flush chain ip wanderlan wl-relay-in\n"));
-        assert!(!s.contains("relay join") && !s.contains("wl-relay-in ip"));
+        assert!(!s.contains("relay join") && !s.contains("wl-relay-in"));
         // Never the reconcile's own chains, nor its table.
         assert!(!s.contains(" pre ") && !s.contains(" out "));
         assert!(!s.contains("add table"));
@@ -2498,7 +2497,7 @@ mod tests {
         let servers: BTreeSet<Ipv4Addr> =
             [Ipv4Addr::new(242, 0, 0, 1), Ipv4Addr::new(243, 0, 0, 2)].into();
         let s = nft_script(own, &of(&servers), true, false);
-        assert!(s.contains("add rule ip wanderlan wl-relay-in ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport { 51825-51827, 51804-51815 } tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
+        assert!(s.contains("add rule ip wanderlan wl-relay-pre ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport { 51825-51827, 51804-51815 } tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
         let s = nft_script(own, &of(&servers), false, false);
         assert!(s.contains("== syn drop comment"));
         assert!(!s.contains("timestamp"));
@@ -2509,7 +2508,8 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("add rule ip wanderlan wl-relay-pre"))
             .collect();
-        assert_eq!(pre.len(), 3);
+        assert_eq!(pre.len(), 4);
+        assert!(pre[3].ends_with("reject with tcp reset comment \"wl relay join\""));
         assert!(
             pre[..2]
                 .iter()
@@ -2520,10 +2520,10 @@ mod tests {
             "add rule ip wanderlan wl-relay-pre ip daddr 241.1.2.3 tcp dport { 51824-51827, 51804-51815 } tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"wl relay ts\""
         );
         let present: BTreeSet<String> =
-            ["wl-relay-pre".to_string(), "wl-relay-in".to_string()].into();
+            ["wl-relay-pre".to_string(), "wl-relay-out".to_string()].into();
         assert_eq!(
             nft_delete_script(&present),
-            "flush chain ip wanderlan wl-relay-pre\nflush chain ip wanderlan wl-relay-in\n"
+            "flush chain ip wanderlan wl-relay-pre\nflush chain ip wanderlan wl-relay-out\n"
         );
         // Those of older versions were base chains: they go.
         let older: BTreeSet<String> = NFT_CHAINS_OLD.map(str::to_string).into();

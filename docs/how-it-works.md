@@ -66,11 +66,14 @@ once more before every start in case that could not run):
   device (comment `wl forward`), and what it sends to an inner address
   with IP options (`wl options`: a source route would take it past the
   programs). The chain `wl-input` takes
-  at the inner port only what comes to the box's inner address from the
+  at the inner port only what comes out of a WireGuard device of the
+  network to the box's inner address from the
   inner address of a peer with the VNI of the tunnel to that peer (comment
-  `wl senders 51824`, after the reassembly of fragments): a VXLAN socket
+  `wl senders 51824`, which also exempts it from connection
+  tracking) and drops all else to the box (`wl others`): a VXLAN socket
   tells its tunnels apart by the VNI alone, and a peer could otherwise
-  send into the tunnel to another peer. Where nftables refuses that rule
+  send into the tunnel to another peer. A packet in fragments needs the VNI
+  in the first of them. Where nftables refuses that rule
   (it reads the VNI as raw payload), the other chains go in all the same
   and the reconcile reports the error. Its private key is derived from the
   identity; each peer has the public key from its probes, the preshared
@@ -387,13 +390,14 @@ What it does is constants in
   guard in `ip wanderlan`; each table, and each of its chains, only while it
   has rules). A base chain costs every packet of the box a call, even an
   empty one, so there is one at each hook: `pre` (prerouting), `out`
-  (output), `wl-in` (input) and `wl-forward`; only the fragments have one of
+  (output) and `wl-forward`, and none at input, as `pre` sees what comes to
+  the box too; only the fragments have one of
   their own before connection tracking (`wl-fragments`). Its first rules
   (comments `wl way …`) lead a packet to the chain for its kind: `wl-local`
   (IP options, or to the box itself), `wl-input` (the inner port),
-  `wl-pmtu` (ICMP) and those of the lane relay, `wl-relay-pre`,
-  `wl-relay-out` and `wl-relay-in` (TCP). WireGuard's own packets match
-  none of them. With plain tunnels, a rule
+  `wl-pmtu` (ICMP to the box) and those of the lane relay, `wl-relay-pre`
+  and `wl-relay-out` (TCP). WireGuard's own packets match
+  none of them and meet one rule for all its ports. With plain tunnels, a rule
   in the chain `wl-local` drops what the box sends to itself at their
   tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
   packet to that port. The rule `wl peers` in `wl-forward`
@@ -893,7 +897,8 @@ never above the path itself; 1280 before a measurement, and with a fixed
 `mss` at most that) is dropped in the chain `wl-pmtu` (comments `wl pmtu
 <floor> ports`, `wl pmtu <floor> other` and `wl pmtu <floor> peers`; a new
 floor writes this chain
-alone, in a transaction of its own) where it quotes a UDP packet
+alone, in a transaction of its own; one that comes in fragments is dropped
+whatever it says, `wl pmtu <floor> fragments`) where it quotes a UDP packet
 from a port of wanderlan (control, tunnel, WireGuard, lanes), a ping of
 the box, UDP behind IP options or extension headers, or any packet to the
 address of a peer:

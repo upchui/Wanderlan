@@ -254,8 +254,9 @@ signing key.
   sends into its own tunnel: from its inner address with the VNI of the
   tunnel to it (chain `wl-input` of the table `ip wanderlan`). Before, a
   member of the network could send into the tunnel between this box and
-  another peer. Where nftables refuses the rule, the other chains go in all
-  the same and the reconcile reports the error.
+  another peer. A packet in fragments needs the VNI in the first of them.
+  Where nftables refuses the rule, the other chains go in all the same and the
+  reconcile reports the error.
 - ICMP "fragmentation needed" and "packet too big" messages that report a
   path MTU more than 80 bytes below the narrowest measured path to a peer
   are dropped where they quote a UDP packet of a port of wanderlan, a ping of
@@ -296,11 +297,12 @@ signing key.
   flow of another peer or of the connection of a local device.
 - The accept tasks and the splice workers of the lane relay end with their
   listener and engine.
-- The relay's nftables chains `relay-pre`, `relay-out` and `relay-in` are now
-  `wl-relay-pre`, `wl-relay-out` and `wl-relay-in`, behind the chains `pre`,
-  `out` and `wl-in`: a packet passes one base chain of wanderlan at each
-  hook, and only what a set of rules is about gets to it. Only scripts of
-  your own that read these chains need a change.
+- The relay's nftables chains `relay-pre` and `relay-out` are now
+  `wl-relay-pre` and `wl-relay-out`, behind the chains `pre` and `out`, and the
+  rule of `relay-in` (`wl relay join`) is in `wl-relay-pre`: a packet passes one
+  base chain of wanderlan at prerouting, at output and where the box forwards
+  it, none at input, and only what a set of rules is about gets to it. Only
+  scripts of your own that read these chains need a change.
 - The lane relay takes the answer of a server only where it goes to the MAC
   address of the device that asked. Before, a device could open connections
   through the relay with the IP address of another device of its VLAN, whose

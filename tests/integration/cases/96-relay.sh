@@ -399,9 +399,9 @@ done
 wait_for 90 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1468" \
   x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu lock 1468 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
-  x natc1 "nft list chain ip wanderlan wl-relay-in | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
+  x natc1 "nft list chain ip wanderlan wl-relay-pre | grep 'wl relay join' | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
 check "site2: no join guard (it is no lane client)" \
-  x site2 "! nft list chain ip wanderlan wl-relay-in | grep -q 'wl relay join'"
+  x site2 "! nft list chain ip wanderlan wl-relay-pre | grep -q 'wl relay join'"
 check "natc1: it announces no ports (it is the lane client of its only peer)" \
   test "$(x natc1 'ip mptcp endpoint show | grep -c . || true')" = 0
 
@@ -1655,7 +1655,7 @@ fi
 check "natc1: one relay block in the program of its tunnel to site2" \
   test "$(x natc1 "wl-hooks \$(tun site2) egress | grep -o ' relay=' | wc -l")" = 1
 check "natc1: the relay's chains once each" \
-  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain wl-relay-'")" = 3
+  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain wl-relay-'")" = 2
 wait_for 60 "natc1 splits a connection of its client to site2's again" relay_once96
 wait_eq 60 "after natc1's restart: site2 compresses both ways again" "true true true 0 0" comp96 site2 natc1
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'

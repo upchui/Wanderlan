@@ -481,6 +481,15 @@ impl Desired {
                 g
             })
             .collect();
+        out.learn.shield.senders = std::mem::take(&mut out.learn.shield.senders)
+            .into_iter()
+            .map(|mut s| {
+                if s.devices.contains(&name) {
+                    s.devices.retain(|d| *d == name || below(d));
+                }
+                s
+            })
+            .collect();
         out
     }
 
@@ -1427,7 +1436,13 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .then_some(Senders {
             port: inner_port,
             address: inner,
+            devices: guards
+                .iter()
+                .flat_map(|g| std::iter::once(&g.dev).chain(&g.lanes))
+                .cloned()
+                .collect(),
             peers,
+            notrack: false,
         })
         .into_iter()
         .collect();
@@ -3255,7 +3270,9 @@ mod tests {
             [Senders {
                 port: 51824,
                 address: topology::inner_address(&SiteId::from("heim")),
+                devices: ["wlgx".to_string()].into(),
                 peers: [peer("buero"), peer("haus2")].into(),
+                notrack: false,
             }]
             .into()
         );
@@ -3536,7 +3553,14 @@ mod tests {
         let guard = server.learn.guards.first().unwrap();
         assert_eq!(guard.lanes, ["wlgx1", "wlgx2"]);
         // A lane cut where it failed is let in no longer.
-        let guard_lanes = |d: &Desired| d.learn.guards.first().unwrap().lanes.clone();
+        let guard_lanes = |d: &Desired| {
+            let guard = d.learn.guards.first().unwrap();
+            let senders = d.learn.shield.senders.first().unwrap();
+            let all = std::iter::once(&guard.dev).chain(&guard.lanes);
+            assert!(all.eq(&senders.devices), "{senders:?}");
+            guard.lanes.clone()
+        };
+        assert_eq!(guard_lanes(&server), ["wlgx1", "wlgx2"]);
         assert_eq!(guard_lanes(&server.lanes_below('x', 2)), ["wlgx1"]);
         assert!(guard_lanes(&server.lanes_below('x', 1)).is_empty());
         // Strict reverse path filtering would drop it there: it goes to

@@ -505,8 +505,7 @@ impl Setup {
             return Err("the table ip wanderlan is not there yet".into());
         };
         // (The base chains of an older version go with the first write.)
-        let used = if clients.is_empty() { 2 } else { 3 };
-        let wanted: BTreeSet<&str> = relay::NFT_CHAINS[..used].iter().copied().collect();
+        let wanted: BTreeSet<&str> = relay::NFT_CHAINS.into();
         let complete = chains.iter().map(String::as_str).eq(wanted);
         let older: BTreeSet<String> = chains
             .iter()
