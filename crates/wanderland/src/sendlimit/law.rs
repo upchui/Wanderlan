@@ -182,6 +182,10 @@ const ACKS: f64 = 10.0;
 /// Packets of less than this carry no data (bytes on the path): an ACK takes 106
 /// to 172, and some 40 more with SACK blocks.
 const BARE: f64 = 300.0;
+/// ACKs that lose less than this say nothing of the rate where no queue stands.
+/// (On a line as fast as before those of an upload lost up to 6.6 % for a moment.
+/// And of what is too much for a path at most this much stays unseen.)
+const ACKS_LOSE: f64 = 0.1;
 /// So many cuts that seemed to help, with the loss back within this time
 /// (s), say that the loss is the path's own. Where the path then showed at
 /// once that it is not ([`REFUTED`], s), twice as many the next time, at
@@ -1509,14 +1513,13 @@ impl Tunnel {
     /// they find room: little of them is lost, and no queue stands. They do not
     /// slow down for a loss, so where the path carried less than they take, all
     /// that is too much would be missing. A little of it says nothing of the
-    /// rate, however long it lasts. (The ACKs of an upload of 30 s lost 1.2 to
-    /// 2.3 %. The limit went from 95 to 2.4 Mbit/s, and the next transfer had
-    /// that.)
+    /// rate, however long it lasts. (The ACKs of uploads of 30 s lost 1 to 6.6 %.
+    /// The limit went from 95 to 2.4 Mbit/s, and the next transfer had that.)
     fn acks_find_room(&self, sent: f64, now: f64) -> bool {
         let rounds = self.lost();
         let last = self.span(&rounds, 1.0).or_else(|| Span::of(&rounds));
         self.only_acks(sent)
-            && last.is_some_and(|s| s.lost < HEAVY && s.bytes < s.packets * BARE)
+            && last.is_some_and(|s| s.lost < ACKS_LOSE && s.bytes < s.packets * BARE)
             && !self.over(now, QUEUE_STANDS.max(self.noise()))
     }
 

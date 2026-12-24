@@ -1201,7 +1201,7 @@ fn the_acks_of_an_upload_make_no_first_limit() {
 /// long it lasts, and the next transfer has its rate at once.
 #[test]
 fn a_little_that_acks_lose_for_long_is_no_limit() {
-    for share in [0.01, 0.012, 0.015, 0.025, 0.035] {
+    for share in [0.01, 0.015, 0.025, 0.045, 0.07] {
         for seed in 1..=4 {
             for learned in [Some(95.0), None] {
                 let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Steady(2.4), learned);
