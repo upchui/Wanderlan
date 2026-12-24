@@ -26,6 +26,10 @@ UDP packets arrive in order on more lines.
   1.5.2 read it as `10.1.0.0/16`. Where you wrote one into a file by hand, take
   the zero out before you upgrade: the daemon does not take a configuration
   with it. What the commands and the terminal UI wrote has none.
+- **Rules of your own in a chain of wanderlan's nftables tables** (`ip
+  wanderlan`, `inet wanderlan-breakout` and the others with that name) are
+  removed at the start of the daemon, and within seconds when somebody adds one
+  later. Put them into a table of your own.
 - **Before you go back to 1.5.2**, reset `breakout_keep` and `split_size` where
   you set them: that version refuses them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
@@ -107,6 +111,21 @@ UDP packets arrive in order on more lines.
   each lane.
 - `shape = "auto"` that is switched on while `lanes = "auto"` compares two
   numbers of lanes begins with the limit of the number that holds.
+- On a box with Docker (`net.bridge.bridge-nf-call-iptables = 1`), UDP packets
+  of more than 1476 bytes that the box itself sends from its [address in a
+  VLAN](docs/box-interfaces.md) arrive. All of them were lost. Those that
+  devices send to another site without a VLAN tag are still lost there; the
+  warning of the daemon now says so, and [what
+  helps](docs/troubleshooting.md).
+
+### The firewall rules
+
+- Whatever another program changes in wanderlan's nftables rules is undone
+  within seconds. So far only what was deleted was noticed, and not all of
+  that: a rule replaced by another with the same comment, a rule put before the
+  others, or an older saved ruleset loaded again stayed until the next restart
+  or longer. The log and `wanderlan status` name the program, as before.
+- The daemon writes its rules anew at every start, whatever it finds there.
 
 ## [1.5.2] - 2026-12-24
 
