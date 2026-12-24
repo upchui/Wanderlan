@@ -311,11 +311,13 @@ impl FragGuard {
 /// VXLAN socket takes from anyone. The relay's legs (TCP) and ICMP pass.
 ///
 /// What the rule knows leaves the base chain there: a packet of a tunnel
-/// meets no other. It is made before the box puts
-/// fragments together (unless connection tracking did): the first fragment
-/// has the VNI or is dropped, as one too short to have it matches nothing,
-/// and the kernel throws a packet away whose fragments overlap, so no later
-/// one brings another VNI.
+/// meets no other. It is made before the box puts fragments together (unless
+/// connection tracking did), so it looks at the first fragment alone, and
+/// reads the reserved byte after the VNI too (0, else VXLAN drops the
+/// packet): what matches has 16 bytes. The kernel cuts every fragment but the
+/// last to a multiple of 8 bytes and throws a packet away whose fragments
+/// overlap, so it keeps those 16, and no later fragment brings another VNI.
+/// (One of 15 bytes has the VNI, but the kernel keeps only 8 of them.)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Senders {
     /// The inner port of a network.
@@ -342,12 +344,12 @@ impl Senders {
         let elements: Vec<String> = (self.devices.iter())
             .flat_map(|device| {
                 (self.peers.iter()).map(move |(peer, vni)| {
-                    format!("\"{device}\" . {} . {peer} . {vni}", self.address)
+                    format!("\"{device}\" . {} . {peer} . {}", self.address, vni << 8)
                 })
             })
             .collect();
         format!(
-            "udp dport {port} iifname . ip daddr . ip saddr . @th,96,24 {{ {} }} {}accept comment \"{SENDERS_PREFIX}{port}\"",
+            "udp dport {port} iifname . ip daddr . ip saddr . @th,96,32 {{ {} }} {}accept comment \"{SENDERS_PREFIX}{port}\"",
             elements.join(", "),
             if self.notrack { "notrack " } else { "" },
             port = self.port,
@@ -356,16 +358,17 @@ impl Senders {
 
     /// The senders of the inner port `port` (the comment of a rule) as
     /// nftables lists that rule (JSON): its set of device, address, peer and
-    /// VNI. Anything else (a rule of an older version, a peer that is not
-    /// behind every device) gives senders that are never wanted (no peers),
-    /// so that the rule is written anew.
+    /// VNI with the byte after it. Anything else (a rule of an older version,
+    /// a peer that is not behind every device) gives senders that are never
+    /// wanted (no peers), so that the rule is written anew.
     fn from_rule(port: u16, rule: &serde_json::Value) -> Self {
         let read = || {
             let expr = rule.get("expr")?.as_array()?;
             let right = expr.iter().find_map(|e| {
                 let m = e.get("match")?;
-                (m.get("op")?.as_str()? != "!=" && m.get("left")?.get("concat").is_some())
-                    .then(|| m.get("right"))?
+                let vni = m.get("left")?.get("concat")?.as_array()?.last()?;
+                let bits = vni.get("payload")?.get("len")?.as_u64()?;
+                (m.get("op")?.as_str()? != "!=" && bits == 32).then(|| m.get("right"))?
             })?;
             let elements: Vec<&serde_json::Value> = match right.get("set") {
                 Some(set) => set.as_array()?.iter().collect(),
@@ -383,6 +386,8 @@ impl Senders {
                     Some(hex) => u32::from_str_radix(hex.strip_prefix("0x")?, 16).ok()?,
                     None => u32::try_from(vni.as_u64()?).ok()?,
                 };
+                (vni & 0xff == 0).then_some(())?;
+                let vni = vni >> 8;
                 let from: Ipv4Addr = from.as_str()?.parse().ok()?;
                 if *address.get_or_insert(to) != to || *peers.entry(from).or_insert(vni) != vni {
                     return None;
@@ -2717,7 +2722,7 @@ mod tests {
              add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
              add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } ip hdrlength != 5 drop comment \"wl peer options\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
-             add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,24 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 16777215, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\n\
+             add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,32 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 25600, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 4294967040, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 25600, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 4294967040 } notrack accept comment \"wl senders 51824\"\n\
              add rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n\
              flush chain ip wanderlan wl-pmtu\n\
              add rule ip wanderlan wl-pmtu ip frag-off & 0x3fff != 0 icmp type destination-unreachable icmp code frag-needed counter drop comment \"wl pmtu 1420 fragments\"\n\
@@ -2814,10 +2819,12 @@ mod tests {
         let table = shielded();
         // One rule per inner port: out of a WireGuard device of the network,
         // to the box's inner address, from a peer's with the VNI of its
-        // tunnel; anything else at the port drops.
+        // tunnel and the 0 after it (16 bytes: a first fragment of 15 would
+        // lose the VNI as the kernel puts the packet together); anything else
+        // at the port drops.
         let script = shield_script(&table);
         assert!(
-            script.contains("add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,24 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 16777215, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\nadd rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n"),
+            script.contains("add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,32 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 25600, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 4294967040, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 25600, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 4294967040 } notrack accept comment \"wl senders 51824\"\nadd rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n"),
             "{script}"
         );
         assert!(
@@ -2863,35 +2870,29 @@ mod tests {
         let mut open = parse_state(&ip.replace(OTHERS, "wl other")).unwrap();
         open.absorb(parse_state(ip6).unwrap());
         assert!(open.empty_chain && !open.holds(&table));
-        // One element is listed without a set; the forms of other versions,
-        // and a set that lacks a peer behind a device, are written anew.
-        let rule = |port: u16, op: &str, right: &str| {
+        // One element is listed without a set. Written anew: the forms of
+        // other versions, a look at the VNI alone, a byte after it, and a set
+        // that lacks a peer behind a device.
+        let rule = |port: u16, op: &str, bits: u8, right: &str| {
             format!(
-                r#"{{"rule": {{"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders {port}", "expr": [{{"match": {{"op": "{op}", "left": {{"concat": []}}, "right": {right}}}}}, {{"accept": null}}]}}}}"#
+                r#"{{"rule": {{"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders {port}", "expr": [{{"match": {{"op": "{op}", "left": {{"concat": [{{"payload": {{"base": "th", "offset": 96, "len": {bits}}}}}]}}, "right": {right}}}}}, {{"accept": null}}]}}}}"#
             )
         };
+        let own = r#"{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x6400"]}"#;
+        let old = r#"{"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}"#;
+        let byte = r#"{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x6401"]}"#;
+        let lacks = r#"{"set": [{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x6400"]}, {"concat": ["wlgx1", "240.1.2.3", "240.0.0.2", "0x6400"]}, {"concat": ["wlgx", "240.1.2.3", "247.1.2.3", "0x6500"]}]}"#;
+        let rules = [
+            rule(51824, "==", 32, own),
+            rule(51834, "!=", 24, old),
+            rule(51844, "==", 24, old),
+            rule(51854, "==", 32, lacks),
+            rule(51864, "==", 24, own),
+            rule(51874, "==", 32, byte),
+        ];
         let listed = format!(
-            r#"{{"nftables": [{{"table": {{"family": "ip", "name": "wanderlan", "handle": 1}}}}, {}, {}, {}, {}]}}"#,
-            rule(
-                51824,
-                "==",
-                r#"{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x64"]}"#
-            ),
-            rule(
-                51834,
-                "!=",
-                r#"{"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}"#
-            ),
-            rule(
-                51844,
-                "==",
-                r#"{"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}"#
-            ),
-            rule(
-                51854,
-                "==",
-                r#"{"set": [{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x64"]}, {"concat": ["wlgx1", "240.1.2.3", "240.0.0.2", "0x64"]}, {"concat": ["wlgx", "240.1.2.3", "247.1.2.3", "0x65"]}]}"#,
-            ),
+            r#"{{"nftables": [{{"table": {{"family": "ip", "name": "wanderlan", "handle": 1}}}}, {}]}}"#,
+            rules.join(", ")
         );
         let read = parse_state(&listed).unwrap().table.shield.senders;
         let one = Senders {
@@ -2907,10 +2908,9 @@ mod tests {
             peers: BTreeMap::new(),
             notrack: false,
         };
-        assert_eq!(
-            read,
-            [one, unknown(51834), unknown(51844), unknown(51854)].into()
-        );
+        let mut want: BTreeSet<Senders> = (1..6).map(|n| unknown(51824 + 10 * n)).collect();
+        want.insert(one);
+        assert_eq!(read, want);
         // Where nftables refuses the rule, the rest of the shield goes in
         // all the same (and a rule written before goes).
         let scripts = shield_scripts(&table);

@@ -72,8 +72,8 @@ once more before every start in case that could not run):
   `wl senders 51824`, which also exempts it from connection
   tracking) and drops all else to the box (`wl others`): a VXLAN socket
   tells its tunnels apart by the VNI alone, and a peer could otherwise
-  send into the tunnel to another peer. A packet in fragments needs the VNI
-  in the first of them. Where nftables refuses that rule
+  send into the tunnel to another peer. A packet in fragments needs the whole
+  VXLAN header in the first of them. Where nftables refuses that rule
   (it reads the VNI as raw payload), the other chains go in all the same
   and the reconcile reports the error. Its private key is derived from the
   identity; each peer has the public key from its probes, the preshared
