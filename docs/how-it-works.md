@@ -2724,9 +2724,10 @@ programs, interception and splits. `wanderlan kernel` checks what a
 kernel has for it (the line `Lane relay`). Only one network of a box
 relays: the first by name of those with encrypted tunnels. Without
 `CONFIG_INET_DIAG_DESTROY` (not set in the kernels of Raspberry Pi OS)
-or without `inet_diag` and `tcp_diag` it runs, but the sockets in
-TIME_WAIT at the lane ports stay after a restart of the daemon, and a
-lane takes up to a minute for its subflows. Where it does not run
+or without `inet_diag` and `tcp_diag` it runs, but the closed sockets of
+the run before at the lane ports (in TIME_WAIT, after a crash in FIN_WAIT2)
+stay after a restart of the daemon, and a lane takes up to a minute for its
+subflows. Where it does not run
 (another architecture, a vendor kernel without MPTCP, an older kernel,
 the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
 in its status (`lane relay: off (this box: …)`); its tunnels set at

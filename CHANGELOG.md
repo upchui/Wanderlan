@@ -10,6 +10,9 @@ All notable changes to wanderlan are documented in this file.
   takes its requests after one round trip. Before, a server sent on the lanes
   of the run before for up to 10 s, and what went there was lost. Both ends
   need 1.5.3 for this.
+- After a crash of the daemon every lane of the lane relay is back at once.
+  Closed connections of the crashed run held the ports of the lanes for up to
+  a minute.
 
 ## [1.5.2] - 2026-12-24
 
