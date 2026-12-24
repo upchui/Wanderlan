@@ -3942,7 +3942,13 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
-            Input::Probe(ProbeEvent::Restarted { peer }) => {
+            Input::Probe(ProbeEvent::Restarted { peer, asked }) => {
+                // What goes out on its lanes above the first is lost until
+                // it has them again.
+                if self.lane_health.restarted(peer, asked) {
+                    self.runtime.lanes_live = self.lane_health.live();
+                    self.reconcile().await;
+                }
                 // The uplink started again: it learns at once where this
                 // site's tunnel packets come from (not with the next
                 // keepalive).

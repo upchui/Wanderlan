@@ -609,7 +609,7 @@ per probe, so that no counter has to be kept across restarts:
 | Probe | In the clear (authenticated with the rest) | Then | Encrypted |
 |-------|--------------------------------------------|------|-----------|
 | request | `WLP4`, kind (1), sequence number (4 bytes), identity of the sender (32; the receiver finds the key by it), length (2) | nonce (24) | flags, revision (8), fingerprint (32), nonce of its run (16), control and tunnel port, public key of its WireGuard device (32), its version of wanderlan (at most 48) |
-| reply | `WLP4`, kind (2, or 6 with a second byte of flags), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint, (kind 6) the second byte of flags |
+| reply | `WLP4`, kind (2, 6 with a second byte of flags, 7 with the run of the responder too), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint, (kinds 6 and 7) the second byte of flags, (kind 7) the nonce of the responder's run (16) |
 
 The first byte of a reply's flags is full (among them whether the
 responder reads the compression's table, and a tag of its run). A site
@@ -617,7 +617,9 @@ that reads a second byte says so in the nonce of its run (bytes 1 to 4
 are `WLm1`), and only such a requester gets a reply of kind 6, one byte
 longer, with it: whether the responder puts fragments together for the
 split between the boxes. A version before reads kind 2 only and gets
-that.
+that. From 1.5.3 on bytes 5 to 8 of that nonce are `WLr1`: such a requester
+gets kind 7, which names the whole run of the responder instead of only its
+tag.
 
 The tag (16 bytes) follows the encrypted part, and the zeros up to the
 size measured (path MTU probes) follow outside the encryption, so a large
@@ -637,9 +639,16 @@ its control traffic in the clear …"). Anyone may send such a probe from
 the address of a neighbour: while the probes of version 4 of a neighbour
 count (one counted within the last minute), those of an older version say
 nothing of it, and one that names no version is only logged. A request
-counts only if it is newer than every one of the same run of the peer
-before it (nonce and sequence number), so a copy sent again changes
-nothing; after a change of the control port the old socket answers on and
+counts only if it is of the run of the peer's daemon that gave its last
+answer, and newer than every one before it (nonce and sequence number), so a
+copy sent again changes nothing, however old it is and also right after a
+start of the site that gets it. A request of another run (the peer started
+again, or this site did) gets a request back where it came from, and counts
+as soon as the answer names that run: one round trip after a start. A peer
+of 1.5.2 or older names only the tag of its run (4 bits). There a copy of an
+older run with the same tag (one run in 15) may count too, once the run
+that counts was quiet for 10 s; and such a peer itself takes the requests of a
+site that started again only after 10 s. After a change of the control port the old socket answers on and
 sends the peer a request with the new ports, until every neighbour uses
 them (over a restart of the daemon too: a neighbour that is off finds the
 site there when it comes back). Where the site needs the old port for its
@@ -1806,7 +1815,10 @@ waiting until its first handshake after its peer was put into its device
 gives it once the lane's mark is in place, keeps its session, and the
 handshake of that session counts), up while it shakes hands and what it
 sends comes back, stalled when it sends more than 512 bytes beyond what
-it gets for 15 s, has no handshake for 240 s, or its device is gone. A
+it gets for 15 s, has no handshake for 240 s, or its device is gone. When
+the daemon at the other end started again (its next answer to a probe says
+so), no lane above the first takes flows until it is heard again: by a
+handshake, or by data where the other end kept the lane over its start. A
 lane of a client that gets no handshake within 60 s while lane 1 runs and
 another lane of the tunnel shook hands fails alone: the path and the
 other end take the lanes, so what fails is this lane's 5-tuple. It takes
@@ -2984,8 +2996,8 @@ in place; it says so in its answers to the control probes of a peer (a
 bit of the answer, per tunnel). A box compresses towards a peer only once
 that peer's answer said it, and stops when an answer no longer says it or
 the peer started again (until it says it again; from 1.3.29 on every
-answer carries a tag of the daemon's run, so a box sees a new run in its
-first answer, not only up to 10 s later in its requests). A peer of 1.3.27 or older
+answer carries a tag of the daemon's run, from 1.5.3 on the whole nonce of
+it, so a box sees a new run in its first answer). A peer of 1.3.27 or older
 never says it and gets its packets as before; a box of 1.3.28 decodes what
 a peer sends either way. Only a peer that goes back to an older version
 can lose a few packets: those its old self gets before the next probe

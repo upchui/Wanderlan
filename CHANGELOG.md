@@ -2,6 +2,15 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.3] - not released yet
+
+### Restarts and updates
+
+- After a start of a box or of its daemon the other end uses its lanes and
+  takes its requests after one round trip. Before, a server sent on the lanes
+  of the run before for up to 10 s, and what went there was lost. Both ends
+  need 1.5.3 for this.
+
 ## [1.5.2] - 2026-12-24
 
 Security fixes. Other users of a box no longer reach the tunnels, the

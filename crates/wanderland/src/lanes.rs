@@ -224,6 +224,10 @@ struct Track {
     rx_at: Instant,
     /// Since when tx is [`STALL_BYTES`] past `tx_at_rx`.
     over_since: Option<Instant>,
+    /// While it is not heard after a start of the other end
+    /// ([`LaneHealth::restarted`]): what the rx counter was at the first look
+    /// after it (`Some(None)`: before that look).
+    restarted: Option<Option<u64>>,
 }
 
 /// The health of the lanes of every tunnel, by (peer, lane).
@@ -420,6 +424,26 @@ impl LaneHealth {
         out
     }
 
+    /// The daemon at the other end of the tunnel to `peer` started again (its
+    /// answer to a probe that left at `asked` says so), and its lanes most
+    /// likely went with it: those that are up here take no new flows until
+    /// they are heard again. That is a handshake since, or data where the
+    /// other end kept the lane over its start. (Else a lane there no longer
+    /// would swallow its flows for the [`STALL_AFTER`] of rule A.) True where
+    /// one was up.
+    pub fn restarted(&mut self, peer: SiteId, asked: Instant) -> bool {
+        let mut any = false;
+        for ((of, _), t) in &mut self.lanes {
+            if *of == peer && t.state == LaneState::Up {
+                t.state = LaneState::Stalled;
+                t.since = asked;
+                t.restarted = Some(None);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// The state of lane `lane` of the tunnel to `peer`.
     pub fn state(&self, peer: SiteId, lane: u8) -> Option<LaneState> {
         self.lanes.get(&(peer, lane)).map(|t| t.state)
@@ -456,6 +480,7 @@ impl Track {
             tx_at_rx: 0,
             rx_at: now,
             over_since: None,
+            restarted: None,
         }
     }
 }
@@ -509,8 +534,17 @@ fn step(t: &mut Track, now: Instant, sample: Option<&LaneSample>) {
     }
     match t.state {
         LaneState::Waiting | LaneState::Stalled => {
-            if shook(t.since) {
+            let kept = match &mut t.restarted {
+                Some(Some(rx)) => s.rx > *rx,
+                Some(look) => {
+                    *look = Some(s.rx);
+                    false
+                }
+                None => false,
+            };
+            if shook(t.since) || kept {
                 t.state = LaneState::Up;
+                t.restarted = None;
                 t.failed = 0;
                 t.rx_at = now;
                 t.tx_at_rx = s.tx;
@@ -860,6 +894,47 @@ mod tests {
             },
         )]
         .into()
+    }
+
+    /// The daemon of a client starts again: its server sends nothing more on
+    /// the lanes until they are heard again, by a handshake (made anew
+    /// there) or by data (kept there over the start).
+    #[test]
+    fn after_a_start_of_the_other_end_a_lane_waits_until_it_is_heard() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let up = || {
+            let mut h = LaneHealth::default();
+            h.tick(
+                at(2),
+                &tunnel(Role::Server, t0, sample(Some(1), 5000, 5000)),
+            );
+            assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+            h
+        };
+        let mut h = up();
+        assert!(!h.restarted(SiteId::from_bytes([8; 32]), at(60)));
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+        assert!(h.restarted(PEER, at(60)));
+        assert_eq!(h.live(), BTreeMap::new());
+        // What came before the first look came from the run before.
+        for (s, rx) in [(61, 6000), (62, 6000), (70, 6000)] {
+            let now = tunnel(Role::Server, t0, sample(Some(s - 1), rx, 9000));
+            assert!(!h.tick(at(s), &now).changed);
+            assert_eq!(h.state(PEER, 1), Some(LaneState::Stalled));
+        }
+        // A handshake after the probe that told of the start.
+        let now = tunnel(Role::Server, t0, sample(Some(1), 6148, 9100));
+        assert!(h.tick(at(72), &now).changed);
+        assert_eq!(h.live(), [(PEER, [1].into())].into());
+        // Kept there: data without a handshake.
+        let mut h = up();
+        assert!(h.restarted(PEER, at(60)));
+        for (s, rx, live) in [(61, 6000, false), (62, 6000, false), (63, 6100, true)] {
+            let now = tunnel(Role::Server, t0, sample(Some(s - 1), rx, 9000));
+            h.tick(at(s), &now);
+            assert_eq!(!h.live().is_empty(), live, "{s} s");
+        }
     }
 
     #[test]

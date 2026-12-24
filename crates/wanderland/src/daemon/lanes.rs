@@ -547,6 +547,9 @@ impl Controller {
                 self.peer_label(peer)
             );
             self.reconcile().await;
+            // (The lanes get their ports with the next look at them: not
+            // only when that is due without lanes.)
+            self.wg_watch_next = super::status::WatchAt::Regular(Instant::now());
         }
     }
 
@@ -1418,9 +1421,10 @@ fn relayed(own: Result<(), String>, peer: Option<LaneOffer>) -> Result<(), Strin
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// How long the lanes of the run of the daemon before stay without a word of
-/// the other end: it takes 10 s until this run counts there
-/// (`NONCE_SWITCH` in [`crate::probe`]), then its note comes within a probe's
-/// interval; a lost one again after up to [`TELL_LANES_EVERY`].
+/// the other end: where that is of a version before 1.5.3 it takes 10 s until
+/// this run counts there (`NONCE_SWITCH` in [`crate::probe`]), then its note
+/// comes within a probe's interval; a lost one again after up to
+/// [`TELL_LANES_EVERY`].
 const KEEP_AT_START: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The lanes (lane 0 included) up to the highest one of `devices` that has the
