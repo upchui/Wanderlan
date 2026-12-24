@@ -253,7 +253,8 @@ struct Shown {
 pub struct Passed {
     pub bytes: u64,
     pub allowed: u64,
-    /// The steady rate without a temporary trial (bits/s, 0 if unknown).
+    /// The steady rate without a temporary trial (bits/s, 0 if unknown;
+    /// [`law::Tunnel::reached`]).
     pub rate: u64,
 }
 
@@ -1129,7 +1130,7 @@ impl Core {
                 let finds = law.filter(|t| {
                     live.limit.setting == Shape::Auto && live.limit.holds() && !t.on_other()
                 });
-                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::learned).unwrap_or(r)));
+                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::reached).unwrap_or(r)));
                 (
                     key.clone(),
                     Shown {

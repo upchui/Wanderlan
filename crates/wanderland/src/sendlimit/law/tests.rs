@@ -1454,6 +1454,41 @@ fn a_first_step_back_that_came_too_early_proves_nothing() {
     assert!(rate > 44.0, "{rate}");
 }
 
+/// What the relay hears of the limit goes up with every step of a try that
+/// arrived whole, and on the way back up with the one that runs.
+#[test]
+fn the_relay_hears_of_the_steps_of_a_try() {
+    let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Tcp, Some(20.0));
+    let mut steps = 0;
+    let (from, mut last) = (p.law.tunnels[&1].learned().unwrap(), 0.0);
+    while p.now < 30.0 && last < 60.0 * MBIT {
+        p.step();
+        let t = &p.law.tunnels[&1];
+        if t.trying() && t.learned() == Some(from) {
+            let steady = t.reached().unwrap();
+            assert_eq!(Some(steady), t.learned_now());
+            steps += usize::from(steady > last.max(from));
+            last = last.max(steady);
+        }
+    }
+    assert!(steps >= 4 && last > 50.0 * MBIT, "{steps} steps to {last}");
+    let mut t = p.law.tunnels[&1].clone();
+    t.state = State::Probe {
+        from: 2.0 * MBIT,
+        step: 3.0,
+        began: p.now,
+        delay: None,
+    };
+    t.limit = Some(4.0 * MBIT);
+    for (early, heard) in [(None, 4.0), (Some(true), 16.0), (Some(false), 16.0)] {
+        t.back = early.map(|early| Back {
+            to: 98.0 * MBIT,
+            early,
+        });
+        assert_eq!(t.reached(), Some(heard * MBIT), "{early:?}");
+    }
+}
+
 /// The line carries little for so long that more than one step back up comes too
 /// early. The limit before the cut stays the aim: as soon as a step of a quarter
 /// arrives, the next ones are large again.

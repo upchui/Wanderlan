@@ -948,6 +948,22 @@ impl Tunnel {
         }
     }
 
+    /// What the path is known to carry by now, for the window of the relay's
+    /// legs: in a try the steps of it that arrived whole count, and on the way
+    /// back up to a limit that was there before the one that runs, too. (With
+    /// the limit before the try the legs had one chunk of 64 KB a round trip,
+    /// 8.6 Mbit/s, while the limit went from 1.5 to 106.)
+    pub fn reached(&self) -> Option<f64> {
+        match self.state {
+            State::Probe { step, .. } => {
+                let back = self.back.is_some_and(|back| back.at_once(step));
+                let with = if back { 1.0 + step } else { 1.0 };
+                self.limit.map(|l| l * with)
+            }
+            _ => self.learned(),
+        }
+    }
+
     /// The limit as it stands, also while it is checked.
     #[cfg(test)]
     fn learned_now(&self) -> Option<f64> {
