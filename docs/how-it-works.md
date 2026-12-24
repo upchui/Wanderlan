@@ -1016,18 +1016,31 @@ path MTU the daemon therefore measures the order towards every peer that
 takes [bundles](#the-rest-in-the-next-packet): 24 times four probes of one
 size leave at once, and the answers tell in which order they arrived.
 Where those of the path MTU come mixed, it looks for the largest size that
-keeps its order, down to 96 bytes less (at most five sizes, one every few
-seconds, about 140 kB each); where that size is mixed too, the size is not
-the cause and nothing follows. Where a round does not decide (few came
-late, or a full line lost many), the next one adds to it: at once, or after
-a pause of 10 seconds that grows to 10 minutes while many are lost. It
-measures again when the path MTU or the address of the neighbour changes,
-with `wanderlan probe`, and every 6 hours. The size it found stays in use
-until it finds another, also over a start of the daemon
-(`packet-order.json`), after which it measures again in the background. The
-status names the size (`packets of more than 1452 bytes arrive out of
-order`) and how the measurement stands (`order of the packets to it`), the
-log its beginning, its result and every round that did not decide.
+keeps its order, down to 96 bytes less (at most five sizes, 140 to 280 kB
+every few seconds); where that size is mixed too, the size is not the cause
+and nothing follows.
+
+A cut packet changes places with the one right behind it. On a busy line that
+is mostly a packet of somebody else, so far fewer probes are seen to come
+late, and a size that is too large would pass for a good one. So probes of
+the path MTU leave between those of each smaller size, and a size counts as
+one that keeps its order only where theirs come mixed at the same time (at
+least eight, and four more for each late one of its own). Where that cannot
+be told, the smaller size is taken: too small costs a few bytes, too large
+is worse than none. The smallest is in use after one round in which nothing
+spoke against it, about 15 seconds after the start, and larger ones as they
+are found.
+
+Where a round does not decide, the next one adds to it: at once, or after a
+pause of 10 seconds that grows to 10 minutes while many are lost. What was
+found is checked again after a minute, 10 minutes and an hour, and measured
+anew every 6 hours, when the path MTU or the address of the neighbour
+changes, and with `wanderlan probe`. The size stays in use until another one
+is found, also over a start of the daemon: `packet-order.json` is written
+when a size is found, and the new run tests that one first. The status names
+the size (`packets of more than 1452 bytes arrive out of order`) and how the
+measurement stands (`order of the packets to it`), the log its beginning and
+its result.
 
 The frames that do not fit the path whole go in packets of that size then,
 so a stream of full UDP packets arrives in order. All else stays as it is:

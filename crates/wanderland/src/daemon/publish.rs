@@ -435,12 +435,12 @@ impl Controller {
             uplink,
             nat,
             // (Only what is bundled goes by it.)
-            order: self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+            order: self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
                 encrypted_peers
                     .iter()
                     .filter(|peer| self.runtime.unbundlers.contains(*peer))
                     .filter(|peer| cfg.local.split_size(**peer) == config::SplitSize::Auto)
-                    .copied()
+                    .map(|peer| (*peer, self.runtime.in_order.get(peer).copied()))
                     .collect()
             }),
             encrypted: encrypted_peers.clone(),
@@ -856,7 +856,7 @@ mod tests {
         let mut cfg = this.config(51821, false);
         cfg.network.set_tunnel_encrypted(this.a, this.b, true);
         let mut ctl = this.start(&cfg);
-        let measured = |ctl: &Controller| ctl.probe_config.borrow().order.contains(&this.b);
+        let measured = |ctl: &Controller| ctl.probe_config.borrow().order.contains_key(&this.b);
         assert!(!measured(&ctl));
         for unbundles in [true, false, true] {
             let peer = this.b;

@@ -102,6 +102,7 @@
 //! (no router fragments IPv6; such a tunnel splits inside).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -122,7 +123,7 @@ use wanderlan_core::nat;
 
 mod order;
 
-use order::Told;
+use order::{Begins, Told};
 pub use order::{Kept, load as load_sizes, save as save_sizes};
 
 use crate::former::Formers;
@@ -331,8 +332,8 @@ pub struct ProbeConfig {
     /// searched up to where a full frame passes through it.
     pub encrypted: BTreeSet<SiteId>,
     /// The peers to which this box wants to know up to which size packets
-    /// arrive in order (see [`order`]).
-    pub order: BTreeSet<SiteId>,
+    /// arrive in order (see [`order`]), and what is in use to them.
+    pub order: BTreeMap<SiteId, Option<u16>>,
     /// This box has no WireGuard (its kernel lacks it): every request says
     /// so ([`wire::FLAG_NO_WIREGUARD`]).
     pub no_wireguard: bool,
@@ -3609,20 +3610,25 @@ async fn probe_peer(
         }
         // Up to which size the packets keep their order, one size a turn
         // (once this run counts at the peer: before, it answers only some).
+        let used = shared.config.borrow().order.get(&name).copied();
         if let (Some(_), Some(rtt), Some(pmtu)) = (mtu_interval, rtt, last_pmtu)
-            && shared.config.borrow().order.contains(&name)
+            && let Some(used) = used
             && shared.began.elapsed() >= NONCE_SWITCH
         {
             let encap = encap_to(&shared, name, target);
             let now = Instant::now();
-            if order.path(target.ip(), pmtu, encap, now) {
-                info!(
-                    "Measuring up to which size the packets to \"{}\" arrive in order (the path takes {pmtu} bytes)",
-                    label(&shared, name)
-                );
+            let who = label(&shared, name);
+            match order.path(target.ip(), pmtu, encap, used, now) {
+                Some(Begins::Search) => info!(
+                    "Measuring up to which size the packets to \"{who}\" arrive in order (the path takes {pmtu} bytes)"
+                ),
+                Some(Begins::Check) => {
+                    debug!("Checking the order of the packets to \"{who}\" once more");
+                }
+                None => {}
             }
             note_order(&table, name, Some(order.status(now)));
-            if let Some((size, before)) = order.next(now) {
+            if let Some((size, control)) = order.next(now) {
                 let sizer = Sizer {
                     shared: &shared,
                     name,
@@ -3630,21 +3636,26 @@ async fn probe_peer(
                     timeout: mtu_timeout(rtt),
                     flags,
                 };
-                let turn = sizer.order(size, before).await;
+                let turn = sizer.order(&order, size, control).await;
                 let now = Instant::now();
+                let before = order.kept();
                 let told = order.tell(size, turn, now);
                 note_order(&table, name, Some(order.status(now)));
                 if let Some(told) = told {
-                    note_told(&label(&shared, name), pmtu, size, told);
-                    if let Told::Found {
-                        kept, new: true, ..
-                    } = told
+                    note_told(&who, pmtu, size, told);
+                }
+                if let Some(kept) = order.kept().filter(|kept| before != Some(*kept)) {
+                    if let (Kept::UpTo(size), true) =
+                        (kept, !matches!(told, Some(Told::Found { .. })))
                     {
-                        let _ = events.send(ProbeEvent::Order { peer: name, kept }).await;
+                        info!(
+                            "Packets of {pmtu} bytes to \"{who}\" arrive out of order: those of up to {size} bytes are used until more is known"
+                        );
                     }
+                    let _ = events.send(ProbeEvent::Order { peer: name, kept }).await;
                 }
             }
-        } else if !shared.config.borrow().order.contains(&name) {
+        } else if used.is_none() {
             note_order(&table, name, None);
         }
         pause(&shared, wake).await;
@@ -3665,32 +3676,47 @@ fn note_order(table: &ProbeTable, name: SiteId, status: Option<OrderStatus>) {
 /// Logs what a turn of probes of `size` bytes to `who` led to, on a path of
 /// `pmtu` bytes.
 fn note_told(who: &str, pmtu: u16, size: u16, told: Told) {
-    let seen = |count: order::Count| {
-        let lost = count.sent - count.came;
-        let lost = if lost > 0 {
-            format!(", {lost} lost")
-        } else {
-            String::new()
+    let seen = |test: order::Test| {
+        let count = |count: order::Count| {
+            let lost = count.sent - count.came;
+            let lost = if lost > 0 {
+                format!(", {lost} lost")
+            } else {
+                String::new()
+            };
+            format!("{} of {} came late{lost}", count.late, count.came)
         };
-        format!("{} of {} came late{lost}", count.late, count.came)
+        let mut seen = count(test.size);
+        if test.control.sent > 0 {
+            let _ = write!(seen, " (of the largest {})", count(test.control));
+        }
+        seen
     };
     match told {
-        Told::Next { mixes, count } => debug!(
+        Told::Next { mixes, test } => debug!(
             "Packets of {size} bytes to \"{who}\" arrive {}: {}",
             if mixes { "out of order" } else { "in order" },
-            seen(count)
+            seen(test)
         ),
-        Told::Unclear { count, pause } => info!(
-            "Not clear yet whether packets of {size} bytes to \"{who}\" arrive in order: {}; it goes on {}",
-            seen(count),
-            if pause.is_zero() {
-                "at once".to_string()
-            } else {
-                format!("in {} s", pause.as_secs())
-            }
+        Told::Unclear { test, pause } if pause.is_zero() => debug!(
+            "Not clear yet whether packets of {size} bytes to \"{who}\" arrive in order: {}",
+            seen(test)
         ),
-        Told::Found { kept, count, .. } => {
-            let seen = seen(count);
+        Told::Unclear { test, pause } => info!(
+            "Not clear yet whether packets of {size} bytes to \"{who}\" arrive in order: {}; it goes on in {} s",
+            seen(test),
+            pause.as_secs()
+        ),
+        Told::Found {
+            kept,
+            test,
+            new: false,
+        } => debug!(
+            "The order of the packets to \"{who}\" is as before ({kept:?}): {}",
+            seen(test)
+        ),
+        Told::Found { kept, test, .. } => {
+            let seen = seen(test);
             match kept {
                 Kept::All => info!(
                     "Packets to \"{who}\" arrive in order, also those as large as the path takes ({pmtu} bytes): {seen}"
@@ -6049,35 +6075,49 @@ mod tests {
             let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
                 c.mtu_interval = Some(Duration::from_secs(300));
                 c.encrypted.insert(OTHER);
-                c.order.insert(OTHER);
+                c.order.insert(OTHER, None);
             })
             .await
             .unwrap();
             let way = mixing(port(&sb), limit).await;
             let (events, mut told) = mpsc::channel(16);
             let prober = tokio::spawn(probe_peer(sa, OTHER, way, table.clone(), events));
+            // (What is in use meanwhile is told, too: the last one counts, once
+            // the search is over.)
+            let found = || {
+                let table = table.read().unwrap();
+                let status = table.get(&OTHER)?.order.as_ref()?;
+                status.found
+            };
             let heard = tokio::time::timeout(Duration::from_secs(60), async {
+                let mut heard = None;
                 loop {
-                    match told.recv().await {
-                        Some(ProbeEvent::Order { peer, kept }) => {
-                            assert_eq!(peer, OTHER);
-                            break kept;
+                    tokio::select! {
+                        event = told.recv() => match event {
+                            Some(ProbeEvent::Order { peer, kept }) => {
+                                assert_eq!(peer, OTHER);
+                                heard = Some(kept);
+                            }
+                            Some(_) => {}
+                            None => panic!("the prober ended"),
+                        },
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {
+                            if let Some(kept) = heard.filter(|_| found().is_some()) {
+                                break kept;
+                            }
                         }
-                        Some(_) => {}
-                        None => panic!("the prober ended"),
                     }
                 }
             })
             .await
             .expect("no order found");
             prober.abort();
-            let status = table.read().unwrap()[&OTHER].order.clone();
-            let found = match heard {
+            let is = match heard {
                 Kept::All => OrderFound::All,
                 Kept::UpTo(_) => OrderFound::UpTo,
                 Kept::None => OrderFound::None,
             };
-            assert_eq!(status.and_then(|s| s.found), Some(found));
+            assert_eq!(found(), Some(is));
             heard
         };
         let found = tokio::join!(one(1500), one(1460), one(0));
