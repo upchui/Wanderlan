@@ -61,11 +61,12 @@ all jobs" always runs everything, and so does a run by hand.
 `everything was tested` looks for itself, before anything is tagged or
 signed: every job of that run was green, or only the integration tests were
 left out and the full green run on the same tree is there. Otherwise nothing
-is published. The packages always come from the CI run on `main`, never from
-that of a pull request: built there from the commit that is published, with
-its version, and with the smoke test and the systemd test behind them. So
-version and content are the same whether the integration tests ran again or
-not.
+is published, and nobody is asked for the
+[approval](#approving-a-publication), which comes after it. The packages
+always come from the CI run on `main`, never from that of a pull request:
+built there from the commit that is published, with its version, and with
+the smoke test and the systemd test behind them. So version and content are
+the same whether the integration tests ran again or not.
 
 ## Version numbers
 

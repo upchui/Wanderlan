@@ -252,8 +252,7 @@ keyed() {
 five_sites() {
   local s
   begin "Five sites: the network the next cases start from"
-  # (Where lib.sh has it, the network names each box by its identity.)
-  ! declare -F identities >/dev/null || identities site1 site2 site3 site4 site5
+  identities site1 site2 site3 site4 site5
   network_toml "10-50" site1 site2 site3 site4 site5 >"$RUN_DIR/network-5.toml"
   for s in site1 site2 site3 site4 site5; do
     configure "$s" "$RUN_DIR/network-5.toml"
