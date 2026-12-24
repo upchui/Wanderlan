@@ -908,7 +908,12 @@ the kernel keeps the path MTU per destination, whatever the packet was,
 and such a message from
 anywhere would lower it towards a peer for ten minutes. (So `ping -M do`
 on the box gets no answer instead of the size where a path takes less than
-the floor.) What the kernel keeps for a route does not lower the floor.
+the floor.) The chain also sees the messages about masqueraded connections,
+of devices behind a local breakout and of containers, since the kernel
+translates them back only later: of those too it drops the ones in
+fragments and the ones below the floor that quote any of these packets, the
+others reach the device. What the kernel keeps for a route does not lower
+the floor.
 It moves
 only by 8 bytes or more. Where the rules drop one, the daemon measures
 the paths again (at most once in 5 minutes): a path that really got
