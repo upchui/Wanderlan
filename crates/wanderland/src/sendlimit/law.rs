@@ -35,7 +35,9 @@
 //!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
 //!   where the loss goes on for [`LASTS`] the path may carry so much less by now
 //!   ([`Tunnel::not_of_rate`]). The ACKs of an upload that lose little say nothing
-//!   however long it lasts ([`Tunnel::acks_find_room`]).
+//!   of the rate however long it lasts ([`Tunnel::acks_find_room`]). What they
+//!   lost is the path's own as soon as far more gets through
+//!   ([`Tunnel::note_acks`]).
 //! * **The way back.** A cut for so little traffic, or for a loss with no queue
 //!   beside it, says little: the loss may have ended by itself (a line that
 //!   stood, a lane that was not back yet). So the tries go up to the limit
@@ -186,6 +188,11 @@ const BARE: f64 = 300.0;
 /// (On a line as fast as before those of an upload lost up to 6.6 % for a moment.
 /// And of what is too much for a path at most this much stays unseen.)
 const ACKS_LOSE: f64 = 0.1;
+/// What they lose is the path's own once this many times as much as they were
+/// gets through ([`Tunnel::note_acks`]). It counts as it falls, and grows by
+/// this share with each look: a moment with more says little.
+const ACKS_TIMES: f64 = 2.0;
+const ACKS_GROW: f64 = 0.02;
 /// So many cuts that seemed to help, with the loss back within this time
 /// (s), say that the loss is the path's own. Where the path then showed at
 /// once that it is not ([`REFUTED`], s), twice as many the next time, at
@@ -722,6 +729,9 @@ pub struct Tunnel {
     /// The round in which a loss far below the known rate first showed
     /// ([`Tunnel::not_of_rate`]).
     little: Option<u64>,
+    /// What the ACKs of the last upload lost while they found room, and how much
+    /// they were (bytes/s): not known yet to be the path's own.
+    acks: Option<(f64, f64)>,
     /// The cut that is checked says little: it goes by a loss that far below,
     /// or by one with no queue beside it. The limit before it.
     weak: Option<f64>,
@@ -802,6 +812,7 @@ impl Tunnel {
             outage: None,
             fell: None,
             little: None,
+            acks: None,
             weak: None,
             back: None,
             seen: now,
@@ -1521,6 +1532,38 @@ impl Tunnel {
         self.only_acks(sent)
             && last.is_some_and(|s| s.lost < ACKS_LOSE && s.bytes < s.packets * BARE)
             && !self.over(now, QUEUE_STANDS.max(self.noise()))
+    }
+
+    /// The share that ACKs lose while they find room is what the path loses at any
+    /// rate, once far more than they were gets through: then it did not come of
+    /// theirs. (Where the path carries less than they take, that never comes.)
+    /// Without this the next transfer finds it out at a lower rate, and has 10 to
+    /// 15 % less in its first 10 s on a path that loses 1.2 to 3.5 %.
+    fn note_acks(&mut self, rounds: &[Round], others: f64, now: f64) {
+        if self.acks_find_room(self.busiest().0 + others, now) {
+            let span = self.span(rounds, SPANS[2].0);
+            if let Some(span) = span.filter(|s| s.bytes < s.packets * BARE) {
+                let lost = self.acks.map_or(span.lost, |(lost, _)| {
+                    span.lost.min(lost + (span.lost - lost) * ACKS_GROW)
+                });
+                self.acks = Some((lost, span.rate()));
+            }
+            return;
+        }
+        let through = self
+            .span(rounds, STEP_SPAN)
+            .map_or(0.0, |s| s.rate() * (1.0 - s.lost));
+        let Some((lost, _)) = self.acks.take_if(|(_, rate)| through > *rate * ACKS_TIMES) else {
+            return;
+        };
+        if lost > self.base + SPANS[2].1 {
+            self.base = lost;
+            self.blur = lost * 0.15;
+            self.said.push(Said::Random {
+                lost,
+                limit: self.limit,
+            });
+        }
     }
 
     /// The loss far below what the path is known to carry only pauses: a
@@ -2630,6 +2673,7 @@ impl<K: Ord + Clone> Law<K> {
             return;
         }
         let lost = t.lost();
+        t.note_acks(&lost, others, now);
         if t.overload(&lost, 1.0).is_some() {
             match t.goes_on(&lost) {
                 Some(true) if alone && t.too_early(&lost) => {}

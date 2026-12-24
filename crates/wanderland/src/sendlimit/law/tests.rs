@@ -1240,6 +1240,38 @@ fn a_path_that_carries_less_than_the_acks_is_found() {
             p.run(LASTS + 6.0);
             let limit = p.limit(1).unwrap();
             assert!(limit < rate * 1.15, "{rate} {buffer}: {limit} {:?}", p.said);
+            let base = p.law.tunnels[&1].base;
+            assert!(base < 0.002, "{rate} {buffer}: {base} {:?}", p.said);
+        }
+    }
+}
+
+/// What ACKs lose all the time the next transfer loses as well: it goes by that
+/// from its first seconds on, and needs no lower limit to find it out.
+#[test]
+fn what_acks_lose_all_the_time_is_known_to_the_next_transfer() {
+    // (TCP by itself gets hardly more than the ACKs through where more is lost.)
+    for (share, all) in [
+        (0.01, &[Wants::Relay(1), Wants::Relay(4), Wants::Tcp][..]),
+        (0.015, &[Wants::Relay(1), Wants::Relay(4)][..]),
+        (0.025, &[Wants::Relay(1), Wants::Relay(4)][..]),
+    ] {
+        for &wants in all {
+            let mut p = Path::new(100.0, 1.2e6, 0.0).with(1, Wants::Steady(2.4), Some(95.0));
+            (p.size, p.gets, p.random) = (130.0, 60.0 * MBIT, share);
+            p.run(30.0);
+            let base = p.law.tunnels[&1].base;
+            assert!(base < 0.002, "{share}: {base} {:?}", p.said);
+            (p.size, p.gets) = (PACKET, 0.0);
+            p.begin(1, wants);
+            p.run(3.0);
+            let base = p.law.tunnels[&1].base;
+            assert!(base > share * 0.7, "{share}: {base} {:?}", p.said);
+            p.run(7.0);
+            let limit = p.limit(1).unwrap();
+            assert!(limit > 90.0, "{share}: {limit} {:?}", p.said);
+            let cuts = |s: &&(f64, u8, Said)| matches!(s.2, Said::Cut { .. });
+            assert_eq!(p.said.iter().filter(cuts).count(), 0, "{:?}", p.said);
         }
     }
 }
