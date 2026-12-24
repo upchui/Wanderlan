@@ -4423,6 +4423,17 @@ mod tests {
         at: &str,
         edit: impl FnOnce(&mut ProbeConfig),
     ) -> Option<(Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>)> {
+        service_of_run(new_nonce(), me, expect, at, edit).await
+    }
+
+    /// [`service_with`] of the run with the nonce `nonce`.
+    async fn service_of_run(
+        nonce: wire::Nonce,
+        me: &Arc<Identity>,
+        expect: Option<SiteId>,
+        at: &str,
+        edit: impl FnOnce(&mut ProbeConfig),
+    ) -> Option<(Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>)> {
         let socket = UdpSocket::bind(at).await.ok()?;
         crate::sockopt::set_pmtudisc_probe(&socket).ok()?;
         let bind = socket.local_addr().unwrap();
@@ -4449,7 +4460,7 @@ mod tests {
             answered: AtomicU64::new(0),
             config: rx,
             hellos: Mutex::new(HashMap::new()),
-            nonce: new_nonce(),
+            nonce,
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             derivations: Mutex::new(derivation_limits()),
@@ -4646,6 +4657,14 @@ mod tests {
         assert_eq!(heard, (OTHER, vec![2u8; 30]));
     }
 
+    /// The nonce of another run than that of `than`, by its tag too. (One
+    /// more in the first byte is no other tag after 255.)
+    fn nonce_of_another_run(than: &wire::Nonce) -> wire::Nonce {
+        let mut nonce = new_nonce();
+        nonce[0] = wire::run_tag(than) % 15;
+        nonce
+    }
+
     /// The runs of a peer that says only the tag of its run (a version
     /// before): another tag is a start, the same one only where another run
     /// asks and the one before has been quiet.
@@ -4694,6 +4713,8 @@ mod tests {
             let flags = wire::run_tag_flags(&nonce) | wire::FLAG_DECODES;
             assert_eq!(wire::run_tag_of(flags), Some(wire::run_tag(&nonce)));
             assert!((1..=15).contains(&wire::run_tag(&nonce)));
+            let another = nonce_of_another_run(&nonce);
+            assert_ne!(wire::run_tag(&another), wire::run_tag(&nonce));
         }
         assert_eq!(wire::run_tag_of(wire::FLAG_DECODES), None);
     }
@@ -5778,7 +5799,12 @@ mod tests {
         })
         .await
         .unwrap();
-        let (sc, _) = service(&client, Some(server.id())).await;
+        // (Its run has the first byte after which the next one is 0.)
+        let mut run = new_nonce();
+        run[0] = 255;
+        let (sc, ..) = service_of_run(run, &client, Some(server.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
         let heard: Arc<Mutex<Vec<ProbeEvent>>> = Arc::default();
         let collect = tokio::spawn({
             let heard = heard.clone();
@@ -5789,8 +5815,7 @@ mod tests {
             }
         });
         // An old run of the client (another tag than its run now).
-        let mut old_run = new_nonce();
-        old_run[0] = sc.nonce[0].wrapping_add(1);
+        let old_run = nonce_of_another_run(&sc.nonce);
         let elsewhere = Arc::new(UdpSocket::bind("127.0.0.2:0").await.unwrap());
         let challenged = Arc::new(AtomicU32::new(0));
         let listen = tokio::spawn({
@@ -5932,8 +5957,8 @@ mod tests {
         let keys = b.pair(&a.id()).unwrap();
         let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // The run before counts, the new one not yet.
-        let (before, mut new) = (new_nonce(), new_nonce());
-        new[0] = before[0].wrapping_add(1);
+        let before = new_nonce();
+        let new = nonce_of_another_run(&before);
         let answered = async |run: wire::Nonce, many: u32| {
             for seq in 1..=many {
                 let ask = own_request(seq, 0, wire::Announce::default(), &b, run, None);
