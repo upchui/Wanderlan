@@ -1454,6 +1454,35 @@ fn a_first_step_back_that_came_too_early_proves_nothing() {
     assert!(rate > 44.0, "{rate}");
 }
 
+/// The line carries little for so long that more than one step back up comes too
+/// early. The limit before the cut stays the aim: as soon as a step of a quarter
+/// arrives, the next ones are large again.
+#[test]
+fn the_way_back_outlasts_the_steps_that_came_too_early() {
+    let mut rate = 0.0;
+    for seed in 1..=8_u32 {
+        let mut p = Path::new(107.0, 100e3, 0.0)
+            .with(1, Wants::Steady(0.0), Some(105.0))
+            .delayed(Delays {
+                sway: 0.015,
+                lanes: 0.004,
+                passes: true,
+            });
+        p.seed = u64::from(seed) * 77;
+        p.run(2.0 + f64::from(seed) * 0.21);
+        p.begin(1, Wants::Tcp);
+        p.run(8.0);
+        p.rate = 3.0 * MBIT;
+        p.run(20.0);
+        p.rate = 107.0 * MBIT;
+        p.reset();
+        p.run(20.0);
+        println!("{seed}: {}, {:?}", p.rate(), p.said);
+        rate += p.rate() / 8.0;
+    }
+    assert!(rate > 55.0, "{rate}");
+}
+
 /// Up to a third is lost in the first seconds of a transfer that gives way to
 /// that, and then nothing any more (the relay changes the size of its packets):
 /// the limit stays where it was confirmed.

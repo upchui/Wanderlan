@@ -38,10 +38,10 @@
 //! * **The way back.** A cut for so little traffic, or for a loss with no queue
 //!   beside it, says little: the loss may have ended by itself (a line that
 //!   stood, a lane that was not back yet). So the tries go up to the limit
-//!   before it at once, in steps up to [`STEP_BACK`]. Where the first one does
-//!   not arrive the line is still slow: that proves no edge, the tries go on in
-//!   small steps, and as soon as a large one arrives whole it is there at once
-//!   ([`Back`]).
+//!   before it at once, in steps up to [`STEP_BACK`]. Where one does not arrive
+//!   the line is still slow (of the first one that proves no edge): the tries go
+//!   on in small steps, and as soon as a large one arrives whole it is there at
+//!   once ([`Back`]).
 //! * **Loss that comes and goes** ends by itself, and a cut made for it seems
 //!   to have helped. So nothing is cut for a loss that ended while the
 //!   tunnel sent as much as before ([`Tunnel::goes_on`]), and where it comes
@@ -471,14 +471,14 @@ fn even(rounds: &[Round]) -> bool {
 struct Back {
     /// The limit before it.
     to: f64,
-    /// The first step came too early: it did not arrive.
+    /// A step came too early: it did not arrive.
     early: bool,
 }
 
 impl Back {
     /// Whether it goes up there at once behind a step of `step` that arrived
-    /// whole (0: that is the first one). Where the first one came too early, one
-    /// has to show that the path carries more by now, and not its buffer.
+    /// whole (0: that is the first one). Where one came too early, the small ones
+    /// have to show first that the path carries more by now, and not its buffer.
     fn at_once(self, step: f64) -> bool {
         !self.early || step >= STEP_LARGE
     }
@@ -3022,10 +3022,14 @@ impl<K: Ord + Clone> Law<K> {
         }
         let before = t.limit.unwrap_or_default();
         // (The first step back up came early, for a cut that said little: where
-        // it does not arrive that says no more than the cut did.)
+        // it does not arrive that says no more than the cut did. That limit
+        // stays the aim either way: the path may carry as much again soon.)
         let early = t.back.is_some_and(|back| !back.early) && before <= from;
         if step_was != Step::NotTaken {
-            t.back = t.back.filter(|_| early).map(|back| Back { early, ..back });
+            t.back = t.back.map(|back| Back {
+                early: true,
+                ..back
+            });
         }
         if gave {
             // (How much of it is theirs shows only later. The step before
