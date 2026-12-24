@@ -2668,9 +2668,20 @@ breakout = { 10 = { check = "firewall", check_mode = "fast" }, 20 = { check = "f
         .unwrap()
         .local;
     assert_eq!(again, parsed);
+    // The time after a stop: seconds, or off.
+    for (keep, secs) in [("0", 0), ("20", 20), ("60", 60), ("\"off\"", 0)] {
+        let text = format!("{local}breakout_keep = {keep}\n");
+        let parsed = parse_local(&text, None).unwrap().local;
+        assert_eq!(parsed.breakout_keep.0, secs);
+        let written = render_local(&parsed, None);
+        assert_eq!(written.contains("breakout_keep"), secs != 60, "{written}");
+        assert_eq!(parse_local(&written, None).unwrap().local, parsed);
+    }
     for wrong in [
         "breakout_check_mode = \"fast\"",
         "breakout_check_outage = -1",
+        "breakout_keep = 61",
+        "breakout_keep = \"always\"",
     ] {
         assert!(
             parse_local(&format!("{local}{wrong}\n"), None).is_err(),

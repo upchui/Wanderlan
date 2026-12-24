@@ -41,7 +41,7 @@ use super::model::{
     RpsMode, STORM_MAX, Shape, Site, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin,
     TunnelVlans, VlanMap, site_pair,
 };
-use super::strict::{CheckPace, OwnOutage, OwnPace};
+use super::strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
@@ -283,6 +283,7 @@ struct RawLocal {
     breakout_fastpath: Option<Spanned<String>>,
     breakout_check_mode: Option<Spanned<String>>,
     breakout_check_outage: Option<Spanned<RawLimit>>,
+    breakout_keep: Option<Spanned<RawLimit>>,
     tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
@@ -2274,6 +2275,19 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 .ok()
         })
         .unwrap_or_default();
+    let path = FieldPath::local("breakout_keep");
+    let breakout_keep = lw
+        .take(&path, raw.breakout_keep)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<BreakoutKeep>()
+                .map_err(|e| lw.error(path, format!("breakout_keep: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
     let tcp_congestion: TcpCongestion = choice(&mut lw, "tcp_congestion", raw.tcp_congestion);
     // The storm limits: one for every VLAN, and those of single VLANs.
     let path = FieldPath::local("storm");
@@ -2419,6 +2433,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         breakout_fastpath,
         breakout_check_mode,
         breakout_check_outage,
+        breakout_keep,
         tcp_congestion,
         storm,
         storm_vlans,

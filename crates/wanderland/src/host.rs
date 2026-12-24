@@ -824,7 +824,11 @@ impl Host {
 
     /// Removes everything wanderlan made on the box (at the end of the
     /// daemon), at most `limit` long.
-    pub async fn teardown(&self, limit: Duration) -> anyhow::Result<Vec<Change>> {
+    pub async fn teardown(
+        &self,
+        limit: Duration,
+        pause: Option<u32>,
+    ) -> anyhow::Result<Vec<Change>> {
         let start = Instant::now();
         // The box interfaces first, while their bridges are there; none
         // comes up again.
@@ -838,7 +842,7 @@ impl Host {
         state.wants.clear();
         tokio::time::timeout(
             limit.saturating_sub(start.elapsed()),
-            reconcile::teardown(&self.sys, |c| log_change!("{c}")),
+            reconcile::teardown_for(&self.sys, pause, |c| log_change!("{c}")),
         )
         .await
         .map_err(|_| anyhow::anyhow!("did not finish within {} s", limit.as_secs()))?

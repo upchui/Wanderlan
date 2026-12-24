@@ -4,8 +4,31 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.5.3] - not released yet
 
+A restart, an update or a crash of wanderlan no longer interrupts what runs
+through it.
+
+### Before you upgrade from 1.5.2
+
+- **This update itself still ends connections of the local breakouts** whose
+  far end sends while the daemon restarts, as every update before it: 1.5.2
+  stops without the table that keeps them. From 1.5.3 on they stay (see
+  Restarts and updates).
+- **Before you go back to 1.5.2**, reset `breakout_keep` where you set it: that
+  version refuses it (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
+
 ### Restarts and updates
 
+- A restart or an update of wanderlan, or a crash of its daemon, no longer
+  ends the connections of the [local
+  breakouts](docs/local-breakout.md#restarts-and-updates) and port forwards.
+  Where the far end sent something meanwhile, the box itself answered it with
+  a reset. Now a small nftables table (`inet wanderlan-pause`) drops these
+  packets until the daemon is back, and the far end sends them again. Without
+  a new start it is gone after 60 s at most, and with it the connections; the
+  new unit `wanderland-pause` sees to that. The new setting `breakout_keep`
+  (`wanderlan settings breakout-keep`, 0 to 60 s) shortens the time or turns
+  it off.
 - After a start of a box or of its daemon the other end uses its lanes and
   takes its requests after one round trip. Before, a server sent on the lanes
   of the run before for up to 10 s, and what went there was lost. Both ends

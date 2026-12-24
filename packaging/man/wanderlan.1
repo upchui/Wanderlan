@@ -17,7 +17,7 @@ wanderlan \- your LAN at other sites, as if a long network cable ran there
 [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-net\fR\ \fINAME\fR] \fICOMMAND\fR [\fIARGUMENTS\fR]
 .YS
 .SY wanderland
-[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR]
+[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR] [\fB\-\-keep\-connections\fR] [\fB\-\-end\-pause\fR]
 .YS
 .SH DESCRIPTION
 .\" DESCRIPTION of man wanderlan (crates/wanderlan/src/cli/manual.rs puts
@@ -749,6 +749,9 @@ The mode of the breakout checks on this box: network (as each VLAN says it there
 .TP
 \fBbreakout\-check\-outage\fR
 How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check: network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every new connection is refused then). A box can only shorten the time of the network. It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began.
+.TP
+\fBbreakout\-keep\fR
+How long the connections of the local breakouts of this box outlive a stop of wanderlan, so that a restart or an update does not end them: seconds, 0 to 60 (60), or off. Until the next start nothing of them passes; after that time nothing of them is left.
 .TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
@@ -1497,6 +1500,9 @@ The mode of the breakout checks on this box: \fB"network"\fR as \fBcheck_mode\fR
 \fBbreakout_check_outage\fR = \fIinteger, 0 to 86400 (seconds), or "network"\fR
 The longest \fBcheck_outage\fR of the strict breakout checks on this box: the shorter one of the two counts. Default: \fBnetwork\fR.
 .TP
+\fBbreakout_keep\fR = \fIinteger, 0 to 60 (seconds), or "off"\fR
+How long the connections of the local breakouts and port forwards of this box outlive a stop of wanderlan, so that a restart or an update does not end them. Until the next start nothing of them passes; after that time nothing of them is left. \fB0\fR or \fB"off"\fR: they end with the stop. Default: \fB60\fR.
+.TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.
 .TP
@@ -1934,7 +1940,7 @@ The daemon logs to the journal (\fBjournalctl \-u wanderland\fR,
 events of a network while the daemon runs.
 .SS "Options of wanderland"
 .SY wanderland
-[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR]
+[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR] [\fB\-\-keep\-connections\fR] [\fB\-\-end\-pause\fR]
 .YS
 .TP
 \fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR
@@ -1958,6 +1964,12 @@ Run in this terminal. Without it, a start from an interactive shell only prints 
 .TP
 \fB\-\-cleanup\fR
 Remove everything a daemon left behind (bridges, tunnels, BPF programs, rules) and exit. systemd runs it after every end of the service; refused while a daemon runs.
+.TP
+\fB\-\-keep\-connections\fR
+The next start may come soon (the systemd unit says so): what this stop or cleanup takes away drops the packets of the connections of the local breakouts for a while (setting \fBbreakout_keep\fR, a minute at most), so that they outlive a restart. \fB\-\-end\-pause\fR removes that once it is over.
+.TP
+\fB\-\-end\-pause\fR
+Wait until the pause of a restart is over, remove what is left of it and exit (the unit wanderland\-pause runs it).
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help.
@@ -2155,6 +2167,10 @@ of the lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.
+.TP
+.B /usr/lib/systemd/system/wanderland-pause.service
+Started after every end of the daemon: removes what keeps the connections of
+the local breakouts for the next start, once \fBbreakout_keep\fR is over.
 .TP
 .B /usr/share/doc/wanderlan/examples/
 Examples of network.toml and local.toml (\fBwanderlan init\fR prints them).

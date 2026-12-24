@@ -1026,6 +1026,12 @@ impl Form {
                     .map(|secs| secs.to_string())
                     .unwrap_or_default(),
             ),
+            Field::text(
+                Setting::BreakoutKeep.key(),
+                "Breakout keep (s)",
+                "how long connections of the local breakouts outlive a stop, for a restart or an update: 0 to 60, 0: they end with it",
+                l.breakout_keep.to_string(),
+            ),
             setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
@@ -3855,6 +3861,7 @@ mod tests {
                 "breakout_fastpath",
                 "breakout_check_mode",
                 "breakout_check_outage",
+                "breakout_keep",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

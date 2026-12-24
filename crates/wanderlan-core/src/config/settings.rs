@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
-    LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, PathGuard,
-    Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts,
-    SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN, address_error,
-    family_name, format_rate,
+    BreakoutKeep, ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings,
+    Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace,
+    PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape,
+    SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN,
+    address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -52,6 +52,8 @@ pub enum Setting {
     BreakoutCheckMode,
     /// The longest `check_outage` on this box.
     BreakoutCheckOutage,
+    /// How long the connections of the breakouts outlive a stop.
+    BreakoutKeep,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -83,7 +85,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -98,6 +100,7 @@ impl Setting {
         Self::BreakoutFastpath,
         Self::BreakoutCheckMode,
         Self::BreakoutCheckOutage,
+        Self::BreakoutKeep,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -135,6 +138,7 @@ impl Setting {
             Self::BreakoutFastpath => "breakout_fastpath",
             Self::BreakoutCheckMode => "breakout_check_mode",
             Self::BreakoutCheckOutage => "breakout_check_outage",
+            Self::BreakoutKeep => "breakout_keep",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -210,6 +214,8 @@ pub enum Value {
     BreakoutCheckMode(OwnPace),
     /// [`Setting::BreakoutCheckOutage`].
     BreakoutCheckOutage(OwnOutage),
+    /// [`Setting::BreakoutKeep`].
+    BreakoutKeep(BreakoutKeep),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -276,6 +282,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::BreakoutFastpath => Value::BreakoutFastpath(choice(text, default)?),
         Setting::BreakoutCheckMode => Value::BreakoutCheckMode(choice(text, default)?),
         Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
+        Setting::BreakoutKeep => Value::BreakoutKeep(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -469,6 +476,17 @@ pub fn apply(
                 Some(secs) => format!(
                     "While the server is away, remembered targets of strict breakout checks count at most {secs} s after their last test on this box"
                 ),
+            }
+        }
+        Value::BreakoutKeep(keep) => {
+            local.breakout_keep = keep;
+            match keep.secs() {
+                Some(secs) => format!(
+                    "The connections of the local breakouts outlive a stop of wanderlan by up to {secs} s, for the next start"
+                ),
+                None => {
+                    "The connections of the local breakouts end when wanderlan stops".to_string()
+                }
             }
         }
         Value::TcpCongestion(congestion) => {
@@ -1437,6 +1455,13 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             None => marked("as the network says", true),
             Some(secs) => format!("at most {secs} s"),
         },
+        Setting::BreakoutKeep => marked(
+            &local
+                .breakout_keep
+                .secs()
+                .map_or_else(|| "off".into(), |secs| format!("{secs} s after a stop")),
+            local.breakout_keep == BreakoutKeep::default(),
+        ),
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),
             local.tcp_congestion == TcpCongestion::default(),

@@ -1900,7 +1900,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         Ok(())
     }
 
-    async fn delete_breakout(&self) -> SysResult<()> {
+    async fn delete_breakout(&self, _pause: Option<u32>) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push("delete_breakout".into());
         s.breakout.nft = None;

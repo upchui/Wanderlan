@@ -3184,7 +3184,13 @@ nothing else of `/sys`); a stop removes them and the cleanup the
 directory, so a stop leaves nothing behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
-same way. Only one daemon
+same way. (Such a stop or cleanup leaves one table behind for a minute at
+most, `inet wanderlan-pause`, where the box has [local
+breakouts](local-breakout.md#restarts-and-updates): it drops the packets of
+their connections, and the transaction that brings the breakout's table back
+removes it. Its rules match only as long as the elements of its set last,
+which the kernel ends itself, and the unit `wanderland-pause` then removes
+the table and the connections.) Only one daemon
 runs at a time: `wanderland` started from a shell only explains that it is
 the daemon. Logs go to the journal (`journalctl -u wanderland`) and to the
 event log (`wanderlan log`: the last 1000 events of a network, `--net` for

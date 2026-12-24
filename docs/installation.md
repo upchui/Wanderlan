@@ -242,6 +242,11 @@ confirmed: they get no tunnel until you run `wanderlan online <site>
 Update the servers first. Monitoring that probes the inner addresses has to
 run as root from then on.
 
+**Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
+box that has it: `wanderlan settings breakout-keep default --confirm`. Older
+versions reject the new key. The downgrade ends connections of the local
+breakouts, as every update did before 1.5.3.
+
 **Back to 1.5.1 or older**. Before downgrading, reset the settings of the
 guards on each box that has them: `wanderlan settings loop-guard default
 --confirm`, and the same for `loop-guard-return`, `user-guard`, `pmtu-guard`,

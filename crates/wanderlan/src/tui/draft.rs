@@ -322,6 +322,7 @@ impl Draft {
                 breakout_fastpath: local_setting!(breakout_fastpath),
                 breakout_check_mode: local_setting!(breakout_check_mode),
                 breakout_check_outage: local_setting!(breakout_check_outage),
+                breakout_keep: local_setting!(breakout_keep),
                 tcp_congestion: local_setting!(tcp_congestion),
                 storm: local_setting!(storm),
                 storm_vlans: local_setting!(storm_vlans),
@@ -506,6 +507,7 @@ impl Draft {
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
                 + usize::from(l.breakout_check_mode != self.local.breakout_check_mode)
                 + usize::from(l.breakout_check_outage != self.local.breakout_check_outage)
+                + usize::from(l.breakout_keep != self.local.breakout_keep)
                 + usize::from(l.tcp_congestion != self.local.tcp_congestion)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)

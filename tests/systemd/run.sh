@@ -715,7 +715,14 @@ check "beta: the flowtable of the fast path holds wlbo20 and $uplink" \
   x beta "devs=\$(nft list flowtable inet wanderlan-breakout ft | grep devices) && grep -qw wlbo20 <<<\"\$devs\" && grep -qw $uplink <<<\"\$devs\""
 wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded under the unit)" \
   x beta "wl-hooks trunk0 ingress | grep -q ' bo=20'"
+# pause_over <host>: the table that holds the connections of the breakouts
+# after a stop is gone, and the unit that waits for its end too.
+pause_over() { x "$1" "! nft list table inet wanderlan-pause 2>/dev/null && [ \"\$(systemctl show -p ActiveState --value wanderland-pause)\" = inactive ]"; }
+check "beta: the connections of its breakouts outlive a stop for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
 x beta "systemctl stop wanderland"
+check "beta: a table that drops the packets of its connections takes the place of the breakout's" \
+  x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+wait_for 15 "beta: and goes, with the unit that waited for it" pause_over beta
 check "beta: after a stop forwarding on $uplink is off again" test "$(forwarding)" = 0
 check "beta: no breakout interface, table or rule is left" \
   x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87' && [ ! -e /var/lib/wanderlan/breakout-sysctl ]"
@@ -723,6 +730,10 @@ nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta: the breakout is back after the start" \
   x beta "wanderlan status --json | jq -e '.breakout[0].ready'"
+x beta "systemctl restart wanderland"
+wait_for 30 "beta: and after a restart, which ended the pause itself" \
+  x beta "wanderlan status --json | jq -e '.breakout[0].ready' && ! nft list table inet wanderlan-pause 2>/dev/null"
+check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
 wait_for 30 "beta: forwarding on $uplink is off again" eval '[ "$(forwarding)" = 0 ]'
 x beta "ip route del default via 10.8.0.254"
@@ -1165,6 +1176,10 @@ wait_for 30 "beta has alpha's network in effect" synced
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get installs $prev_ver with the strict check and a box interface set" \
   beta install --allow-downgrades "$DEBS/prev.deb"
+if prev_is lt 1.5.3~; then
+  check "beta: no pause is left that $prev_ver would not end" \
+    x beta "! nft list table inet wanderlan-pause 2>/dev/null && [ ! -e /run/wanderlan/no-pause ]"
+fi
 if [ "$prev_strict" = yes ]; then
   wait_for 30 "beta runs $prev_ver with them" runs beta "$prev_ver"
   wait_for 60 "beta ($prev_ver) runs the check strict, and the breakout is open" beta_open
@@ -1351,18 +1366,24 @@ healthy
 
 begin "kill -9 without a restart, and a stop: the cleanup alone leaves nothing"
 dropin=/run/systemd/system/wanderland.service.d
+check "beta: the connections of its breakout outlive the end for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
 x beta "mkdir -p $dropin && printf '[Service]\nRestart=no\n' > $dropin/no-restart.conf && systemctl daemon-reload"
 x beta "kill -KILL \$(systemctl show -p MainPID --value wanderland)"
 wait_for 30 "beta: the daemon is dead and its cleanup ran (ExecStopPost)" x beta "systemctl is-failed -q wanderland"
+check "beta: a table that drops the packets of its connections stands after a crash too" \
+  x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+wait_for 15 "beta: and goes" pause_over beta
 nothing_left "beta killed: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
 x beta "rm -r $dropin && systemctl daemon-reload && systemctl start wanderland"
 wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
 works "after the start"
 x beta "systemctl stop wanderland"
+wait_for 15 "beta: the pause of its breakout is over" pause_over beta
 nothing_left "beta stopped: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
 x beta "systemctl start wanderland"
 wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
 works "after the start"
+check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
 # The mapping and the split stay for the rest: beta keeps BPF programs while
 # alpha is checked.
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"

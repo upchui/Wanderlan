@@ -1919,7 +1919,9 @@ pub trait BreakoutOps: Send + Sync {
     /// rules in Docker's chain: [`Self::delete_docker_accept`]; with the
     /// connections of their port forwards and mappings) and puts the
     /// sysctls back.
-    fn delete_breakout(&self) -> impl Future<Output = SysResult<()>> + Send;
+    /// With `pause` its connections outlive that for so many seconds
+    /// ([`super::pause`]).
+    fn delete_breakout(&self, pause: Option<u32>) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Takes the rules of the breakouts out of Docker's chain
     /// ([`remove_docker_accept`]). The teardown does it whether a breakout

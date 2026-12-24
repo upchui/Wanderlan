@@ -1243,7 +1243,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Clean up as far as possible (systemd's ExecStopPost does the
         // rest), then exit: systemd starts the daemon again, which builds
         // everything anew.
-        if let Err(e) = teardown(&host, limit).await {
+        if let Err(e) = teardown(&host, limit, pause_of(&args)).await {
             warn!("{e:#}");
         }
         crate::tuning::restore_all();
@@ -1256,7 +1256,7 @@ pub async fn run(args: Args) -> Result<()> {
         anyhow::bail!("internal error: {why}; exiting so that systemd restarts wanderland");
     }
     info!("Stopping; removing everything wanderlan created");
-    let removed = teardown(&host, limit).await;
+    let removed = teardown(&host, limit, pause_of(&args)).await;
     if let Some(hold) = &ack_hold {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
     }
@@ -1965,8 +1965,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(28);
 /// Removes everything wanderlan made on the box within `limit` all told:
 /// also the wait for the host's lock, which a controller that did not
 /// stop in time may hold.
-async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
-    tokio::time::timeout(limit, host.teardown(limit))
+async fn teardown(host: &Host, limit: Duration, pause: Option<u32>) -> anyhow::Result<Vec<Change>> {
+    tokio::time::timeout(limit, host.teardown(limit, pause))
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
@@ -1975,6 +1975,23 @@ async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
             ))
         })
 }
+
+/// Made by the package before an older version comes, which would not end the
+/// pause of the breakouts: this run leaves none.
+const NO_PAUSE: &str = "/run/wanderlan/no-pause";
+
+/// How long the connections of the breakouts outlive this stop or cleanup
+/// (`--keep-connections`, [`Layout::breakout_keep`]).
+fn pause_of(args: &Args) -> Option<u32> {
+    let layout = Layout {
+        config_dir: args.config_dir.clone(),
+        state_dir: args.state_dir.clone(),
+    };
+    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
+        .then(|| layout.breakout_keep())
+        .flatten()
+}
+
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the cleanup may take for the device of the hold of the ACKs.
@@ -1992,6 +2009,7 @@ const NAMES_EVERY: Duration = Duration::from_secs(300);
 /// before every start (in case that could not run) and when the package is
 /// removed, so nothing stays behind. Does nothing if nothing is there.
 pub async fn cleanup(args: &Args) -> Result<()> {
+    let pause = pause_of(args);
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
@@ -2012,7 +2030,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     };
     let result = match tokio::time::timeout(
         CLEANUP_TIMEOUT,
-        reconcile::teardown(&sys, |c| log_change!("Cleanup: {c}")),
+        reconcile::teardown_for(&sys, pause, |c| log_change!("Cleanup: {c}")),
     )
     .await
     {
@@ -2030,6 +2048,14 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             CLEANUP_TIMEOUT.as_secs()
         )),
     };
+    // The pause of a restart too, unless the next start may end it.
+    if pause.is_none() {
+        match wanderlan_core::sys::pause::remove().await {
+            Ok(true) => log_change!("Cleanup: ended the pause of a restart"),
+            Ok(false) => {}
+            Err(e) => warn!("Cleanup: {e}"),
+        }
+    }
     // The ifb of the hold of the ACKs (an experiment; no alias of
     // wanderlan, so the teardown leaves it): also where a run ended without
     // its stop or made it and then failed. One of the name of another kind

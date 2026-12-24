@@ -778,7 +778,12 @@ impl BreakoutOps for LinuxSystem {
         {
             apply_script(
                 &format!("apply nftables table inet {TABLE}"),
-                &nft_script(specs, old_bridge),
+                // (In one go: what the pause of a restart held goes on.)
+                &format!(
+                    "{}{}",
+                    super::pause::delete_script(),
+                    nft_script(specs, old_bridge)
+                ),
             )
             .await?;
         }
@@ -796,7 +801,7 @@ impl BreakoutOps for LinuxSystem {
         Ok(())
     }
 
-    async fn delete_breakout(&self) -> SysResult<()> {
+    async fn delete_breakout(&self, pause: Option<u32>) -> SysResult<()> {
         // Every step even if one fails (also one that reads): what is left
         // of the breakout must not stay after wanderlan.
         let mut errors = Vec::new();
@@ -809,7 +814,12 @@ impl BreakoutOps for LinuxSystem {
         if nft
             && let Err(e) = apply_script(
                 "delete the nftables table of the breakout",
-                &delete_script(old_bridge),
+                // (In one go: nothing of its connections reaches the box.)
+                &format!(
+                    "{}{}",
+                    pause.map(super::pause::script).unwrap_or_default(),
+                    delete_script(old_bridge)
+                ),
             )
             .await
         {
@@ -837,7 +847,11 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        cut_closed(&[], &Uplinks::default()).await;
+        // (Those the pause holds: a port that the next start does not open
+        // is cut then, or at its end.)
+        if pause.is_none() {
+            cut_closed(&[], &Uplinks::default()).await;
+        }
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),
@@ -1007,6 +1021,24 @@ pub(super) fn delete_marked(mark: u32) -> std::io::Result<(usize, Option<std::io
     ct::delete_marked(mark)
 }
 
+/// Deletes the connections of the breakouts, of the port forwards and of
+/// the mappings (see [`super::pause`]): how many went.
+pub(super) fn delete_held() -> std::io::Result<usize> {
+    let (opened, mask) = super::breakout::OPENED_MARKS;
+    let mut went = 0;
+    for (value, mask) in [
+        (crate::breakout::MARK_BASE, crate::breakout::MARK_MASK),
+        (opened, mask),
+    ] {
+        let (n, error) = ct::delete_under(value, mask)?;
+        went += n;
+        if let Some(e) = error {
+            return Err(e);
+        }
+    }
+    Ok(went)
+}
+
 /// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
 /// connections of the port forwards and mappings, read by their marks, and
 /// deleted one by one.
@@ -1095,8 +1127,15 @@ mod ct {
     /// Deletes every connection with the mark `mark`, of whatever protocol:
     /// how many went, and the first error of the others.
     pub(super) fn delete_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
+        delete_under(mark, u32::MAX)
+    }
+
+    /// The same for every connection whose mark is `value` under `mask`.
+    pub(super) fn delete_under(value: u32, mask: u32) -> io::Result<(usize, Option<io::Error>)> {
         let mut found: Vec<(u8, Vec<u8>)> = Vec::new();
-        dump(mark, u32::MAX, |body| found.extend(original(body, mark)))?;
+        dump(value, mask, |body| {
+            found.extend(original(body, value, mask))
+        })?;
         if found.is_empty() {
             return Ok((0, None));
         }
@@ -1113,10 +1152,10 @@ mod ct {
 
     /// The family and the original tuple of the connection in a message,
     /// where it has the mark `mark`.
-    fn original(body: &[u8], mark: u32) -> Option<(u8, Vec<u8>)> {
+    fn original(body: &[u8], value: u32, mask: u32) -> Option<(u8, Vec<u8>)> {
         let a = attrs(body.get(4..)?);
         let its = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
-        (its == mark).then_some((*body.first()?, find(&a, CTA_TUPLE_ORIG)?.to_vec()))
+        (its & mask == value).then_some((*body.first()?, find(&a, CTA_TUPLE_ORIG)?.to_vec()))
     }
 
     /// Deletes the connections `found`, one after the other over one socket

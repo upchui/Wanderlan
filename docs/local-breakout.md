@@ -118,6 +118,30 @@ server.
 
 *The Breakout view (`4`): the breakouts per tunnel and VLAN, and for this site where IPv4 and IPv6 leave now.*
 
+## Restarts and updates
+
+A restart or an update of wanderlan, or a crash of its daemon, does not end
+the connections of the breakouts, nor those of the port forwards, and each
+keeps its port at the uplink. For the seconds without the
+daemon the box has nothing that translates their addresses: a small table
+(`inet wanderlan-pause`) takes the place of the breakout's and drops what
+comes for them without a word, so that the box does not answer in their
+place. The far end sends it again, and the connection goes on with the next
+start. Nothing of a breakout leaves the box meanwhile, and nothing new
+begins.
+
+After a stop for good (also with the service disabled, or after a crash it
+does not come back from) nothing of that is left after 60 s:
+`wanderland-pause.service` removes the table and the connections and ends
+too. Removing the package or `wanderland --cleanup` does it at once. `breakout_keep` in
+`local.toml` (`wanderlan settings breakout-keep 20`, or Settings `8`) sets a
+shorter time; `0` ends the connections with the stop. The first update from
+a version before 1.5.3 still ends them: the old version stops without the
+table.
+
+Connections of a device to the box itself, and TCP that the
+[lane relay](how-it-works.md#the-lane-relay) carries, are not kept.
+
 ## UPnP and NAT-PMP of a breakout
 
 Without a breakout, UPnP is up to the gateway of the network: the devices
@@ -487,7 +511,8 @@ More to know:
   connection itself. The devices reach the box at that address also while the
   breakout is closed.
 * While the daemon is stopped or restarts, new connections to targets
-  without a verdict wait in vain; running ones go on. The same where
+  without a verdict wait in vain; running ones pause and go on after it
+  ([Restarts and updates](#restarts-and-updates)). The same where
   someone deletes the rules: nothing passes until they are back.
 * It needs the kernel modules `nft_queue` and `nfnetlink_queue` besides
   those above. Without them the VLAN does not break out: it stays in the

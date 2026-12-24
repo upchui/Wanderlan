@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 34] = [
+pub const ROWS: [SettingRow; 35] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -131,6 +131,12 @@ pub const ROWS: [SettingRow; 34] = [
         label: "Check outage",
         scope: Scope::Local,
         help: "With a strict breakout check: how long after its last test a target the firewall allowed still counts while the server is away, at most on this box, in seconds. 0: every new connection is refused as soon as the server counts as away. Empty: as the network says (check_outage of the VLAN). A box can only shorten it. It works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began: nobody tells it that address while the server is away.",
+    },
+    SettingRow {
+        key: "breakout_keep",
+        label: "Breakout keep",
+        scope: Scope::Local,
+        help: "How long the connections of the local breakouts of this box outlive a stop of wanderlan, in seconds (0 to 60, default 60), so that a restart or an update does not end them. Until the next start nothing of them passes: what the far end sends meanwhile is dropped without a word, and it sends it again. After that time nothing of them is left on the box. 0: they end with the stop.",
     },
     SettingRow {
         key: "tcp_congestion",

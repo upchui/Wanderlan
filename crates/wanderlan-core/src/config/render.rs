@@ -19,7 +19,7 @@ use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
-use super::strict::OwnPace;
+use super::strict::{BreakoutKeep, OwnPace};
 use crate::identity::SiteId;
 
 const NETWORK_HEADER: &str = "\
@@ -474,6 +474,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     }
     if let Some(secs) = local.breakout_check_outage.0 {
         let _ = writeln!(out, "breakout_check_outage = {secs}");
+    }
+    if local.breakout_keep != BreakoutKeep::default() {
+        let _ = writeln!(out, "breakout_keep = {}", local.breakout_keep);
     }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(

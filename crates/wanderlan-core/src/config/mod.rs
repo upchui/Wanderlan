@@ -34,7 +34,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
-pub use strict::{CheckPace, OwnOutage, OwnPace};
+pub use strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
     bridge_name_error, control_port_clash, family_name, ifname_error, site_name_error, validate,

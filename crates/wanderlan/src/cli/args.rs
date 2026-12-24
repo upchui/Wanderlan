@@ -1354,6 +1354,11 @@ pub enum SettingName {
     /// address of its gateway, in the lab about 12 seconds after the outage
     /// began.
     BreakoutCheckOutage,
+    /// How long the connections of the local breakouts of this box outlive
+    /// a stop of wanderlan, so that a restart or an update does not end
+    /// them: seconds, 0 to 60 (60), or off. Until the next start nothing of
+    /// them passes; after that time nothing of them is left.
+    BreakoutKeep,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).

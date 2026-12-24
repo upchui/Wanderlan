@@ -557,6 +557,16 @@ The longest `check_outage` of the strict breakout checks on this box: the \
 shorter one of the two counts."""
 
 [[table.key]]
+key = "breakout_keep"
+type = "integer, 0 to 60 (seconds), or \"off\""
+default = "60"
+meaning = """
+How long the connections of the local breakouts and port forwards of this \
+box outlive a stop of wanderlan, so that a restart or an update does not \
+end them. Until the next start nothing of them passes; after that time \
+nothing of them is left. `0` or `"off"`: they end with the stop."""
+
+[[table.key]]
 key = "tcp_congestion"
 type = "\"bbr\" or \"system\""
 default = "bbr"

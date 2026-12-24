@@ -59,5 +59,9 @@ of the lane relay; the cleanup removes them.
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.
 .TP
+.B /usr/lib/systemd/system/wanderland-pause.service
+Started after every end of the daemon: removes what keeps the connections of
+the local breakouts for the next start, once \fBbreakout_keep\fR is over.
+.TP
 .B /usr/share/doc/wanderlan/examples/
 Examples of network.toml and local.toml (\fBwanderlan init\fR prints them).

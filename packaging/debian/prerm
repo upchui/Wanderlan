@@ -17,6 +17,13 @@ case "$1" in
         fi
         ;;
     upgrade|deconfigure)
+        # Back to a version before 1.5.3: it would not end the pause of the
+        # local breakouts (wanderland-pause goes with this version), so the
+        # daemon leaves none when it stops now. (systemd removes the file
+        # with the directory of the service.)
+        if [ "$1" = upgrade ] && [ -d /run/wanderlan ] && dpkg --compare-versions "$2" lt 1.5.3~; then
+            : > /run/wanderlan/no-pause || true
+        fi
         # What a daemon that is not running any more left (a crash), with
         # this version, which knows all of it: an older one, after a
         # downgrade, would not know the TCX links and their pins under
