@@ -1,15 +1,23 @@
 //! The questions for the MAC address of a gateway (`check_gateway`) as
-//! frames for the tunnel to the server, and their answers.
+//! frames for the tunnel to the server, and their answers; and those to a
+//! device behind a tunnel ([`question_to`]).
 //!
-//! The box has no address in the VLAN. So it asks as one that has none yet
-//! does: an ARP probe (the sender's address 0.0.0.0, RFC 5227), a neighbour
-//! solicitation from `::` (RFC 4862). Every stack answers both for an
-//! address it has, the first to the MAC address that asks, the second to
-//! all nodes; neither leaves an entry of the box in the gateway's tables.
+//! The box has no address in the VLAN. So it asks for a gateway as one that
+//! has none yet does: an ARP probe (the sender's address 0.0.0.0, RFC 5227),
+//! a neighbour solicitation from `::` (RFC 4862). Every stack answers both
+//! for an address it has, the first to the MAC address that asks, the second
+//! to all nodes; neither leaves an entry of the box in the gateway's tables.
+//!
+//! But both also say that the box is about to take that address. A device
+//! that is just checking whether its own is free gives it up then, and a DHCP
+//! client gets another one. A device behind a tunnel does check right when it
+//! is asked: it is a box that started again, say. So it is asked from an
+//! address, for which nobody can take the question for a claim.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{PROTO_ICMPV6, checksum};
+use crate::boxif::filter::link_local;
 
 /// The Ethernet types.
 pub const ETH_ARP: u16 = 0x0806;
@@ -18,6 +26,10 @@ const ETH_VLAN: u16 = 0x8100;
 /// Ethernet and IPv4 in ARP, how the first bytes behind the Ethernet type
 /// of a frame of it read.
 pub const ARP_START: [u8; 4] = [0, 1, 8, 0];
+/// Whom a question to one device comes from in ARP ([`question_to`]): the
+/// address of a node that has none (RFC 7600). No device has it, so what the
+/// device notes of it does no harm.
+pub const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
 /// Neighbour solicitation, and advertisement.
 const SOLICIT: u8 = 135;
 pub const ADVERT: u8 = 136;
@@ -26,17 +38,26 @@ pub const ADVERT: u8 = 136;
 /// address of this box only), tagged with VLAN `vid`.
 pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
     match address {
-        IpAddr::V4(v4) => arp(v4, source, vid),
-        IpAddr::V6(v6) => solicitation(v6, source, vid),
+        IpAddr::V4(v4) => arp([0xff; 6], (source, Ipv4Addr::UNSPECIFIED), v4, vid),
+        IpAddr::V6(v6) => {
+            // To the group of the address, and its MAC address.
+            let [.., x, y, z] = v6.octets();
+            let group = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, x, y, z];
+            let to = ([0x33, 0x33, 0xff, x, y, z], group.into());
+            solicitation(to, (source, Ipv6Addr::UNSPECIFIED), v6, vid)
+        }
     }
 }
 
-/// [`question`] to the device with the MAC address `mac` alone, which had
-/// `address` lately: only its own answer says where it is now.
+/// The question for `address` to the device with the MAC address `mac` alone,
+/// which had it lately: only its own answer says where it is now. Never a
+/// probe (see the module doc): it comes from [`NOBODY`], or from the
+/// link-local address that goes with `source`.
 pub fn question_to(address: IpAddr, mac: [u8; 6], source: [u8; 6], vid: u16) -> Vec<u8> {
-    let mut f = question(address, source, vid);
-    f[..6].copy_from_slice(&mac);
-    f
+    match address {
+        IpAddr::V4(v4) => arp(mac, (source, NOBODY), v4, vid),
+        IpAddr::V6(v6) => solicitation((mac, v6), (source, link_local(source)), v6, vid),
+    }
 }
 
 /// The start of a frame: addresses, tag, type.
@@ -50,12 +71,14 @@ fn ethernet(to: [u8; 6], from: [u8; 6], vid: u16, kind: u16) -> Vec<u8> {
     f
 }
 
-fn arp(address: Ipv4Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
-    let mut f = ethernet([0xff; 6], source, vid, ETH_ARP);
+/// The ARP request for `address` to the MAC address `to`.
+fn arp(to: [u8; 6], from: ([u8; 6], Ipv4Addr), address: Ipv4Addr, vid: u16) -> Vec<u8> {
+    let (source, sender) = from;
+    let mut f = ethernet(to, source, vid, ETH_ARP);
     f.extend_from_slice(&ARP_START);
     f.extend_from_slice(&[6, 4, 0, 1]);
     f.extend_from_slice(&source);
-    f.extend_from_slice(&[0; 4]);
+    f.extend_from_slice(&sender.octets());
     f.extend_from_slice(&[0; 6]);
     f.extend_from_slice(&address.octets());
     // The least an Ethernet frame has, with its tag.
@@ -63,18 +86,29 @@ fn arp(address: Ipv4Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
     f
 }
 
-fn solicitation(address: Ipv6Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
-    // To the group of the address, and its MAC address.
-    let a = address.octets();
-    let [.., x, y, z] = a;
-    let group = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, x, y, z];
-    let mut f = ethernet([0x33, 0x33, 0xff, x, y, z], source, vid, ETH_IPV6);
+/// The neighbour solicitation for `address`, `to` and `from`: the MAC address
+/// and the address of each.
+fn solicitation(
+    to: ([u8; 6], Ipv6Addr),
+    from: ([u8; 6], Ipv6Addr),
+    address: Ipv6Addr,
+    vid: u16,
+) -> Vec<u8> {
+    let ((to, dest), (source, sender)) = (to, from);
+    let mut f = ethernet(to, source, vid, ETH_IPV6);
     let mut icmp = vec![SOLICIT, 0, 0, 0, 0, 0, 0, 0];
-    icmp.extend_from_slice(&a);
+    icmp.extend_from_slice(&address.octets());
+    // Where the answer goes (not allowed from `::`, which gets it at all
+    // nodes).
+    if !sender.is_unspecified() {
+        icmp.extend_from_slice(&[1, 1]);
+        icmp.extend_from_slice(&source);
+    }
     let len = u16::try_from(icmp.len()).unwrap_or(0).to_be_bytes();
+    let (sender, dest) = (sender.octets(), dest.octets());
     let pseudo = [
-        &[0u8; 16][..],
-        &group,
+        &sender[..],
+        &dest,
         &[0, 0],
         &len,
         &[0, 0, 0, PROTO_ICMPV6],
@@ -86,8 +120,8 @@ fn solicitation(address: Ipv6Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
     f.extend_from_slice(&len);
     // A hop limit of 255: it was not routed.
     f.extend_from_slice(&[PROTO_ICMPV6, 255]);
-    f.extend_from_slice(&[0; 16]);
-    f.extend_from_slice(&group);
+    f.extend_from_slice(&sender);
+    f.extend_from_slice(&dest);
     f.extend_from_slice(&icmp);
     f
 }
@@ -145,17 +179,39 @@ mod tests {
         [&frame[..12], &frame[16..]].concat()
     }
 
+    /// A device that starts (a box whose daemon was started again) asks
+    /// whether its address is free. The question of the box at the other end
+    /// for that very address must not say that it is not: a probe does, and
+    /// the box took another address from the DHCP server.
     #[test]
-    fn a_question_to_one_device_differs_in_its_destination_only() {
-        for address in ["10.44.0.1", "2001:db8::1"] {
-            let address = address.parse().unwrap();
-            let (all, one) = (
-                question(address, BOX, 44),
-                question_to(address, GATEWAY, BOX, 44),
-            );
-            assert_eq!(one[..6], GATEWAY);
-            assert_eq!(one[6..], all[6..]);
-        }
+    fn a_question_to_one_device_claims_nothing() {
+        use crate::boxif::arp::{Arp, Check};
+        let address = Ipv4Addr::new(10, 44, 0, 57);
+        let check = Check::new(address, GATEWAY, std::time::Instant::now());
+        let one = untagged(&question_to(address.into(), GATEWAY, BOX, 44));
+        let arp = Arp::parse(&one).unwrap();
+        assert_eq!(one[..12], [GATEWAY, BOX].concat());
+        assert_eq!((arp.mac, arp.from, arp.about), (BOX, NOBODY, address));
+        assert_eq!(check.taken(&arp), None);
+        // (The question for a gateway is a probe.)
+        let probe = untagged(&question(address.into(), BOX, 44));
+        assert_eq!(check.taken(&Arp::parse(&probe).unwrap()), Some(BOX));
+
+        // IPv6: from an address, to the device's own, with the MAC address
+        // for the answer.
+        let address: Ipv6Addr = "2001:db8::57".parse().unwrap();
+        let one = untagged(&question_to(address.into(), GATEWAY, BOX, 44));
+        assert_eq!(one[..12], [GATEWAY, BOX].concat());
+        assert_eq!(one[18..22], [0, 32, 58, 255]);
+        let from: Ipv6Addr = "fe80::ff:fe00:9".parse().unwrap();
+        assert_eq!(one[22..38], from.octets());
+        assert_eq!(one[38..54], address.octets());
+        assert_eq!(one[54], SOLICIT);
+        assert_eq!(one[62..78], address.octets());
+        assert_eq!(one[78..], [1, 1, 2, 0, 0, 0, 0, 9]);
+        let pseudo = [&one[22..54], &[0, 0, 0, 32, 0, 0, 0, 58]].concat();
+        assert_eq!(checksum(&[&pseudo, &one[54..]]), 0);
+        assert_eq!(answer(&one), None, "a question");
     }
 
     #[test]

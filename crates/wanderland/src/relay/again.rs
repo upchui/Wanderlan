@@ -7,8 +7,10 @@
 //! that says nothing of its own stays unknown, and the next connection to it
 //! passes unsplit to its end. So what was mirrored is remembered over the
 //! flush, and every such device is asked for its MAC right after it
-//! ([`Again::ask`]): an ARP probe (a neighbour solicitation where it is
-//! known by IPv6 only) to its own MAC, into the tunnel it was behind.
+//! ([`Again::ask`]): an ARP request (a neighbour solicitation where it is
+//! known by IPv6 only) to its own MAC, into the tunnel it was behind. It is
+//! never a probe ([`ask::question_to`]): the device may be a box that started
+//! again and is just checking whether its address is free.
 //!
 //! What is remembered never decides where a frame goes. A question is all it
 //! makes, and only the device's own answer has the bridge learn it, wherever
