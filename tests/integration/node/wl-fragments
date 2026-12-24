@@ -47,6 +47,8 @@ $what eq 'send' && @ARGV == 5 or die "usage: see the comment in $0\n";
 my ($from, $to, $port, $vni, $other) = @ARGV;
 socket(my $s, PF_INET, SOCK_RAW, 255) or die "socket: $!\n";
 setsockopt($s, 0, 3, pack 'i', 1) or die "IP_HDRINCL: $!\n";
+# (Else connection tracking on this box puts them together before they leave.)
+setsockopt($s, 0, 22, pack 'i', 1) or die "IP_NODEFRAG: $!\n";
 
 # The UDP packet number $n with VNI $v.
 sub vxlan {
