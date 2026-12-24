@@ -559,12 +559,6 @@ const LIMIT_NEAR: f64 = 0.8;
 /// (One second may carry less, and each such would take the share down, with
 /// none that brings it back.)
 const LIMIT_HOLDS: Duration = Duration::from_secs(5);
-/// Where the limit is this many times what the tunnel carried at it by now, it
-/// holds nothing back any more. (A line that stood for a moment took it from
-/// 105 to 1.5 Mbit/s. It was up again after 5 s, and the legs kept the window
-/// for 1.5 until [`LIMIT_HOLDS`] was over: 8.6 Mbit/s, for 4 s more. The small
-/// steps of a try stay below that.)
-const LIMIT_ROSE: f64 = 1.6;
 /// The same where all that left the tunnel, whatever it was, is this much
 /// of what the limit let out in that time ([`Caps::let_out`]). Beside a
 /// stream the legs never carry [`LIMIT_NEAR`] of it: one connection beside
@@ -1169,8 +1163,6 @@ struct Peer {
     /// 0: it has none).
     at_limit: Option<Instant>,
     lets_out: f64,
-    /// What it carried then (bytes per second).
-    carried: f64,
     /// The window grows by the pushes at a send limit, since one freed a
     /// lane.
     growing: bool,
@@ -3374,14 +3366,12 @@ impl Caps {
                 .is_some_and(|p| p.allowed > 0 && p.bytes as f64 >= p.allowed as f64 * LIMIT_FULL);
             if limit > 0.0 && wire >= limit * LIMIT_NEAR || full {
                 p.at_limit = Some(now);
-                p.carried = wire.max(passed.map_or(0.0, |p| p.bytes as f64 / took));
             }
             // (A tunnel that has no limit any more holds nothing back.)
             let held = p.at_limit.is_some();
             p.at_limit = p
                 .at_limit
-                .filter(|at| p.lets_out > 0.0 && now < *at + LIMIT_HOLDS)
-                .filter(|_| p.carried <= 0.0 || limit < p.carried * LIMIT_ROSE);
+                .filter(|at| p.lets_out > 0.0 && now < *at + LIMIT_HOLDS);
             if held && p.at_limit.is_none() {
                 // (The pushes come as rarely as the limit needs them: from
                 // here on the legs tell when one has to.)
@@ -5216,34 +5206,6 @@ mod tests {
         lab.limited(None);
         lab.more(1, 40.0);
         assert!(!held(&lab));
-    }
-
-    #[test]
-    fn a_send_limit_that_goes_back_up_takes_the_legs_with_it() {
-        // (A line that stood took it from 98 to 1.5 Mbit/s. The legs kept the
-        // window for that until 5 s after it had held them last.)
-        for legs in [1, 4] {
-            for low in [1.5, 10.0] {
-                let mut lab = beside_a_stream(98.0, 0.0, 40.0, legs);
-                lab.run(legs, 20);
-                lab.limited(Some(low));
-                lab.more(8, 40.0);
-                for limit in [low * 2.0, low * 8.0] {
-                    lab.limited(Some(limit.min(98.0)));
-                    lab.more(1, 40.0);
-                }
-                lab.limited(Some(98.0));
-                let got = lab.more(8, 40.0);
-                let of = |s: &[Second]| sums(s).0 * 300.0 / 98.0;
-                assert!(
-                    of(&got[1..4]) > 0.8 && of(&got[4..]) > 0.95,
-                    "{legs} legs, back from {low} Mbit/s: {:.2?} of the limit",
-                    got.iter()
-                        .map(|s| s.used * 300.0 / 98.0)
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
     }
 
     #[test]
