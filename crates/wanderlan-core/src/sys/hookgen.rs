@@ -2925,14 +2925,14 @@ mod tests {
     }
 
     /// The helpers that do not write onto the stack (they may read it):
-    /// map lookup, update and delete, ktime, a random number, store bytes,
-    /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
-    /// get hash, change tail, clear the hash, set hash, adjust room, l3
-    /// checksum, set the departure time, change head, the lookups of
-    /// sockets.
-    const READ_ONLY: [i32; 26] = [
+    /// map lookup, update and delete, ktime (and coarse), a random number,
+    /// store bytes, l4 checksum, clone redirect, VLAN push and pop,
+    /// redirect, csum diff, get hash, change tail, clear the hash, set
+    /// hash, adjust room, l3 checksum, set the departure time, change head,
+    /// the lookups of sockets.
+    const READ_ONLY: [i32; 27] = [
         1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 32, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99,
-        124, 192,
+        124, 160, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -3275,7 +3275,7 @@ mod tests {
     /// of the maps: their sizes by the placeholder in r1) or writes.
     fn helper_args(helper: i32) -> usize {
         match helper {
-            KTIME_GET_NS | GET_PRANDOM_U32 => 0,
+            KTIME_GET_NS | KTIME_GET_COARSE_NS | GET_PRANDOM_U32 => 0,
             SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID | lanes::SK_RELEASE => 1,
             MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH | SKB_CHANGE_TYPE => 2,
             CLONE_REDIRECT

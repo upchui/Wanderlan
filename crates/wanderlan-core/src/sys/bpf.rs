@@ -1027,6 +1027,10 @@ pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 /// in the frame): a store to [`SKB_TSTAMP`] sets the time of that, without
 /// its clock.
 pub(super) const SKB_SET_TSTAMP: i32 = 192;
+/// `bpf_ktime_get_coarse_ns()`: the time of [`KTIME_GET_NS`] at the last
+/// tick (1 to 10 ms ago). It is read from memory, not from the clock: for
+/// what counts seconds, once per frame.
+pub(super) const KTIME_GET_COARSE_NS: i32 = 160;
 /// The clock of [`SKB_SET_TSTAMP`] that the departure times of TCP and
 /// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`;
 /// `BPF_SKB_TSTAMP_DELIVERY_MONO` in the headers up to 6.10).

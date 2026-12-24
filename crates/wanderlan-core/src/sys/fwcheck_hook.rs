@@ -51,8 +51,8 @@
 //! load of its headers (the longest first: up to three tries for a frame
 //! shorter than 70 bytes) and one lookup of the hash, 120 to 155
 //! instructions. Incoming, a frame to the router of a VLAN with the check
-//! one lookup in the map of the gateways and the time more (25
-//! instructions; 30 with the update where it is new).
+//! one lookup in the map of the gateways and the time of the last tick more
+//! (25 instructions; 30 with the update where it is new).
 //!
 //! The maps are the daemon's, made with the first program that uses them
 //! and kept while the process runs ([`check_maps`]); not pinned, like those
@@ -177,8 +177,8 @@ pub(super) fn learn_gateway(a: &mut Asm, h: Bytes, id: u16, family: u8) {
     h.ldx(a, Size::W, R3, 2);
     a.alui(LSH, R3, 16);
     a.alu(OR, R9, R3);
-    // Now (r8: nothing more is read of the frame).
-    a.call(KTIME_GET_NS);
+    // Now, as of the last tick (r8: nothing more is read of the frame).
+    a.call(KTIME_GET_COARSE_NS);
     a.mov(R8, R0);
     a.ld_map_fd(R1, MAP_FW_GW);
     a.mov(R2, R10);

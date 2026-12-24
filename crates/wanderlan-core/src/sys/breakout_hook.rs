@@ -2220,7 +2220,7 @@ mod tests {
                                     tag = Some((u16::from_be(proto), r[3] as u16));
                                     r[0] = 0;
                                 }
-                                KTIME_GET_NS => r[0] = now,
+                                KTIME_GET_NS | KTIME_GET_COARSE_NS => r[0] = now,
                                 MAP_LOOKUP_ELEM if r[1] == MAP => {
                                     found = read(&stack, r[2], 8);
                                     r[0] = if routers.contains_key(&found) {
