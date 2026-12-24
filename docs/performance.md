@@ -764,6 +764,11 @@ limit, each gets half. The longest waits at the limit:
 (Below about 9 Mbit/s a few packets take longer than 15 ms, and may wait
 that long.)
 
+So UDP that comes in bursts has all of the limit, as long as a burst takes no
+longer than those 15 ms at it. (iperf3 on Windows sends every 15.6 ms what is
+due by then: at 100 Mbit/s it loses nothing up to the limit.) What a longer
+burst has beyond that is dropped.
+
 **How `auto` learns.** Every packet into the tunnel carries the number of the
 134 ms it left in (inside WireGuard, in bits of the headers that nothing else
 uses: the DSCP of a packet stays as it is), and the peer counts what arrives of
@@ -803,8 +808,9 @@ learned too (0.3 s at least, 1.6 s at most). From that:
 * A limit that was cut for so little traffic, or for a loss with no queue beside
   it, may be far too low: the loss may have ended by itself. So it goes back up
   to what it was at once, first to twice the rate, then to four times of it.
-  Where the first of these steps does not arrive, the path is still slow, and
-  the tries go on in small steps until a larger one arrives whole.
+  Where one of these steps does not arrive, the path is still slow, and the
+  tries go on in small steps until a larger one arrives whole. The windows of
+  the relay's legs grow with each step.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the

@@ -6,7 +6,10 @@ All notable changes to wanderlan are documented in this file.
 
 A restart, an update or a crash of wanderlan no longer ends the connections of
 the local breakouts, and the tunnels are back sooner. The TCP connections that
-the lane relay carries through the tunnels are still reset, as before.
+the lane relay carries through the tunnels are still reset, as before. Uploads
+keep their rate where `shape = "auto"` limited the other end by mistake, a
+transfer is soon at full rate again after the line stood for a moment, and full
+UDP packets arrive in order on more lines.
 
 ### Before you upgrade from 1.5.2
 
@@ -14,8 +17,11 @@ the lane relay carries through the tunnels are still reset, as before.
   far end sends while the daemon restarts, as every update before it: 1.5.2
   stops without the table that keeps them. From 1.5.3 on they stay (see
   Restarts and updates).
-- **Before you go back to 1.5.2**, reset `breakout_keep` where you set it: that
-  version refuses it (see [Versions and
+- **Send limits that `shape = "auto"` learned before are not used any more**,
+  as they may be far too low. Each tunnel learns its limit anew once, in its
+  next transfers.
+- **Before you go back to 1.5.2**, reset `breakout_keep` and `split_size` where
+  you set them: that version refuses them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
 
 ### Restarts and updates
@@ -58,6 +64,43 @@ the lane relay carries through the tunnels are still reset, as before.
   carries again. Both modes ask for the gateways of `check_gateway` as soon as
   the tunnel is there, not up to 2 s later: until one answers, strict mode
   refuses every new connection.
+
+### The send limit, large packets and the number of lanes
+
+- `shape = "auto"` no longer takes lost acknowledgements of an upload for the
+  limit of the line. After one such moment the limit could be a few Mbit/s,
+  and uploads towards this box were slower from then on.
+- `shape = "auto"` is back at the rate of the line sooner after that carried
+  less for a moment: a pause in the traffic no longer throws away how far a try
+  for more had come, and what is lost far below the known rate right after the
+  limit was lowered does not lower it once more.
+- `shape = "auto"` no longer falls to 1 Mbit/s after the line was gone for some
+  seconds, or where the first packets of a transfer are lost: what a transfer
+  that gives way loses then is no measure of the line. Where such a loss goes on
+  for more than 5 s the limit is lowered as before, but goes back up within
+  seconds once the loss is over, and the transfers through the lane relay go up
+  with it.
+- A send limit gives UDP that comes in bursts its whole rate. A stream that
+  sends what is due every 15 ms at once, as programs on Windows do, got 60 %
+  of the limit, and the rest was dropped, also far below the limit and with
+  nothing else in the tunnel. That was so in every version with a send limit,
+  for `shape = "auto"` and for a rate you set.
+- Full UDP packets arrive in order on lines that cut large packets on the
+  way, out of sight. Each box measures up to which size its packets keep
+  their order, and sends the parts of what does not fit the path whole no
+  larger than that; where a busy line leaves it in doubt, it takes the smaller
+  size. Where nothing comes out of order, nothing changes, and TCP goes as
+  before. The size stays over a restart, and `wanderlan status`
+  and the log say how its measurement stands. The new setting `split_size` of
+  a tunnel turns this off or sets a size (`wanderlan settings split-size`,
+  "Split size" in the tunnel settings of the terminal UI).
+- `lanes = "auto"` tests again 30 minutes after its first clear result, also
+  where tests before it were open; that could take 8 hours.
+- `lanes = "auto"` notices a line that got faster also where it found no send
+  limit, and tests more lanes at least once an hour where the line limits
+  each lane.
+- `shape = "auto"` that is switched on while `lanes = "auto"` compares two
+  numbers of lanes begins with the limit of the number that holds.
 
 ## [1.5.2] - 2026-12-24
 
