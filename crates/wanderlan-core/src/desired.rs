@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::boxif::IpNet;
 use crate::config::{
-    Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
-    SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
+    Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, PathGuard,
+    SHAPE_AUTO_PERCENT, SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
 };
 use crate::forwarding;
 use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
@@ -15,7 +15,7 @@ use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::hook::BundlePeer;
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
-use crate::sys::nft_ip::{FragGuard, Guard};
+use crate::sys::nft_ip::{FragGuard, Guard, PmtuGuard, Senders, Shield, pmtu_floor};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -398,6 +398,9 @@ pub struct Desired {
     pub control_port: u16,
     /// Tunnels that cannot be built, by peer, with the reason.
     pub unbuilt: BTreeMap<SiteId, String>,
+    /// Of those, the peers whose identity collides with that of another
+    /// tunnel of this site, or with this box ([`collisions`]).
+    pub collisions: BTreeSet<SiteId>,
     /// The clients behind NAT (see [`crate::sys::nft_ip`]): those whose
     /// endpoints are learned (the BPF programs of the uplinks), the tunnels
     /// through NAT (their programs send from the tunnel port, see
@@ -478,6 +481,15 @@ impl Desired {
                 g
             })
             .collect();
+        out.learn.shield.senders = std::mem::take(&mut out.learn.shield.senders)
+            .into_iter()
+            .map(|mut s| {
+                if s.devices.contains(&name) {
+                    s.devices.retain(|d| *d == name || below(d));
+                }
+                s
+            })
+            .collect();
         out
     }
 
@@ -524,6 +536,13 @@ pub struct Runtime {
     /// A smaller local limit still applies, even if the DF probes or
     /// the test of fragments would allow larger packets.
     pub mtu_held: BTreeSet<SiteId>,
+    /// What the last DF search towards the present address of a peer found,
+    /// whatever the kernel keeps for the route there (`pmtu` is the smaller
+    /// of the two): the floor below which no ICMP message lowers the latter
+    /// comes from this alone.
+    pub df_pmtu: BTreeMap<SiteId, u16>,
+    /// The address of the peer that search went to.
+    pub df_address: BTreeMap<SiteId, IpAddr>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
@@ -834,6 +853,91 @@ impl Default for Scope {
     }
 }
 
+/// The peers of this site whose tunnel collides with another tunnel of it,
+/// with why: the same VNI (one per port on a box), for an encrypted tunnel
+/// the same inner address (one peer per address in WireGuard) or WireGuard
+/// key (one peer per key), or this box's own (`inner`, its key). A
+/// collision comes by chance or from an identity chosen for it: neither of
+/// two such tunnels is built, so that none takes the traffic of the other.
+fn collisions(cfg: &Config, runtime: &Runtime, inner: Ipv4Addr) -> BTreeMap<SiteId, String> {
+    let network = &cfg.network;
+    let me = cfg.self_id();
+    let mut vnis: BTreeMap<u32, Vec<SiteId>> = BTreeMap::new();
+    let mut inners: BTreeMap<Ipv4Addr, Vec<SiteId>> = BTreeMap::new();
+    let mut keys: BTreeMap<WgKey, Vec<SiteId>> = BTreeMap::new();
+    for t in topology::tunnels_for(network, me) {
+        let peer = t.peer.id;
+        let Some(vni) = runtime.vnis.get(&peer) else {
+            continue;
+        };
+        vnis.entry(*vni).or_default().push(peer);
+        if network.tunnel_encrypted(me, peer) {
+            inners
+                .entry(topology::inner_address(&peer))
+                .or_default()
+                .push(peer);
+            if let Some(key) = runtime.wg_keys.get(&peer) {
+                keys.entry(*key).or_default().push(peer);
+            }
+        }
+    }
+    let own_key = runtime.wg_private.as_ref().map(WgSecret::public_key);
+    // The others of a group, by name; "this box" first where it is one.
+    let others = |ids: &[SiteId], peer: SiteId, own: bool| {
+        let mut names: Vec<String> = own.then(|| "this box".to_string()).into_iter().collect();
+        names.extend(
+            ids.iter()
+                .filter(|id| **id != peer)
+                .map(|id| format!("site \"{}\"", network.label(*id))),
+        );
+        names.join(" and ")
+    };
+    let again = "a `wanderlan reset` and a new join of one of them gives it another identity";
+    let mut out = BTreeMap::new();
+    for (vni, ids) in vnis.iter().filter(|(_, ids)| ids.len() > 1) {
+        for peer in ids {
+            let to = ids
+                .iter()
+                .filter(|id| *id != peer)
+                .map(|id| format!("\"{}\"", network.label(*id)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.entry(*peer).or_insert_with(|| {
+                format!("its tunnel has the same VNI {vni} as the one to {to}: neither is built; {again}")
+            });
+        }
+    }
+    for (address, ids) in &inners {
+        let own = *address == inner;
+        if ids.len() < 2 && !own {
+            continue;
+        }
+        for peer in ids {
+            out.entry(*peer).or_insert_with(|| {
+                format!(
+                    "its inner address {address} is that of {} too: no tunnel with it is built; {again}",
+                    others(ids, *peer, own)
+                )
+            });
+        }
+    }
+    for (key, ids) in &keys {
+        let own = own_key.as_ref() == Some(key);
+        if ids.len() < 2 && !own {
+            continue;
+        }
+        for peer in ids {
+            out.entry(*peer).or_insert_with(|| {
+                format!(
+                    "it announces the WireGuard key of {}: no tunnel with that key is built",
+                    others(ids, *peer, own)
+                )
+            });
+        }
+    }
+    out
+}
+
 /// Computes the desired state of the default network.
 pub fn derive(cfg: &Config, runtime: &Runtime) -> Desired {
     derive_in(&Scope::default(), cfg, runtime)
@@ -899,15 +1003,14 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let mut has_clients = false;
     let mut unbuilt = BTreeMap::new();
     let mut learn = BTreeSet::new();
-    let mut vni_of: BTreeMap<u32, String> = BTreeMap::new();
+    let collided = collisions(cfg, runtime, inner);
     let mut tunnels: Vec<TunnelSpec> = Vec::new();
     let mut wg_peers: Vec<WgPeerSpec> = Vec::new();
+    // Where the box sends to its peers (for the guard of the path MTU).
+    let mut outer: BTreeSet<IpAddr> = BTreeSet::new();
     // The peers of the lane devices, by lane, and the tunnels with lanes.
     let mut lane_peers: BTreeMap<u8, Vec<WgPeerSpec>> = BTreeMap::new();
     let mut lane_tunnels: Vec<LaneTunnelSpec> = Vec::new();
-    // The inner addresses of the encrypted tunnels so far, with their
-    // sites: WireGuard gives an address to one peer only.
-    let mut inner_of: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
     for t in topology::tunnels_for(network, me) {
         let name = t.ifname(tag);
         let peer = t.peer.id;
@@ -933,17 +1036,12 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             unbuilt.insert(peer, why);
             continue;
         };
-        // One VNI per UDP port on a box (the kernel refuses a second).
-        if let Some(other) = vni_of.get(&vni) {
-            unbuilt.insert(
-                peer,
-                format!(
-                    "its tunnel would get the same VNI {vni} as the one to \"{other}\" (by chance, one in 16 million); a `wanderlan reset` and a new join of \"{label}\" gives it another"
-                ),
-            );
+        // A VNI, an inner address or a WireGuard key another tunnel has
+        // too: neither is built.
+        if let Some(why) = collided.get(&peer) {
+            unbuilt.insert(peer, why.clone());
             continue;
         }
-        vni_of.insert(vni, label.clone());
         // Where this box sends to it: its address in the network, or the
         // one `local.toml` sets for it (a router in front of it).
         let at = cfg.reach(t.peer);
@@ -967,26 +1065,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             wireguard: network.tunnel_encrypted(me, peer),
         };
         let peer_inner = topology::inner_address(&peer);
-        if encap.wireguard {
-            if let Some(why) = &runtime.wg_unavailable {
-                unbuilt.insert(peer, format!("it is encrypted, but {why}"));
-                continue;
-            }
-            let other = if peer_inner == inner {
-                Some("this site".to_string())
-            } else {
-                inner_of.get(&peer_inner).map(|o| format!("site \"{o}\""))
-            };
-            if let Some(other) = other {
-                unbuilt.insert(
-                    peer,
-                    format!(
-                        "its inner address {peer_inner} is that of {other} too (re-join one of them)"
-                    ),
-                );
-                continue;
-            }
-            inner_of.insert(peer_inner, label.clone());
+        if encap.wireguard
+            && let Some(why) = &runtime.wg_unavailable
+        {
+            unbuilt.insert(peer, format!("it is encrypted, but {why}"));
+            continue;
         }
         // Down while blocked by the loop guard, or while this site or the
         // peer is offline (set up but not taken online yet).
@@ -1020,6 +1103,15 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // packets there.
         let mode = runtime.mode(&t, &cfg.local);
         has_clients |= t.kind == TunnelKind::Client;
+        outer.extend(match t.kind {
+            TunnelKind::Client => runtime
+                .direct
+                .get(&peer)
+                .copied()
+                .or_else(|| runtime.endpoints.get(&peer).map(SocketAddr::ip)),
+            _ => Some(at),
+        });
+        outer.extend(runtime.df_address.get(&peer));
         let alias = match &scope.name {
             Some(network) => tunnel_alias(&format!("{network}/{label}")),
             None => tunnel_alias(&label),
@@ -1318,6 +1410,99 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             lanes: g.lanes.clone(),
         })
         .collect();
+    // What else keeps the tunnels: the WireGuard devices from what the box
+    // forwards, the plain tunnels' sockets from what it sends to itself.
+    let plain: BTreeSet<u16> = tunnels
+        .iter()
+        .filter(|t| !t.encap.wireguard)
+        .map(|t| t.params.port)
+        .collect();
+    let (plain, plain6) = if family.is_v6() {
+        (BTreeSet::new(), plain)
+    } else {
+        (plain, BTreeSet::new())
+    };
+    // At the inner port only the peers' own tunnels: each from its inner
+    // address with the VNI of its tunnel.
+    let peers: BTreeMap<Ipv4Addr, u32> = tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .filter_map(|t| match t.remote {
+            Some(SocketAddr::V4(at)) => Some((*at.ip(), t.params.vni)),
+            _ => None,
+        })
+        .collect();
+    let senders = (!peers.is_empty())
+        .then_some(Senders {
+            port: inner_port,
+            address: inner,
+            devices: guards
+                .iter()
+                .flat_map(|g| std::iter::once(&g.dev).chain(&g.lanes))
+                .cloned()
+                .collect(),
+            peers,
+            notrack: false,
+        })
+        .into_iter()
+        .collect();
+    // ICMP that would lower the path MTU of the box's sockets below what
+    // the paths to the peers take: the lowest floor of the peers, for the
+    // ports of the network; a peer not measured yet counts with the
+    // default (none at all: the default). A fixed MSS turns the probes off:
+    // the path it is for counts where that is below the default.
+    let v6 = family.is_v6();
+    let floors: Vec<Option<u16>> = tunnels
+        .iter()
+        .map(|t| match cfg.mss() {
+            Some(mss) => {
+                Some(pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)))
+            }
+            None => runtime.df_pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)),
+        })
+        .collect();
+    let floor = floors.iter().any(Option::is_some).then(|| {
+        floors
+            .iter()
+            .map(|f| f.unwrap_or(PmtuGuard::default().floor(v6)))
+            .min()
+            .unwrap_or_default()
+    });
+    let mut ports: BTreeSet<u16> = [cfg.control_port(), tunnel_port].into();
+    if encrypted {
+        ports.insert(wg_port);
+    }
+    ports.extend(lanes.iter().map(|l| l.listen_port));
+    // Nothing the box forwards reaches a plain tunnel's peer at its port.
+    let plain_peers: BTreeSet<SocketAddr> = tunnels
+        .iter()
+        .filter(|t| !t.encap.wireguard)
+        .filter_map(|t| t.remote)
+        .collect();
+    let guarded = !tunnels.is_empty() && cfg.local.pmtu_guard == PathGuard::On;
+    let pmtu = guarded.then(|| PmtuGuard {
+        ports,
+        peers: outer
+            .iter()
+            .map(IpAddr::to_canonical)
+            .filter(|p| p.is_ipv6() == v6)
+            .collect(),
+        floor,
+    });
+    let (pmtu, pmtu6) = if family.is_v6() {
+        (None, pmtu)
+    } else {
+        (pmtu, None)
+    };
+    let shield = Shield {
+        wireguard: encrypted,
+        plain,
+        plain6,
+        peers: plain_peers,
+        senders,
+        pmtu,
+        pmtu6,
+    };
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
     let whole: BTreeSet<String> = whole_split.keys().cloned().collect();
@@ -1409,6 +1594,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     Desired {
         tunnel_port,
         control_port: cfg.control_port(),
+        collisions: collided.into_keys().collect(),
         unbuilt,
         learn: LearnTable {
             rules: learn,
@@ -1419,6 +1605,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             fixed,
             guards,
             frag_guards,
+            shield,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
@@ -2928,18 +3115,15 @@ mod tests {
             ..Runtime::default()
         };
         // By default (`clients`) a server without clients tracks them.
-        assert!(derive(&config("heim"), &tracked).learn.is_empty());
+        let tracks = |d: &Desired| d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty();
+        assert!(tracks(&derive(&config("heim"), &tracked)));
         // `all`: servers among each other, in and out.
         let mut all = config("heim");
         all.local.skip_conntrack = ConntrackSkip::All;
         let d = derive(&all, &tracked);
         assert_eq!(d.learn.notrack, BTreeSet::from([51822]));
         assert_eq!(d.learn.notrack_out, BTreeSet::from([51822]));
-        assert!(
-            derive(&config("heim"), &Runtime::default())
-                .learn
-                .is_empty()
-        );
+        assert!(tracks(&derive(&config("heim"), &Runtime::default())));
         // A client keeps it for its uplink.
         let cfg = match load(NETWORK_CLIENTS, "self = \"nat1\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -2950,8 +3134,7 @@ mod tests {
         };
         let mut cfg = cfg;
         cfg.local.skip_conntrack = ConntrackSkip::All;
-        let d = derive(&cfg, &tracked);
-        assert!(d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty());
+        assert!(tracks(&derive(&cfg, &tracked)));
         // A site with clients: their tunnels by default, none with `off`.
         let mut heim = match load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -2966,6 +3149,141 @@ mod tests {
         );
         heim.local.skip_conntrack = ConntrackSkip::Off;
         assert!(derive(&heim, &tracked).learn.notrack.is_empty());
+    }
+
+    #[test]
+    fn the_tunnels_are_kept_from_what_the_box_forwards_and_sends_itself() {
+        // Plain tunnels: their port, whatever connection tracking does.
+        let plain = derive(&config("heim"), &Runtime::default()).learn;
+        assert_eq!(
+            plain.shield,
+            Shield {
+                plain: [51822].into(),
+                peers: ["10.8.0.2:51822", "10.8.0.11:51822", "10.8.0.12:51822"]
+                    .iter()
+                    .map(|p| p.parse().unwrap())
+                    .collect(),
+                pmtu: Some(PmtuGuard {
+                    ports: [51821, 51822].into(),
+                    peers: ["10.8.0.2", "10.8.0.11", "10.8.0.12"]
+                        .map(|p| p.parse().unwrap())
+                        .into(),
+                    floor: None,
+                }),
+                ..Shield::default()
+            }
+        );
+        assert!(plain.has_v4() && plain.notrack.is_empty());
+        // Encrypted ones: nothing forwarded into WireGuard, no plain port.
+        let Loaded::Configured(mut cfg) =
+            load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
+                .unwrap()
+                .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
+        assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
+        assert!(shield.peers.is_empty(), "{shield:?}");
+    }
+
+    #[test]
+    fn the_path_mtu_of_the_ports_stays_above_a_floor() {
+        // The control and tunnel ports; no floor before a measurement.
+        let ports = |pmtu: &Option<PmtuGuard>| pmtu.as_ref().map(|g| (g.ports.clone(), g.floor));
+        let plain = derive(&config("heim"), &Runtime::default()).learn.shield;
+        assert_eq!(ports(&plain.pmtu), Some(([51821, 51822].into(), None)));
+        assert_eq!(plain.pmtu6, None);
+        // 80 bytes below the narrowest path measured to a peer (each one
+        // measured).
+        let measured = Runtime {
+            df_pmtu: [
+                ("buero".into(), 1500),
+                ("haus2".into(), 1400),
+                ("haus3".into(), 1500),
+            ]
+            .into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &measured).learn.shield;
+        assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // What the kernel keeps for a route does not count.
+        let mut held = measured.clone();
+        held.pmtu = [("haus2".into(), 1200)].into();
+        let shield = derive(&config("heim"), &held).learn.shield;
+        assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // A fixed MSS measures nothing: the default, or the path it is for
+        // where that is less (1100 + 94 bytes in the clear).
+        let mut fixed = config("heim");
+        for (mss, floor) in [(1300, 1280), (1100, 1114)] {
+            fixed.local.mss = Some(mss);
+            let shield = derive(&fixed, &measured).learn.shield;
+            assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(floor), "{mss}");
+        }
+        // Turned off, every message counts.
+        let mut off = config("heim");
+        off.local.pmtu_guard = PathGuard::Off;
+        let shield = derive(&off, &measured).learn.shield;
+        assert_eq!((shield.pmtu, shield.pmtu6), (None, None));
+        // With encrypted tunnels the WireGuard port too.
+        let mut cfg = config("heim");
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "buero".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &measured)).learn.shield;
+        assert_eq!(
+            ports(&shield.pmtu),
+            Some(([51821, 51822, 51823].into(), Some(1320)))
+        );
+    }
+
+    #[test]
+    fn a_peer_without_a_measurement_keeps_the_default_floor() {
+        // buero measured at 9000, haus2 not yet: haus2's genuine messages
+        // (its path may be 1280) pass, the floor is the default.
+        let one = Runtime {
+            df_pmtu: [("buero".into(), 9000)].into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &one).learn.shield;
+        assert_eq!(shield.pmtu.map(|g| g.floor(false)), Some(1280));
+    }
+
+    #[test]
+    fn each_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
+        let mut cfg = config("heim");
+        for peer in ["buero", "haus2"] {
+            cfg.network
+                .set_tunnel_encrypted("heim".into(), peer.into(), true);
+        }
+        let runtime = keyed(&cfg, &Runtime::default());
+        // From the inner address of each peer, with the VNI of the tunnel
+        // to it (as the peer derives both), to that of this box.
+        let peer = |site: &str| {
+            let id = SiteId::from(site);
+            (topology::inner_address(&id), runtime.vnis[&id])
+        };
+        let shield = derive(&cfg, &runtime).learn.shield;
+        assert_eq!(
+            shield.senders,
+            [Senders {
+                port: 51824,
+                address: topology::inner_address(&SiteId::from("heim")),
+                devices: ["wlgx".to_string()].into(),
+                peers: [peer("buero"), peer("haus2")].into(),
+                notrack: false,
+            }]
+            .into()
+        );
+        // Only the encrypted ones; none without.
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "haus2".into(), false);
+        let senders = derive(&cfg, &runtime).learn.shield.senders;
+        let peers: Vec<_> = senders.iter().map(|s| s.peers.clone()).collect();
+        assert_eq!(peers, [[peer("buero")].into()]);
+        let plain = derive(&config("heim"), &runtime).learn.shield;
+        assert!(plain.senders.is_empty());
     }
 
     #[test]
@@ -3235,7 +3553,14 @@ mod tests {
         let guard = server.learn.guards.first().unwrap();
         assert_eq!(guard.lanes, ["wlgx1", "wlgx2"]);
         // A lane cut where it failed is let in no longer.
-        let guard_lanes = |d: &Desired| d.learn.guards.first().unwrap().lanes.clone();
+        let guard_lanes = |d: &Desired| {
+            let guard = d.learn.guards.first().unwrap();
+            let senders = d.learn.shield.senders.first().unwrap();
+            let all = std::iter::once(&guard.dev).chain(&guard.lanes);
+            assert!(all.eq(&senders.devices), "{senders:?}");
+            guard.lanes.clone()
+        };
+        assert_eq!(guard_lanes(&server), ["wlgx1", "wlgx2"]);
         assert_eq!(guard_lanes(&server.lanes_below('x', 2)), ["wlgx1"]);
         assert!(guard_lanes(&server.lanes_below('x', 1)).is_empty());
         // Strict reverse path filtering would drop it there: it goes to
@@ -3557,7 +3882,7 @@ mod tests {
     /// overhead of WireGuard; the reconcile puts the device, its peer and
     /// the /32 route to the peer in place, and brings the tunnel up once
     /// the guard of the inner port is there. Of two peers with one inner
-    /// address only the first gets a tunnel.
+    /// address neither gets a tunnel.
     #[tokio::test]
     async fn an_encrypted_tunnel_runs_inside_wireguard() {
         let cfg = |me: &str| {
@@ -3694,22 +4019,53 @@ mod tests {
         };
         assert_eq!(inner("site7099"), inner("site11261"));
         let d = super::derive(&crowded, &runtime(&crowded, "nat1"));
-        let [(_, why)] = d
-            .unbuilt
-            .iter()
-            .filter(|(p, _)| [SiteId::from("site7099"), SiteId::from("site11261")].contains(p))
-            .collect::<Vec<_>>()[..]
-        else {
-            panic!("{:?}", d.unbuilt)
-        };
-        assert!(
-            why.starts_with(&format!(
-                "its inner address {} is that of site \"site",
-                inner("site7099")
-            )) && why.ends_with("too (re-join one of them)"),
-            "{why}"
+        // Neither of the two: which one would win is up to whoever chose
+        // the identity.
+        for (peer, other) in [("site7099", "site11261"), ("site11261", "site7099")] {
+            let why = &d.unbuilt[&SiteId::from(peer)];
+            assert!(
+                why.starts_with(&format!(
+                    "its inner address {} is that of site \"{other}\" too",
+                    inner("site7099")
+                )),
+                "{why}"
+            );
+        }
+        assert_eq!(d.tunnels.len(), 1, "nat1 only");
+    }
+
+    #[test]
+    fn two_peers_with_one_wireguard_key_get_neither_tunnel() {
+        let network = format!(
+            "{NETWORK_CLIENTS}\n[site.nat2]\naddress = \"10.8.0.31\"\nserver = \"heim\"\nencrypted = true\n"
         );
-        assert_eq!(d.tunnels.len(), 2, "nat1 and the first of the two");
+        let local = "self = \"heim\"\ntrunk = \"ens19\"\n";
+        let Loaded::Configured(mut cfg) = load(&network, local).unwrap().loaded else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+        let mut runtime = keyed(&cfg, &Runtime::default());
+        let own = WgSecret::from_bytes([1; 32]);
+        runtime.wg_private = Some(own.clone());
+        for peer in ["nat1", "nat2"] {
+            runtime.wg_keys.insert(peer.into(), [2; 32]);
+            runtime
+                .wg_psks
+                .insert(peer.into(), WgSecret::from_bytes([3; 32]));
+        }
+        let d = super::derive(&cfg, &runtime);
+        assert!(d.tunnels.is_empty(), "{:?}", d.tunnels);
+        let why = &d.unbuilt[&SiteId::from("nat2")];
+        assert!(why.contains("WireGuard key of site \"nat1\""), "{why}");
+        // The key of this box: only that peer goes without a tunnel.
+        runtime.wg_keys.insert("nat1".into(), [4; 32]);
+        runtime.wg_keys.insert("nat2".into(), own.public_key());
+        let d = super::derive(&cfg, &runtime);
+        let built: Vec<&str> = d.tunnels.iter().map(|t| t.peer_name.as_str()).collect();
+        assert_eq!(built, ["nat1"]);
+        let why = &d.unbuilt[&SiteId::from("nat2")];
+        assert!(why.contains("WireGuard key of this box"), "{why}");
     }
 
     #[test]
@@ -3750,7 +4106,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_tunnel_with_the_same_vni_is_not_built() {
+    fn two_tunnels_with_the_same_vni_are_neither_built() {
         let mut runtime = Runtime::default();
         runtime.vnis.insert("buero".into(), 77);
         runtime.vnis.insert("haus2".into(), 77);
@@ -3760,9 +4116,15 @@ mod tests {
                 .iter()
                 .map(|t| t.peer_name.as_str())
                 .collect::<Vec<_>>(),
-            ["buero", "haus3"]
+            ["haus3"]
         );
-        assert!(d.unbuilt[&"haus2".into()].contains("same VNI 77 as the one to \"buero\""));
+        for (peer, other) in [("buero", "haus2"), ("haus2", "buero")] {
+            let why = &d.unbuilt[&peer.into()];
+            assert!(
+                why.contains(&format!("same VNI 77 as the one to \"{other}\"")),
+                "{why}"
+            );
+        }
     }
 
     #[test]
@@ -3981,9 +4343,10 @@ mod tests {
             Some(&1426),
             "not measured: as large as an interface of 1500"
         );
-        // Connection tracking: the table ip6.
+        // Connection tracking and the plain tunnels' port: the table ip6.
         assert!(!d.learn.has_v4());
         assert_eq!(d.learn.notrack6, [51822].into());
+        assert_eq!(d.learn.shield.plain6, [51822].into());
         assert_eq!(d.learn.notrack_out6, [51822].into());
         // An IPv4 peer in it (an invalid file): no tunnel.
         let mut mixed = cfg.clone();

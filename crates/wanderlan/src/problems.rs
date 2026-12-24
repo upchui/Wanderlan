@@ -66,13 +66,36 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             .unwrap_or_else(|| "the site is in error".into());
         out.push(Problem::new(Critical, "error", why));
     }
+    if !status.collisions.is_empty() {
+        out.push(Problem::new(
+            Critical,
+            format!(
+                "{} collision{}",
+                status.collisions.len(),
+                if status.collisions.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ),
+            format!(
+                "identities that collide (their tunnels are not built): {}",
+                status.collisions.join("; ")
+            ),
+        ));
+    }
     if !status.blocked.is_empty() {
+        let ports: Vec<String> = status
+            .blocked
+            .iter()
+            .map(|p| status.blocked_label(p))
+            .collect();
         out.push(Problem::new(
             Critical,
             format!("{} blocked", status.blocked.len()),
             format!(
                 "shut down by the loop guard: {} (`wanderlan unblock <port>` once the loop is gone)",
-                status.blocked.join(", ")
+                ports.join("; ")
             ),
         ));
     }
@@ -98,6 +121,16 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("{} left out", status.conflicts.len()),
             format!("left out: {}", status.conflicts.join("; ")),
         ));
+    }
+    if let Some(why) = &status.guard_problem {
+        out.push(Problem::new(
+            Warning,
+            "user guard",
+            format!("other users of the box are not kept from the tunnels: {why}"),
+        ));
+    }
+    if let Some(problem) = &status.firewall_problem {
+        out.push(Problem::new(Warning, "firewall", problem.clone()));
     }
     if !status.file_problems.is_empty() {
         out.push(Problem::new(
@@ -170,9 +203,31 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         out.push(Problem::new(
             Warning,
             format!("{} not applied", not_applied.len()),
+            format!("sync failed: {}", not_applied.join("; ")),
+        ));
+    }
+    // Sites added by hand: a box offers an identity, or one is online
+    // without one confirmed (added before 1.5.2).
+    let unconfirmed: Vec<String> = status
+        .peers
+        .iter()
+        .filter(|p| p.offered_identity.is_some())
+        .map(|p| format!("{} offers an identity", p.name))
+        .chain(
+            status
+                .sites
+                .iter()
+                .filter(|s| s.online && !s.is_self && s.id.is_none())
+                .map(|s| format!("{} is online without one", s.name)),
+        )
+        .collect();
+    if !unconfirmed.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} unconfirmed", unconfirmed.len()),
             format!(
-                "sync failed (changes here wait for it): {}",
-                not_applied.join("; ")
+                "sites added by hand without a confirmed identity: {} (`wanderlan status` shows the key; `wanderlan online <site> --identity <key>`)",
+                unconfirmed.join("; ")
             ),
         ));
     }
@@ -214,6 +269,27 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!(
                 "broadcasts beyond the limit (storm) dropped within the last minute: {}",
                 storms.join(", ")
+            ),
+        ));
+    }
+    // VLANs that learn no new IPv6 router for now: too many came within
+    // the hour (forged advertisements?).
+    let held: Vec<String> = status
+        .breakout
+        .iter()
+        .filter_map(|b| {
+            b.routers6_full
+                .as_ref()
+                .map(|why| format!("VLAN {}: {why}", b.vid))
+        })
+        .collect();
+    if !held.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            "IPv6 routers held",
+            format!(
+                "the breakout learns no new IPv6 router: {}",
+                held.join("; ")
             ),
         ));
     }
@@ -339,6 +415,41 @@ mod tests {
     use super::*;
     use crate::tui::fixtures;
 
+    /// A VLAN that learns no new IPv6 router for now is a warning.
+    #[test]
+    fn a_vlan_that_learns_no_new_ipv6_router_is_a_problem() {
+        let mut status = fixtures::status();
+        status.breakout = vec![wanderlan_core::api::BreakoutStatus {
+            vid: 20,
+            bridge: "br0".into(),
+            router: "wlbo20".into(),
+            uplink: None,
+            except: Vec::new(),
+            ipv4: Default::default(),
+            ipv6: Default::default(),
+            ready: true,
+            blocked: None,
+            rx_bps: 0,
+            tx_bps: 0,
+            traffic: Default::default(),
+            upnp: None,
+            routers6: Vec::new(),
+            routers6_full: Some("16 new IPv6 routers learned within the hour".into()),
+            fastpath: None,
+            check: None,
+            notes: Vec::new(),
+        }];
+        let full = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "IPv6 routers held")
+            .expect("a problem");
+        assert_eq!(full.severity, Severity::Warning);
+        assert!(
+            full.text.contains("VLAN 20: 16 new IPv6 routers"),
+            "{full:?}"
+        );
+    }
+
     #[test]
     fn the_status_line_and_the_check_say_the_same() {
         let status = fixtures::status();
@@ -384,7 +495,23 @@ mod tests {
         assert_eq!(failed.severity, Severity::Warning);
         assert_eq!(
             failed.text,
-            "sync failed (changes here wait for it): office: its configuration (revision 8) cannot be applied here: no module vxlan"
+            "sync failed: office: its configuration (revision 8) cannot be applied here: no module vxlan"
+        );
+    }
+
+    #[test]
+    fn an_identity_offered_by_a_site_added_by_hand_is_a_problem() {
+        let mut status = fixtures::status();
+        status.peers[0].offered_identity =
+            Some("YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DQ=".into());
+        let offered = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "1 unconfirmed")
+            .expect("a problem");
+        assert_eq!(offered.severity, Severity::Warning);
+        assert!(
+            offered.text.contains("office offers an identity"),
+            "{offered:?}"
         );
     }
 

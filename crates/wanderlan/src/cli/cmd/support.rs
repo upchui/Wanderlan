@@ -9,13 +9,14 @@
 //! without the daemon, and more as root (the journal, the nftables rules).
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{self, ConfigTexts, Event, NetworkInfo, Request, Status};
-use wanderlan_core::config;
+use wanderlan_core::config::{self, site_name_error};
+use wanderlan_core::text;
 
 use super::redact::redact;
 use crate::cli::cmd::backup::{create_private, date, refuse_existing};
@@ -131,8 +132,17 @@ struct Bundle {
 struct Parts(Vec<(String, Vec<u8>)>);
 
 impl Bundle {
+    /// Adds a part, if `name` is a path within the bundle: names in it come
+    /// from the daemon (the networks).
     fn add(&mut self, name: &str, content: impl Into<Vec<u8>>) {
-        self.parts.push((name.to_string(), content.into()));
+        if within(name) {
+            self.parts.push((name.to_string(), content.into()));
+        } else {
+            self.error(
+                "the bundle",
+                format!("left out {:?}, not a name of a part", text::line(name)),
+            );
+        }
     }
 
     fn json(&mut self, name: &str, value: &impl serde::Serialize) {
@@ -194,11 +204,18 @@ pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<Exit
         format!("wanderlan {}\n", wanderlan_core::version_line()),
     );
     let (site, ports) = from_daemon(socket, &mut bundle).await;
-    // The default name has the site the daemon named.
-    let label = site.unwrap_or_else(|| {
-        let host = crate::hostinfo::hostname();
-        if host.is_empty() { "box".into() } else { host }
-    });
+    // The default name is that of the site the daemon named, else that of
+    // the host.
+    if let Some(site) = site.as_deref().filter(|s| site_name_error(s).is_some()) {
+        bundle.error(
+            "the name of the bundle",
+            format!(
+                "{:?} is no site name; the bundle is named after the host instead",
+                text::line(site)
+            ),
+        );
+    }
+    let label = label(site.as_deref(), &crate::hostinfo::hostname());
     let stem = format!("wanderlan-support-{label}-{}", date(SystemTime::now()));
     let path = output.map_or_else(
         || PathBuf::from(format!("{stem}.tar.gz")),
@@ -275,6 +292,13 @@ async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTr
         }
     };
     for name in networks {
+        if name != api::DEFAULT_NETWORK && api::network_name_error(&name).is_some() {
+            bundle.error(
+                "the networks",
+                format!("left out {:?}, not a name of a network", text::line(&name)),
+            );
+            continue;
+        }
         let (dir, net) = if name == api::DEFAULT_NETWORK {
             (String::new(), None)
         } else {
@@ -327,6 +351,32 @@ async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTr
         }
     }
     (site, ports)
+}
+
+/// Whether `name` is a path within the bundle: of plain names only, no
+/// `..`, no root.
+fn within(name: &str) -> bool {
+    !name.is_empty()
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// What the bundle is named after: the site, where it is a site name, else
+/// the host where its name is a plain one, else `box`.
+fn label(site: Option<&str>, host: &str) -> String {
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && within(name)
+    };
+    match site {
+        Some(site) if site_name_error(site).is_none() => site.to_string(),
+        _ if plain(host) => host.to_string(),
+        _ => "box".into(),
+    }
 }
 
 /// The changes kept without the Unix users who made them.
@@ -634,6 +684,72 @@ mod tests {
         let (parts, had) = bundle.finish();
         assert_eq!(parts.0[0].1, keep.as_bytes());
         assert!(had.is_empty());
+    }
+
+    /// A part goes into the bundle only by a path within it: one of
+    /// another name is left out, and errors.txt says so.
+    #[test]
+    fn a_part_goes_into_the_bundle_only_within_it() {
+        let mut bundle = Bundle::default();
+        for name in [
+            "networks/../../escape/status.json",
+            "/etc/escape",
+            "networks/lab/status.json",
+            "",
+        ] {
+            bundle.add(name, "x");
+        }
+        let names: Vec<&str> = bundle.parts.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["networks/lab/status.json"]);
+        assert_eq!(bundle.errors.len(), 3, "{:?}", bundle.errors);
+    }
+
+    /// A network whose name from the daemon is not a valid network name is
+    /// left out of the bundle, and errors.txt says so.
+    #[tokio::test]
+    async fn a_network_without_a_valid_name_is_left_out() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = std::env::temp_dir().join(format!("wanderlan-support-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = &request["id"];
+                let answer = if request["method"] == "networks" {
+                    let list = [serde_json::json!({"name": "../../escape", "tag": "x"})];
+                    serde_json::json!({"id": id, "result": list})
+                } else {
+                    serde_json::json!({"id": id, "error": {"message": "no"}})
+                };
+                let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+        });
+        let mut bundle = Bundle::default();
+        from_daemon(&socket, &mut bundle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundle.parts.is_empty());
+        assert_eq!(
+            bundle.errors,
+            ["the networks: left out \"../../escape\", not a name of a network"]
+        );
+    }
+
+    /// The archive is named after the site where it has a site name, else
+    /// after the host where that has a plain name.
+    #[test]
+    fn the_archive_is_named_after_a_valid_name() {
+        assert_eq!(label(Some("hq"), "gateway"), "hq");
+        assert_eq!(label(Some("../hq"), "gateway"), "gateway");
+        assert_eq!(label(None, "gw.example.org"), "gw.example.org");
+        assert_eq!(label(None, "../gateway"), "box");
+        assert_eq!(label(Some("a/b"), ".."), "box");
+        assert_eq!(label(None, ""), "box");
     }
 
     /// `ss` lists the sockets of the lane relay's ports, all ranges of them.

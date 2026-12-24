@@ -46,7 +46,16 @@ pub fn draw(frame: &mut Frame, state: &MacState, scroll: &list::Scroll, area: Re
         Span::styled(" · sorted by ", theme::dim()),
         Span::raw(format!("{} ({order})", state.sort.name())),
         Span::styled(
-            format!("  {} of {}", visible.len(), state.entries.len()),
+            match state.total {
+                // The daemon sent the newest of them only: the search ran
+                // over those.
+                Some(total) => format!(
+                    "  {} of {total} (newest {} only)",
+                    visible.len(),
+                    state.entries.len()
+                ),
+                None => format!("  {} of {}", visible.len(), state.entries.len()),
+            },
             theme::dim(),
         ),
     ]);

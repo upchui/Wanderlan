@@ -17,7 +17,7 @@ NAT_MODULES+=(nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_net
 # For the lane relay (case 96): the join guard's TCP reset
 # (it drops without), and ss's view of the MPTCP connections and their
 # subflows.
-NAT_MODULES+=(nft_reject nft_reject_ipv4 inet_diag tcp_diag mptcp_diag)
+NAT_MODULES+=(nft_reject nft_reject_ipv4 inet_diag tcp_diag udp_diag mptcp_diag)
 # For the breakout check (case 95): its table reports new connections by
 # NFLOG and cuts refused ones with a reset (inet), the gateway rejects
 # as a firewall (ipv4).

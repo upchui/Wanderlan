@@ -10,7 +10,7 @@
 //! only then.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,20 @@ impl Filter {
             .is_some_and(is_box_name)
     }
 
+    /// The IPv4 address an interface that is no box interface got with
+    /// `event`: none of those may have it too. Asked after
+    /// [`Self::box_touched`], which says whose it is.
+    pub fn elsewhere(&self, event: &LinkEvent) -> Option<Ipv4Addr> {
+        match event.change {
+            LinkChange::Addr {
+                address: IpAddr::V4(address),
+                added: true,
+                ..
+            } if !self.box_touched(event) => Some(address),
+            _ => None,
+        }
+    }
+
     /// When the networks are to be told.
     pub fn due(&self) -> Option<Instant> {
         self.due
@@ -171,6 +185,8 @@ pub fn spawn(sys: &LinuxSystem, host: Arc<Host>) -> JoinHandle<()> {
                                 host.link_event();
                                 if filter.box_touched(&event) {
                                     host.boxes.touched();
+                                } else if let Some(address) = filter.elsewhere(&event) {
+                                    host.boxes.elsewhere(address);
                                 }
                                 if filter.event(&event, &host.own_changes(), Instant::now()) {
                                     debug!("Interface changed: {event:?}");
@@ -322,6 +338,22 @@ mod tests {
         assert!(!f.event(&new(12, "wlh10", true), &quiet, at(6000)));
         assert!(f.box_touched(&addr(12, false)));
         assert!(!f.box_touched(&new(11, "eth2", false)));
+        // An IPv4 address of another interface: no box interface keeps it.
+        let v4 = |index, added| LinkEvent {
+            change: LinkChange::Addr {
+                address: "198.51.100.7".parse().unwrap(),
+                added,
+                tentative: false,
+            },
+            ..addr(index, false)
+        };
+        assert_eq!(
+            f.elsewhere(&v4(11, true)),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(f.elsewhere(&v4(11, false)), None, "it went");
+        assert_eq!(f.elsewhere(&v4(12, true)), None, "that of wlh10");
+        assert_eq!(f.elsewhere(&addr(11, false)), None);
         // Lost changes count (also while a reconcile changes the box).
         let lost = LinkEvent {
             index: 0,

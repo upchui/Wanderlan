@@ -901,7 +901,7 @@ pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
     a.bind(ok);
     a.movi(R0, TC_ACT_OK);
     a.exit();
-    a.finish()
+    a.finish().unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[cfg(test)]

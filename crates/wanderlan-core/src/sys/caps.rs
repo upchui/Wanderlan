@@ -20,7 +20,8 @@
 //! helper variant instead (see [`super::netlink_tc`]). Processes the daemon
 //! starts (`nft`) are root: under `NoNewPrivileges` they get no capability
 //! the starting thread does not have permitted, so none gets
-//! `CAP_PERFMON`.
+//! `CAP_PERFMON` (nor `CAP_SYS_ADMIN` once dropped). The daemon sets it
+//! itself first of all ([`no_new_privs`]): also where no unit does.
 
 use std::sync::OnceLock;
 
@@ -97,6 +98,19 @@ fn set(s: Sets) -> Result<(), String> {
 /// The low and the high 32 bits.
 fn low_high(v: u64) -> (u32, u32) {
     ((v & 0xffff_ffff) as u32, (v >> 32) as u32)
+}
+
+/// Sets `no_new_privs` for this thread and those it makes from now on
+/// (for good): a program it starts gets no privilege it does not have,
+/// neither by its file (set-user-ID, capabilities) nor as root.
+#[allow(unsafe_code)]
+pub fn no_new_privs() -> Result<(), String> {
+    // SAFETY: prctl with plain integer arguments.
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(format!("no_new_privs: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 /// Drops `CAP_PERFMON` for good: from the effective, the permitted and the
@@ -261,6 +275,23 @@ mod tests {
             s.spawn(|| {
                 assert_eq!(drop_perfmon(), Ok(()));
                 assert!(get().is_ok_and(|s| s.permitted & PERFMON == 0), "dropped");
+            });
+        });
+    }
+
+    /// `no_new_privs` holds for the thread that set it and those it makes
+    /// after (in threads of their own: no other test has it).
+    #[test]
+    #[allow(unsafe_code)]
+    fn no_new_privs_holds_for_the_threads_made_after() {
+        // SAFETY: prctl with plain integer arguments.
+        let set = || unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(no_new_privs(), Ok(()));
+                assert_eq!(set(), 1);
+                let after = std::thread::spawn(set).join().unwrap();
+                assert_eq!(after, 1, "a thread made after");
             });
         });
     }

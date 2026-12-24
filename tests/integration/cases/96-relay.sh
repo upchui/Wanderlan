@@ -68,9 +68,10 @@
 # 1.3.28 would). Started without CAP_SYS_ADMIN (no namespace), the relay is off and
 # says why, nothing of it is there, the tunnel has one lane, the box with
 # the relay does not relay to it, and TCP passes both ways unsplit, in
-# VXLAN, not compressed; no packet failed to decode. (After
-# 10; natc1 leaves site2 again at the end. Skipped below the relay's
+# VXLAN, not compressed; no packet failed to decode. (natc1
+# leaves site2 again at the end. Skipped below the relay's
 # kernel gates: x86_64 or aarch64, 6.12 or later, MPTCP on.)
+# Starts from: five sites
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -398,9 +399,9 @@ done
 wait_for 90 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1468" \
   x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu lock 1468 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
-  x natc1 "nft list chain ip wanderlan relay-in | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
+  x natc1 "nft list chain ip wanderlan wl-relay-pre | grep 'wl relay join' | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
 check "site2: no join guard (it is no lane client)" \
-  x site2 "! nft list chain ip wanderlan relay-in"
+  x site2 "! nft list chain ip wanderlan wl-relay-pre | grep -q 'wl relay join'"
 check "natc1: it announces no ports (it is the lane client of its only peer)" \
   test "$(x natc1 'ip mptcp endpoint show | grep -c . || true')" = 0
 
@@ -1654,7 +1655,7 @@ fi
 check "natc1: one relay block in the program of its tunnel to site2" \
   test "$(x natc1 "wl-hooks \$(tun site2) egress | grep -o ' relay=' | wc -l")" = 1
 check "natc1: the relay's chains once each" \
-  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain relay-'")" = 3
+  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain wl-relay-'")" = 2
 wait_for 60 "natc1 splits a connection of its client to site2's again" relay_once96
 wait_eq 60 "after natc1's restart: site2 compresses both ways again" "true true true 0 0" comp96 site2 natc1
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
@@ -2024,7 +2025,8 @@ wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "site2: no MPTCP endpoints" 0 eval "x site2 'ip mptcp endpoint show | grep -c . || true'"
 check "site2: the limits are back ($limits_site2)" test "$(x site2 'ip mptcp limits show')" = "$limits_site2"
 check "site2: no rules by TCP port" test "$(relay_rules96 site2)" = 0
-check "site2: no chains of the relay" x site2 "! nft list ruleset | grep -q 'relay-'"
+# (The chains stay with the rest of the table, empty, while a tunnel is encrypted.)
+check "site2: no rules in the chains of the relay" x site2 "! nft list ruleset | grep -q 'wl relay'"
 check "site2: no veths of the relay" x site2 "! ip -o link show | grep -q ' wlr[0-9]*@'"
 
 xq natc1 "wanderlan reset --yes"

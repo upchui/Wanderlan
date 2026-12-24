@@ -1,6 +1,8 @@
 //! The window of one VLAN: its live traffic on every port of this site, the
 //! MAC addresses behind them, and what the configuration says about it.
 
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -135,13 +137,10 @@ pub fn draw(frame: &mut Frame, app: &App, vid: u16, back: Option<&str>, area: Re
     .areas(inner);
     frame.render_widget(Paragraph::new(lines), facts_area);
 
-    let macs = |port: &str| {
-        app.macs
-            .entries
-            .iter()
-            .filter(|m| m.vlan == Some(vid) && m.port == port)
-            .count()
-    };
+    let mut macs: HashMap<&str, usize> = HashMap::new();
+    for m in app.macs.entries.iter().filter(|m| m.vlan == Some(vid)) {
+        *macs.entry(m.port.as_str()).or_default() += 1;
+    }
     let rows: Vec<Row> = ports
         .iter()
         .map(|p| {
@@ -159,7 +158,12 @@ pub fn draw(frame: &mut Frame, app: &App, vid: u16, back: Option<&str>, area: Re
                 Cell::from(format::bytes(p.rx_bytes)),
                 Cell::from(format::bytes(p.tx_bytes)),
                 Cell::from(format!("{} / {}", p.rx_packets, p.tx_packets)),
-                Cell::from(macs(&p.port).to_string()),
+                Cell::from(
+                    macs.get(p.port.as_str())
+                        .copied()
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
             ])
             .style(if idle { theme::dim() } else { Style::new() })
         })

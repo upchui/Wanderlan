@@ -1015,13 +1015,9 @@ fn save(state: &State) {
             })
             .collect(),
     };
-    let tmp = path.with_extension("new");
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| serde_json::to_string_pretty(&record).map_err(std::io::Error::other))
-        .and_then(|text| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let written = serde_json::to_string_pretty(&record)
+        .map_err(std::io::Error::other)
+        .and_then(|text| wanderlan_core::sys::record::write(&path, text.as_bytes()));
     match written {
         // Without it, RPS stays as set after a crash, and the next start
         // takes it for set by someone else.
@@ -1037,21 +1033,25 @@ fn save(state: &State) {
 /// Puts back what an earlier run of the daemon changed and could not put
 /// back itself (a crash, a kill): `wanderland --cleanup` and the start.
 pub fn restore_recorded() {
-    let path = record_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    restore_from(&record_path(), &boot_id());
+}
+
+/// [`restore_recorded`] from the record at `path`, if it is one of the boot
+/// `boot`.
+fn restore_from(path: &Path, boot: &str) {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
     match serde_json::from_str::<Record>(&text) {
         // From another boot: the NICs started anew.
-        Ok(record) if record.boot_id == boot_id() => {
-            for (name, (path, index, original)) in &record.nics {
-                if put_back(
-                    name,
-                    path,
-                    *index,
-                    original,
-                    record.written.get(name).map(String::as_str),
-                ) {
+        Ok(record) if record.boot_id == boot => {
+            for (name, (rps, index, original)) in &record.nics {
+                if !is_rps_entry(name, rps, original) {
+                    warn!("{}: entry for {name} ignored", path.display());
+                    continue;
+                }
+                let written = record.written.get(name).map(String::as_str);
+                if put_back(name, rps, *index, original, written) {
                     log_change!("RPS of {name} back to how it was (left by an earlier run)");
                 }
             }
@@ -1059,9 +1059,36 @@ pub fn restore_recorded() {
         Ok(_) => {}
         Err(e) => debug!("{}: {e}", path.display()),
     }
-    if let Err(e) = std::fs::remove_file(&path) {
+    if let Err(e) = std::fs::remove_file(path) {
         debug!("Cannot remove {}: {e}", path.display());
     }
+}
+
+/// True if a recorded entry names the RPS file of a receive queue of the
+/// interface `name` and holds a CPU mask. The record is not trusted beyond
+/// that: older versions wrote it writable by the group.
+fn is_rps_entry(name: &str, path: &Path, original: &str) -> bool {
+    let Some(queue) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|q| q.to_str())
+    else {
+        return false;
+    };
+    let is_rx = queue
+        .strip_prefix("rx-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let mask = original.strip_suffix('\n').unwrap_or(original);
+    is_rx
+        && wanderlan_core::config::ifname_error(name).is_none()
+        && path
+            == Path::new(NET)
+                .join(name)
+                .join("queues")
+                .join(queue)
+                .join("rps_cpus")
+        && (1..=1024).contains(&mask.len())
+        && mask.bytes().all(|b| b.is_ascii_hexdigit() || b == b',')
 }
 
 /// The interface index of `nic`, if it is there.
@@ -1340,6 +1367,59 @@ fn mask(cpus: &BTreeSet<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record names the file it puts a value back into: only the RPS file
+    /// of a receive queue of the named interface is taken from it.
+    #[test]
+    fn a_record_of_rps_puts_nothing_back_outside_the_queues_of_its_nic() {
+        let dir = std::env::temp_dir().join(format!("wl-rps-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, "kept").unwrap();
+        let record = Record {
+            boot_id: "boot".into(),
+            nics: BTreeMap::from([("lo".to_string(), (target.clone(), 1, "changed".into()))]),
+            written: BTreeMap::new(),
+        };
+        let path = dir.join(RECORD);
+        std::fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+        restore_from(&path, "boot");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_rps_files_of_receive_queues_count_as_entries_of_the_record() {
+        let rps = |nic: &str, queue: &str| {
+            Path::new(NET)
+                .join(nic)
+                .join("queues")
+                .join(queue)
+                .join("rps_cpus")
+        };
+        assert!(is_rps_entry("eth0", &rps("eth0", "rx-0"), "00000000\n"));
+        assert!(is_rps_entry(
+            "eth0.100",
+            &rps("eth0.100", "rx-12"),
+            "ff,00000003"
+        ));
+        for (name, path, original) in [
+            ("eth0", rps("eth1", "rx-0"), "0"),
+            ("eth0", rps("eth0", "tx-0"), "0"),
+            ("eth0", rps("eth0", "rx-"), "0"),
+            ("..", rps("..", "rx-0"), "0"),
+            ("eth0", Path::new("/etc/ld.so.preload").to_path_buf(), "0"),
+            ("eth0", rps("eth0", "rx-0"), "/lib/x.so"),
+            ("eth0", rps("eth0", "rx-0"), ""),
+        ] {
+            assert!(
+                !is_rps_entry(name, &path, original),
+                "{name} {path:?} {original:?}"
+            );
+        }
+    }
 
     #[test]
     fn recovery_accepts_old_records_and_respects_later_mask_changes() {

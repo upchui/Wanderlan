@@ -20,6 +20,17 @@
 //!   not link-local; a peer is ready for those where its hello said it
 //!   takes them ([`READY6_MAP`]). Every other frame passes on to the blocks
 //!   after it.
+//!   At the server's side the daemon writes the entry of a flow, for the
+//!   connection it opens there as the device. While that opens, B1 takes
+//!   an answer of the server only where it goes to the MAC the device's
+//!   SYN came from ([`DivValue::check`]): the server may know another
+//!   device by this address, or answer to another MAC of the same one. Such
+//!   an answer passes on into the tunnel, as without the relay, the entry
+//!   says so ([`DivValue::other`]), and the split is refused
+//!   ([`crate::relay::Status::OtherMac`]). The device's side then leaves
+//!   the SYNs of that MAC alone for a while ([`PAST_MAP`]). An open
+//!   connection costs all this nothing: the test hangs at the one for the
+//!   tunnel, which fails while the entry is to be checked.
 //! * **B2** ([`emit_skip`]), the first of a tunnel's incoming program: a
 //!   frame the relay handed to the tunnel ([`crate::relay::RELAY_MARK`])
 //!   loses the mark and skips the other blocks (the MSS clamping, the
@@ -188,8 +199,14 @@ pub const INJ6_MAP: &str = "wl_rl_inj6";
 /// The peers ready for new splits of IPv6 (those that said in their hello
 /// that they take them), as [`READY_MAP`].
 pub const READY6_MAP: &str = "wl_rl_ready6";
+/// The devices whose connections go past the relay ([`FdbKey`], the MAC
+/// they send from → until, ns of `CLOCK_MONOTONIC`): a server answered to
+/// another MAC than that. The daemon writes them.
+pub const PAST_MAP: &str = "wl_rl_past";
 /// The MACs of [`FDB_MAP`] at most.
 pub const FDB_MAX: u32 = 16_384;
+/// Those of [`PAST_MAP`] at most.
+pub const PAST_MAX: u32 = 1024;
 /// The flows at most (each way of a split one entry).
 pub const FLOWS_MAX: u32 = 65_536;
 /// The peers and the veths at most.
@@ -226,11 +243,17 @@ pub enum Counter {
     /// A SYN of IPv6 while the peer was not ready for those (one that does
     /// not take them, or not ready at all): passed on.
     NotReady6 = 11,
+    /// An answer of the server to another MAC than the one the device's SYN
+    /// came from ([`DivValue::check`]): passed on.
+    OtherMac = 12,
+    /// A SYN of a device whose connections go past the relay
+    /// ([`PAST_MAP`]): passed on.
+    Past = 13,
 }
 
 impl Counter {
     /// All, in the order of their slots.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Split,
         Self::SynDup,
         Self::Refused,
@@ -243,6 +266,8 @@ impl Counter {
         Self::Flood,
         Self::Split6,
         Self::NotReady6,
+        Self::OtherMac,
+        Self::Past,
     ];
 
     /// Its name in the log.
@@ -260,6 +285,8 @@ impl Counter {
             Self::Flood => "flood",
             Self::Split6 => "split-v6",
             Self::NotReady6 => "not-ready-v6",
+            Self::OtherMac => "other-mac",
+            Self::Past => "past",
         }
     }
 }
@@ -360,8 +387,21 @@ pub struct DivValue {
     pub wlr: u32,
     pub rv_mac: [u8; 6],
     pub vx: u32,
+    /// The connection to the server is not open yet: its frames count only
+    /// where they go to the MAC its entry of the replies has as the
+    /// source, the device's ([`InjValue::src`]). Beside the tunnel as the
+    /// top bit ([`CHECK`]).
+    pub check: bool,
+    /// B1 saw one to another MAC meanwhile.
+    pub other: bool,
     pub t: u64,
 }
+
+/// [`DivValue::check`] in the word of the tunnel, whose index never has
+/// this bit: the one comparison an open connection needs fails.
+const CHECK: u32 = 1 << 31;
+/// Where a [`DivValue`] says [`DivValue::other`] (2 bytes).
+const DV_OTHER: i16 = 10;
 
 impl DivValue {
     pub const SIZE: usize = 24;
@@ -370,16 +410,21 @@ impl DivValue {
         let mut b = [0u8; Self::SIZE];
         b[..4].copy_from_slice(&self.wlr.to_ne_bytes());
         b[4..10].copy_from_slice(&self.rv_mac);
-        b[12..16].copy_from_slice(&self.vx.to_ne_bytes());
+        b[10..12].copy_from_slice(&u16::from(self.other).to_ne_bytes());
+        let check = if self.check { CHECK } else { 0 };
+        b[12..16].copy_from_slice(&(self.vx | check).to_ne_bytes());
         b[16..24].copy_from_slice(&self.t.to_ne_bytes());
         b
     }
 
     pub fn of(b: &[u8]) -> Self {
+        let vx = u32_at(b, 12);
         Self {
             wlr: u32_at(b, 0),
             rv_mac: mac_at(b, 4),
-            vx: u32_at(b, 12),
+            vx: vx & !CHECK,
+            check: vx & CHECK != 0,
+            other: u16_at(b, 10) != 0,
             t: u64_at(b, 16),
         }
     }
@@ -759,6 +804,105 @@ fn store_front(a: &mut Asm, from: i16, len: i32, failed: Label) {
     a.jmpi(JNE, R0, 0, failed);
 }
 
+/// The key of the replies at [`S_IK`]: the veth in r2 and the tuple of the
+/// flow's key at [`S_DK`] the other way (r2 and r3 used).
+fn reply_key(a: &mut Asm) {
+    a.ldx(Size::W, R3, R10, S_DK + 12);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_IK, R2);
+    a.ldx(Size::W, R2, R10, S_DK + 8);
+    a.ldx(Size::H, R3, R10, S_DK + 18);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.ldx(Size::H, R3, R10, S_DK + 16);
+    a.alui(LSH, R3, 48);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_IK + 8, R2);
+}
+
+/// That of IPv6 at [`S6_IK`], from the flow's at [`S6_DK`].
+fn reply_key6(a: &mut Asm) {
+    a.stx(Size::DW, R10, S6_IK, R2);
+    // (The destination's 16 bytes, then the source's, from the key.)
+    for (i, from) in [24, 32, 8, 16].into_iter().enumerate() {
+        a.ldx(Size::DW, R2, R10, S6_DK + from);
+        a.stx(Size::DW, R10, S6_IK + 8 + 8 * i as i16, R2);
+    }
+    a.ldx(Size::H, R2, R10, S6_DK + 42);
+    a.ldx(Size::H, R3, R10, S6_DK + 40);
+    a.alui(LSH, R3, 16);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S6_IK + 40, R2);
+}
+
+/// B1 at a flow of the relay whose entry (r0) names another tunnel than
+/// the frame's (r2: that word of it), or is to be checked: on to `ours`
+/// with the entry in r0 where this is its tunnel and the frame goes to the
+/// device's MAC, to `next` where to another one (the entry then says so),
+/// to `drop` with a copy through another tunnel (a flood) or where the
+/// replies have no entry. The flow's key is at [`S_DK`], of IPv6 (`v6`) at
+/// [`S6_DK`]; r7 to r9 are used.
+fn emit_check(a: &mut Asm, access: Access, v6: bool, (ours, next, drop): (Label, Label, Label)) {
+    let copy = a.label();
+    let other = a.label();
+    a.alui(RSH, R2, 31);
+    a.jmpi(JEQ, R2, 0, copy);
+    a.mov(R8, R0);
+    a.ldx(Size::W, R2, R8, 0);
+    if v6 {
+        reply_key6(a);
+        lookup(a, MAP_RL_INJ6, S6_IK);
+    } else {
+        reply_key(a);
+        lookup(a, MAP_RL_INJ, S_IK);
+    }
+    a.jmpi(JEQ, R0, 0, drop);
+    a.ldx(Size::W, R2, R0, 20);
+    a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+    a.jmp(JNE, R2, R3, copy);
+    a.mov(R9, R0);
+    let m = read(a, access, (0, 12), S_MAC, R7, next);
+    for at in [0, 2, 4] {
+        m.ldx(a, Size::H, R2, at);
+        a.ldx(Size::H, R3, R9, 14 + at);
+        a.jmp(JNE, R2, R3, other);
+    }
+    a.mov(R0, R8);
+    a.ja(ours);
+    a.bind(other);
+    a.movi(R2, 1);
+    a.stx(Size::H, R8, DV_OTHER, R2);
+    count(a, Counter::OtherMac);
+    a.ja(next);
+    a.bind(copy);
+    count(a, Counter::OtherVx);
+    a.ja(drop);
+}
+
+/// B1 at a SYN it would split (r9: now), behind the test of its
+/// destination: on to `next` where the device's connections go past the
+/// relay ([`PAST_MAP`]). `dk` is where the flow's key is; r0 to r5, r7 and
+/// the slot [`S_FDB`] are used.
+fn emit_past(a: &mut Asm, access: Access, dk: i16, next: Label) {
+    let stays = a.label();
+    let m = read(a, access, (0, 12), S_MAC, R7, next);
+    a.ldx(Size::DW, R2, R10, dk);
+    m.ldx(a, Size::H, R3, 6);
+    a.alui(LSH, R3, 48);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_FDB, R2);
+    m.ldx(a, Size::W, R2, 8);
+    a.stx(Size::W, R10, S_FDB + 8, R2);
+    lookup(a, MAP_RL_PAST, S_FDB);
+    a.jmpi(JEQ, R0, 0, stays);
+    a.ldx(Size::DW, R2, R0, 0);
+    a.jmp(JGE, R9, R2, stays);
+    count(a, Counter::Past);
+    a.ja(next);
+    a.bind(stays);
+}
+
 /// B1, r6 the skb: on to `next` with every frame it leaves alone, to
 /// `drop` with one it drops; a frame it diverts leaves the program.
 pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: Label, drop: Label) {
@@ -796,13 +940,13 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
     lookup(a, MAP_RL_DIV, S_DK);
     a.jmpi(JEQ, R0, 0, miss);
     // A flow of the relay: into its namespace, but a copy through another
-    // tunnel (a flood) goes nowhere.
+    // tunnel (a flood) goes nowhere, and while the connection to the server
+    // opens an answer to another MAC than the device's goes on.
     let ours = a.label();
     a.ldx(Size::W, R2, R0, 12);
     a.ldx(Size::W, R3, R6, SKB_IFINDEX);
     a.jmp(JEQ, R2, R3, ours);
-    count(a, Counter::OtherVx);
-    a.ja(drop);
+    emit_check(a, access, false, (ours, next, drop));
     a.bind(ours);
     a.ldx(Size::DW, R2, R0, 0);
     a.stx(Size::DW, R10, S_DV, R2);
@@ -937,20 +1081,10 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         count(a, Counter::Flood);
         a.ja(next);
         a.bind(behind);
+        emit_past(a, access, S_DK, next);
         // That of its replies: the veth and the tuple the other way.
         a.ldx(Size::W, R2, R10, S_DV);
-        a.ldx(Size::W, R3, R10, S_DK + 12);
-        a.alui(LSH, R3, 32);
-        a.alu(OR, R2, R3);
-        a.stx(Size::DW, R10, S_IK, R2);
-        a.ldx(Size::W, R2, R10, S_DK + 8);
-        a.ldx(Size::H, R3, R10, S_DK + 18);
-        a.alui(LSH, R3, 32);
-        a.alu(OR, R2, R3);
-        a.ldx(Size::H, R3, R10, S_DK + 16);
-        a.alui(LSH, R3, 48);
-        a.alu(OR, R2, R3);
-        a.stx(Size::DW, R10, S_IK + 8, R2);
+        reply_key(a);
         // Its value: the peer and the VLAN, the MACs of the SYN swapped
         // (to the device, from the server or its router), the tunnel, the
         // time.
@@ -1067,13 +1201,13 @@ fn emit_divert6(
     lookup(a, MAP_RL_DIV6, S6_DK);
     a.jmpi(JEQ, R0, 0, miss);
     // A flow of the relay: into its namespace, but a copy through another
-    // tunnel (a flood) goes nowhere.
+    // tunnel (a flood) goes nowhere, and while the connection to the server
+    // opens an answer to another MAC than the device's goes on.
     let ours = a.label();
     a.ldx(Size::W, R2, R0, 12);
     a.ldx(Size::W, R3, R6, SKB_IFINDEX);
     a.jmp(JEQ, R2, R3, ours);
-    count(a, Counter::OtherVx);
-    a.ja(drop);
+    emit_check(a, access, true, (ours, next, drop));
     a.bind(ours);
     a.ldx(Size::DW, R2, R0, 0);
     a.stx(Size::DW, R10, S_DV, R2);
@@ -1200,19 +1334,10 @@ fn emit_divert6(
     count(a, Counter::Flood);
     a.ja(next);
     a.bind(behind);
+    emit_past(a, access, S6_DK, next);
     // That of its replies: the veth and the tuple the other way.
     a.ldx(Size::W, R2, R10, S_DV);
-    a.stx(Size::DW, R10, S6_IK, R2);
-    // (The destination's 16 bytes, then the source's, from the key.)
-    for (i, from) in [24, 32, 8, 16].into_iter().enumerate() {
-        a.ldx(Size::DW, R2, R10, S6_DK + from);
-        a.stx(Size::DW, R10, S6_IK + 8 + 8 * i as i16, R2);
-    }
-    a.ldx(Size::H, R2, R10, S6_DK + 42);
-    a.ldx(Size::H, R3, R10, S6_DK + 40);
-    a.alui(LSH, R3, 16);
-    a.alu(OR, R2, R3);
-    a.stx(Size::DW, R10, S6_IK + 40, R2);
+    reply_key6(a);
     // Its value as IPv4's: the peer and the VLAN, the MACs of the SYN
     // swapped, the tunnel, the time.
     a.ldx(Size::W, R2, R10, S6_DK + 4);
@@ -1282,7 +1407,7 @@ pub(super) fn emit_skip(a: &mut Asm, next: Label) {
 /// sockets): a frame of a flow in [`INJ_MAP`] gets its MACs and VLAN and
 /// goes, marked ([`RELAY_MARK`]), to the ingress of its tunnel; every other
 /// is dropped.
-pub fn inject_program(access: Access) -> Vec<Insn> {
+pub fn inject_program(access: Access) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let v6 = a.label();
@@ -1369,7 +1494,7 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
 /// takes the device the frame came in on) and passes, or is dropped where
 /// there is none; other segments pass (the stack resets them). Everything
 /// but TCP (of IPv6: right after its header) is dropped.
-pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
+pub fn assign_program(access: Access, port: u16) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let pass = a.label();
@@ -1524,6 +1649,7 @@ pub struct RelayMaps {
     div6: Map,
     inj6: Map,
     ready6: Map,
+    past: Map,
 }
 
 /// Their descriptors, for [`super::hookgen::load`].
@@ -1538,6 +1664,7 @@ pub struct RelayFds<'a> {
     pub div6: BorrowedFd<'a>,
     pub inj6: BorrowedFd<'a>,
     pub ready6: BorrowedFd<'a>,
+    pub past: BorrowedFd<'a>,
 }
 
 /// The size of a u32 or u64, for the maps.
@@ -1573,6 +1700,7 @@ impl RelayMaps {
                 FLOWS_MAX,
             )?,
             ready6: Map::hash(READY6_MAP, 4, 8, PEERS_MAX)?,
+            past: Map::hash(PAST_MAP, size(FdbKey::SIZE), 8, PAST_MAX)?,
         })
     }
 
@@ -1588,10 +1716,14 @@ impl RelayMaps {
             div6: self.div6.fd(),
             inj6: self.inj6.fd(),
             ready6: self.ready6.fd(),
+            past: self.past.fd(),
         }
     }
 
-    /// The maps with their names.
+    /// The maps that are pinned, with their names: all but [`PAST_MAP`]. It
+    /// sends connections past the relay, so there is nothing in it for the
+    /// cleanup to empty, and that of a version before 1.5.2 would leave its
+    /// pin (a downgrade).
     fn named(&self) -> [(&'static str, &Map); 9] {
         [
             (DIV_MAP, &self.div),
@@ -1696,6 +1828,42 @@ impl RelayMaps {
             .collect())
     }
 
+    /// The connections of the device of `key` (the MAC it sends from) go
+    /// past the relay until `until` ([`now_ns`]): whether it is new there.
+    /// Where the map is full, the one that would go first goes.
+    pub fn set_past(&self, key: FdbKey, until: u64) -> Result<bool, String> {
+        let all = self.past()?;
+        let new = all.iter().all(|(k, _)| *k != key);
+        if new
+            && all.len() >= PAST_MAX as usize
+            && let Some((first, _)) = all.iter().min_by_key(|(_, t)| *t)
+        {
+            self.past.delete(&first.bytes())?;
+        }
+        self.past.update(&key.bytes(), &until.to_ne_bytes())?;
+        Ok(new)
+    }
+
+    /// The devices whose connections go past the relay, and until when.
+    pub fn past(&self) -> Result<Vec<(FdbKey, u64)>, String> {
+        Ok(self
+            .past
+            .entries()?
+            .into_iter()
+            .map(|(k, v)| (FdbKey::of(&k), u64_at(&v, 0)))
+            .collect())
+    }
+
+    /// Those of them go whose time is over at `now`.
+    pub fn sweep_past(&self, now: u64) -> Result<(), String> {
+        for (k, until) in self.past()? {
+            if until <= now {
+                self.past.delete(&k.bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The entry of the replies of a flow, where there is one (that B1
     /// wrote at a split: the peer, the VLAN, the MACs).
     pub fn inj_of(&self, key: &InjKey) -> Result<Option<InjValue>, String> {
@@ -1709,14 +1877,19 @@ impl RelayMaps {
 
     /// Both entries of a flow the daemon relays on (the server's side of a
     /// split of the other box): the replies of the server into the relay,
-    /// the relay's segments to the server.
+    /// the relay's segments to the server ([`add_split`]: none over those
+    /// of another flow).
     pub fn add_flow(
         &self,
         div: (&DivKey, &DivValue),
         inj: (&InjKey, &InjValue),
     ) -> Result<(), String> {
-        self.inj.update(&inj.0.bytes(), &inj.1.bytes())?;
-        self.div.update(&div.0.bytes(), &div.1.bytes())
+        let had = (self.div_of(div.0)?, self.inj_of(inj.0)?);
+        add_split(
+            (&self.div, &div.0.bytes(), *div.1),
+            (&self.inj, &inj.0.bytes(), *inj.1),
+            had,
+        )
     }
 
     /// Both entries of a flow gone (either may be missing).
@@ -1773,10 +1946,38 @@ impl RelayMaps {
     ) -> Result<(), String> {
         match keys {
             FlowKeys::V4(d, i) => self.add_flow((d, div), (i, inj)),
-            FlowKeys::V6(d, i) => {
-                self.inj6.update(&i.bytes(), &inj.bytes())?;
-                self.div6.update(&d.bytes(), &div.bytes())
-            }
+            FlowKeys::V6(d, i) => add_split(
+                (&self.div6, &d.bytes(), *div),
+                (&self.inj6, &i.bytes(), *inj),
+                (self.div6_of(d)?, self.inj6_of(i)?),
+            ),
+        }
+    }
+
+    /// The entry of a flow of either family into the relay, where there is
+    /// one.
+    pub fn div_keys_of(&self, keys: &FlowKeys) -> Result<Option<DivValue>, String> {
+        match keys {
+            FlowKeys::V4(d, _) => self.div_of(d),
+            FlowKeys::V6(d, _) => self.div6_of(d),
+        }
+    }
+
+    /// The connection of the flow to the server is open: the entry `div`
+    /// into the relay, where it is still the one there, is no more to be
+    /// checked ([`DivValue::check`]).
+    pub fn opened(&self, keys: &FlowKeys, div: &DivValue) -> Result<(), String> {
+        if self.div_keys_of(keys)?.is_none_or(|d| d.t != div.t) {
+            return Err("it is gone or a later split's".into());
+        }
+        let div = DivValue {
+            check: false,
+            other: false,
+            ..*div
+        };
+        match keys {
+            FlowKeys::V4(d, _) => self.div.update(&d.bytes(), &div.bytes()),
+            FlowKeys::V6(d, _) => self.div6.update(&d.bytes(), &div.bytes()),
         }
     }
 
@@ -1888,6 +2089,54 @@ impl RelayMaps {
     }
 }
 
+/// Whether the entries `div` and `inj` of a split may go where `had` are
+/// (`None`: none): there are none, or they are those of a split before
+/// with the same peer and VLAN through the same tunnel and veth (they
+/// linger after its end). Those of another peer's split, or of a device's
+/// connection of this box (B1's), stay.
+pub fn same_split(
+    had: (Option<DivValue>, Option<InjValue>),
+    div: &DivValue,
+    inj: &InjValue,
+) -> bool {
+    had.0.is_none_or(|d| d.vx == div.vx && d.wlr == div.wlr)
+        && had
+            .1
+            .is_none_or(|i| i.peer == inj.peer && i.vlan == inj.vlan && i.vx == inj.vx)
+}
+
+/// Writes the entries of a split (map, key, value): `inj` into the
+/// replies, then `div` into the flows into the relay, where
+/// [`same_split`] lets it with what they `had`; each where there is none
+/// (`BPF_NOEXIST`: not over one written meanwhile), else over that of the
+/// split before. Nothing new of them stays where one cannot go.
+fn add_split(
+    div: (&Map, &[u8], DivValue),
+    inj: (&Map, &[u8], InjValue),
+    had: (Option<DivValue>, Option<InjValue>),
+) -> Result<(), String> {
+    if !same_split(had, &div.2, &inj.2) {
+        return Err("another flow has these addresses and ports".into());
+    }
+    let put = |map: &Map, key: &[u8], value: &[u8], there: bool| {
+        if there {
+            map.update(key, value)
+        } else if map.insert(key, value)? {
+            Ok(())
+        } else {
+            Err("another flow took these addresses and ports meanwhile".to_string())
+        }
+    };
+    put(inj.0, inj.1, &inj.2.bytes(), had.1.is_some())?;
+    if let Err(e) = put(div.0, div.1, &div.2.bytes(), had.0.is_some()) {
+        if had.1.is_none() {
+            let _ = inj.0.delete(inj.1);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The relay's maps of this process, made at the first call; the error
 /// where that failed. The daemon pins them ([`RelayMaps::pin`], [`pin_dir`])
 /// while a network has tunnels with lanes, and removes the pins when none
@@ -1934,14 +2183,14 @@ pub fn clear_pinned(dir: &Path) -> usize {
     n
 }
 
-/// Removes the pins of the relay's maps (the cleanup, a stop): whether
-/// there were any.
+/// Removes the pins of the relay's maps (the cleanup, a stop) with their
+/// directory `dir`, whatever their names (a version that pins other maps may
+/// have left them): whether there were any.
 pub fn remove_pins(dir: &Path) -> bool {
+    let pins: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().collect();
     let mut any = false;
-    for name in [
-        DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP, FDB_MAP, DIV6_MAP, INJ6_MAP, READY6_MAP,
-    ] {
-        any |= std::fs::remove_file(dir.join(name)).is_ok();
+    for pin in pins.into_iter().flatten() {
+        any |= std::fs::remove_file(pin.path()).is_ok();
     }
     let _ = std::fs::remove_dir(dir);
     any
@@ -1958,7 +2207,8 @@ fn access() -> Access {
 
 /// Loads B3 with the maps `maps`.
 pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
-    let mut insns = inject_program(access());
+    let mut insns = inject_program(access())
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     set_maps(
         &mut insns,
         &[
@@ -1966,19 +2216,22 @@ pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
             (MAP_RL_INJ6, maps.inj6.fd().as_raw_fd()),
             (MAP_RL_CNT, maps.cnt.fd().as_raw_fd()),
         ],
-    );
+    )
+    .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_inject")
 }
 
 /// Loads B4 for the listeners at `port` with the maps `maps`.
 pub fn load_assign(maps: &RelayMaps, port: u16) -> Result<OwnedFd, LoadError> {
-    let mut insns = assign_program(access(), port);
-    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())]);
+    let mut insns = assign_program(access(), port)
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())])
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_assign")
 }
 
 /// Puts the relay's maps into B1 (those of `fds`).
-pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 9] {
+pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 10] {
     [
         (MAP_RL_FDB, fds.fdb.as_raw_fd()),
         (MAP_RL_DIV, fds.div.as_raw_fd()),
@@ -1989,6 +2242,7 @@ pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 9] {
         (MAP_RL_DIV6, fds.div6.as_raw_fd()),
         (MAP_RL_INJ6, fds.inj6.as_raw_fd()),
         (MAP_RL_READY6, fds.ready6.as_raw_fd()),
+        (MAP_RL_PAST, fds.past.as_raw_fd()),
     ]
 }
 

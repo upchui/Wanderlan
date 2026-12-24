@@ -1046,6 +1046,42 @@ impl Form {
                 },
             ),
             Field::text(
+                Setting::LoopGuard.key(),
+                "Loop guard",
+                "shuts the port of a loop down from this many broadcasts/s in: auto (1000, less with a storm limit), off (only warns), or a number",
+                l.loop_guard.to_string(),
+            ),
+            Field::text(
+                Setting::LoopGuardReturn.key(),
+                "Loop guard return",
+                "when such a port comes up again on its own: auto (1m up to 1h), never, or a time like 5m",
+                l.loop_guard_return.to_string(),
+            ),
+            setting_choice(
+                Setting::UserGuard,
+                "User guard",
+                "on: only root of this box reaches the tunnels; off: every user does",
+                l.user_guard.as_str(),
+            ),
+            setting_choice(
+                Setting::PmtuGuard,
+                "Path MTU guard",
+                "on: no ICMP lowers the path MTU below the measured one; off: every such message counts",
+                l.pmtu_guard.as_str(),
+            ),
+            Field::text(
+                Setting::RelayShare.key(),
+                "Relay share",
+                "connections the lane relay carries for one peer at most: auto (by the open files of the box) or a number",
+                l.relay_share.to_string(),
+            ),
+            setting_choice(
+                Setting::RelayMacCheck,
+                "Relay MAC check",
+                "on: a server here has to answer to the MAC of the device that asked; off: every answer counts",
+                l.relay_mac_check.as_str(),
+            ),
+            Field::text(
                 Setting::Priority.key(),
                 "Priority",
                 "classes of VLANs in the shaper (with Shape), e.g. 20=voice, 30=video, 40=bulk; empty: none",
@@ -2184,8 +2220,10 @@ impl Form {
         };
         let address = address?;
         let vlans = vlans?;
+        // Offline until the identity of its box is confirmed (o).
         name_ok.then(|| Site {
             vlans,
+            online: false,
             ..Site::new(&name, address)
         })
     }
@@ -3757,6 +3795,12 @@ mod tests {
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",
+                "loop_guard",
+                "loop_guard_return",
+                "user_guard",
+                "pmtu_guard",
+                "relay_share",
+                "relay_mac_check",
                 "priority",
                 "lanes",
                 "lanes_min",

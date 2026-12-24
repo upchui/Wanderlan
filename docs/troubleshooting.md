@@ -33,6 +33,12 @@
   module). Changes here wait for it, so nothing is lost on either side; it
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
+* **"its revision … is more than 1048576 above the one here"** (the peer
+  details, `wanderlan status`): the network of that peer has a revision far
+  ahead of this one (written by hand, say), which no site takes, announced
+  or fetched; nor does that site take the networks of the others. Reset
+  the site whose revision is wrong (`wanderlan reset` there) and let it
+  join again.
 * **The box is not reached at its address in a VLAN**: `wanderlan
   interface` shows the gateway used for replies to other subnets. Check
   that it belongs to the right VLAN and address family, that the router
@@ -50,10 +56,22 @@
   parts it was made from. Renew the reservation, or keep one for good with
   `--mac random` or an address of your own (see [The MAC
   address](box-interfaces.md#the-mac-address)).
+* **"the DHCP server … gives …: refused, it is …"** at a box interface: the
+  box has this address elsewhere already. Either the VLAN and the network of
+  that interface have the same subnet (change one, or
+  [enter a free address](box-interfaces.md#the-address)), or a device in the
+  VLAN that is no DHCP server of yours answers: the message names it.
 * **"another program configures it again and again"** at a box interface: a
   DHCP client or network manager of the box takes hold of `wlh*`; exclude
   it there (see [NetworkManager, systemd-networkd and
   dhcpcd](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
+* **On a box with Docker, large UDP packets of the box itself do not arrive**
+  (more than 1472 bytes, sent from its address in a VLAN): Docker loads
+  `br_netfilter`, and with `net.bridge.bridge-nf-call-iptables = 1` the kernel
+  puts their fragments together on the bridge and drops the result as too
+  large. Set the value to 0, if nothing on the box needs it:
+  `sysctl -w net.bridge.bridge-nf-call-iptables=0` (and in `/etc/sysctl.d`, to
+  keep it).
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the
@@ -127,10 +145,14 @@
   lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on
   "lab" says what is missing)" instead of asking for a port. "waiting for
   the WireGuard key of site "hq" (its encrypted control probes)": its probes
-  have not arrived yet (see [below](#control-probes)). "its inner address
-  24x.… is that of site "hq" too (re-join one of them)": two sites got
-  the same inner address by chance; `wanderlan reset` and a new join of
-  one of them gives it another identity and address.
+  have not arrived yet (see [below](#control-probes)). **CRITICAL: an
+  identity collides** ("its inner address 24x.… is that of site "hq" too",
+  "the same VNI", "announces the WireGuard key of …"): two identities meet
+  where one of them would take the traffic of the other, by chance or
+  chosen so; neither tunnel is built. `wanderlan reset` and a new join of
+  the box that should not have it gives it another identity. "network …
+  has it on this box": another network of the box has that inner address;
+  the network added first keeps it.
 * **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
   `native` (the default "all" does), or put its untagged traffic into a VLAN
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
@@ -139,7 +161,11 @@
 * **`wanderlan join` fails** (or the setup of the terminal UI): "the site
   at … did not accept the invitation code: wrong, expired or already used"
   (after a day unless created with `--valid`; typed wrong: try again, at
-  most 5 wrong codes per minute and address), or TCP on the control port
+  most 5 wrong codes per minute and address, 20 per IPv6 /48, beyond them
+  "too many join attempts from this network; try again in a minute", or
+  with more than 120 a minute from everywhere "too many join attempts
+  right now; try again in a minute"), or
+  TCP on the control port
   of the inviting site is not reachable. "… is a private address: from
   outside its LAN or VPN, join at the public address of the router in
   front of it": the invitation shows the server's LAN address; from
@@ -210,8 +236,24 @@
   (see [above](#control-probes)), or the neighbour runs an older version (update it).
 * **"answers with another key"** / **"wrong key"**: another box answers at
   the neighbour's address, e.g. one that was reset or a second box behind
-  the same NAT. A reset box joins again with an invitation; every box needs
-  its own address in the transport network.
+  the same NAT. A reset box joins again with an invitation that names its
+  site (`wanderlan invite --name <site>`); every box needs its own address
+  in the transport network.
+* **"belongs to another box; a box takes it over only with an invitation
+  for it"** when joining: the box joins at the address of a site that has
+  another box's key, with an invitation that does not name that site. If
+  the box takes the place of that site (it was reset or replaced), create
+  an invitation for it: `wanderlan invite --name <site>`; it takes the entry
+  with the rules it has (and the role of a server where it is one), so it
+  carries no other options.
+* **"offers an identity that is not confirmed here"** in `wanderlan status`
+  (`offers identity …` in the log): a site added by hand, whose box
+  answered with the key shown in full. No key is taken on trust: compare
+  it with the identity `wanderlan status` shows on that box, then
+  `wanderlan online <site> --identity <key>` (or `o` on it in Sites). A
+  key that differs is another box at its address. **"is online without a
+  confirmed identity"**: a site added by hand before 1.5.2; its tunnels
+  come up once its key is confirmed the same way.
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.
@@ -223,7 +265,8 @@
   remove them with it. Then reset each of those clients (`wanderlan reset`)
   and let it join again, through any server, with an invitation: it is a
   new site. A reset server joins again the same way, or through another
-  server that takes over its entry with its clients (the joining box
+  server that takes over its entry with its clients, with an invitation
+  that names it (`wanderlan invite --name <server>`; the joining box
   consents with its new key).
 * **"not signed as it must be"** in the log or `wanderlan status`
   (`Signed changes: stage 1`): a change came without the signature of a
@@ -304,8 +347,15 @@
   invisible to wanderlan: there, requests may count as unanswered although
   they are not (no harm beyond the broadcast replies and the warning).
 * **A port is BLOCKED**: the loop guard found a loop through another layer-2
-  path between sites; remove it, then `wanderlan unblock <site>` (or the
-  port; `u` on the peer in the terminal UI, `U` for a trunk port).
+  path between sites, with a storm of broadcasts through the port; remove
+  it, then `wanderlan unblock <site>` (or the port; `u` on the peer in the
+  terminal UI, `U` for a trunk port). Without that the port comes up again
+  on its own (after a minute, then twice as long each time, up to an hour;
+  `loop_guard_return` sets it otherwise) and is shut down again while the
+  loop is there. A slow line may never carry the 1000 broadcasts a second
+  that shut a port down: the log then keeps saying that addresses move
+  without a storm, and `wanderlan settings loop-guard 200` lowers the
+  number.
 * **"The same MAC address at two sites?"**: one address keeps moving
   between the trunk and a tunnel, the others stay put; usually two devices
   with the same MAC address (a cloned VM), one at each site. Give one of
@@ -547,7 +597,9 @@ devices' TCP connections through it:
   yet` or `warm legs lack a lane's subflow` (a lane's join does not come
   through: its firewall drops TCP 51825 to 51827, or 51804 to 51815, on
   `wlg*`, or the lane is down), `the peer refused the last splits: none for a while` (three
-  in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+  in a row: 30 s unsplit), `as many connections with the peer as one may
+  have at once` (raise [`relay_share`](configuration.md) on the box that
+  has the lower number), `the tunnel's programs are not in place yet`.
   After a restart of one or both boxes this lasts some seconds (up to
   1.3.30 often 50 to 60 s); a connection opened meanwhile stays unsplit
   for as long as it lives.
@@ -564,6 +616,19 @@ devices' TCP connections through it:
   addresses of IPv6 in brackets (`split … [fd00::31]:40000 →
   [fd00::2]:443 (VLAN 20) over …`).
 
+* **`…; the plain way for 02:… in VLAN 10 (servers answer to another
+  MAC)`**: the new connections of this device pass unsplit, at the speed of
+  one lane, for 24 hours after a server at the other site answered it at
+  another MAC than the one it sends from; the log names the server (`Lane
+  relay: 192.0.2.5 answers 192.0.2.3 at another MAC than …`). Expected
+  behind a router with a shared address (VRRP, CARP) and with network cards
+  that share the load without LACP: with one MAC for both ways (LACP, or
+  active-backup) such a host is split again after a restart of the daemon.
+  Else another device has the same address: the MAC in the ARP table of the
+  server (`ip neigh`) is the one that has it there. The first connection is
+  reset; see [The server has to mean this
+  device](how-it-works.md#the-lane-relay). `wanderlan settings
+  relay-mac-check off` at the site of the servers turns the check off.
 * **`…; packets with the MPTCP option (…)`** at the end of `on`: the
   packets of the legs are whole, 28 bytes less of data in each, with why:
   `the peer does not take them: 1.3.31 or older, or off there` (update

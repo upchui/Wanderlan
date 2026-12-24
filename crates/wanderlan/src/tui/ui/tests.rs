@@ -71,6 +71,108 @@ fn overview() {
     insta::assert_snapshot!(render(&connected()));
 }
 
+/// The overview names every problem of the site: identities that
+/// collide, other users the box does not keep from the tunnels, a program
+/// that takes wanderlan's rules away, and identities a box offers that are
+/// not confirmed yet.
+#[test]
+fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.collisions = vec!["\"lab\": the VNI of \"office\"".into()];
+    status.guard_problem = Some("no cgroup v2 hierarchy".into());
+    status.firewall_problem = Some("another program (nft) takes the rules away".into());
+    status.peers[0].offered_identity = Some("x".repeat(44));
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render_size(&app, 160, 40);
+    for text in [
+        "Tunnel not built, its identity collides: \"lab\": the VNI of \"office\"",
+        "Other users of the box are not kept from the tunnels: no cgroup v2 hierarchy",
+        "Another program (nft) takes the rules away",
+        "office offers an identity, not confirmed yet",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
+/// Where the header does not fit, it keeps the site and its problems and
+/// leaves out lines about what runs first; it says how many it leaves
+/// out.
+#[test]
+fn a_capped_header_keeps_the_problems() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.sync_problem =
+        Some("Your change was not taken over by \"office\": site \"depot\" is already used".into());
+    status.conflicts = vec!["VLANs 20 in bridge br0: network \"iot\" has them there".into()];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render(&app);
+    for text in [
+        " hq  server",
+        "Blocked by the loop guard",
+        "Your change was not taken over",
+        "Left out, another network of this box has it",
+        "more lines: `wanderlan status` shows all of them",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
+/// Many problems at once (here VLANs that another network of the box
+/// has) take about a third of the overview at most, more only where the
+/// lists leave room: the peers stay in view, and the header says that
+/// there is more.
+#[test]
+fn many_problems_leave_the_peers_in_view() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.conflicts = (1..=30)
+        .map(|n| format!("VLANs {n} in bridge br0: network \"iot\" has them there"))
+        .collect();
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    for (name, width, height) in [
+        ("many_problems_80x24", 80, 24),
+        ("many_problems_160x40", 160, 40),
+    ] {
+        let screen = render_size(&app, width, height);
+        assert!(screen.contains("Direct peers"), "{screen}");
+        assert!(screen.contains("more lines"), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+}
+
+/// A port the loop guard blocked, when it comes back and how to unblock
+/// it take one row of 80 columns, also with the longest name of an
+/// interface and the longest wait.
+#[test]
+fn a_blocked_port_takes_one_row() {
+    let app = connected();
+    let line = " Blocked by the loop guard: vx-lab, again in 4m (3rd)  (peer row: u)";
+    for (name, width, height) in [
+        ("a_blocked_port_80x24", 80, 24),
+        ("a_blocked_port_160x40", 160, 40),
+    ] {
+        let screen = render_size(&app, width, height);
+        assert!(screen.lines().any(|l| l.contains(line)), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+    let mut app = connected();
+    let mut status = fixtures::status();
+    let port = "vx-abcdefghijkl";
+    status.peers[0].port = port.into();
+    status.blocked = vec![port.into()];
+    status.blocked_retry = vec![wanderlan_core::api::BlockedRetry {
+        port: port.into(),
+        seconds: 3600,
+        count: 12,
+    }];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let line = format!(" Blocked by the loop guard: {port}, again in 60m (12th)  (peer row: u)");
+    assert!(line.len() <= 80);
+    let screen = render(&app);
+    assert!(screen.lines().any(|l| l.contains(&line)), "{screen}");
+}
+
 #[test]
 fn overview_with_pending_change() {
     let mut app = connected();
@@ -112,6 +214,21 @@ fn mac_table() {
     key(&mut app, KeyCode::Char(View::Macs.key()));
     reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
     insta::assert_snapshot!(render(&app));
+}
+
+/// Where the daemon sent the newest of its MAC addresses only, the view
+/// says how many there are.
+#[test]
+fn the_mac_table_says_how_many_there_are() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.mac_table_total = Some(9812);
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char(View::Macs.key()));
+    reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
+    let screen = render(&app);
+    let shown = format!("{} of 9812", fixtures::macs().len());
+    assert!(screen.contains(&shown), "{screen}");
 }
 
 #[test]
@@ -669,7 +786,8 @@ fn the_overview_shows_the_last_line_of_a_wrapped_problem() {
     let word = "x".repeat(45);
     status.sync_problem = Some(format!("{}last", format!("{word} ").repeat(5)));
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
-    let screen = render(&app);
+    // (Tall enough for all of the header.)
+    let screen = render_size(&app, 80, 40);
     assert!(screen.contains("xxx last"), "{screen}");
 }
 
@@ -1420,6 +1538,7 @@ pub(super) fn with_breakouts() -> App {
                 mac: "00:00:5e:00:02:01".into(),
                 age_secs: 310,
             }],
+            routers6_full: None,
             fastpath: Some("on".into()),
             check: None,
             notes: Vec::new(),
@@ -1445,6 +1564,7 @@ pub(super) fn with_breakouts() -> App {
             traffic: Traffic::default(),
             upnp: None,
             routers6: Vec::new(),
+            routers6_full: None,
             fastpath: Some("on".into()),
             check: None,
             notes: Vec::new(),
@@ -1493,6 +1613,20 @@ pub(super) fn with_breakouts() -> App {
     ];
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     app
+}
+
+/// A VLAN that learns no new IPv6 router for now (too many came within
+/// the hour) says so at its breakout.
+#[test]
+fn a_breakout_says_when_it_learns_no_new_ipv6_router() {
+    let mut app = with_breakouts();
+    let mut status = app.status.clone().unwrap();
+    let full = "16 new IPv6 routers learned within the hour (forged advertisements?): no new one is learned for 12 more minutes";
+    status.breakout[0].routers6_full = Some(full.into());
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    let screen = render_size(&app, 160, 40);
+    assert!(screen.contains(full), "{screen}");
 }
 
 /// The breakouts, and port forwards of hq (this site) and shop.
@@ -1730,9 +1864,8 @@ fn a_breakout_check_is_shown_and_kept() {
     }
     texts.network = render_network(&network);
     reply(&mut app, Request::GetConfig, Reply::Config(texts));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     if let Some(status) = app.status.as_mut() {
         status.breakout[1].check = Some(BreakoutCheckStatus {
             mode: "behind".into(),
@@ -1794,9 +1927,8 @@ fn a_breakout_check_is_shown_and_kept() {
 fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
     use wanderlan_core::api::{BreakoutCheckStatus, CheckClosed, CheckHeld, CheckRefused};
     use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckPace};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     let closed = BreakoutCheckStatus {
         mode: "firewall".into(),
         check_mode: Some("strict".into()),
@@ -1925,9 +2057,8 @@ fn upnp_ports_window() {
     use wanderlan_core::api::{UpnpDevice, UpnpStatus};
     use wanderlan_core::upnp::{PortMapping, Proto, Via};
     let mut app = with_breakouts();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = 1_800_000_000;
+    crate::tui::format::set_now(now);
     let device: std::net::Ipv4Addr = "10.10.0.23".parse().unwrap();
     let mapping = |proto, external, via| PortMapping {
         proto,

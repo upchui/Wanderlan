@@ -6,6 +6,7 @@
 # Encrypted over IPv6, the tunnel compresses its VXLAN packets between the
 # WireGuard devices (all but TCP), with the table: pings, small and full, pass compressed
 # both ways.
+# Starts from: nothing
 
 v6_peer() { # v6_peer <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -16,8 +17,10 @@ begin "IPv6: two servers at IPv6 addresses build their tunnel over IPv6"
 
 # v6s2 written in another form of its address: the daemons write the
 # canonical one (RFC 5952).
-printf '[network]\nrevision = 1\nvlans = "20"\nmtu_probe_interval = "15s"\ncommit_timeout = "60s"\n\n[[site]]\nname = "v6s1"\naddress = "2001:db8:60::10"\n\n[[site]]\nname = "v6s2"\naddress = "2001:DB8:60:0:0::20"\n' \
-  >"$RUN_DIR/network-v6.toml"
+# (With the identities of their boxes.)
+identities v6s1 v6s2
+printf '[network]\nrevision = 1\nvlans = "20"\nmtu_probe_interval = "15s"\ncommit_timeout = "60s"\n\n[[site]]\nname = "v6s1"\naddress = "2001:db8:60::10"\nid = "%s"\n\n[[site]]\nname = "v6s2"\naddress = "2001:DB8:60:0:0::20"\nid = "%s"\n' \
+  "${IDS[v6s1]}" "${IDS[v6s2]}" >"$RUN_DIR/network-v6.toml"
 for s in v6s1 v6s2; do
   configure "$s" "$RUN_DIR/network-v6.toml"
   x "$s" "wl-daemon start"
@@ -145,3 +148,40 @@ check "v6s1 and v6c: no short packet dropped" \
   test "$(v6_peer v6s1 v6c .wireguard.compress.table.dropped) $(v6_peer v6c v6s1 .wireguard.compress.table.dropped)" = "0 0"
 check "v6s1 and v6c: no packet failed to decode or compress" \
   test "$(v6_comp v6s1 v6c | cut -d' ' -f4-) $(v6_comp v6c v6s1 | cut -d' ' -f4-)" = "0 0 0 0"
+
+begin "IPv6: a forged \"packet too big\" lowers no path MTU, at whichever address of the box"
+
+# v6s2 (on the same link) quotes a packet of v6s1's WireGuard port to an
+# address nobody has, a new one each time: no tunnel feels the counter-check.
+dev93=$(x v6s2 "ip -o -6 addr show | awk '/ 2001:db8:60::20\\// {print \$2; exit}'")
+from93=$(x v6s2 "cat /sys/class/net/$dev93/address")
+to93=$(x v6s1 "cat /sys/class/net/$uplink/address")
+n93=0
+too_big93() { # too_big93 <address of v6s1> [<key>=<value> of wl-frame]: "lowered" or "as before"
+  local far
+  n93=$((n93 + 1))
+  far="2001:db8:60::99:$n93"
+  x v6s2 "wl-frame $dev93 from=$from93 to=$to93 src=2001:db8:60::20 dst=$1 proto=toobig mtu=1280 \
+    qproto=udp qsrc=2001:db8:60::10 qdst=$far sport=51823 dport=51823 ${2-}" || return 1
+  sleep 0.2
+  if x v6s1 "ip -6 route get $far" | grep -q ' mtu 1280'; then echo lowered; else echo "as before"; fi
+}
+check "v6s1 has the anycast address of its prefix" \
+  x v6s1 "grep -q ' 20010db8006000000000000000000000 ' /proc/net/anycast6"
+for guard in default off; do
+  check "v6s1: pmtu_guard $guard" x v6s1 "wanderlan settings pmtu-guard $guard --confirm"
+  if [ "$guard" = off ]; then
+    wait_for 20 "v6s1 has no rules for it" x v6s1 "! nft list table ip6 wanderlan 2>/dev/null | grep -q 'wl pmtu'"
+    want="lowered" why="(so the test shows something)"
+  else
+    wait_for 20 "v6s1 has the rules for it" x v6s1 "nft list table ip6 wanderlan | grep -q 'wl pmtu'"
+    want="as before" why=
+  fi
+  for to in "its address:2001:db8:60::10" "the anycast address:2001:db8:60::" "all nodes:ff02::1"; do
+    for how in "whole:" "in fragments:frag=16"; do
+      check "pmtu_guard $guard: \"packet too big\" to ${to%%:*}, ${how%%:*}: the path MTU is $want $why" \
+        test "$(too_big93 "${to#*:}" "${how#*:}")" = "$want"
+    done
+  done
+done
+check "v6s1: pmtu_guard as before" x v6s1 "wanderlan settings pmtu-guard default --confirm"

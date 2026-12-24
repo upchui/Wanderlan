@@ -310,7 +310,7 @@ Invite a new site: prints the command to run there.
 Works on every site of the network. The code can be used once and is valid for a day (see \-\-valid), or until it is deleted. Without \fBlist\fR or \fBdelete\fR it creates one with the rules of the options.
 .TP
 \fB\-\-name\fR\ \fINAME\fR
-Name of the new site (default: its host name).
+Name of the new site (default: its host name). The name of an existing site lets a box at its address take that site over once its box no longer answers (it was reset), with its rules and its role: then without other rules.
 .TP
 \fB\-\-vlans\fR\ \fIVLANS\fR
 VLANs of the new site, e.g. native,10\-50 (default: the network's).
@@ -349,13 +349,16 @@ Delete an open invitation.
 The code.
 .SS "wanderlan online"
 .SY "wanderlan online"
-\fISITE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fISITE\fR [\fB\-\-identity\fR\ \fIKEY\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
-Take a site online: its tunnels come up (sites that joined with an invitation start offline).
+Take a site online: its tunnels come up (sites that joined with an invitation start offline). A site added by hand goes online with the key of its box (\-\-identity).
 .TP
 \fISITE\fR
 The site.
+.TP
+\fB\-\-identity\fR\ \fIKEY\fR
+The identity of the box of a site added by hand, confirmed: the key \fBwanderlan status\fR shows on that box (44 characters). Its network and its tunnels are taken only from the box that holds it; the status here shows the key the site offers.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -563,10 +566,10 @@ Sites by hand: add one, remove one, or set its VLANs. A new site usually joins w
 Examples: \fBwanderlan site add lab 10.8.0.5 \-\-server hq \-\-vlans 10,20\fR, \fBwanderlan site vlans lab default\fR, \fBwanderlan site remove lab\fR.
 .SS "wanderlan site add"
 .SY "wanderlan site add"
-\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-plain\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-plain\fR] [\fB\-\-identity\fR\ \fIKEY\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
-Add a site by hand: online right away and managed by this site.
+Add a site by hand, managed by this site: online with the key of its box (\-\-identity), else offline until that key is confirmed (\fBwanderlan online <name> \-\-identity <key>\fR).
 .TP
 \fINAME\fR
 Its name (a\-z, 0\-9 and \-, at most 12 characters).
@@ -582,6 +585,9 @@ Its VLANs, e.g. 10,20; default: those of the network.
 .TP
 \fB\-\-plain\fR
 Its tunnel runs in the clear, not through WireGuard (a server: its tunnels to the other servers).
+.TP
+\fB\-\-identity\fR\ \fIKEY\fR
+The identity of its box: the key \fBwanderlan status\fR shows on that box (44 characters). Without it the site starts offline, and no key is taken for it until a user confirms one.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -755,6 +761,24 @@ The most broadcast and multicast frames per second of a VLAN into each tunnel (t
 .TP
 \fBstorm\-vlan\fR
 The limit of one VLAN instead of that of every VLAN: \fB<vlan> <frames/s>\fR, \fB<vlan> off\fR (none), \fB<vlan> default\fR.
+.TP
+\fBloop\-guard\fR
+From how many broadcast and multicast frames a second through a port the loop guard shuts it down while addresses move there: auto (1000, in a VLAN with a storm limit half of it where that is less), off (it only warns), or a number.
+.TP
+\fBloop\-guard\-return\fR
+When a port the loop guard shut down comes up again on its own: auto (after a minute, then twice as long each time, up to an hour), never (only with \fBwanderlan unblock\fR or a confirmed change), or a time such as 5m (10s to 7days), always the same.
+.TP
+\fBuser\-guard\fR
+Whether other users of this box are kept from the tunnels: on (only root sends to the inner addresses and binds a port of wanderlan) or off (with several networks once each of them has off).
+.TP
+\fBpmtu\-guard\fR
+Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's packets below what this box measured: on, or off (every such message counts, also a forged one).
+.TP
+\fBrelay\-share\fR
+How many connections the lane relay of this box carries for one peer at once at most: auto (what the open files of the box allow, shared among the peers) or a number (16 to 1000000). The lower number of the two boxes counts. New ones beyond it go through the tunnel unsplit.
+.TP
+\fBrelay\-mac\-check\fR
+Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: on, or off (a device can use the address of another one of its VLAN; for routers with a shared address that need the speed of all lanes).
 .TP
 \fBpriority\fR
 The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
@@ -1479,6 +1503,24 @@ The most broadcast and multicast frames per second of a VLAN that go into each t
 \fBstorm_vlans\fR = \fItable: VLAN = frames per second, or "off"\fR
 VLANs with a limit of their own instead of \fBstorm\fR, e.g. \fB20 = 5000\fR, \fB40 = "off"\fR (no limit for that VLAN). \fBwanderlan settings storm\-vlan\fR.
 .TP
+\fBloop_guard\fR = \fI"auto", "off", or frames per second\fR
+From how many broadcast and multicast frames a second that come in through a port the loop guard shuts it down, while addresses keep moving there: \fB"auto"\fR 1000, at a tunnel half the limit of the VLAN (\fBstorm\fR, \fBstorm_vlans\fR) where that is less; \fB"off"\fR: it only warns; a number: from that many, whatever the limit is. Older versions refuse a local.toml with this key or the two below: set them back to default before a downgrade. \fBwanderlan settings loop\-guard\fR. Default: \fBauto\fR.
+.TP
+\fBloop_guard_return\fR = \fI"auto", "never", or a duration (10s to 7days)\fR
+When a port the loop guard shut down comes up again on its own: \fB"auto"\fR after a minute, then twice as long each time, up to an hour; \fB"never"\fR: only with \fBwanderlan unblock\fR or a confirmed change; a time such as \fB"5m"\fR: always after it. \fBwanderlan settings loop\-guard\-return\fR. Default: \fBauto\fR.
+.TP
+\fBuser_guard\fR = \fI"on" or "off"\fR
+Whether other users of this box are kept from the tunnels: \fB"on"\fR only root sends to the inner addresses (240.0.0.0/4) and to the peers of plain tunnels, and only root binds a port of wanderlan (needs cgroup programs in the kernel). \fB"off"\fR: every user can, for a program without root that has to reach the inner addresses. The box has one guard: with several networks it goes once each of them has "off". \fBwanderlan settings user\-guard\fR. Default: \fBon\fR.
+.TP
+\fBpmtu_guard\fR = \fI"on" or "off"\fR
+Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of the packets of wanderlan below what this box measured: \fB"on"\fR they are, and the paths are measured again; \fB"off"\fR: every such message counts, also a forged one. Older versions refuse a local.toml with this key or the two below. \fBwanderlan settings pmtu\-guard\fR. Default: \fBon\fR.
+.TP
+\fBrelay_share\fR = \fI"auto", or connections (16 to 1000000)\fR
+How many connections the lane relay of this box carries for one peer at once at most: \fB"auto"\fR what the open files of the daemon leave room for, shared alike among the peers, at least 64; a number: that many for each peer. The lower number of the two boxes counts; new connections beyond it go through the tunnel unsplit. \fBwanderlan settings relay\-share\fR. Default: \fBauto\fR.
+.TP
+\fBrelay_mac_check\fR = \fI"on" or "off"\fR
+Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: \fB"on"\fR: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. \fB"off"\fR: every answer counts, only where every device of the VLANs is trusted. \fBwanderlan settings relay\-mac\-check\fR. Default: \fBon\fR.
+.TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.
 .TP
@@ -1851,7 +1893,8 @@ says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
 only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
-three signal endpoints on a server, \fBnet.mptcp.add_addr_timeout\fR 1 s,
+a signal endpoint on a server for each subflow but the first that a leg can
+have, seven or from Linux 7.2 on fifteen, \fBnet.mptcp.add_addr_timeout\fR 1 s,
 \fBnet.mptcp.blackhole_timeout\fR 0: a peer away for a few seconds no
 longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.

@@ -3,12 +3,14 @@ resolver = "3"
 members = ["crates/wanderlan-core", "crates/wanderland", "crates/wanderlan"]
 
 [workspace.package]
-version = "1.5.1"
+version = "1.5.2"
 edition = "2024"
 rust-version = "1.99"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/upchui/Wanderlan"
 authors = ["wanderlan contributors"]
+# Not on crates.io: the .deb and the binaries are the releases.
+publish = false
 
 [workspace.dependencies]
 wanderlan-core = { path = "crates/wanderlan-core" }
@@ -34,8 +36,8 @@ netlink-packet-generic = "0.5.0"
 netlink-packet-wireguard = "0.5.1"
 # (The rows a wrapped text takes: Paragraph::line_count.)
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_spanned = "1.1.3"
 # zeroize: the states of the HMACs and of HKDF are keys of their own, wiped
 # when they are dropped.
@@ -55,7 +57,10 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util", "fs"] }
-toml = { version = "1.2.2", features = ["preserve_order"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
+# The parser of toml, for how deep a text nests before toml reads it
+# (config/raw/nesting.rs).
+toml_parser = { version = "1.1.7", default-features = false, features = ["alloc"] }
 rtnetlink = "0.24.0"
 tracing = "0.1.44"
 tracing-journald = "0.3.2"

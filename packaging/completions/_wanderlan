@@ -198,7 +198,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (invite)
 _arguments "${_arguments_options[@]}" : \
-'--name=[Name of the new site (default\: its host name)]:NAME:_default' \
+'--name=[Name of the new site (default\: its host name). The name of an existing site lets a box at its address take that site over once its box no longer answers (it was reset), with its rules and its role\: then without other rules]:NAME:_default' \
 '--vlans=[VLANs of the new site, e.g. native,10-50 (default\: the network'\''s)]:VLANS:_default' \
 '--native=[Source VLAN for the untagged traffic of the new site]:NATIVE:_default' \
 '*--map=[Mapping SOURCE\:MAPPED, e.g. 30\:130\: source VLAN 30 is VLAN 130 on the new site'\''s trunk (repeatable)]:SOURCE:MAPPED:_default' \
@@ -271,6 +271,7 @@ esac
 ;;
 (online)
 _arguments "${_arguments_options[@]}" : \
+'--identity=[The identity of the box of a site added by hand, confirmed\: the key \`wanderlan status\` shows on that box (44 characters). Its network and its tunnels are taken only from the box that holds it; the status here shows the key the site offers]:KEY:_default' \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
@@ -422,6 +423,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--server=[The site it is a client of (its only tunnel leads there); "none"\: a server. Default\: this site]:SERVER:_default' \
 '--vlans=[Its VLANs, e.g. 10,20; default\: those of the network]:VLANS:_default' \
+'--identity=[The identity of its box\: the key \`wanderlan status\` shows on that box (44 characters). Without it the site starts offline, and no key is taken for it until a user confirms one]:KEY:_default' \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
@@ -628,6 +630,12 @@ tcp-congestion\:"The TCP congestion control of this box itself, not of the devic
 bridge\:"The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge\: the trunk and the tunnels are off a bridge for a moment"
 storm\:"The most broadcast and multicast frames per second of a VLAN into each tunnel (the rest is dropped)\: off, or e.g. 1000"
 storm-vlan\:"The limit of one VLAN instead of that of every VLAN\: \`<vlan> <frames/s>\`, \`<vlan> off\` (none), \`<vlan> default\`"
+loop-guard\:"From how many broadcast and multicast frames a second through a port the loop guard shuts it down while addresses move there\: auto (1000, in a VLAN with a storm limit half of it where that is less), off (it only warns), or a number"
+loop-guard-return\:"When a port the loop guard shut down comes up again on its own\: auto (after a minute, then twice as long each time, up to an hour), never (only with \`wanderlan unblock\` or a confirmed change), or a time such as 5m (10s to 7days), always the same"
+user-guard\:"Whether other users of this box are kept from the tunnels\: on (only root sends to the inner addresses and binds a port of wanderlan) or off (with several networks once each of them has off)"
+pmtu-guard\:"Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan'\''s packets below what this box measured\: on, or off (every such message counts, also a forged one)"
+relay-share\:"How many connections the lane relay of this box carries for one peer at once at most\: auto (what the open files of the box allow, shared among the peers) or a number (16 to 1000000). The lower number of the two boxes counts. New ones beyond it go through the tunnel unsplit"
+relay-mac-check\:"Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked\: on, or off (a device can use the address of another one of its VLAN; for routers with a shared address that need the speed of all lanes)"
 priority\:"The class of a VLAN in the shaper of the tunnels (with shape)\: \`<vlan> voice\`, \`video\`, \`bulk\`, or \`default\` (best effort)"
 tunnel-mode\:"How this box'\''s tunnel to a site runs\: \`<site> nat\` always through NAT (one answered flow from tunnel port to tunnel port), \`<site> auto\` direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct). An encrypted tunnel is one WireGuard flow either way\: there it counts only once the tunnel is plain"
 tunnel-address\:"Where this box reaches a site instead of at its address in the network\: \`<site> <address>\` (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \`<site> default\` its address in the network again. Only for its server or another server, in the family of the network; never synced"
@@ -1565,7 +1573,7 @@ _wanderlan_commands() {
 'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
-'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \
+'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline). A site added by hand goes online with the key of its box (--identity)' \
 'offline:Take a site offline\: its tunnels go down until it is online again' \
 'manage:Set who changes the tunnel of a client to its server\: its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards and online state. "server"\: only its server, "client"\: only the client, "both". Its address, its server and removing it stay with its server' \
 'rename:Rename a site\: this site always, a client of this site too. Everything that names it follows, on every site' \
@@ -1730,7 +1738,7 @@ _wanderlan__subcmd__help_commands() {
 'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
-'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \
+'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline). A site added by hand goes online with the key of its box (--identity)' \
 'offline:Take a site offline\: its tunnels go down until it is online again' \
 'manage:Set who changes the tunnel of a client to its server\: its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards and online state. "server"\: only its server, "client"\: only the client, "both". Its address, its server and removing it stay with its server' \
 'rename:Rename a site\: this site always, a client of this site too. Everything that names it follows, on every site' \
@@ -2035,7 +2043,7 @@ _wanderlan__subcmd__help__subcmd__settings_commands() {
 (( $+functions[_wanderlan__subcmd__help__subcmd__site_commands] )) ||
 _wanderlan__subcmd__help__subcmd__site_commands() {
     local commands; commands=(
-'add:Add a site by hand\: online right away and managed by this site' \
+'add:Add a site by hand, managed by this site\: online with the key of its box (--identity), else offline until that key is confirmed (\`wanderlan online <name> --identity <key>\`)' \
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
@@ -2453,7 +2461,7 @@ _wanderlan__subcmd__settings_commands() {
 (( $+functions[_wanderlan__subcmd__site_commands] )) ||
 _wanderlan__subcmd__site_commands() {
     local commands; commands=(
-'add:Add a site by hand\: online right away and managed by this site' \
+'add:Add a site by hand, managed by this site\: online with the key of its box (--identity), else offline until that key is confirmed (\`wanderlan online <name> --identity <key>\`)' \
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
@@ -2474,7 +2482,7 @@ _wanderlan__subcmd__site__subcmd__address_commands() {
 (( $+functions[_wanderlan__subcmd__site__subcmd__help_commands] )) ||
 _wanderlan__subcmd__site__subcmd__help_commands() {
     local commands; commands=(
-'add:Add a site by hand\: online right away and managed by this site' \
+'add:Add a site by hand, managed by this site\: online with the key of its box (--identity), else offline until that key is confirmed (\`wanderlan online <name> --identity <key>\`)' \
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \

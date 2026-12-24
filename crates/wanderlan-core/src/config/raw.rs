@@ -31,6 +31,7 @@ use serde_spanned::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
+use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard};
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -45,6 +46,7 @@ use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
 mod box_interfaces;
+mod nesting;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +287,12 @@ struct RawLocal {
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
     storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
+    loop_guard: Option<Spanned<RawLimit>>,
+    loop_guard_return: Option<Spanned<String>>,
+    user_guard: Option<Spanned<String>>,
+    pmtu_guard: Option<Spanned<String>>,
+    relay_share: Option<Spanned<RawLimit>>,
+    relay_mac_check: Option<Spanned<String>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
@@ -591,6 +599,17 @@ fn parse_any(
     context: Option<&Network>,
     limits: Option<Limits>,
 ) -> Result<ParsedNetwork, Vec<Diagnostic>> {
+    // (Before toml reads it, which goes through the levels recursively.)
+    if nesting::nesting(text) > nesting::MAX_DEPTH {
+        return Err(vec![Diagnostic::error(
+            ConfigFile::Network,
+            FieldPath::root(),
+            format!(
+                "the file nests tables, keys and arrays deeper than {} levels",
+                nesting::MAX_DEPTH
+            ),
+        )]);
+    }
     if is_format_1(text) {
         parse_network_1(text, context, limits)
     } else {
@@ -2267,6 +2286,37 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             }
         }
     }
+    // What the guards of the box do on their own.
+    let path = FieldPath::local("loop_guard");
+    let loop_guard = lw
+        .take(&path, raw.loop_guard)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<LoopLimit>()
+                .map_err(|e| lw.error(path, format!("loop_guard: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
+    let loop_guard_return: LoopReturn = choice(&mut lw, "loop_guard_return", raw.loop_guard_return);
+    let user_guard: UserGuard = choice(&mut lw, "user_guard", raw.user_guard);
+    let pmtu_guard: PathGuard = choice(&mut lw, "pmtu_guard", raw.pmtu_guard);
+    let path = FieldPath::local("relay_share");
+    let relay_share = lw
+        .take(&path, raw.relay_share)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<RelayShare>()
+                .map_err(|e| lw.error(path, format!("relay_share: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
+    let relay_mac_check: RelayMacCheck = choice(&mut lw, "relay_mac_check", raw.relay_mac_check);
     // The classes of VLANs in the shaper.
     let mut priority = std::collections::BTreeMap::new();
     if let Some(table) = raw.priority {
@@ -2347,6 +2397,12 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         tcp_congestion,
         storm,
         storm_vlans,
+        loop_guard,
+        loop_guard_return,
+        user_guard,
+        pmtu_guard,
+        relay_share,
+        relay_mac_check,
         priority,
         interfaces,
         tunnel_interfaces,

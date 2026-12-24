@@ -86,6 +86,7 @@ fn change<'a>(
         changed: &NO_CHANGES,
         before: &NO_RECORDS,
         names: None,
+        pruned: 0,
     }
 }
 
@@ -448,6 +449,72 @@ fn a_client_checks_its_view_and_takes_back_its_own_change() {
     );
 }
 
+/// What a client takes on trust is its uplink's word: not a change that a
+/// client below it passes on, and never other settings of `[network]` than
+/// its VLANs (nobody changes those, also by the rights in a new network).
+#[test]
+fn a_client_takes_on_trust_only_what_its_uplink_gives() {
+    // x (5), a client of c.
+    let mut full = network();
+    full.sites.push(Site {
+        id: id(5),
+        uplink: Some(id(3)),
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    });
+    let view = crate::view::view_for(&full, id(3));
+    let stored = signed(&full, 10).for_view(&view, id(3));
+    // The VLANs of the network, signed by a key no site has.
+    let mut vlans = view.clone();
+    vlans.revision = 11;
+    vlans.vlans = VlanSet::from_range(10, 30);
+    let mut received = stored.clone();
+    received.insert(sign(&vlans, Unit::Network, 11, 9));
+    let from_uplink = change(&view, &vlans, &received, &stored, 3);
+    assert!(check(&from_uplink).problems.is_empty());
+    let passed_on = Change {
+        relayed: true,
+        ..from_uplink
+    };
+    let found = check(&passed_on);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(
+        found.problems[0].ends_with("may not change the VLANs and settings of the network"),
+        "{:?}",
+        found.problems
+    );
+    assert!(!found.signed.contains(&Unit::Network));
+    // Its MSS, signed by b (a server it does not see), from its uplink.
+    let mut mss = view.clone();
+    mss.revision = 11;
+    mss.mss = Some(1300);
+    let mut received = stored.clone();
+    received.insert(sign(&mss, Unit::Network, 11, 2));
+    let found = check(&change(&view, &mss, &received, &stored, 3));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    // A server without a valid record of its own (a file put back by hand)
+    // judges by the rights in the new network: the settings too, but not
+    // from a client that passes on a change.
+    let mut settings = network();
+    settings.revision = 11;
+    settings.mss = Some(1300);
+    let mut received = Records::default();
+    received.insert(sign(&settings, Unit::Network, 11, 2));
+    let plain = network();
+    let put_back = change(&plain, &settings, &received, &NO_RECORDS, 4);
+    assert!(check(&put_back).problems.is_empty());
+    let found = check(&Change {
+        relayed: true,
+        ..put_back
+    });
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    let mut vlans = network();
+    vlans.revision = 11;
+    vlans.vlans = VlanSet::from_range(10, 30);
+    received.insert(sign(&vlans, Unit::Network, 11, 2));
+    let found = check(&change(&network(), &vlans, &received, &NO_RECORDS, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
 #[test]
 fn records_are_taken_from_sites_that_may_sign_them() {
     let mut network = network();
@@ -474,6 +541,64 @@ fn records_are_taken_from_sites_that_may_sign_them() {
     other.site_mut(id(3)).unwrap().ports.tunnel = Some(51900);
     got.insert(sign(&other, Unit::Ports(id(3)), 12, 3));
     assert!(!have.take(&got, &network, &Names::default(), 12, may));
+}
+
+/// The rights take a key that no site has for a server (it is on no
+/// client's way up). Its record fills a part without a valid one at most (a
+/// server removed since signed it): a valid record gives way only to one of
+/// its own signer or of a site of the network, also one learned late. And
+/// such a key changes no part.
+#[test]
+fn a_key_that_no_site_has_replaces_no_valid_record() {
+    let mut network = network();
+    network.revision = 12;
+    let have = signed(&network, 10);
+    fn may(n: &Network) -> impl Fn(&Record) -> bool + '_ {
+        move |r| policy::authorized(n, n, &r.unit, r.signer)
+    }
+    let names = Names::default();
+    // The parts of d, a server, signed anew by such a key.
+    let parts = [
+        Unit::Site(id(4)),
+        Unit::Tunnel(id(4)),
+        Unit::OwnVlans(id(4)),
+    ];
+    let mut got = Records::default();
+    for unit in parts {
+        got.insert(sign(&network, unit, 11, 9));
+    }
+    assert!(got.iter().all(may(&network)), "the rights of a server");
+    let mut kept = have.clone();
+    assert!(!kept.take(&got, &network, &names, 12, may(&network)));
+    assert_eq!(kept, have);
+    // Where d's tunnel has no record: filled; its signer signs it anew.
+    let tunnel = Unit::Tunnel(id(4));
+    let mut gap = have.clone();
+    gap.0.remove(&tunnel);
+    assert!(gap.take(&got, &network, &names, 12, may(&network)));
+    assert_eq!(gap.get(&tunnel).map(|r| r.signer), Some(id(9)));
+    let mut again = Records::default();
+    again.insert(sign(&network, tunnel, 12, 9));
+    assert!(gap.take(&again, &network, &names, 12, may(&network)));
+    assert_eq!(gap.seq(&tunnel), 12);
+    // Once the server (9) is a site here, it signs anew as any other.
+    let mut grown = network.clone();
+    grown.sites.push(Site {
+        id: id(9),
+        ..Site::new("u", Ipv4Addr::new(10, 0, 0, 9))
+    });
+    let mut kept = have.clone();
+    assert!(kept.take(&got, &grown, &names, 12, may(&grown)));
+    assert_eq!(kept.get(&tunnel).map(|r| r.signer), Some(id(9)));
+    // A change of d's tunnel it signed: refused.
+    let mut offline = network.clone();
+    offline.revision = 13;
+    offline.site_mut(id(4)).unwrap().online = false;
+    let mut received = have.clone();
+    received.insert(sign(&offline, tunnel, 13, 9));
+    let found = check(&change(&network, &offline, &received, &have, 1));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(!found.signed.contains(&tunnel));
 }
 
 /// A record numbered after the revision it comes with would hold a unit
@@ -785,7 +910,7 @@ fn a_client_takes_the_removal_of_the_limit_of_its_tunnel() {
 fn made_up_tombstones_of_a_client_are_not_taken() {
     let network = network();
     let mut have = signed(&network, 10);
-    let may = |r: &Record| signed::may_sign(&network, id(1), r);
+    let may = |r: &Record| signed::may_sign(&network, id(1), r, false);
     let mut flood = Records::default();
     for n in 0..20u16 {
         let mut bytes = [7u8; 32];
@@ -903,7 +1028,7 @@ fn many_sites_removed_at_once_keep_all_their_tombstones() {
     assert_eq!(takes(&records), [""; 0]);
     // b passes it on.
     let mut passed_on = stored.clone();
-    let may = |r: &Record| signed::may_sign(&new, id(2), r);
+    let may = |r: &Record| signed::may_sign(&new, id(2), r, false);
     assert!(passed_on.take(&records, &new, &Names::default(), 11, may));
     passed_on.settle(&new);
     assert_eq!(takes(&passed_on), [""; 0]);
@@ -928,4 +1053,125 @@ fn many_sites_removed_at_once_keep_all_their_tombstones() {
     }
     flood.settle(&new);
     assert_eq!(flood.len(), units(&new).len() + HISTORY_MAX);
+}
+
+/// A site removed so long ago that its tombstone left the history comes
+/// back only with a newer signature than the history let go: not with its
+/// old records. And a part signed here comes only with a newer number: the
+/// same number with another content is another state (one taken back).
+#[test]
+fn a_part_comes_back_only_with_a_newer_signature() {
+    let x = Site {
+        id: id(5),
+        uplink: Some(id(1)),
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    };
+    let mut with_x = network();
+    with_x.sites.push(x.clone());
+    let old = signed(&with_x, 10);
+    // x is removed at 11, then many others: its tombstone goes.
+    let mut now = network();
+    now.revision = 11 + HISTORY as u64;
+    let mut stored = signed(&network(), 10);
+    stored.insert(sign(&now, Unit::Site(id(5)), 11, 1));
+    for (seq, n) in (12..).zip(0..HISTORY as u16) {
+        let mut bytes = [7u8; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        stored.insert(sign(&now, Unit::Site(SiteId::from_bytes(bytes)), seq, 1));
+    }
+    let pruned = stored.settle(&now);
+    assert_eq!(pruned, 11);
+    assert!(stored.get(&Unit::Site(id(5))).is_none(), "pruned");
+    // x again, as it was, with its old records.
+    let mut again = now.clone();
+    again.revision += 1;
+    again.sites.push(x);
+    let mut received = stored.clone();
+    for unit in Unit::of_site(id(5)) {
+        received.insert(old.get(&unit).unwrap().clone());
+    }
+    let back = |received: &Records| {
+        check(&Change {
+            pruned,
+            ..change(&now, &again, received, &stored, 2)
+        })
+    };
+    let found = back(&received);
+    assert_eq!(found.problems.len(), 5, "{:?}", found.problems);
+    // Added anew, it is signed anew.
+    for unit in Unit::of_site(id(5)) {
+        received.insert(sign(&again, unit, again.revision, 1));
+    }
+    let found = back(&received);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // c's tunnel, signed here (a) at 11; the network with another state
+    // at 11.
+    let base = network();
+    let mut offline = base.clone();
+    offline.revision = 11;
+    offline.site_mut(id(3)).unwrap().online = false;
+    let mut here = signed(&base, 10);
+    here.insert(sign(&offline, Unit::Tunnel(id(3)), 11, 1));
+    let mut other = base.clone();
+    other.revision = 12;
+    other.site_mut(id(3)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
+    let mut received = here.clone();
+    received.insert(sign(&other, Unit::Tunnel(id(3)), 11, 1));
+    let found = check(&change(&offline, &other, &received, &here, 1));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    // A newer number: taken.
+    received.insert(sign(&other, Unit::Tunnel(id(3)), 12, 1));
+    let found = check(&change(&offline, &other, &received, &here, 1));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
+/// A site whose own state of the network is not signed (an old copy of
+/// `network.toml` put back by hand, without the settings of the network)
+/// takes the network of a server or its uplink as it is, its settings too;
+/// not from a client that passes on a change.
+#[test]
+fn an_old_copy_put_back_takes_the_network_with_its_settings() {
+    let mut network = network();
+    network.revision = 11;
+    network.mss = Some(1300);
+    network.commit_timeout = std::time::Duration::from_secs(90);
+    let received = signed(&network, 11);
+    let mut copy = crate::config::Network::new(VlanSet::from_range(10, 50));
+    copy.sites = network.sites.clone();
+    copy.set_tunnel_limit(id(1), id(2), Some(VlanSet::from_range(10, 20)));
+    let stored = signed(&network, 11);
+    let found = check(&change(&copy, &network, &received, &stored, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let passed_on = check(&Change {
+        relayed: true,
+        ..change(&copy, &network, &received, &stored, 4)
+    });
+    assert!(!passed_on.problems.is_empty());
+}
+
+/// Two servers change one part from the same revision and sign it with the
+/// same number; the one that merges both keeps the other's. A third server
+/// that took the first takes the merged network: the same number, signed
+/// elsewhere, is no state it signed and took back.
+#[test]
+fn a_merge_of_two_changes_with_the_same_number_is_taken_elsewhere() {
+    let base = network();
+    let mut by_a = base.clone();
+    by_a.revision = 11;
+    by_a.site_mut(id(4)).unwrap().online = false;
+    let mut by_b = base.clone();
+    by_b.revision = 11;
+    by_b.site_mut(id(4)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
+    // d took a's change.
+    let mut here = signed(&base, 10);
+    here.insert(sign(&by_a, Unit::Tunnel(id(4)), 11, 1));
+    let mut merged = by_b.clone();
+    merged.revision = 12;
+    let mut received = here.clone();
+    received.insert(sign(&by_b, Unit::Tunnel(id(4)), 11, 2));
+    let found = check(&change(&by_a, &merged, &received, &here, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // Where this site signed that number for another state: not newer.
+    let found = check(&change(&by_a, &merged, &received, &here, 1));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }

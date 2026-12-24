@@ -1,6 +1,6 @@
 use crate::config::{
     Changes, ConfigFile, Diagnostic, Loaded, Network, Severity, check, fingerprint, has_errors,
-    load, parse_network, render_local, render_network,
+    ifname_error, load, parse_network, render_local, render_network,
 };
 
 const EXAMPLE_NETWORK: &str = include_str!("../testdata/network-v1.toml");
@@ -97,17 +97,28 @@ fn render_roundtrip_is_identical() {
 
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
-    use crate::config::{ConntrackSkip, Priority, RpsMode, Shape, Storm};
+    use crate::config::{
+        ConntrackSkip, LoopLimit, LoopReturn, PathGuard, Priority, RelayMacCheck, RelayShare,
+        RpsMode, Shape, Storm, UserGuard,
+    };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
         .unwrap()
         .local;
     // The defaults are not written.
     let text = render_local(&local, Some(&network));
-    assert!(
-        !text.contains("rps_") && !text.contains("skip_conntrack") && !text.contains("shape"),
-        "{text}"
-    );
+    for key in [
+        "rps_",
+        "skip_conntrack",
+        "shape",
+        "loop_guard",
+        "user_guard",
+        "pmtu_guard",
+        "relay_share",
+        "relay_mac_check",
+    ] {
+        assert!(!text.contains(key), "{key} in {text}");
+    }
     assert_eq!(
         [local.rps_transport, local.rps_trunk, local.rps_tunnel],
         [RpsMode::Auto; 3]
@@ -126,6 +137,12 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.shape = Shape::Rate(1_500_000_000);
     local.storm = Storm::Limit(1000);
     local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
+    local.loop_guard = LoopLimit::Rate(300);
+    local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
+    local.user_guard = UserGuard::Off;
+    local.pmtu_guard = PathGuard::Off;
+    local.relay_share = RelayShare::Count(4000);
+    local.relay_mac_check = RelayMacCheck::Off;
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
@@ -136,6 +153,12 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "shape = \"1.5gbit\"",
         "storm = 1000\n",
         "[storm_vlans]\n20 = 5000\n40 = \"off\"\n",
+        "loop_guard = 300\n",
+        "loop_guard_return = \"1h30m\"\n",
+        "user_guard = \"off\"\n",
+        "pmtu_guard = \"off\"\n",
+        "relay_share = 4000\n",
+        "relay_mac_check = \"off\"\n",
         "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
@@ -170,7 +193,34 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     let quoted = format!("{EXAMPLE_LOCAL}storm = \"50\"\n");
     let parsed = crate::config::parse_local(&quoted, Some(&network)).unwrap();
     assert_eq!(parsed.local.storm, Storm::Limit(50));
+    let off = format!("{EXAMPLE_LOCAL}loop_guard = \"off\"\nloop_guard_return = \"never\"\n");
+    let parsed = crate::config::parse_local(&off, Some(&network)).unwrap();
+    assert_eq!(
+        (parsed.local.loop_guard, parsed.local.loop_guard_return),
+        (LoopLimit::Off, LoopReturn::Never)
+    );
     for (wrong, says) in [
+        ("loop_guard = 0", "loop_guard: \"0\" is not auto, off or"),
+        (
+            "loop_guard_return = \"1s\"",
+            "loop_guard_return: \"1s\" is not auto, never or a time",
+        ),
+        (
+            "user_guard = \"auto\"",
+            "user_guard: \"auto\" is not on or off",
+        ),
+        (
+            "pmtu_guard = \"1280\"",
+            "pmtu_guard: \"1280\" is not on or off",
+        ),
+        (
+            "relay_share = 0",
+            "relay_share: \"0\" is not auto or connections",
+        ),
+        (
+            "relay_mac_check = \"auto\"",
+            "relay_mac_check: \"auto\" is not on or off",
+        ),
         ("storm = 0", "storm must be between 1 and 100000000, got 0"),
         (
             "storm = \"often\"",
@@ -648,6 +698,61 @@ fn trunk_is_checked() {
         "self = \"haus2\"\ntrunk = \"a-very-long-ifname\"\n",
     );
     assert!(err.message.contains("longer than 15"));
+}
+
+#[test]
+fn interface_names_have_safe_characters_only() {
+    for name in [
+        "eth0",
+        "enp3s0f1np1",
+        "enx02005e005301",
+        "eth0.100",
+        "br-lan",
+        "tun_home",
+        "wan@if2",
+        "He-ipv6",
+    ] {
+        assert_eq!(ifname_error(name), None, "{name}");
+    }
+    for name in [
+        "",
+        ".",
+        "..",
+        "a b",
+        "a/b",
+        "a:b",
+        "a\"b",
+        "a'b",
+        "a;b",
+        "{a}",
+        "a*",
+        "a$b",
+        "a\\b",
+        "a#b",
+        "a,b",
+        "ä0",
+        "a\n",
+        "a\u{1b}[2J",
+        "\u{1b}[2J and more than 15",
+    ] {
+        let msg = ifname_error(name).expect(name);
+        assert!(!msg.contains(char::is_control), "{msg:?}");
+    }
+    // That of an uplink comes with the network, from any site: none ends
+    // the name in the rules of the box.
+    let network = |uplink: &str| {
+        format!(
+            "[network]\nvlans = \"10-20\"\n\n[site.site1]\naddress = \"192.0.2.3\"\n\n[site.site2]\naddress = \"192.0.2.4\"\nserver = \"site1\"\nbreakout = {{ 20 = {{ uplink = '{uplink}' }} }}\n"
+        )
+    };
+    let local = "self = \"site2\"\ntrunk = \"ens19\"\n";
+    assert!(load(&network("wan@if2"), local).is_ok());
+    let err = single_error(&network("e\"accept;#"), local);
+    assert!(
+        err.message
+            .contains("uplink: \"e\\\"accept;#\" is not a valid interface name"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -127,7 +127,12 @@ services:
     environment:
       ROLE: site
       ROUTE6: "2001:db8:66::/64 via 2001:db8:60::fe"
-    sysctls: *ipv6
+    # (It forwards, as a box with a local breakout does: so it has the
+    # anycast address of each prefix too.)
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
     networks:
       ul6: { ipv6_address: "2001:db8:60::10" }
 

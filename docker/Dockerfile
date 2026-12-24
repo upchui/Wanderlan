@@ -1,9 +1,10 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # All builds and tests of wanderlan run in this file's stages:
 #   base      Rust toolchain, musl targets for amd64 and arm64, cargo-deb
 #   deps      the dependencies fetched; check-deps and build-deps compile them
 #   check     cargo fmt --check, cargo clippy -D warnings, cargo test
+#   deny      cargo-deny: the crates of Cargo.lock against deny.toml
 #   build     release build for TARGET plus .deb package (output in /out)
 #   artifacts the contents of /out only, for `docker build --output`; a
 #             build context "artifacts" (a directory with the .deb) takes
@@ -17,9 +18,11 @@
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
 #   repoe2e   repotest plus test tools, for two hosts with the example config
 
-ARG RUST_IMAGE=rust:1.99.1-trixie
-ARG DEBIAN_IMAGE=debian:trixie-slim
-ARG REPOTEST_BASE=debian:13
+# Each image is pinned to the digest of its index (one for all platforms);
+# the tag only names it. docs/development.md says how to update them.
+ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG REPOTEST_BASE=debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
 
 FROM ${RUST_IMAGE} AS base
 ARG CARGO_DEB_VERSION=3.8.0
@@ -54,9 +57,9 @@ RUN cargo clippy --workspace --all-targets --locked --offline \
 
 FROM deps AS check
 # Everything but what the checks neither compile nor read (.github, docker,
-# scripts, tests, CHANGELOG.md): a commit that changes only those finds the
-# checks in the cache.
-COPY --exclude=.github --exclude=docker --exclude=scripts --exclude=tests --exclude=CHANGELOG.md . .
+# scripts, tests, CHANGELOG.md, deny.toml): a commit that changes only those
+# finds the checks in the cache.
+COPY --exclude=.github --exclude=docker --exclude=scripts --exclude=tests --exclude=CHANGELOG.md --exclude=deny.toml . .
 # The cache of target/ is shared by every build on the box (also of other
 # worktrees, whose outputs may be newer than these sources): the sources of
 # the workspace are made newer than anything in it, so cargo compiles them
@@ -67,6 +70,16 @@ RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=lock
  && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked --offline -- -D warnings \
  && cargo test --workspace --locked --offline
+
+# cargo-deny for .github/workflows/audit.yml: advisories, licenses, bans and
+# sources of the crates in Cargo.lock, against deny.toml. It runs on the
+# repository mounted at /src (`docker run --rm -v "$PWD":/src wanderlan-deny
+# check`) and fetches the advisories then, not when the image is built.
+FROM base AS deny
+ARG CARGO_DENY_VERSION=0.22.3
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install --locked cargo-deny --version "${CARGO_DENY_VERSION}"
+ENTRYPOINT ["cargo", "deny", "--locked"]
 
 # Release build and .deb package. RUST_TARGET defaults to the musl target of
 # the platform being built; set it to cross-compile (e.g. arm64 on amd64).
@@ -204,14 +217,14 @@ RUN apt-get update \
 
 # Loads the kernel modules needed by the integration tests into the host
 # kernel (run privileged with /lib/modules mounted).
-FROM ubuntu:24.04 AS modloader
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS modloader
 RUN apt-get update && apt-get install -y --no-install-recommends kmod && rm -rf /var/lib/apt/lists/*
 ENTRYPOINT ["modprobe", "-a"]
 
 # Tools to build and sign the APT repository (apt-ftparchive, gpg).
 FROM ${DEBIAN_IMAGE} AS aptrepo
 RUN apt-get update \
- && apt-get install -y --no-install-recommends apt-utils gnupg gzip ca-certificates \
+ && apt-get install -y --no-install-recommends apt-utils gnupg gpgv gzip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # A fresh Debian/Ubuntu that installs wanderlan from the published APT
@@ -229,7 +242,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && echo 'APT::Get::Assume-Yes "true";' > /etc/apt/apt.conf.d/90assume-yes
 RUN echo "repotest ${CACHE_BUST}" \
- && curl -fsSL ${REPO_URL}/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/wanderlan.gpg \
+ && sudo sh -c 'set -e; dir=$(mktemp -d); trap "rm -rf $dir" EXIT; \
+      curl -fsSL '"${REPO_URL}"'/key.gpg -o $dir/key.asc; \
+      gpg --homedir $dir --batch --quiet --with-colons --show-keys $dir/key.asc | awk -F: " \
+        /^pub:/ {n++; p = 1; next} p && /^fpr:/ {f = \$10; p = 0} \
+        END {exit !(n == 1 && f == \"F6C400CF318BFD47E3A6B8A77BC2D7AE669982D4\")}"; \
+      gpg --dearmor <$dir/key.asc >$dir/key.gpg; \
+      install -m 644 $dir/key.gpg /usr/share/keyrings/wanderlan.gpg' \
  && echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] ${REPO_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list \
  && sudo apt update && sudo apt install wanderlan
 RUN wanderlan --version && wanderland --version \

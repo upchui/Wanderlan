@@ -57,7 +57,14 @@ fn read(path: &Path, boot: &str) -> Record {
         return fresh;
     };
     match serde_json::from_str::<Record>(&text) {
-        Ok(record) if record.boot_id == boot => record,
+        // Only names of interfaces: older versions wrote the record
+        // writable by the group.
+        Ok(mut record) if record.boot_id == boot => {
+            record
+                .added
+                .retain(|name, _| crate::config::ifname_error(name).is_none());
+            record
+        }
         Ok(_) => fresh,
         Err(e) => {
             tracing::debug!("{}: {e}", path.display());
@@ -78,11 +85,9 @@ fn write(path: &Path, record: &Record) {
         }
         return;
     }
-    let tmp = path.with_extension("new");
     let written = serde_json::to_string_pretty(record)
         .map_err(std::io::Error::other)
-        .and_then(|text| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|text| super::record::write(path, text.as_bytes()));
     if let Err(e) = written {
         tracing::debug!("Cannot write {}: {e}", path.display());
     }

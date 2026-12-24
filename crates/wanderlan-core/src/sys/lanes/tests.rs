@@ -118,7 +118,7 @@ fn tunnels(n: u16, lanes: u8) -> Steer {
 /// The program of a network's WireGuard device with that steering, or why
 /// its jumps do not reach.
 fn steering_of(steer: Steer, access: Access) -> Result<Vec<Insn>, String> {
-    assembled(steer, access).try_finish()
+    assembled(steer, access).finish()
 }
 
 fn assembled(steer: Steer, access: Access) -> Asm {
@@ -146,7 +146,7 @@ fn the_steering_has_room_for_many_tunnels() {
     // (Twenty more have room only with steps on the way of the jumps.)
     let more = || assembled(tunnels(70, 16), Access::Helper);
     assert!(more().without_steps().is_err());
-    assert!(more().try_finish().is_ok());
+    assert!(more().finish().is_ok());
 }
 
 #[test]
@@ -613,7 +613,8 @@ mod in_kernel {
                         (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
                         (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let load = || crate::sys::bpf::load(&insns, "test_lanes").unwrap();
                 let fd = restricted(load);
                 (access, fd)
@@ -1016,13 +1017,13 @@ mod in_kernel {
         a.call(SET_HASH);
         a.bind(ok);
         a.mov(R1, R6);
-        let mut insns = a.finish();
+        let mut insns = a.finish().unwrap();
         let rest = program(&spec);
         insns.extend(rest.into_iter().skip(1));
         if redirects {
             let mut a = Asm::default();
             a.mov(R0, R1);
-            let ifindex = a.finish()[0];
+            let ifindex = a.finish().unwrap()[0];
             for i in insns
                 .iter_mut()
                 .filter(|i| i.code == JMP | CALL && i.imm == REDIRECT)
@@ -1037,7 +1038,8 @@ mod in_kernel {
                 (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
                 (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
             ],
-        );
+        )
+        .unwrap();
         let load = || crate::sys::bpf::load(&insns, "test_steer").unwrap();
         restricted(load)
     }
@@ -1072,7 +1074,8 @@ mod in_kernel {
                         (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
                         (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let loaded = restricted(|| crate::sys::bpf::load_stats(&insns, "test_steer"));
                 match loaded {
                     Ok((_, log)) => eprintln!("{n} tunnels, {lanes} lanes, {access:?}: {log}"),

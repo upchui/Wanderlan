@@ -79,8 +79,16 @@
   network with its key and its signatures. The first two characters of the
   code go in the clear and choose the invitation (a site may have several
   open ones); the exchange runs over the whole code, and the 40 bits beyond
-  those two are plenty with one guess per attempt and 5 wrong codes per
-  minute and address.
+  those two are plenty with one guess per attempt and 5 attempts per
+  minute and address (an IPv6 /64; 20 per IPv6 /48) that do not prove the
+  code, each counted from its start. A longer code would not make a
+  recorded join safer: the key hangs on a secret of each box that never
+  leaves it, so with the recording even the right code looks like any
+  other, and nothing can be tried out later. What a code needs is a short
+  life, not more characters. It works once, for a day unless the invitation
+  says otherwise; until then whoever has it can join in place of the box it
+  is meant for, so send it as you would send a password, and delete an
+  invitation you no longer need (`wanderlan invite delete <code>`).
 * <a id="one-family-per-network"></a>**One address family per network.** A site has one
   address in the transport network, IPv4 or IPv6, and both ends of every
   tunnel must have the same family: the servers share one, and the
@@ -285,20 +293,23 @@
   veth pair per VLAN. Making it (`unshare(CLONE_NEWNET)`) needs
   `CAP_SYS_ADMIN`, and under the unit's read-only `/proc/sys`
   (`ProtectKernelTunables=yes`, which stays) its settings need a `proc`
-  of its own in a mount namespace of its own. So the unit grants
+  of its own in a mount namespace of its own. Once they are made, that
+  `proc` is made read-only (or taken away where a remount is refused;
+  where neither works, the relay stays off): every thread of the daemon
+  reaches the mounts of that thread. So the unit grants
   `CAP_SYS_ADMIN` beside `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_BPF`,
-  allows those two namespaces (`RestrictNamespaces=net mnt`) and the call
-  `mount`; the daemon makes the namespace first of all, in a thread of its
-  own, before any other thread, and then that thread and the main one
-  drop the capability for good (effective, permitted, inheritable, and so
-  ambient); every thread made afterwards has none of it. It drops it also
-  where the relay is off or cannot run, and a daemon that cannot drop it
-  does not run. `NoNewPrivileges=yes` keeps a program the daemon runs
-  (`nft`) from getting it back from the bounding set. The systemd test
-  checks the effective and permitted sets of every thread of the running
-  daemon for it, as for `CAP_PERFMON`. A unit or drop-in that does not
-  grant it (a container, `RestrictNamespaces=yes`) keeps the relay off:
-  it says why, and everything else runs as before.
+  allows those two namespaces (`RestrictNamespaces=net mnt`) and the calls
+  `mount` and `umount2`; the daemon makes the namespace first of all, in a
+  thread of its own, before any other thread, and then that thread and the
+  main one drop the capability for good (effective, permitted,
+  inheritable, and so ambient); every thread made afterwards has none of
+  it. It drops it also where the relay is off or cannot run, and a daemon
+  that cannot drop it does not run. `NoNewPrivileges=yes` keeps a program
+  the daemon runs (`nft`) from getting it back from the bounding set. The
+  systemd test checks the effective and permitted sets of every thread of
+  the running daemon for it, as for `CAP_PERFMON`. A unit or drop-in that
+  does not grant it (a container, `RestrictNamespaces=yes`) keeps the
+  relay off: it says why, and everything else runs as before.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
   uplink, the filters of its router), UPnP/NAT-PMP (port forwardings) and

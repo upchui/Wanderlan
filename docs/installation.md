@@ -8,6 +8,13 @@ the README, and the commands that add the APT repository and install the
 package under [Installation](../README.md#installation). This page has the
 details.
 
+The repository is signed with the key
+`F6C4 00CF 318B FD47 E3A6  B8A7 7BC2 D7AE 6699 82D4`; the commands of the
+README install it only after checking that fingerprint. A box set up with
+the commands of an earlier README (`gpg --dearmor` without a check) is fine
+where `gpg --show-keys /usr/share/keyrings/wanderlan.gpg` shows exactly
+that key; otherwise run the first command of the README again.
+
 ## Older kernels
 
 wanderlan needs **Linux 6.6 or later**; what counts is the kernel that runs
@@ -229,6 +236,19 @@ To keep access local, set `allow_from` to the VLAN subnet before updating.
 Include any additional sources you want to keep, for both address families.
 Existing `allow` and `allow_from` restrictions still apply.
 
+**Before upgrading to 1.5.2**, note the sites added by hand whose key nobody
+confirmed: they get no tunnel until you run `wanderlan online <site>
+--identity <key>` once (`wanderlan status` names them and shows the key).
+Update the servers first. Monitoring that probes the inner addresses has to
+run as root from then on.
+
+**Back to 1.5.1 or older**. Before downgrading, reset the settings of the
+guards on each box that has them: `wanderlan settings loop-guard default
+--confirm`, and the same for `loop-guard-return`, `user-guard`, `pmtu-guard`,
+`relay-share` and `relay-mac-check`. Older versions reject the new keys. A
+daemon that stops cleanly takes its new nftables chains with it; after a crash
+or a kill, run `wanderland --cleanup` before the older version starts.
+
 **Back to 1.5.0 or older**. Before downgrading, remove the box-wide
 `lanes` entry with `wanderlan settings lanes default --confirm`. For each
 tunnel with explicit `"auto"` or more than four lanes, use
@@ -283,7 +303,12 @@ The group reads the directories the daemon makes, but does not write them
 (0750, also those an older version made with the write permission of the
 group), nor the files of its state in `/var/lib/wanderlan` (0640), and the
 daemon follows no symbolic link when it reads its files: a member of the
-group does not get it to copy a file of root's. A symbolic link where a
+group does not get it to copy a file of root's. What the daemon recorded
+about the box (sysctls, RPS, the TCP congestion control, qdiscs) is put back
+only where the record holds values of the kind wanderlan sets. Other users
+of the box, in the group or not, do not reach the tunnels: only root sends
+to their inner addresses and binds the ports of wanderlan (a monitoring
+agent that probes the inner addresses runs as root). A symbolic link where a
 directory of a network belongs leaves that network out; `wanderlan status`
 names it.
 
@@ -337,10 +362,12 @@ the current network from its server, a server from the other servers.
 
 **Total loss of the server.** Has the network another server, a backup of
 the lost one restored on a new box takes the current network from it.
-Was it the only server, the backup counts: its clients have newer
-revisions, the restored server counts its revision on past theirs, and
-they take over the state of the backup. What was changed after the backup
-is lost and has to be made again. Without a backup the clients join a new
+Was it the only server, the backup counts, and its clients take over its
+state by themselves. A client whose own entry was changed after the backup
+sends that change again; the server takes it where the client is at most 64
+revisions ahead, else it refuses it (the log of both says so) and the client
+goes back to the state of the backup too. Everything else that was changed
+after the backup is lost and has to be made again. Without a backup the clients join a new
 network: `wanderlan new` on the new box, then `wanderlan reset` and
 `wanderlan join` with an invitation of it on every client.
 

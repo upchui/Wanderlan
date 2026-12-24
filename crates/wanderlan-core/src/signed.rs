@@ -843,7 +843,11 @@ impl Records {
     /// network has units and history: a text full of made-up records costs
     /// nothing. The same signature with the name of the network (one of
     /// `names`) wins over the one without, whoever signed it: this site
-    /// has that one. Returns true if anything changed.
+    /// has that one. A valid record gives way only to one of the same
+    /// signer or of a site of the network: the rights take a key that no
+    /// site has for a server, its record fills a part without a valid one
+    /// at most (one of a server removed since). Returns true if anything
+    /// changed.
     pub fn take(
         &mut self,
         received: &Records,
@@ -889,7 +893,12 @@ impl Records {
             let wins = match self.0.get(&record.unit) {
                 None => true,
                 Some(have) if have.same(record) => record.says_more(have, network, names),
-                Some(have) => !have.verifies(network) || record.beats(have),
+                Some(have) => {
+                    !have.verifies(network)
+                        || (record.beats(have)
+                            && (record.signer == have.signer
+                                || network.site(record.signer).is_some()))
+                }
             };
             if wins {
                 self.insert(record.clone());
@@ -944,8 +953,10 @@ impl Records {
     /// Keeps the records of the units of `network` and the history (the
     /// tombstones and identity changes that hold for it, the newest
     /// [`HISTORY`] with all of the same change).
-    /// None is numbered after the revision of `network`.
-    pub fn settle(&mut self, network: &Network) {
+    /// None is numbered after the revision of `network`. Returns the
+    /// highest number of the history it let go (0 for none): a part it
+    /// tells of comes back only signed anew (see [`Change::pruned`]).
+    pub fn settle(&mut self, network: &Network) -> u64 {
         let present: BTreeSet<Unit> = units(network).into_iter().collect();
         let mut history: Vec<(u64, Unit)> = Vec::new();
         self.0.retain(|unit, record| {
@@ -967,18 +978,20 @@ impl Records {
             }
             keep
         });
-        if history.len() > HISTORY {
-            history.sort();
-            // All with the number of the oldest that stays: others take the
-            // change that removed them only with every one.
-            let (oldest, _) = history[history.len() - HISTORY];
-            let gone = history
-                .partition_point(|(seq, _)| *seq < oldest)
-                .max(history.len().saturating_sub(HISTORY_MAX));
-            for (_, unit) in &history[..gone] {
-                self.0.remove(unit);
-            }
+        if history.len() <= HISTORY {
+            return 0;
         }
+        history.sort();
+        // All with the number of the oldest that stays: others take the
+        // change that removed them only with every one.
+        let (oldest, _) = history[history.len() - HISTORY];
+        let gone = history
+            .partition_point(|(seq, _)| *seq < oldest)
+            .max(history.len().saturating_sub(HISTORY_MAX));
+        for (_, unit) in &history[..gone] {
+            self.0.remove(unit);
+        }
+        history[..gone].last().map_or(0, |(seq, _)| *seq)
     }
 
     /// What the client `client` gets with its view `view`: the records of
@@ -1040,10 +1053,18 @@ fn uplinks_word(network: &Network, me: SiteId, unit: &Unit) -> bool {
 
 /// True if this site (`me`) takes `record` for a unit of `network` that did
 /// not change: a site that may sign it signed it, or one a client takes on
-/// trust ([`on_trust`]).
-pub fn may_sign(network: &Network, me: SiteId, record: &Record) -> bool {
+/// trust from its uplink (`uplink`: the record came from there, see
+/// [`on_trust`]).
+pub fn may_sign(network: &Network, me: SiteId, record: &Record, uplink: bool) -> bool {
     policy::authorized(network, network, &record.unit, record.signer)
-        || on_trust(network, me, &record.unit, record.signer)
+        || (uplink && on_trust(network, me, &record.unit, record.signer))
+}
+
+/// True unless `unit` is the network and its settings besides the VLANs
+/// differ from `old` to `new`: nobody changes those
+/// ([`policy::same_settings`]).
+fn keeps_settings(old: &Network, new: &Network, unit: &Unit) -> bool {
+    *unit != Unit::Network || policy::same_settings(old, new)
 }
 
 /// True if `network` is another one than that of `records` (what a site,
@@ -1223,19 +1244,32 @@ pub struct Change<'a> {
     /// that has one of them (from [`NAMED_FROM`] on); `None`: one without
     /// counts too.
     pub names: Option<&'a Names>,
+    /// The highest number of the history this site let go
+    /// ([`Records::settle`], 0 for none): a part it adds anew counts only
+    /// numbered after it, not with the records it had before its removal.
+    pub pruned: u64,
 }
 
 impl Change<'_> {
+    /// True if `unit` is the word of the uplink of this site (`me` in
+    /// `base`, see [`uplinks_word`]) in this change: in a network its uplink
+    /// gives it, not in the change of a client below it that it passes on,
+    /// and never where the settings of `[network]` besides its VLANs change
+    /// (nobody changes those).
+    fn uplinks_word(&self, base: &Network, me: SiteId, unit: &Unit) -> bool {
+        !self.relayed && keeps_settings(base, self.new, unit) && uplinks_word(base, me, unit)
+    }
+
     /// The servers whose names of the network `record`, the signature of a
     /// change, lacks; empty if it counts without or has one of them. `base`
     /// is the network this site has, `me` this site in it.
     ///
     /// It counts without where this site has it already, where its unit is
-    /// its uplink's word anyway ([`on_trust`]), and where the server of its
-    /// signer gave the network no name: it runs an older version, or this
-    /// site never reached it (nothing it could tell a signature of another
-    /// network by). Of a signer that another server had before, both must
-    /// have given one.
+    /// its uplink's word anyway ([`Self::uplinks_word`]), and where the
+    /// server of its signer gave the network no name: it runs an older
+    /// version, or this site never reached it (nothing it could tell a
+    /// signature of another network by). Of a signer that another server
+    /// had before, both must have given one.
     fn lacks_name(&self, record: &Record, base: &Network, me: SiteId) -> BTreeSet<SiteId> {
         let none = BTreeSet::new();
         let Some(names) = self.names else {
@@ -1245,7 +1279,7 @@ impl Change<'_> {
         if here
             .iter()
             .any(|records| records.get(&record.unit).is_some_and(|r| r.same(record)))
-            || uplinks_word(base, me, &record.unit)
+            || self.uplinks_word(base, me, &record.unit)
         {
             return none;
         }
@@ -1499,14 +1533,47 @@ pub fn check(c: &Change<'_>) -> Checked {
             ));
             continue;
         }
+        // Numbered as what this site (or a site below it) signed, for
+        // another state (one taken back since), or, at a server (which sees
+        // every site), no later than the history it let go for a part added
+        // anew (its records before it was removed): not newer. Two changes
+        // of other sites with the same number are no such state: a merge
+        // keeps one of them.
+        let same_number = floor.is_none()
+            && have > 0
+            && record.seq == have
+            && stored.is_some_and(|r| !r.same(record) && mine(r.signer));
+        let let_go =
+            up_base.is_none() && stored.is_none() && before.is_none() && record.seq <= c.pruned;
+        if same_number || let_go {
+            out.problems.push(format!(
+                "{} is signed with a number that is not newer than here (number {}, here {})",
+                what(),
+                record.seq,
+                if let_go { c.pruned } else { have }
+            ));
+            continue;
+        }
         // Judged by the rights in the network this site has where its own
         // state of the unit is signed; else (a file put back by hand, a
-        // change of an older version taken over) also by those in the new.
+        // change of an older version taken over) also by those in the new:
+        // its server or uplink gives it the network as it is, the settings
+        // of `[network]` too, but no client below changes those (nobody
+        // does). On trust only what its uplink gives a client
+        // (see `Change::uplinks_word`). A key that no site has (the rights
+        // take it for a server) changes nothing else.
         let signed_here = stored.is_some_and(|r| r.verifies(old));
+        let known = base.site(record.signer).is_some() || new.site(record.signer).is_some();
+        let trusted = c.uplinks_word(&base, me_now, &unit)
+            && new.site(record.signer).is_none()
+            && on_trust(&base, me_now, &unit, record.signer);
         let allowed = earlier == Some(record)
-            || policy::authorized(&base, new, &unit, record.signer)
-            || (!signed_here && policy::authorized(new, new, &unit, record.signer))
-            || (new.site(record.signer).is_none() && on_trust(&base, me_now, &unit, record.signer));
+            || (known && policy::authorized(&base, new, &unit, record.signer))
+            || (!signed_here
+                && new.site(record.signer).is_some()
+                && (!c.relayed || keeps_settings(&base, new, &unit))
+                && policy::authorized(new, new, &unit, record.signer))
+            || trusted;
         // Taken back by the uplink (or by what replaces this site's change):
         // what this site itself had before, with or without the name.
         let taken_back = back_ok

@@ -3056,12 +3056,16 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__online)
-            opts="-h --confirm --dry-run --timeout --socket --net --help"
+            opts="-h --identity --confirm --dry-run --timeout --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --identity)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --timeout)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3312,7 +3316,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__settings)
-            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath breakout-check-mode breakout-check-outage tcp-congestion bridge storm storm-vlan priority tunnel-mode tunnel-address loss-budget relay-queue lanes lanes-min lanes-max lanes-start lanes-cpu lanes-retest lanes-gain"
+            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath breakout-check-mode breakout-check-outage tcp-congestion bridge storm storm-vlan loop-guard loop-guard-return user-guard pmtu-guard relay-share relay-mac-check priority tunnel-mode tunnel-address loss-budget relay-queue lanes lanes-min lanes-max lanes-start lanes-cpu lanes-retest lanes-gain"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3360,7 +3364,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__site__subcmd__add)
-            opts="-h --server --vlans --plain --confirm --dry-run --timeout --socket --net --help"
+            opts="-h --server --vlans --plain --identity --confirm --dry-run --timeout --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3371,6 +3375,10 @@ _wanderlan() {
                     return 0
                     ;;
                 --vlans)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --identity)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

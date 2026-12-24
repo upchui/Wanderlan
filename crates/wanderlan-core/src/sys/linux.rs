@@ -289,8 +289,14 @@ impl LearnOps for LinuxSystem {
     async fn set_learn(&self, table: &LearnTable) -> SysResult<()> {
         self.learn.set_learn(table).await
     }
+    async fn set_pmtu(&self, table: &LearnTable) -> SysResult<()> {
+        self.learn.set_pmtu(table).await
+    }
     async fn delete_learn(&self) -> SysResult<()> {
         self.learn.delete_learn().await
+    }
+    async fn pmtu_drops(&self) -> SysResult<super::nft_ip::PmtuDrops> {
+        super::nft_ip::pmtu_drops().await
     }
     async fn learned(&self) -> SysResult<Vec<Seen>> {
         self.net.learned()

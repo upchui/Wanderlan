@@ -66,6 +66,13 @@ const WITHDRAW_MAX: Duration = Duration::from_secs(30);
 /// After a withdrawal that left something, the next try.
 const WITHDRAW_RETRY: Duration = Duration::from_secs(60);
 
+/// The highest limit of the path manager a kernel takes
+/// (`MPTCP_PM_ADDR_MAX` from [`relay::JOINS_KERNEL`] on).
+const MAX_PM_LIMIT: u32 = 64;
+/// The longest time of [`MptcpSysctl`] the kernel can hold, in seconds (as
+/// jiffies in an `int`, at 1000 a second).
+const MAX_TIMEOUT_SECS: u32 = i32::MAX as u32 / 1000;
+
 /// What the relay added to the path manager.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -91,13 +98,46 @@ pub struct Record {
 impl Record {
     fn load(path: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
-        match serde_json::from_str(&text) {
-            Ok(r) => Some(r),
+        match serde_json::from_str::<Self>(&text) {
+            Ok(r) => {
+                let checked = r.checked();
+                if checked != r {
+                    warn!(
+                        "Lane relay: {}: values the relay never writes, ignored",
+                        path.display()
+                    );
+                }
+                Some(checked)
+            }
             Err(e) => {
                 // (What it named is unknown: the cleanup without a record.)
                 warn!("Lane relay: {}: {e}", path.display());
                 None
             }
+        }
+    }
+
+    /// Only what the relay writes: limits the kernel takes
+    /// ([`MAX_PM_LIMIT`]), times it can hold ([`MAX_TIMEOUT_SECS`]), and
+    /// endpoints at an inner address and a port of the legs (as
+    /// [`sweep`] takes them). Older versions wrote the record writable by
+    /// the group.
+    fn checked(&self) -> Self {
+        let limits = |l: Option<PmLimits>| {
+            l.filter(|l| l.add_addr_accepted <= MAX_PM_LIMIT && l.subflows <= MAX_PM_LIMIT)
+        };
+        let time = |t: Option<u32>| t.filter(|t| *t <= MAX_TIMEOUT_SECS);
+        Self {
+            limits: limits(self.limits),
+            raised: limits(self.raised),
+            add_addr_timeout: time(self.add_addr_timeout),
+            blackhole_timeout: time(self.blackhole_timeout),
+            endpoints: self
+                .endpoints
+                .iter()
+                .filter(|(addr, port)| relay::in_inner_net(*addr) && PORTS[1..].contains(port))
+                .copied()
+                .collect(),
         }
     }
 
@@ -263,6 +303,15 @@ impl Setup {
         }
         self.applied = want;
         self.checked = complete.then(Instant::now);
+    }
+
+    /// The next [`Self::apply`] compares with the kernel whatever it
+    /// compared last, and writes the guards anew where `anew`.
+    pub fn look_again(&mut self, anew: bool) {
+        self.checked = None;
+        if anew {
+            self.nft = None;
+        }
     }
 
     /// This box announced its ports, and a leg has a lane there still (as
@@ -448,16 +497,21 @@ impl Setup {
     /// table is there).
     async fn guards(&mut self, own: Ipv4Addr, guards: &Guards) -> Result<(), String> {
         let clients = &guards.clients_of;
-        let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
-            // (The reconcile makes the table; the next check puts them.)
+        let there = nft_ip::relay_chains().await.map_err(|e| e.to_string())?;
+        let Some(chains) = there.filter(|t| t.led).map(|t| t.chains) else {
+            // (The reconcile makes the table with the chains and the rules
+            // that lead there; the next check puts them.)
             self.nft = None;
             return Err("the table ip wanderlan is not there yet".into());
         };
-        let complete = if clients.is_empty() {
-            chains.len() == 2 && !chains.contains(relay::NFT_CHAINS[2])
-        } else {
-            chains.len() == 3
-        };
+        // (The base chains of an older version go with the first write.)
+        let wanted: BTreeSet<&str> = relay::NFT_CHAINS.into();
+        let complete = chains.iter().map(String::as_str).eq(wanted);
+        let older: BTreeSet<String> = chains
+            .iter()
+            .filter(|c| relay::NFT_CHAINS_OLD.contains(&c.as_str()))
+            .cloned()
+            .collect();
         let reject = !self.drop_joins;
         // (Read anew at every comparison: a box that starts sending a
         // cookie for every SYN gets the timestamps back on its new legs.)
@@ -483,7 +537,8 @@ impl Setup {
         }
         let mut first: Option<String> = None;
         for (rejects, strips) in tries {
-            let script = relay::nft_script(own, guards, rejects, strips);
+            let script =
+                relay::nft_delete_script(&older) + &relay::nft_script(own, guards, rejects, strips);
             match nft_ip::apply_relay(what, &script).await {
                 Ok(()) => {
                     let why = first.unwrap_or_default();
@@ -711,11 +766,10 @@ async fn remove_routing(net: &Netlink) -> Result<(), String> {
     Ok(())
 }
 
-/// The relay's chains out of `ip wanderlan`.
+/// The relay's rules out of `ip wanderlan`.
 async fn remove_guards() -> Result<(), String> {
-    let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
-        return Ok(());
-    };
+    let there = nft_ip::relay_chains().await.map_err(|e| e.to_string())?;
+    let chains = there.unwrap_or_default().chains;
     if chains.is_empty() {
         return Ok(());
     }
@@ -859,6 +913,54 @@ pub async fn cleanup(net: &Netlink, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_of_the_relay_keeps_only_what_the_relay_writes() {
+        let path =
+            std::env::temp_dir().join(format!("wl-relay-record-{}.json", std::process::id()));
+        let inner = Ipv4Addr::new(240, 0, 0, 1);
+        let limits = |add_addr_accepted, subflows| PmLimits {
+            add_addr_accepted,
+            subflows,
+        };
+        // All it has of legs with the most lanes.
+        let before = limits(8, 2);
+        let most = wanderlan_core::lanes::LANES_MAX;
+        let record = Record {
+            limits: Some(before),
+            raised: Some(raised(before, relay::limits(most))),
+            add_addr_timeout: Some(120),
+            blackhole_timeout: Some(3600),
+            endpoints: announced(inner, most).into_iter().collect(),
+        };
+        std::fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(Record::load(&path), Some(record));
+        let tampered = Record {
+            limits: Some(limits(65, 2)),
+            raised: Some(limits(3, 65)),
+            add_addr_timeout: Some(u32::MAX),
+            blackhole_timeout: Some(0),
+            endpoints: [
+                (inner, PORTS[1]),
+                (inner, PORTS[0]),
+                (inner, 22),
+                (Ipv4Addr::new(192, 0, 2, 1), PORTS[1]),
+            ]
+            .into(),
+        };
+        std::fs::write(&path, serde_json::to_string(&tampered).unwrap()).unwrap();
+        assert_eq!(
+            Record::load(&path),
+            Some(Record {
+                limits: None,
+                raised: None,
+                add_addr_timeout: None,
+                blackhole_timeout: Some(0),
+                endpoints: [(inner, PORTS[1])].into(),
+            })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn the_limits_go_back_but_those_set_since() {

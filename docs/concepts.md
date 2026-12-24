@@ -100,7 +100,11 @@ seconds. The server sends a small test frame to the client's address at the
 tunnel port, from another port than the tunnel port: a packet that no NAT
 mapping and no firewall connection lets in unless the client is reachable
 from outside. It carries a tag of the tunnel's keys over the request, so
-nobody else can send it. If it arrives, both ends switch the tunnel to
+nobody else can send it. The server sends it only to the address where the
+client answered a probe of the server (its challenge), never where only a
+request came from (a copy of one may come from anywhere): after a start of
+the server a tunnel that does not run `direct` says `nat: not tested yet`
+until then, a moment. If it arrives, both ends switch the tunnel to
 `direct`; after two failed tests in a row they go back to `nat`, and the
 pause before the next test doubles (up to a day), so a NAT that only stays
 open while the client sends from the tunnel port cannot make it flap. Behind
@@ -286,6 +290,17 @@ any (the overview of the terminal UI too; `--json`: `mapped_drops` of the
 trunk, `null` where not known, as after a restart of the daemon until the
 program changes; see [MTU and MSS](how-it-works.md#mtu-and-mss)).
 
+A trunk port that carries tagged VLANs beside its untagged one has a
+program on its egress against VLAN hopping: a frame the bridge forwards
+that would leave untagged with an 802.1Q tag (or one of 0x9100) inside is
+dropped, else a sender in the untagged VLAN that puts two tags on a frame
+would reach the VLAN of the inner one on the next switch. One with an
+802.1ad tag inside leaves and is counted. `wanderlan status` and the
+overview say `Trunk ens19: 2 frames with an inner VLAN tag dropped (VLAN
+hopping)` where there were any
+(`--json`: `hop_drops` and `hop_seen` of the trunk), and the event log
+tells it once an hour per trunk while more come.
+
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
 its tunnels that comes back at its trunk. A small BPF program on the
@@ -382,10 +397,12 @@ their identities; no key travels over the network or is written to a file:
 
 Joins tell boxes apart the same way. The same box joins again (also from a
 new address). A box that was reset (`wanderlan reset` deletes the identity:
-it is a new box afterwards) takes over its old entry, with all its rules,
-only if the old box does not answer any more (a client through its server:
-once the network takes only signed changes, another server may not give
-it another key); a second box at the address
+it is a new box afterwards) takes over its old entry, with all its rules
+and the role of a server where it was one, only with an invitation that
+names that site (`wanderlan invite --name <site>`, nothing else: the entry
+keeps its rules) and only if the old box does not answer any more (a client
+through its server: once the network takes only signed changes, another
+server may not give it another key); a second box at the address
 of a site that is still running is refused. A box with the identity of a
 site that runs elsewhere (a cloned machine) is refused too: run `wanderlan
 reset` on it first. Identities are never edited by hand: a site written
@@ -398,18 +415,28 @@ the way, and its VNI tells boxes apart but does not stop someone who can
 see the traffic.
 
 A tunnel needs the identities of both sites: until a site knows that of a
-neighbour (a site no box has joined as yet, or right after the start of a
-site written by hand, until the sites have exchanged their identities)
-there is no tunnel between them, and the status says why; nor is the
-neighbour probed: it only gets a hello now and then, which proves nothing
-and tells the revision of the network (its own probes are answered). A
-site written by hand with its name takes the network from that neighbour
-with the identity the neighbour gives; the neighbour gives it to sites
-whose identity it knows, and to a site it knows only by its name when that
-one asks from its address with the key it claims (no site of the network
-has that key). So the claims of two sites written by hand reach each
-other. Sites of older versions without identities get no tunnel until
-they are updated (update all sites).
+neighbour (a site no box has joined as yet, a site added or written by
+hand without the key of its box) there is no tunnel between them, and the
+status says why; nor is the neighbour probed: it only gets a hello now and
+then, which proves nothing and tells the revision of the network (its own
+probes are answered). **No key is taken on trust.** A site added by hand
+gets the key of its box in one of two ways: given when it is added
+(`wanderlan site add <name> <address> --identity <key>`, or written in the
+file as its table name `[site."<key>"]`; it starts online), or confirmed
+later (`wanderlan online <site> --identity <key>`, or `o` in the terminal
+UI, which shows the key and asks; until then it stays offline). The box
+shows its identity with `wanderlan status`, also before it is configured.
+A site known by its name only proves the key it holds when this site asks
+it for its network; that key is shown in full (the log, `wanderlan
+status`, the details of the peer in the terminal UI) for a user to compare
+with the one its box shows, and the network of that site is taken only
+from the box that proves the confirmed key, never by itself. An edit (the
+files, `wanderlan apply`) gives no site a key; a box claims its own. A
+neighbour gives its network to sites whose identity it knows, and to a
+site it knows only by its name when that one asks from its address with
+the key it claims (no site of the network has that key). Sites of older
+versions without identities get no tunnel until they are updated (update
+all sites).
 
 ## Encryption
 

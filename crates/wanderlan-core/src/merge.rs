@@ -14,6 +14,10 @@
 //!   control port of an earlier one gets nothing (the kernel takes one VNI
 //!   per tunnel port, a socket takes a control port once). So with the
 //!   WireGuard port and the inner port of a network with encrypted tunnels.
+//! - **The inner addresses** (of a network's WireGuard device and of its
+//!   encrypted peers) are one network's: a later network whose own address
+//!   an earlier one has loses its device and its encrypted tunnels; one
+//!   with a peer at such an address loses the tunnel to that peer.
 //! - **A local breakout** is made by one network on the box at most. Its
 //!   port forwards leave the ports of the other networks alone: a later
 //!   network with a port one of them takes gets nothing, a forward of a
@@ -79,6 +83,14 @@ pub enum Lost {
         /// The network that does.
         owner: String,
     },
+    /// An inner address (this network's own, or a peer's) network `owner`
+    /// has on the box.
+    Inner {
+        /// The address.
+        address: std::net::Ipv4Addr,
+        /// The network that has it.
+        owner: String,
+    },
     /// A port forward (`forward`, its title): `port` is a port of network
     /// `owner`.
     Forward {
@@ -102,6 +114,7 @@ impl Lost {
             Self::Vlan { bridge, vid, .. } => (4, bridge.clone(), *vid),
             Self::Breakout { .. } => (5, String::new(), 0),
             Self::Forward { forward, port, .. } => (6, forward.clone(), *port),
+            Self::Inner { address, .. } => (7, address.to_string(), 0),
         }
     }
 }
@@ -143,6 +156,7 @@ pub fn describe(lost: &[Lost]) -> Vec<String> {
             } => out.push(format!(
                 "port forward {forward}: port {port} is a port of network \"{owner}\""
             )),
+            Lost::Inner { .. } => out.push(inner_taken(item)),
         }
     }
     for ((bridge, owner), vids) in vlans {
@@ -158,6 +172,16 @@ pub fn describe(lost: &[Lost]) -> Vec<String> {
         ));
     }
     out
+}
+
+/// [`Lost::Inner`] in a sentence (also a collision the status names).
+pub fn inner_taken(lost: &Lost) -> String {
+    match lost {
+        Lost::Inner { address, owner } => format!(
+            "inner address {address}: network \"{owner}\" has it on this box, so the tunnels with it are not built (a `wanderlan reset` and a new join of the site it belongs to gives it another)"
+        ),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Why the local breakouts of a network do not run on the box: network
@@ -183,6 +207,10 @@ pub struct Merged {
     pub segments: BTreeMap<String, BTreeMap<String, String>>,
     /// The network whose local breakouts the box runs.
     pub breaking_out: Option<String>,
+    /// The control, tunnel, WireGuard and inner ports ([`ports`]) of every
+    /// network that got its ports ([`Self::has_ports`]): `desired` has
+    /// those of the first one only.
+    pub ports: BTreeSet<u16>,
 }
 
 impl Merged {
@@ -238,6 +266,8 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         .map(|t| (t.name.clone(), first.0))
         .collect();
     let mut breakout_of: Option<&str> = (!first.1.breakout.is_empty()).then_some(first.0);
+    let mut inner_of: BTreeMap<std::net::Ipv4Addr, &str> =
+        inner_addresses(first.1).map(|a| (a, first.0)).collect();
     for (network, part) in rest {
         let mut lost = Vec::new();
         // A port of an earlier network, or one a forward of the breakout of
@@ -269,6 +299,39 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         }
         port_of.extend(ports(part).map(|p| (p, (*network, p == part.control_port))));
         let mut part = (*part).clone();
+        // The inner addresses of the earlier networks stay theirs.
+        let device_lost = part
+            .wireguard
+            .iter()
+            .find_map(|d| inner_of.get(&d.address).map(|o| (d.address, *o)));
+        if let Some((address, owner)) = device_lost {
+            lost.push(Lost::Inner {
+                address,
+                owner: owner.to_string(),
+            });
+        }
+        let mut inner_lost = BTreeSet::new();
+        for t in part.tunnels.iter().filter(|t| t.encap.wireguard) {
+            if device_lost.is_some() {
+                inner_lost.insert(t.name.clone());
+                continue;
+            }
+            let Some(std::net::SocketAddr::V4(remote)) = t.remote else {
+                continue;
+            };
+            if let Some(owner) = inner_of.get(remote.ip()) {
+                lost.push(Lost::Inner {
+                    address: *remote.ip(),
+                    owner: (*owner).to_string(),
+                });
+                inner_lost.insert(t.name.clone());
+            }
+        }
+        if device_lost.is_some() {
+            part.wireguard.clear();
+        }
+        drop_tunnels(&mut part, &inner_lost);
+        inner_of.extend(inner_addresses(&part).map(|a| (a, *network)));
         // Only the main port of the first network must be there: a missing
         // port of a later one leaves its segment out (not the box).
         for trunk in &mut part.trunks {
@@ -505,7 +568,24 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         bridges,
         segments: by_own,
         breaking_out: breakout_of.map(str::to_string),
+        ports: port_of.into_keys().collect(),
     })
+}
+
+/// The inner addresses a network has on the box: its own (on its WireGuard
+/// device) and those of its encrypted peers.
+fn inner_addresses(desired: &Desired) -> impl Iterator<Item = std::net::Ipv4Addr> + use<> {
+    let own: Vec<std::net::Ipv4Addr> = desired.wireguard.iter().map(|w| w.address).collect();
+    let peers: Vec<std::net::Ipv4Addr> = desired
+        .tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .filter_map(|t| match t.remote {
+            Some(std::net::SocketAddr::V4(r)) => Some(*r.ip()),
+            _ => None,
+        })
+        .collect();
+    own.into_iter().chain(peers)
 }
 
 /// The ports a network takes on the box: its control port and its tunnel

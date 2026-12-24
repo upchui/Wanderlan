@@ -20,7 +20,7 @@ mod status;
 mod sync;
 mod taken;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -51,7 +51,7 @@ use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::hook;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
-use wanderlan_core::sys::nft_ip::LearnOps as _;
+use wanderlan_core::sys::nft_ip::{LearnOps as _, PmtuDrops};
 use wanderlan_core::sys::observe::ObserveOps as _;
 use wanderlan_core::sys::pacer::PacerMaps;
 use wanderlan_core::sys::shape::{Owner, RootQdisc, ShapeState};
@@ -196,6 +196,14 @@ pub enum Input {
         /// The network text or an error.
         result: Result<String, String>,
     },
+    /// A peer known by its name only proved an identity that no user
+    /// confirmed for it: nothing of its network is taken.
+    Offered {
+        /// The peer.
+        peer: SiteId,
+        /// The identity it proved.
+        key: SiteId,
+    },
     /// The loop guard detected a loop, or an address that is most likely
     /// at two sites (only a warning).
     Loop(LoopReport),
@@ -224,6 +232,14 @@ pub enum Input {
     /// The exchange over an invitation code failed after this site
     /// answered: a wrong code (or a box that gave up), counted as one.
     JoinFailed {
+        /// Source address of the connection.
+        from: IpAddr,
+    },
+    /// A peer whose identity this site knows asked in the channel, which
+    /// proved its identity.
+    Channel {
+        /// Its identity.
+        id: SiteId,
         /// Source address of the connection.
         from: IpAddr,
     },
@@ -563,6 +579,14 @@ struct Controller {
     segments: BTreeMap<String, String>,
     /// What this network lost to another one on the box.
     conflicts: Vec<String>,
+    /// Of those, the inner addresses an earlier network of the box has.
+    box_collisions: Vec<String>,
+    /// The keys of their WireGuard devices the peers announced last
+    /// ([`Self::settle_wg_keys`] takes them).
+    wg_announced: BTreeMap<SiteId, wanderlan_core::sys::WgKey>,
+    /// The peers whose WireGuard key was not taken (another peer, or this
+    /// box, has it), with why.
+    wg_key_refused: BTreeMap<SiteId, String>,
     /// The ids of this network's local breakouts that run on the box, as
     /// applied last (`None`: nothing was applied yet): those of one
     /// network do, and the routers of another network's may have the same
@@ -606,6 +630,12 @@ struct Controller {
     path_mtus: BTreeMap<SiteId, pmtu::Recovery>,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
+    /// What keeps local users from the tunnels and cannot, as told last
+    /// ([`crate::guard::problem`]).
+    guard_told: Option<String>,
+    /// The program that takes wanderlan's rules out of nftables again and
+    /// again, as told ([`crate::firewall::problem`]).
+    firewall_told: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
     /// does instead (see [`Self::follow_own_address`]).
     address_problem: Option<String>,
@@ -647,6 +677,14 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
+    /// When the ports the loop guard shut down come up again.
+    loop_retries: fdb_guard::Retries,
+    /// The frames with a VLAN tag inside the trunk ports dropped, as the
+    /// rounds read them.
+    hops: crate::storm::HopWatch,
+    /// The ICMP messages the guard of the path MTU dropped, as the rounds
+    /// read them ([`Self::watch_pmtu`]).
+    pmtu: PmtuWatch,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -664,6 +702,9 @@ struct Controller {
     /// was read for them last ([`Self::mac_table`]).
     names: crate::devices::Names,
     names_at: Instant,
+    /// The entries of the MAC table at its last answer, where it held only
+    /// the newest of them.
+    mac_table_total: Option<usize>,
     /// Counts the changes of the configuration in effect (cache key).
     config_id: u64,
     /// What the status needs from the configuration, until it changes.
@@ -695,8 +736,11 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
-    /// Wrong invitation codes by where they came from ([`join_source`]).
-    join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
+    /// The join attempts that did not prove their code, by the network
+    /// they came from ([`join::attempts`]).
+    join_attempts: crate::rate::SourceLimits,
+    /// The exchanges over a code from everywhere ([`join::exchanges`]).
+    join_exchanges: crate::rate::Buckets<()>,
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
@@ -721,6 +765,12 @@ struct Controller {
     /// Where the control traffic of the clients comes from (confirmed by a
     /// challenge): the address their tunnel packets must come from too.
     control_endpoints: BTreeMap<SiteId, SocketAddr>,
+    /// Where the channels of the peers came from last (the handshake proved
+    /// their identity), and the addresses of the endpoints WireGuard
+    /// learned for them: their probes from there are challenged first
+    /// ([`probe::Vouched`]).
+    channel_from: BTreeMap<SiteId, IpAddr>,
+    wg_endpoints: BTreeMap<SiteId, IpAddr>,
     /// When to read the learned tunnel endpoints of the clients next.
     learn_next: Instant,
     /// When the last keepalive came from the endpoint each client uses
@@ -974,6 +1024,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1026,10 +1077,18 @@ pub async fn run(args: Args) -> Result<()> {
     for problem in &problems {
         warn!("{problem}");
     }
+    // Local users are kept from the ports the files name before a network
+    // binds one (the first reconcile gives the guard all it keeps).
+    crate::guard::hold(found.iter().filter_map(|(name, _)| {
+        crate::guard::in_files(&layout.paths(name)).map(|files| (name.clone(), files))
+    }));
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
     host.set_file_problems(problems);
+    // Before the first table is written: what another program takes out of
+    // them comes back at once.
+    tasks.push(("nftables watch", crate::firewall::spawn()));
     // One for the box: a new uplink makes every network reconcile.
     tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
     if let Some(hold) = &ack_hold {
@@ -1190,6 +1249,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::tuning::restore_all();
         crate::congestion::restore_all();
         crate::reasm::restore_all();
+        crate::reserved::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1213,6 +1273,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_all();
     crate::congestion::restore_all();
     crate::reasm::restore_all();
+    crate::reserved::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -1405,6 +1466,9 @@ impl Controller {
             bridges: Vec::new(),
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
+            box_collisions: Vec::new(),
+            wg_announced: BTreeMap::new(),
+            wg_key_refused: BTreeMap::new(),
             breakouts: None,
             breakouts_lost_to: None,
             waiting: false,
@@ -1426,6 +1490,8 @@ impl Controller {
             path_mtus: BTreeMap::new(),
             applied_key: None,
             last_error: None,
+            guard_told: None,
+            firewall_told: None,
             address_problem: None,
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
@@ -1447,6 +1513,9 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
+            loop_retries: fdb_guard::Retries::default(),
+            hops: crate::storm::HopWatch::default(),
+            pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
@@ -1455,6 +1524,7 @@ impl Controller {
             fdb_cache: std::sync::Mutex::new(None),
             names,
             names_at: Instant::now(),
+            mac_table_total: None,
             config_id: 0,
             derived: std::sync::Mutex::new(None),
             links_cache: std::sync::Mutex::new(None),
@@ -1469,7 +1539,8 @@ impl Controller {
             reload_wanted: false,
             generation: 0,
             invites,
-            join_failures: BTreeMap::new(),
+            join_attempts: join::attempts(),
+            join_exchanges: join::exchanges(),
             join_refused: (None, 0),
             joining: false,
             last_repeated: None,
@@ -1479,6 +1550,8 @@ impl Controller {
             keyring: None,
             peer_keys: BTreeMap::new(),
             control_endpoints: BTreeMap::new(),
+            channel_from: BTreeMap::new(),
+            wg_endpoints: BTreeMap::new(),
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
@@ -1582,6 +1655,7 @@ impl Controller {
         second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
+        let mut firewall = crate::firewall::looks();
         loop {
             let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
@@ -1598,6 +1672,8 @@ impl Controller {
                 // An interface or an address of the box changed (a new
                 // uplink, say): what follows from it, now.
                 Ok(()) = links.changed() => self.reconcile().await,
+                // Another program changed the firewall.
+                look = firewall.next() => self.firewall_changed(look).await,
                 _ = second.tick() => self.every_second().await,
                 () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
@@ -1710,15 +1786,6 @@ async fn remove_network(
 /// Warnings about wrong invitation codes come at most this often (with how
 /// many came since).
 const JOIN_WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// Where wrong invitation codes are counted: by address, an IPv6 address by
-/// its /64 (one host may have all of it).
-fn join_source(from: IpAddr) -> IpAddr {
-    match from.to_canonical() {
-        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
-}
 
 impl Controller {
     /// A join with a wrong invitation code from `from`: a warning, at most
@@ -2045,6 +2112,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result.and(boxes)
@@ -2201,6 +2269,30 @@ fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     }
 }
 
+/// Gives the sites that had no identity in `old` and got one in the files
+/// (`new`, edited by hand) their placeholders back: no edit gives a site a
+/// key (see [`wanderlan_core::policy::check_edit`]); a user confirms the one of its box
+/// (`wanderlan online <site> --identity <key>`). Not the entry of this box
+/// (`me`), which claims its own. Returns their names with the keys written.
+fn unconfirmed_keys(
+    old: &Network,
+    new: &mut Network,
+    local: &mut config::Local,
+    me: Option<SiteId>,
+) -> Vec<(String, SiteId)> {
+    let mut out = Vec::new();
+    for (from, to) in wanderlan_core::rename::rekeys(old, new) {
+        let placeholder = old.site(from).is_some_and(|s| !s.has_identity());
+        if Some(to) == me || to.is_provisional() || !placeholder {
+            continue;
+        }
+        new.rekey(to, from);
+        local.rekey(to, from);
+        out.push((old.label(from), to));
+    }
+    out
+}
+
 fn api_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(e.to_string())
 }
@@ -2261,6 +2353,7 @@ impl Controller {
             let before = cfg.clone();
             if let Some(saved) = &saved {
                 keep_ids(saved, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(saved, cfg);
                 edit = self.edited_by_hand(saved, &mut cfg.network);
             }
             // As written by the daemon: else the identities that were
@@ -2376,6 +2469,17 @@ impl Controller {
         }
     }
 
+    /// The keys files edited by hand give sites known by their names only
+    /// are not taken ([`unconfirmed_keys`]), with a warning.
+    fn no_keys_by_hand(&self, confirmed: &Network, cfg: &mut Config) {
+        let me = self.own_id();
+        for (site, key) in unconfirmed_keys(confirmed, &mut cfg.network, &mut cfg.local, me) {
+            self.events.warn(format!(
+                "The files give site \"{site}\" identity {key}: not taken, no edit gives a site a key; a user confirms the one of its box: `wanderlan online {site} --identity <key>`"
+            ));
+        }
+    }
+
     /// True if `network` (the files) is `confirmed` edited by hand: another
     /// content with its revision (then it gets the next one: else the sync
     /// takes it for an older one and replaces it) or a higher one. A file
@@ -2488,6 +2592,33 @@ impl Controller {
             }
         }
         self.identity.clone()
+    }
+
+    /// Why the identity `id`, new in `network`, may not be taken there:
+    /// another site has its inner address, or the tunnel of this site to
+    /// it would get the VNI of another of its tunnels. Either would let it
+    /// take the traffic of the other (see `desired::collisions`).
+    fn collision(&self, network: &Network, id: SiteId) -> Option<String> {
+        if let Some(twin) = topology::inner_twin(network, id) {
+            return Some(format!(
+                "identity {} gives the inner address {} of site \"{}\"; a `wanderlan reset` on its box gives it another identity",
+                id.fingerprint(),
+                topology::inner_address(&id),
+                network.label(twin.id)
+            ));
+        }
+        let me = self.own_id()?;
+        topology::tunnel_between(network, me, id)?;
+        let vni = self.identity.as_ref()?.pair(&id)?.vni();
+        let other = topology::tunnels_for(network, me)
+            .into_iter()
+            .map(|t| t.peer.id)
+            .find(|p| *p != id && self.runtime.vnis.get(p) == Some(&vni))?;
+        Some(format!(
+            "identity {} gives the tunnel of this site to it the VNI {vni} of the one to \"{}\"; a `wanderlan reset` on its box gives it another identity",
+            id.fingerprint(),
+            network.label(other)
+        ))
     }
 
     /// The identity of this box, if it has one.
@@ -2826,6 +2957,7 @@ impl Controller {
             let mut edit = false;
             if let Some(old) = &known {
                 keep_ids(old, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(old, &mut cfg);
                 edit = self.edited_by_hand(old, &mut cfg.network);
             }
             // Written back as the daemon writes them (with the identities
@@ -2937,6 +3069,12 @@ impl Controller {
         self.runtime
             .mtu_held
             .retain(|peer| new_peers.contains_key(peer));
+        self.runtime
+            .df_pmtu
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
+            .df_address
+            .retain(|peer, _| new_peers.contains_key(peer));
         self.path_mtus
             .retain(|peer, _| new_peers.contains_key(peer));
         self.control_endpoints
@@ -3073,6 +3211,61 @@ impl Controller {
             .collect();
         self.runtime.wg_private = wg_private;
         self.peer_keys = keys;
+        // Peers that left give their WireGuard keys free (this box's own
+        // may have changed too).
+        self.settle_wg_keys();
+    }
+
+    /// The WireGuard keys of the peers, one peer per key, from those they
+    /// announced: a key this box has goes to none, one that another peer
+    /// holds stays with it until it announces another one or leaves the
+    /// network; then the next peer that announced it gets it. The tunnel of
+    /// a peer without its key is not built, and the status says why. The
+    /// peers that left are forgotten. True if the keys changed.
+    fn settle_wg_keys(&mut self) -> bool {
+        if let Some(cfg) = &self.config {
+            let network = &cfg.network;
+            self.wg_announced.retain(|p, _| network.site(*p).is_some());
+        }
+        let own = self.runtime.wg_private.as_ref().map(WgSecret::public_key);
+        let before = std::mem::take(&mut self.runtime.wg_keys);
+        // Those that hold their key keep it, the others come after them.
+        let mut order: Vec<(SiteId, wanderlan_core::sys::WgKey)> =
+            self.wg_announced.iter().map(|(p, k)| (*p, *k)).collect();
+        order.sort_by_key(|(p, k)| before.get(p) != Some(k));
+        let mut holder: BTreeMap<wanderlan_core::sys::WgKey, SiteId> = BTreeMap::new();
+        let mut refused = BTreeMap::new();
+        for (peer, key) in order {
+            let of = if own == Some(key) {
+                Some("this box".to_string())
+            } else {
+                holder
+                    .get(&key)
+                    .map(|h| format!("site \"{}\"", self.peer_label(*h)))
+            };
+            match of {
+                Some(of) => {
+                    refused.insert(
+                        peer,
+                        format!(
+                            "it announces the WireGuard key of {of}: not taken, no tunnel with that key is built"
+                        ),
+                    );
+                }
+                None => {
+                    holder.insert(key, peer);
+                    self.runtime.wg_keys.insert(peer, key);
+                }
+            }
+        }
+        for (peer, why) in &refused {
+            if self.wg_key_refused.get(peer) != Some(why) {
+                let label = self.peer_label(*peer);
+                self.error_once(format!("Site \"{label}\": {why}"));
+            }
+        }
+        self.wg_key_refused = refused;
+        self.runtime.wg_keys != before
     }
 
     /// `peer` started again, with a new WireGuard device: its peer in the
@@ -3534,7 +3727,8 @@ impl Controller {
             } => {
                 let _ = reply.send(self.join_code(from, selector));
             }
-            Input::JoinFailed { from } => self.join_wrong(from),
+            Input::JoinFailed { from } => self.join_failed(from),
+            Input::Channel { id, from } => self.channel_seen(id, from),
             Input::JoinAnswer {
                 params,
                 result,
@@ -3707,11 +3901,13 @@ impl Controller {
                 }
             }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
-                if self.runtime.wg_keys.insert(peer, key) != Some(key) {
+                if self.wg_announced.insert(peer, key) != Some(key) {
                     debug!(
                         "\"{}\" told the key of its WireGuard device",
                         self.peer_label(peer)
                     );
+                }
+                if self.settle_wg_keys() {
                     self.reconcile().await;
                 }
             }
@@ -3751,6 +3947,7 @@ impl Controller {
                 self.maybe_sync();
             }
             Input::Fetched { peer, mode, result } => self.fetched(peer, mode, result).await,
+            Input::Offered { peer, key } => self.offered(peer, key).await,
             Input::SyncServed { text } => self.fetched_from_here(&text),
             Input::SyncPush { peer, text, reply } => {
                 let answer = self.pushed_to_us(peer, text).await;
@@ -3803,23 +4000,50 @@ impl Controller {
                     let to = peer
                         .as_deref()
                         .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
-                    let hint = format!(
-                        "{}{to}: the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)",
-                        report.hint
-                    );
+                    let why = if report.loop_found && report.storm.is_none() {
+                        "several addresses move, but the broadcasts through the port could not be counted; it stays up"
+                    } else if report.loop_found && report.threshold.is_none() {
+                        "several addresses move, a loop? The port stays up: the loop guard only warns (loop_guard is off)"
+                    } else if report.loop_found {
+                        "several addresses move, but no storm of broadcasts comes with them (forged ones?); the port is blocked once one does"
+                    } else {
+                        "the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)"
+                    };
+                    let hint = format!("{}{to}: {why}", report.hint);
                     self.suspects.insert((report.mac, report.vlan), (now, hint));
                     self.events
                         .emit(Level::Warn, peer.as_deref(), report.message);
                 } else if self.runtime.blocked.insert(report.port.clone()) {
-                    // How to take it up again once the loop is fixed.
+                    // When it comes up on its own, and how to bring it up at
+                    // once when the loop is fixed.
+                    let back = self
+                        .config
+                        .as_ref()
+                        .map(|c| c.local.loop_guard_return)
+                        .unwrap_or_default();
+                    let (after, count) =
+                        self.loop_retries
+                            .block(&report.port, std::time::Instant::now(), back);
+                    let again = after.map(|after| {
+                        api::BlockedRetry {
+                            port: report.port.clone(),
+                            seconds: after.as_secs(),
+                            count,
+                        }
+                        .again()
+                    });
                     let net = if self.network == api::DEFAULT_NETWORK {
                         String::new()
                     } else {
                         format!("--net {} ", self.network)
                     };
                     let what = peer.as_deref().unwrap_or(report.port.as_str());
+                    let up = again.map_or_else(
+                        || "it stays down until".to_string(),
+                        |again| format!("up {again}, at once with"),
+                    );
                     let text = format!(
-                        "{}; once the loop is fixed: `wanderlan {net}unblock {what}` (or confirm a change)",
+                        "{}; {up} `wanderlan {net}unblock {what}` once the loop is fixed (or confirm a change)",
                         report.message
                     );
                     self.events.emit(Level::Warn, peer.as_deref(), text);
@@ -4089,23 +4313,37 @@ impl Controller {
         );
     }
 
+    /// A peer with the identity `id` asked in the channel from `from`.
+    fn channel_seen(&mut self, id: SiteId, from: IpAddr) {
+        let from = from.to_canonical();
+        let peer = self.peer_keys.iter().find(|(_, k)| k.id == id);
+        if let Some((peer, _)) = peer
+            && self.channel_from.insert(*peer, from) != Some(from)
+        {
+            self.publish();
+        }
+    }
+
     /// A direct peer sends the probes of an older version, in the clear
     /// (`version`: the one they say it runs, where this site could read
     /// it): they are never answered, so the sync and the tunnels with it
-    /// stay stopped. Said once (again only with another version), and kept
-    /// for the status, where the problems name it.
+    /// stay stopped. Said once (again only with another version), and a
+    /// version read kept for the status, where the problems name it. A
+    /// probe that says none proves nothing (anyone may send it from the
+    /// address of the peer): it is said, but never taken for the version
+    /// of the peer.
     fn peer_older(&mut self, peer: SiteId, version: Option<String>) {
-        let version = version.unwrap_or_default();
-        let before = self.runtime.peer_versions.insert(peer, version.clone());
-        if before.as_ref() == Some(&version) {
-            return;
+        if let Some(version) = &version {
+            let before = self.runtime.peer_versions.insert(peer, version.clone());
+            if before.as_ref() == Some(version) {
+                return;
+            }
         }
         let label = self.peer_label(peer);
-        let theirs = if version.is_empty() {
-            "an older wanderlan".to_string()
-        } else {
-            format!("wanderlan {version}")
-        };
+        let theirs = version.map_or_else(
+            || "an older wanderlan".to_string(),
+            |version| format!("wanderlan {version}"),
+        );
         self.events.emit(
             Level::Warn,
             Some(&label),
@@ -4144,7 +4382,6 @@ impl Controller {
                 return;
             }
         };
-        let learned = wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
             return;
         };
@@ -4160,6 +4397,18 @@ impl Controller {
                 ))
             })
             .collect();
+        // Where their control traffic comes from (confirmed by a challenge).
+        let control_at: BTreeMap<String, IpAddr> = clients
+            .iter()
+            .filter_map(|(peer, tunnel)| {
+                Some((
+                    (*tunnel).to_string(),
+                    self.control_endpoints.get(peer)?.ip(),
+                ))
+            })
+            .collect();
+        let learned =
+            wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules, &control_at);
         let mut endpoints = BTreeMap::new();
         for (peer, tunnel) in &clients {
             // A client (its tunnel is there only with its key) proves where
@@ -4181,11 +4430,22 @@ impl Controller {
                         self.endpoint_seen.insert(*peer, at);
                     }
                 }
+                // The last endpoint stays where it is at the address of the
+                // control traffic (keepalives from elsewhere prove nothing).
                 Err(wanderlan_core::nat::NatProblem::OtherAddress(ip)) => {
                     self.error_once(format!(
                         "The tunnel packets of client \"{}\" come from {ip}, its control traffic from another address; not used",
                         network.label(*peer)
                     ));
+                    let at = control_at.get(*tunnel).map(|ip| ip.to_canonical());
+                    if let Some(addr) = self
+                        .runtime
+                        .endpoints
+                        .get(peer)
+                        .filter(|a| Some(a.ip().to_canonical()) == at)
+                    {
+                        endpoints.insert(*peer, *addr);
+                    }
                 }
                 // Nothing learned (yet, or expired), or not proven yet (the
                 // client answers a challenge within seconds): the last
@@ -4244,6 +4504,26 @@ impl Controller {
         self.tell_lanes(Instant::now());
         // A client tells its server what its breakouts do.
         self.report_breakouts().await;
+        // The ports the loop guard shut down come up again on their own
+        // (it shuts them down again, for longer, while the loop is there).
+        let mut released = false;
+        for (port, count) in self.loop_retries.due(std::time::Instant::now()) {
+            if self.runtime.blocked.remove(&port) {
+                let n = api::BlockedRetry {
+                    port: port.clone(),
+                    seconds: 0,
+                    count,
+                }
+                .ordinal();
+                self.events.info(format!(
+                    "{port} is up again after its {n} shutdown by the loop guard"
+                ));
+                released = true;
+            }
+        }
+        if released {
+            self.reconcile().await;
+        }
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
         // The shapers lifted for a measurement come back.
@@ -4374,10 +4654,21 @@ impl Controller {
 
     async fn api(&mut self, request: Request) -> Result<serde_json::Value, ApiError> {
         match request {
-            Request::Status => to_value(&self.status().await),
+            Request::Status => {
+                // A box not configured yet shows its identity too: a site
+                // added by hand elsewhere takes it (`--identity`).
+                if self.config.is_none() {
+                    self.ensure_identity();
+                }
+                to_value(&self.status().await)
+            }
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
-            Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
+            Request::Validate(p) => to_value(
+                &self
+                    .validate(&p.config, p.base_revision, p.identity.as_ref())
+                    .await,
+            ),
             Request::ApplyFiles(params) => {
                 let (network, local) = self.paths.read().map_err(api_err)?;
                 let files = (network.clone(), local.clone());
@@ -4549,10 +4840,22 @@ impl Controller {
                 format!("wanderlan {net}join {target} {}", invite.code)
             })
             .unwrap_or_default();
-        // A private address: where a box outside the LAN or VPN joins.
+        // An existing site it names: that the box takes it over. A private
+        // address: where a box outside the LAN or VPN joins.
         let note = self.confirmed.as_ref().and_then(|c| {
             let own = c.self_site()?;
-            wanderlan_core::join::invitation_note(own.address, c.control_port(), c.tunnel_port())
+            let notes: Vec<String> = [
+                wanderlan_core::join::takeover_note(&c.network, &invite.rules),
+                wanderlan_core::join::invitation_note(
+                    own.address,
+                    c.control_port(),
+                    c.tunnel_port(),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (!notes.is_empty()).then(|| notes.join(" "))
         });
         Invitation {
             code: invite.code.clone(),
@@ -4589,6 +4892,9 @@ impl Controller {
         self.tell_table().await;
         self.tell_bundles();
         self.watch_storms().await;
+        self.watch_pmtu().await;
+        self.watch_hops().await;
+        self.watch_guard();
         if let Err(e) = result {
             let msg = e.to_string();
             if self.last_error.as_deref() != Some(msg.as_str()) {
@@ -4597,6 +4903,43 @@ impl Controller {
             }
             self.last_error = Some(msg);
         }
+    }
+
+    /// Another program changed the firewall: the tables of the network come
+    /// back now, the guards of the lane relay after them (they are in a
+    /// table of the reconcile).
+    async fn firewall_changed(&mut self, look: crate::firewall::Look) {
+        if let Some(said) = look.said.as_deref().filter(|_| self.config.is_some()) {
+            self.events.change(said);
+        }
+        self.reconcile().await;
+        if let Some(relay) = self.relay.clone() {
+            relay.firewall_changed(look.taken).await;
+        }
+    }
+
+    /// Tells a new reason why local users are not kept from the tunnels
+    /// (a failed sweep, a port another user holds, ports not reserved), as a
+    /// warning; the status has it ([`crate::guard::problem`]).
+    fn watch_guard(&mut self) {
+        let problem = crate::guard::problem();
+        if let Some(p) = problem
+            .as_ref()
+            .filter(|p| self.guard_told.as_ref() != Some(*p))
+        {
+            self.events.warn(format!(
+                "Other users of the box are not kept from the tunnels: {p}"
+            ));
+        }
+        self.guard_told = problem;
+        let problem = crate::firewall::problem();
+        if let Some(p) = problem
+            .as_ref()
+            .filter(|p| self.firewall_told.as_ref() != Some(*p))
+        {
+            self.events.warn(api::sentence(p));
+        }
+        self.firewall_told = problem;
     }
 
     /// The slots of the table of the compression
@@ -4735,12 +5078,21 @@ impl Controller {
         }
     }
 
+    /// Whether this network wants other users of the box kept from the
+    /// tunnels ([`crate::guard::want`]).
+    fn want_guard(&self, wanted: Option<config::UserGuard>) {
+        if let Some(said) = crate::guard::want(&self.network, wanted) {
+            self.events.change(said.to_string());
+        }
+    }
+
     async fn reconcile_once(&mut self) -> Result<Vec<Change>, reconcile::ReconcileError> {
         // Loaded by a firewall at any time: looked at before every round.
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
             self.want_congestion(None);
+            self.want_guard(None);
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
@@ -4765,6 +5117,7 @@ impl Controller {
         // The TCP of the box itself, whatever else of the configuration
         // fails (see `congestion`).
         self.want_congestion(Some(cfg.local.tcp_congestion));
+        self.want_guard(Some(cfg.local.user_guard));
         self.follow_own_address(&cfg);
         // What this box offers of WireGuard lanes per tunnel: the peers
         // hear a change with the next probe.
@@ -4930,6 +5283,7 @@ impl Controller {
             ));
         }
         self.conflicts = applied.conflicts;
+        self.box_collisions = applied.collisions;
         self.bridges = applied.bridges;
         self.segments = applied.segments;
         self.breakouts = Some(applied.breakouts.clone());
@@ -5991,10 +6345,14 @@ impl Controller {
             .filter(|l| further.contains(l.name.as_str()))
             .map(|l| (l.index, l.name.clone()))
             .collect();
+        let local = self.config.as_ref().map(|cfg| &cfg.local);
         let new = PortMap {
             bridges,
             tunnels,
             trunks,
+            limit: local.map(|l| l.loop_guard).unwrap_or_default(),
+            storm: local
+                .and_then(|l| wanderlan_core::sys::storm::StormLimits::of(l.storm, &l.storm_vlans)),
         };
         self.ports.send_if_modified(|m| {
             let changed = *m != new;
@@ -6102,6 +6460,60 @@ impl Controller {
                 let text = crate::storm::warning(&storm, &peer, limits.of_vlan(storm.vlan));
                 self.events.emit(Level::Warn, Some(&peer), text);
             }
+        }
+    }
+
+    /// The frames the trunk ports of this network dropped as they would have
+    /// left untagged with a VLAN tag inside: an event per port at most once
+    /// an hour ([`crate::storm::HopWatch`]).
+    async fn watch_hops(&mut self) {
+        let Ok(counts) = self.sys.hook_counts().await else {
+            return;
+        };
+        let due = self.hops.feed(&counts, std::time::Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let trunks: Vec<String> = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.local.trunk.clone())
+            .unwrap_or_default();
+        let links = self.links(Duration::from_secs(5)).await.unwrap_or_default();
+        for (index, dropped) in due {
+            let Some(link) = links.iter().find(|l| l.index == index) else {
+                continue;
+            };
+            if trunks.contains(&link.name) {
+                self.events.warn(format!(
+                    "Trunk {}: {dropped} frame{} with a VLAN tag inside dropped as they would have left untagged (a sender in the untagged VLAN tried to reach a tagged one)",
+                    link.name,
+                    if dropped == 1 { "" } else { "s" }
+                ));
+            }
+        }
+    }
+
+    /// The ICMP messages that would have lowered the path MTU of the box's
+    /// ports below the floor ([`wanderlan_core::sys::nft_ip::PmtuGuard`]):
+    /// where more were dropped, the paths to the peers are measured again
+    /// (one that got narrower than the floor would be dropped too), at most
+    /// once in [`PMTU_AGAIN`] ([`PmtuWatch`]).
+    async fn watch_pmtu(&mut self) {
+        let drops = match self.sys.pmtu_drops().await {
+            Ok(drops) => drops,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        if let Some(n) = self.pmtu.feed(drops, std::time::Instant::now()) {
+            info!(
+                "Dropped {n} ICMP message{} that would lower the path MTU below the measured paths; measuring the paths again",
+                if n == 1 { "" } else { "s" }
+            );
+            self.generation += 1;
+            self.publish();
         }
     }
 
@@ -6516,13 +6928,22 @@ impl Controller {
             .collect();
         if self.names.update(&present, now_secs()) {
             let path = self.paths.names();
-            if let Err(e) = crate::devices::save(&path, &self.names) {
+            let (to, names) = (path.clone(), self.names.clone());
+            // (Up to `MAX_NAMES` of them, written and synced: not on the
+            // threads of the runtime.)
+            let saved = tokio::task::spawn_blocking(move || crate::devices::save(&to, &names))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity);
+            if let Err(e) = saved {
                 self.error_once(format!(
                     "Cannot keep the names of the devices for the next start in {}: {e:#}",
                     path.display()
                 ));
             }
         }
+        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.updated_secs);
+        self.mac_table_total = total;
         let mut out: Vec<MacEntry> = fdb
             .into_iter()
             .map(|(port, e)| {
@@ -6567,6 +6988,23 @@ impl Controller {
         out.sort_by(|a, b| a.port.cmp(&b.port).then(a.mac.cmp(&b.mac)));
         Ok(out)
     }
+}
+
+/// The `max` newest of `entries` (`age`: seconds since an entry was last
+/// updated, none: unknown, the oldest), and how many there were where that
+/// is more.
+fn newest<T>(
+    mut entries: Vec<T>,
+    max: usize,
+    age: impl Fn(&T) -> Option<u64>,
+) -> (Vec<T>, Option<usize>) {
+    let total = entries.len();
+    if total <= max {
+        return (entries, None);
+    }
+    entries.select_nth_unstable_by_key(max, |e| age(e).unwrap_or(u64::MAX));
+    entries.truncate(max);
+    (entries, Some(total))
 }
 
 /// Whether the kernel can have the fast path of the local breakout, or why
@@ -6838,9 +7276,90 @@ fn pacer_lanes(
         .collect()
 }
 
+/// The least time between two measurements of the paths that the drops of
+/// the guard of the path MTU ask for ([`PmtuWatch`]).
+const PMTU_AGAIN: Duration = Duration::from_secs(300);
+
+/// The drops of the guard of the path MTU as the rounds read them: where
+/// more were dropped, the paths are measured again, at most once in
+/// [`PMTU_AGAIN`]; what is dropped meanwhile asks for the next one. A
+/// forged message each round so costs a measurement every few minutes at
+/// most.
+#[derive(Debug, Default)]
+struct PmtuWatch {
+    /// The counters read last.
+    seen: PmtuDrops,
+    /// The drops since the last measurement asked for.
+    pending: u64,
+    /// When one was asked for last.
+    asked: Option<std::time::Instant>,
+}
+
+impl PmtuWatch {
+    /// The counters as read at `now` (written anew since the read before,
+    /// or lower than then: they count from 0): the drops since the last
+    /// measurement where the paths are to be measured again now.
+    fn feed(&mut self, drops: PmtuDrops, now: std::time::Instant) -> Option<u64> {
+        let new = if drops.written == self.seen.written {
+            drops
+                .dropped
+                .checked_sub(self.seen.dropped)
+                .unwrap_or(drops.dropped)
+        } else {
+            drops.dropped
+        };
+        self.seen = drops;
+        self.pending = self.pending.saturating_add(new);
+        if self.pending == 0
+            || self
+                .asked
+                .is_some_and(|at| now.duration_since(at) < PMTU_AGAIN)
+        {
+            return None;
+        }
+        self.asked = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {
+        let start = std::time::Instant::now();
+        let mut watch = PmtuWatch::default();
+        let drops = |dropped, written| PmtuDrops { dropped, written };
+        assert_eq!(watch.feed(drops(0, 1), start), None, "nothing dropped");
+        assert_eq!(watch.feed(drops(1, 1), start), Some(1));
+        // One more each round (30 s): told only after the pause, with all
+        // that came meanwhile.
+        let mut asked = Vec::new();
+        for round in 1..=12u64 {
+            let at = start + Duration::from_secs(30 * round);
+            asked.extend(watch.feed(drops(1 + round, 1), at).map(|n| (round, n)));
+        }
+        assert_eq!(asked, [(10, 10)]);
+        // New rules count from 0, also where they passed the count before.
+        let later = start + PMTU_AGAIN * 3;
+        assert_eq!(watch.feed(drops(2, 1), later), Some(4));
+        let later = later + PMTU_AGAIN;
+        assert_eq!(watch.feed(drops(5, 2), later), Some(5));
+    }
+
+    /// Where the MAC table has more entries than an answer takes, it
+    /// answers with the newest (an entry of unknown age counts as the
+    /// oldest) and says how many there are.
+    #[test]
+    fn the_mac_table_answers_with_the_newest() {
+        let ages = vec![Some(5), None, Some(1), Some(9), Some(3)];
+        let (mut kept, total) = newest(ages.clone(), 3, |a| *a);
+        kept.sort_unstable();
+        assert_eq!(kept, [Some(1), Some(3), Some(5)]);
+        assert_eq!(total, Some(5));
+        assert_eq!(newest(ages.clone(), 5, |a| *a), (ages, None));
+    }
 
     /// A peer set anew at its restart that has not shaken hands since (its
     /// first handshake came before it knew this site's key) is set anew
@@ -7052,22 +7571,6 @@ mod tests {
         for answers in [false, true] {
             stopped_in_a_removal(answers).await;
         }
-    }
-
-    #[test]
-    fn wrong_invitation_codes_count_per_ipv6_network() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(
-            join_source(ip("2001:db8:1:2:aaaa::1")),
-            join_source(ip("2001:db8:1:2:bbbb::7"))
-        );
-        assert_eq!(join_source(ip("2001:db8:1:2::1")), ip("2001:db8:1:2::"));
-        assert_ne!(
-            join_source(ip("2001:db8:1:2::1")),
-            join_source(ip("2001:db8:1:3::1"))
-        );
-        assert_eq!(join_source(ip("192.0.2.7")), ip("192.0.2.7"));
-        assert_eq!(join_source(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
     }
 
     #[test]
@@ -7335,6 +7838,24 @@ mod tests {
         on_trunk(name, tag, vlans, control, "trunk0").1
     }
 
+    /// The guard and the reserved ports take the control and tunnel ports
+    /// of every network of the box, not only those of the first one.
+    #[test]
+    fn the_guard_keeps_the_ports_of_every_network() {
+        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        let lab = derived_on_trunk0("lab", 'a', "60", 51830);
+        let merged =
+            wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
+        assert!(merged.has_ports("lab"));
+        let binds = crate::guard::wanted(&merged).binds;
+        for port in [home.control_port, home.tunnel_port] {
+            assert!(binds.contains(&port), "home {port} in {binds:?}");
+        }
+        for port in [lab.control_port, lab.tunnel_port] {
+            assert!(binds.contains(&port), "lab {port} in {binds:?}");
+        }
+    }
+
     /// The configuration of network `name` of site1 with `vlans` on
     /// `trunk` (its own ports at `control`), and its desired state.
     fn on_trunk(
@@ -7565,5 +8086,33 @@ mod tests {
         let status = ctl.breakout_status(&cfg, &lab, &[], &|_| true, &rates, &[]);
         assert!(status[0].ready);
         assert_eq!(status[0].rx_bps, 1000);
+    }
+}
+
+#[cfg(test)]
+mod older_tests {
+    use super::*;
+
+    /// Probes of an older version that say no version never make the
+    /// version of a peer empty: anyone may send them from its address.
+    #[tokio::test]
+    async fn older_probes_without_a_version_never_make_the_version_empty() {
+        let dir = std::env::temp_dir().join(format!("wl-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new("lab".into(), 'a', paths, &shared);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (known, unknown) = (SiteId::from_bytes([9; 32]), SiteId::from_bytes([10; 32]));
+        ctl.peer_version(known, "1.4.0 (e666b68)".into());
+        ctl.peer_older(known, None);
+        ctl.peer_older(unknown, None);
+        let version = |ctl: &Controller, peer| ctl.runtime.peer_versions.get(&peer).cloned();
+        assert_eq!(version(&ctl, known).as_deref(), Some("1.4.0 (e666b68)"));
+        assert_eq!(version(&ctl, unknown), None);
+        // One that says its version (with the tag of the peer's key) is
+        // told.
+        ctl.peer_older(unknown, Some("1.1.5 (c463aa1)".into()));
+        assert_eq!(version(&ctl, unknown).as_deref(), Some("1.1.5 (c463aa1)"));
     }
 }

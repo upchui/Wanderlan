@@ -46,6 +46,9 @@ pub struct Applied {
     pub segments: BTreeMap<String, String>,
     /// What the network lost to earlier ones.
     pub conflicts: Vec<String>,
+    /// Of those, the inner addresses ([`merge::Lost::Inner`]): tunnels not
+    /// built because an identity collides.
+    pub collisions: Vec<String>,
     /// The network has its ports (else another network of the box has one
     /// of them, and it got nothing: its sockets stay closed).
     pub ports: bool,
@@ -95,6 +98,7 @@ impl Applied {
             bridges: Vec::new(),
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
+            collisions: Vec::new(),
             ports: true,
             breakouts: BTreeSet::new(),
             breakouts_lost_to: None,
@@ -125,6 +129,12 @@ impl Applied {
                 BTreeMap::new()
             },
             conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
+            collisions: merged.lost.get(network).map_or_else(Vec::new, |lost| {
+                lost.iter()
+                    .filter(|l| matches!(l, merge::Lost::Inner { .. }))
+                    .map(merge::inner_taken)
+                    .collect()
+            }),
             ports: merged.has_ports(network),
             breakouts: merged.breakouts(network),
             breakouts_lost_to: merged.lost.get(network).and_then(|lost| {
@@ -703,6 +713,11 @@ impl Host {
                     ..Applied::waiting()
                 });
             };
+            // Local users are kept from the ports and peers of the box before
+            // its sockets and tunnels come.
+            let guarded = crate::guard::wanted(&merged);
+            crate::guard::reserve(&guarded.binds);
+            crate::guard::set(guarded);
             let result = tokio::time::timeout(
                 RECONCILE_TIMEOUT,
                 reconcile::reconcile_seen(&self.sys, &merged.desired, &on_change),

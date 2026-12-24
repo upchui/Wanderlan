@@ -6,7 +6,9 @@ use std::cell::Cell;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState};
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::tui::format::fitting;
 
 /// Scroll position of one list, kept from frame to frame (the frame only
 /// reads the [`App`](crate::tui::app::App), hence `Cell`).
@@ -178,20 +180,11 @@ pub fn fit_widths(
 /// takes two), with `…` where it is cut.
 pub fn fit(text: &str, width: u16) -> String {
     let width = usize::from(width);
-    if text.width() <= width {
+    if fitting(text, width).0 == text.len() {
         return text.to_string();
     }
-    let room = width.saturating_sub(1);
-    let mut used = 0;
-    let mut out: String = text
-        .chars()
-        .take_while(|c| {
-            used += c.width().unwrap_or_default();
-            used <= room
-        })
-        .collect();
-    out.push('…');
-    out
+    let (end, _) = fitting(text, width.saturating_sub(1));
+    format!("{}…", &text[..end])
 }
 
 /// `text` [`fit`] into `width` columns, filled up to them with spaces.
@@ -218,5 +211,38 @@ mod tests {
         assert_eq!(fit("プリンター", 6), "プリ…");
         assert_eq!(pad("プリンター", 6), "プリ… ");
         assert_eq!(pad("nas", 6), "nas   ");
+    }
+
+    /// `fit` keeps a text within the columns the terminal (and
+    /// `fit_widths`, `pad`) measure, also for emoji in emoji style, flags
+    /// and keycaps, whose characters alone measure less.
+    #[test]
+    fn fit_stays_within_the_columns_of_emoji_sequences() {
+        for text in [
+            "\u{2764}\u{fe0f}".repeat(8),
+            "\u{1f1e6}\u{1f1f9}".repeat(8),
+            "1\u{fe0f}\u{20e3}".repeat(8),
+            "\u{1f469}\u{200d}\u{1f4bb}".repeat(8),
+        ] {
+            let out = fit(&text, 6);
+            assert!(
+                out.width() <= 6,
+                "{text:?} fit to 6: {out:?}, {} columns",
+                out.width()
+            );
+            assert_eq!(pad(&text, 6).width(), 6, "{text:?}");
+        }
+    }
+
+    /// CJK at an odd width, combining marks, and the widths 0 and 1.
+    #[test]
+    fn fit_at_odd_widths() {
+        let printer = "\u{30d7}\u{30ea}\u{30f3}";
+        assert_eq!(fit(printer, 3), "\u{30d7}\u{2026}");
+        assert_eq!(fit(printer, 1), "\u{2026}");
+        assert_eq!(fit(printer, 0).width(), 1);
+        assert_eq!(fit("e\u{301}e\u{301}e", 2), "e\u{301}\u{2026}");
+        let long = "\u{301}".repeat(1 << 20);
+        assert_eq!(fit(&long, 4), long);
     }
 }

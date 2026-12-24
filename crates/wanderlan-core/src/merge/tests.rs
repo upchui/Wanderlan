@@ -69,6 +69,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         tunnel_port: port,
         control_port: port - 1,
         unbuilt: BTreeMap::new(),
+        collisions: BTreeSet::new(),
         breakout: Vec::new(),
         frag: BTreeMap::new(),
         bundled: BTreeSet::new(),
@@ -77,6 +78,42 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         wireguard: Vec::new(),
         boxes: crate::boxif::Boxes::default(),
     }
+}
+
+#[test]
+fn an_inner_address_stays_with_the_network_added_first() {
+    // Encrypted tunnels to the inner addresses `inner`, by peer.
+    let encrypted = |mut d: Desired, inner: &[[u8; 4]]| {
+        for (t, address) in d.tunnels.iter_mut().zip(inner) {
+            t.encap.wireguard = true;
+            t.remote = Some(SocketAddrV4::new((*address).into(), 51824).into());
+        }
+        d
+    };
+    let home = encrypted(
+        network(51822, "trunk0", "br0", &[10], &["a"]),
+        &[[240, 0, 0, 5]],
+    );
+    let lab = encrypted(
+        network(51832, "trunk1", "br1", &[20], &["x", "y"]),
+        &[[240, 0, 0, 5], [240, 0, 0, 6]],
+    );
+    let merged = merge(&[("default", &home), ("lab", &lab)]).unwrap();
+    let names: Vec<&str> = merged
+        .desired
+        .tunnels
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names, ["vxa", "vxy"]);
+    assert_eq!(
+        merged.lost["lab"],
+        [Lost::Inner {
+            address: Ipv4Addr::new(240, 0, 0, 5),
+            owner: "default".into()
+        }]
+    );
+    assert!(merged.conflicts["lab"][0].contains("inner address 240.0.0.5"));
 }
 
 #[test]

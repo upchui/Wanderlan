@@ -1,5 +1,5 @@
-//! What a site does with a network of very many sites: a client sends one
-//! as large as it likes.
+//! What a site does with a network of very many sites, or with a text
+//! nested very deeply: a client sends what it likes.
 
 use std::net::Ipv4Addr;
 use std::process::Command;
@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
-use crate::config::{Changes, VlanSet};
+use crate::config::{Changes, Unreadable, VlanSet, parse_received};
 use crate::{forwarding, sync};
 
 /// The stack of a thread of the daemon.
@@ -146,6 +146,47 @@ fn a_long_chain_of_sites_is_judged_at_once() {
     // A larger one is refused, before anything is done with it.
     let refused = in_a_thread(|| merge(&full(), &chain(4000), id("c")).unwrap_err());
     assert!(refused.contains("4002 sites"), "{refused}");
+}
+
+/// As deep as arrays, inline tables, dotted keys and table headers go in
+/// the 1 MiB that sites take from each other, each alone and together
+/// (toml stops each of them at 80 levels, not what they make together).
+#[test]
+fn a_deeply_nested_text_does_not_overflow_the_stack() {
+    if alone("a_deeply_nested_text_does_not_overflow_the_stack") {
+        const DEPTH: usize = 250_000;
+        let nested = |open: &str, close: &str, n: usize| {
+            format!(
+                "[network]\nvlans = {}1{}\n",
+                open.repeat(n),
+                close.repeat(n)
+            )
+        };
+        let key = "a.".repeat(78);
+        let table = format!("{{{key}a = ");
+        let texts = [
+            nested("[", "]", DEPTH),
+            nested("{a=", "}", DEPTH),
+            format!("[network]\n{}a = 1\n", "a.".repeat(DEPTH)),
+            format!("[{}a]\n", "a.".repeat(DEPTH)),
+            // Inline tables that each hold a dotted key, also in arrays and
+            // below a table header.
+            nested(&table, "}", 79),
+            nested(&format!("[{table}"), "}]", 40),
+            format!(
+                "[{key}a]\n{key}a = {}1{}\n",
+                table.repeat(79),
+                "}".repeat(79)
+            ),
+        ];
+        for text in texts {
+            assert!(text.len() <= 1 << 20, "{} bytes", text.len());
+            let read = in_a_thread(move || {
+                parse_received(&text, Some(&full()), Limits::for_site_with(None)).map(|_| ())
+            });
+            assert!(matches!(read, Err(Unreadable::Invalid(_))), "{read:?}");
+        }
+    }
 }
 
 /// A server has the rights, another one takes what it has all the same.

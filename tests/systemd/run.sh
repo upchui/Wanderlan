@@ -294,6 +294,10 @@ for s in alpha beta; do
   wait_for 90 "$s booted" x "$s" "systemctl is-system-running | grep -qE '^(running|degraded)$'"
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
   check "$s is unconfigured" test "$(state "$s")" = unconfigured
+  # (The image has no program of its own there: what counts is where the
+  # daemon looks.)
+  check "$s: the daemon starts programs from the directories of the distribution only" \
+    x "$s" "tr '\\0' '\\n' </proc/\$(systemctl show -p MainPID --value wanderland)/environ | grep -qx 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'"
   # The kernel of the tests takes direct packet access without CAP_PERFMON,
   # which the daemon never has.
   check "$s: the BPF programs get at the frames directly" \
@@ -443,6 +447,10 @@ out=$(x alpha "script -qec 'timeout 10 wanderland' /dev/null; echo exit=\$?" 2>&
 expect_output "in a terminal it only explains what it is" 'The user interface is `wanderlan`' "$out"
 expect_output "and exits with 2" 'exit=2' "$out"
 check "the socket is still there" x alpha "test -S /run/wanderlan/wanderlan.sock"
+# (So nobody but root puts anything in the place of the socket.)
+check "the group wanderlan uses the socket, but neither removes it nor makes a file beside it" \
+  x alpha "as() { setpriv --reuid nobody --regid wanderlan --clear-groups \"\$@\"; }
+    as wanderlan status --json >/dev/null && ! as rm -f /run/wanderlan/wanderlan.sock && ! as ln -s /etc/shadow /run/wanderlan/x && test -S /run/wanderlan/wanderlan.sock"
 check "the tunnel is still there" x alpha "[ -n \"\$(tun beta)\" ]"
 check "the unit left the kernel check for the daemon (it sees no /lib/modules)" \
   x alpha "jq -e '.release != \"\" and (.functions | length > 0)' /run/wanderlan/kernel.json"
@@ -463,10 +471,12 @@ check "alpha is unconfigured" test "$(state alpha)" = unconfigured
 check "no bridge and no tunnels are left" \
   x alpha "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx'"
 check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/dev/null"
-# (The lane relay takes its record and the rest out a few seconds after its
-# last network with lanes.)
-wait_for 30 "the state directory exists and is empty" \
-  x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan)\" ]"
+# (The lane relay takes its record and the rest out 5 s after its last
+# network with lanes, and up to 30 s after it while sockets of its legs may
+# still send. The network itself counts as gone a moment later.)
+# (The status of a box not configured shows the identity it makes.)
+wait_for 60 "the state directory exists and holds nothing but a new identity" \
+  x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan | grep -vx identity)\" ]"
 if [ "$RELAY" = 1 ]; then
   expect_none "alpha: nothing of the lane relay is left (rules, routes, endpoints, limits, resend time, blackhole_timeout, veths, pins)" \
     relay_left alpha
@@ -776,8 +786,17 @@ done
 # (alpha's daemon has just been started again: beta splits only once the
 # relay of both is ready.)
 [ "$RELAY" = 0 ] || wait_for 120 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
-# (Nor does it split to a MAC address it has not learned: the restart made
-# it forget them, and the client still has alpha's in its ARP table.)
+# (Nor does it split to a MAC address it has not learned. The daemon makes
+# its bridges forget all of them when the topology changes, and again 10 and
+# 30 s later; the first connection after each time passes unsplit. The last
+# change was a moment ago: the checks begin once its last flush is over.)
+flushed_out() {
+  local last
+  last=$(x beta "journalctl -u wanderland -o short-unix --no-pager | grep 'Flushing learned MAC addresses' | tail -n 1 | cut -d. -f1")
+  [ -z "$last" ] || [ $(($(date +%s) - last)) -ge 32 ]
+}
+[ "$RELAY" = 0 ] || wait_for 60 "beta's bridge forgets nothing any more" flushed_out
+# (And the client still has alpha's in its ARP table.)
 wait_for 30 "beta learns where alpha is" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
 # (And the relay takes the addresses over from the bridge once a second: a
 # connection opened before that passes unsplit.)
@@ -1103,7 +1122,7 @@ prev_strict=no
 if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
@@ -1164,19 +1183,23 @@ else
   nothing_out
 fi
 strict_again
-if [ "$prev_strict" = yes ] && prev_is lt 1.5.1~; then
-  # 1.5.0 does not know the settings of `lanes = auto`: with one of them it
-  # has no network either. (For a later version: a setting that came after it.)
-  check "beta sets the fewest lanes, which $prev_ver does not know" \
-    x beta "wanderlan settings lanes-min 3 --confirm"
+# A local setting that $prev_ver does not know yet: with it that version has
+# no network. (For a later version: a setting that came after it.)
+newer=""
+if [ "$prev_strict" = yes ]; then
+  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"; fi
+fi
+if [ -n "$newer" ]; then
+  newer_key=${newer% *}
+  check "beta sets $newer, which $prev_ver does not know" x beta "wanderlan settings $newer --confirm"
   cursor=$(journal_cursor beta)
   apt_get "beta: apt-get installs $prev_ver with that set" \
     beta install --allow-downgrades "$DEBS/prev.deb"
   wait_for 30 "beta ($prev_ver) names the setting" \
-    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .lanes_min"'
+    eval 'journal_since beta "$cursor" | grep -Eq "local.toml.*unknown field .${newer_key//-/_}"'
   nothing_out
   strict_again
-  check "beta takes it back" x beta "wanderlan settings lanes-min default --confirm"
+  check "beta takes it back" x beta "wanderlan settings $newer_key default --confirm"
 fi
 check "beta gives the address up" x beta "wanderlan interface remove 20 --confirm"
 check "beta takes its own settings back" \

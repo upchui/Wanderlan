@@ -948,6 +948,9 @@ pub enum Status {
     Policy,
     /// A header of another version (or none).
     Version,
+    /// The server answers to another MAC than the one the device's SYN came
+    /// from (1.5.2 on; an older box counts it as a refusal of the peer).
+    OtherMac,
     /// A status of a later version.
     Other(u8),
 }
@@ -964,6 +967,7 @@ impl Status {
             Self::Busy => 5,
             Self::Policy => 6,
             Self::Version => 7,
+            Self::OtherMac => 8,
             Self::Other(b) => b,
         }
     }
@@ -979,6 +983,7 @@ impl Status {
             5 => Self::Busy,
             6 => Self::Policy,
             7 => Self::Version,
+            8 => Self::OtherMac,
             b => Self::Other(b),
         }
     }
@@ -994,6 +999,7 @@ impl Status {
             Self::Busy => "busy",
             Self::Policy => "policy",
             Self::Version => "version",
+            Self::OtherMac => "the server answers to another MAC",
             Self::Other(_) => "unknown",
         }
     }
@@ -1011,6 +1017,13 @@ pub const HELLO_IPV6: u8 = 1;
 /// of 1.3.31 and older never say so, and do not look at it.
 pub const HELLO_HEADERS: u8 = 2;
 
+/// The same byte from this bit on: how many splits the box runs with the
+/// other one at once ([`Takes::share`]; 0: nothing said, as boxes of 1.5.1
+/// and older, which do not look at it either).
+const HELLO_SHARE_SHIFT: u32 = 2;
+/// The highest code those bits hold.
+const HELLO_SHARE_MAX: u8 = u8::MAX >> HELLO_SHARE_SHIFT;
+
 /// What a box takes, as it says in its OK to a hello.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Takes {
@@ -1025,6 +1038,10 @@ pub struct Takes {
     /// nothing (they write 0 there): theirs is [`LEG_RCVBUF`], or what
     /// their environment sets.
     pub receive: Option<u32>,
+    /// The splits it runs with the other box at once (rounded down to one
+    /// of the steps [`share_of`] knows): beyond them the other one lets new
+    /// connections pass unsplit.
+    pub share: Option<u32>,
 }
 
 /// The send buffer of this box's legs to a peer whose legs receive with
@@ -1096,6 +1113,7 @@ impl Reply {
             if takes.headers {
                 said |= HELLO_HEADERS;
             }
+            said |= share_code(takes.share) << HELLO_SHARE_SHIFT;
             // (A power of two: its log2; one that is none says nothing.)
             receive = receive_byte(takes.receive);
         }
@@ -1122,6 +1140,9 @@ impl Reply {
             ipv6: says(HELLO_IPV6),
             headers: says(HELLO_HEADERS),
             receive: self.receive(),
+            share: (self.version == VERSION && self.status == Status::Ok)
+                .then(|| share_of(self.icmp_type >> HELLO_SHARE_SHIFT))
+                .flatten(),
         }
     }
 
@@ -1142,6 +1163,25 @@ impl Reply {
             .then(|| receive_of(self.icmp_code))
             .flatten()
     }
+}
+
+/// The code of [`Takes::share`]: that of the highest step within it; 0,
+/// which says nothing, for none and for less than the first step.
+fn share_code(share: Option<u32>) -> u8 {
+    share
+        .and_then(|n| {
+            (1..=HELLO_SHARE_MAX)
+                .rev()
+                .find(|c| share_of(*c).is_some_and(|s| s <= n))
+        })
+        .unwrap_or(0)
+}
+
+/// The splits the code `code` of [`Takes::share`] says: four steps to each
+/// power of two, 16, 20, 24, 28, 32, 40 and so on up to 786432.
+fn share_of(code: u8) -> Option<u32> {
+    let step = u32::from(code.checked_sub(1)?);
+    Some((4 + step % 4) << (step / 4 + 2))
 }
 
 /// The byte that says a receive buffer of a leg (`SO_RCVBUF` as set): its
@@ -1486,10 +1526,13 @@ pub fn leg_mtu_short(mtu: u16) -> u16 {
 
 // --- nftables -----------------------------------------------------------------
 
-/// The base chains of the relay in the table `ip wanderlan` (beside the
-/// reconcile's own, which it flushes): what comes in, goes out, and the
-/// join guard.
-pub const NFT_CHAINS: [&str; 3] = ["relay-pre", "relay-out", "relay-in"];
+/// The chains of the relay in the table `ip wanderlan`: what comes in (with
+/// the join guard) and goes out. The base chains there, the reconcile's,
+/// lead the TCP to them ([`crate::sys::nft_ip`]).
+pub const NFT_CHAINS: [&str; 2] = ["wl-relay-pre", "wl-relay-out"];
+/// The base chains older versions had instead: every packet of the box
+/// passed them.
+pub const NFT_CHAINS_OLD: [&str; 3] = ["relay-pre", "relay-out", "relay-in"];
 /// The comment prefix of the relay's rules.
 pub const NFT_COMMENT: &str = "wl relay";
 
@@ -1505,7 +1548,7 @@ pub const NFT_COMMENT: &str = "wl relay";
 /// - the join guard: a SYN from a peer this box is the lane client of
 ///   ([`Guards::clients_of`]) to a lane port of `own` is reset (`reject`;
 ///   else dropped), so that only the lane client's joins survive on every
-///   leg, one subflow per number. Without such peers its chain goes;
+///   leg, one subflow per number. Without such peers there is no such rule;
 /// - where a leg may have more than [`SUBFLOWS_OLD`] subflows
 ///   ([`Guards::announce`]), the box announces its endpoints to no peer it is
 ///   the lane client of (whose joins it resets: while they are under way
@@ -1523,7 +1566,7 @@ pub const NFT_COMMENT: &str = "wl relay";
 ///   subflow, whichever version opened it, runs without them.
 pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> String {
     let t = "ip wanderlan";
-    let [pre, out, input] = NFT_CHAINS;
+    let [pre, out] = NFT_CHAINS;
     let ports = ports_from(0);
     let lanes = ports_from(1);
     let verdict = if reject {
@@ -1532,21 +1575,9 @@ pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> 
         "drop"
     };
     let mut s = String::new();
-    // (No `add table`: the reconcile makes it; where it went meanwhile the
-    // script fails and is tried again, instead of a table of the relay's
-    // chains alone that the reconcile would remove.)
-    let _ = writeln!(
-        s,
-        "add chain {t} {pre} {{ type filter hook prerouting priority -300; policy accept; }}"
-    );
-    let _ = writeln!(
-        s,
-        "add chain {t} {out} {{ type filter hook output priority -300; policy accept; }}"
-    );
-    let _ = writeln!(
-        s,
-        "add chain {t} {input} {{ type filter hook input priority 0; policy accept; }}"
-    );
+    // (No `add table`, no `add chain`: the reconcile makes them; where they
+    // went meanwhile the script fails and is tried again, instead of chains
+    // that nothing leads to.)
     for chain in NFT_CHAINS {
         let _ = writeln!(s, "flush chain {t} {chain}");
     }
@@ -1566,12 +1597,6 @@ pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> 
             "add rule {t} {pre} ip daddr {own} tcp dport {ports} tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"{NFT_COMMENT} ts\""
         );
     }
-    // (Every packet the box sends passes this chain, those of WireGuard
-    // too: what is no TCP leaves it at its first rule.)
-    let _ = writeln!(
-        s,
-        "add rule {t} {out} meta l4proto != tcp accept comment \"{NFT_COMMENT} out\""
-    );
     for dir in ["sport", "dport"] {
         let _ = writeln!(
             s,
@@ -1639,12 +1664,10 @@ pub fn nft_script(own: Ipv4Addr, guards: &Guards, reject: bool, strip: bool) -> 
             }
         }
     }
-    if guards.clients_of.is_empty() {
-        let _ = writeln!(s, "delete chain {t} {input}");
-    } else {
+    if !guards.clients_of.is_empty() {
         let _ = writeln!(
             s,
-            "add rule {t} {input} ip daddr {own} ip saddr {} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
+            "add rule {t} {pre} ip daddr {own} ip saddr {} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
             set(&guards.clients_of)
         );
     }
@@ -1679,11 +1702,16 @@ pub fn nft_announce_check() -> String {
     )
 }
 
-/// The script that removes the relay's chains of `present` (those the
-/// table has).
+/// The script that removes what `present` names of the relay's rules
+/// ([`crate::sys::nft_ip::RelayChains`]): its chains are emptied (the base
+/// chains lead there as long as there are encrypted tunnels), those of older
+/// versions go.
 pub fn nft_delete_script(present: &BTreeSet<String>) -> String {
     let mut s = String::new();
     for chain in NFT_CHAINS.iter().filter(|c| present.contains(**c)) {
+        let _ = writeln!(s, "flush chain ip wanderlan {chain}");
+    }
+    for chain in NFT_CHAINS_OLD.iter().filter(|c| present.contains(**c)) {
         let _ = writeln!(s, "delete chain ip wanderlan {chain}");
     }
     s
@@ -1957,7 +1985,7 @@ mod tests {
         let both = Takes {
             ipv6: true,
             headers: true,
-            receive: None,
+            ..Takes::default()
         };
         let said = Reply::hello(Status::Ok, h.split_id, v6);
         assert_eq!(said.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
@@ -1995,6 +2023,36 @@ mod tests {
         // (Beyond what a leg's buffer may be: nothing said.)
         for code in [1, 15, 29, 31, 200] {
             assert_eq!(Reply::decode(&[1, 0, 3, code, 5, 6, 7, 8]).takes(), both);
+        }
+        // The splits it runs with the other box: four steps to each power of
+        // two above the flags, rounded down; none for less than the first.
+        for (share, code, said) in [
+            (16, 1, Some(16)),
+            (19, 1, Some(16)),
+            (20, 2, Some(20)),
+            (64, 9, Some(64)),
+            (873, 23, Some(768)),
+            (87_338, 50, Some(81_920)),
+            (1_000_000, 63, Some(786_432)),
+            (15, 0, None),
+        ] {
+            let ok = Reply::hello(
+                Status::Ok,
+                h.split_id,
+                Takes {
+                    share: Some(share),
+                    ..both
+                },
+            );
+            assert_eq!(ok.encode()[2], 3 | (code << 2), "{share}");
+            assert_eq!(
+                ok.takes(),
+                Takes {
+                    share: said,
+                    ..both
+                },
+                "{share}"
+            );
         }
         // The OK to a split says the receive buffer of its leg so too.
         let ok = Reply::split_ok(h.split_id, Some(256 << 10));
@@ -2414,24 +2472,21 @@ mod tests {
             ..Guards::default()
         };
         let s = nft_script(own, &Guards::default(), true, false);
-        assert!(s.contains("add chain ip wanderlan relay-pre { type filter hook prerouting priority -300; policy accept; }"));
-        assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport { 51824-51827, 51804-51815 } iifname != \"wlg*\" drop comment \"wl relay in\""));
-        assert!(s.contains("add rule ip wanderlan relay-pre ip saddr 248.0.0.0/5 iifname \"wlg*\" drop comment \"wl relay in\""));
+        // Its chains are the reconcile's, which leads the TCP to them.
+        assert!(!s.contains("add chain") && !s.contains("delete chain"));
+        assert!(s.starts_with("flush chain ip wanderlan wl-relay-pre\n"));
+        assert!(s.contains("add rule ip wanderlan wl-relay-pre ip daddr 241.1.2.3 tcp dport { 51824-51827, 51804-51815 } iifname != \"wlg*\" drop comment \"wl relay in\""));
+        assert!(s.contains("add rule ip wanderlan wl-relay-pre ip saddr 248.0.0.0/5 iifname \"wlg*\" drop comment \"wl relay in\""));
         let out: Vec<&str> = s
             .lines()
-            .filter(|l| l.starts_with("add rule ip wanderlan relay-out"))
+            .filter(|l| l.starts_with("add rule ip wanderlan wl-relay-out"))
             .collect();
-        assert_eq!(
-            out[0],
-            "add rule ip wanderlan relay-out meta l4proto != tcp accept comment \"wl relay out\""
-        );
-        assert_eq!(out.len(), 5);
-        assert!(s.contains(&format!("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp sport {all} oifname != \"wlg*\" drop")));
-        assert!(s.contains(&format!("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp dport {all} oifname != \"wlg*\" drop")));
-        assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" reject with tcp reset comment \"wl relay out\""));
-        assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 ip saddr != 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" reject with tcp reset comment \"wl relay out\""));
-        assert!(s.contains("delete chain ip wanderlan relay-in"));
-        assert!(!s.contains("relay join") && !s.contains("relay-in ip"));
+        assert_eq!(out.len(), 4);
+        assert!(s.contains(&format!("add rule ip wanderlan wl-relay-out ip saddr 241.1.2.3 tcp sport {all} oifname != \"wlg*\" drop")));
+        assert!(s.contains(&format!("add rule ip wanderlan wl-relay-out ip saddr 241.1.2.3 tcp dport {all} oifname != \"wlg*\" drop")));
+        assert!(s.contains("add rule ip wanderlan wl-relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" reject with tcp reset comment \"wl relay out\""));
+        assert!(s.contains("add rule ip wanderlan wl-relay-out ip daddr 240.0.0.0/5 ip saddr != 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" reject with tcp reset comment \"wl relay out\""));
+        assert!(!s.contains("relay join") && !s.contains("wl-relay-in"));
         // Never the reconcile's own chains, nor its table.
         assert!(!s.contains(" pre ") && !s.contains(" out "));
         assert!(!s.contains("add table"));
@@ -2442,8 +2497,7 @@ mod tests {
         let servers: BTreeSet<Ipv4Addr> =
             [Ipv4Addr::new(242, 0, 0, 1), Ipv4Addr::new(243, 0, 0, 2)].into();
         let s = nft_script(own, &of(&servers), true, false);
-        assert!(!s.contains("delete chain"));
-        assert!(s.contains("add rule ip wanderlan relay-in ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport { 51825-51827, 51804-51815 } tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
+        assert!(s.contains("add rule ip wanderlan wl-relay-pre ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport { 51825-51827, 51804-51815 } tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
         let s = nft_script(own, &of(&servers), false, false);
         assert!(s.contains("== syn drop comment"));
         assert!(!s.contains("timestamp"));
@@ -2452,9 +2506,10 @@ mod tests {
         let s = nft_script(own, &of(&servers), true, true);
         let pre: Vec<&str> = s
             .lines()
-            .filter(|l| l.starts_with("add rule ip wanderlan relay-pre"))
+            .filter(|l| l.starts_with("add rule ip wanderlan wl-relay-pre"))
             .collect();
-        assert_eq!(pre.len(), 3);
+        assert_eq!(pre.len(), 4);
+        assert!(pre[3].ends_with("reject with tcp reset comment \"wl relay join\""));
         assert!(
             pre[..2]
                 .iter()
@@ -2462,12 +2517,19 @@ mod tests {
         );
         assert_eq!(
             pre[2],
-            "add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport { 51824-51827, 51804-51815 } tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"wl relay ts\""
+            "add rule ip wanderlan wl-relay-pre ip daddr 241.1.2.3 tcp dport { 51824-51827, 51804-51815 } tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"wl relay ts\""
         );
-        let present: BTreeSet<String> = ["relay-pre".to_string(), "relay-in".to_string()].into();
+        let present: BTreeSet<String> =
+            ["wl-relay-pre".to_string(), "wl-relay-out".to_string()].into();
         assert_eq!(
             nft_delete_script(&present),
-            "delete chain ip wanderlan relay-pre\ndelete chain ip wanderlan relay-in\n"
+            "flush chain ip wanderlan wl-relay-pre\nflush chain ip wanderlan wl-relay-out\n"
+        );
+        // Those of older versions were base chains: they go.
+        let older: BTreeSet<String> = NFT_CHAINS_OLD.map(str::to_string).into();
+        assert_eq!(
+            nft_delete_script(&older),
+            "delete chain ip wanderlan relay-pre\ndelete chain ip wanderlan relay-out\ndelete chain ip wanderlan relay-in\n"
         );
     }
 
@@ -2485,10 +2547,10 @@ mod tests {
         let out = |g: &Guards| -> Vec<String> {
             nft_script(own, g, true, false)
                 .lines()
-                .filter(|l| l.contains(" relay-out "))
+                .filter(|l| l.contains(" wl-relay-out "))
                 .filter(|l| l.contains(" beyond\"") || l.contains(" announce\""))
                 .map(|l| {
-                    l.trim_start_matches("add rule ip wanderlan relay-out ")
+                    l.trim_start_matches("add rule ip wanderlan wl-relay-out ")
                         .to_string()
                 })
                 .collect()

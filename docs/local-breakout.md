@@ -27,16 +27,19 @@ answers come back to them. Everything else keeps going through the tunnel:
 
 IPv6 breaks out only what goes **to a router of the VLAN**: the box learns
 its MAC address from its router advertisements and its neighbour
-advertisements (router flag), for 2 hours from the last one (renewed at
-most once an hour, so a router that keeps advertising never drops out), and
+advertisements (router flag), as far as they are valid by RFC 4861 (a hop
+limit of 255, a router advertisement from a link-local address), for 2
+hours from the last one (renewed at most once an hour, so a router that
+keeps advertising never drops out), and
 `wanderlan status` lists those it knows per VLAN. So
 devices of the VLAN with global addresses still reach each other directly,
 and until a router was seen IPv6 stays in the tunnel (also for a while
 after the service restarted: it learns them anew). The router's own public
 address breaks out too; add it to the exceptions if it must be reached
 through the tunnel. The routers of all VLANs share one map of 1024
-entries, and when it is full the oldest go (1.1.x kept 64 per VLAN in
-nftables and took no more).
+entries, a VLAN learns at most 16 new routers an hour (the status says
+when it learned as many: `routers6_full`), and when the map is full the
+oldest go (1.1.x kept 64 per VLAN in nftables and took no more).
 
 Which frames go to the router is decided by the BPF program of the trunk
 port as they come in, the routers of IPv6 are learned by the programs of
@@ -227,7 +230,9 @@ changed at the server:
 * in the same moment the client sends a test packet of the same device
   (its MAC and address) to the same destination (protocol and port)
   into its tunnel to the server, to the MAC of the device's gateway
-  (learned from the device's own frames), without payload. At the server
+  (learned from the device's own frames; one it uses is held, another
+  takes its place only after 30 seconds without frames through it),
+  without payload. At the server
   site it is a frame of that device like any other: the firewall decides
   on it as it would for the device;
 * the answer comes back through the tunnel, and the client catches it
@@ -286,7 +291,9 @@ Which way:
 uses. With `check_gateway` the network says which one: the tests of every
 device go to the first gateway named there, and only those named answer. An
 address is enough (the client asks for its MAC address through the tunnel,
-every 30 seconds); a MAC address needs no question. Two firewalls that share an
+every 30 seconds); a MAC address needs no question. A gateway counts as gone
+after three questions in a row without an answer, unless it answered a test
+in the meantime. Two firewalls that share an
 address (CARP, VRRP) answer with the addresses of their own: name the shared one
 first, then both, e.g. `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. One address
 serves IPv4 and IPv6. The status shows the MAC address of each; while none
@@ -302,7 +309,11 @@ anything else is passed over, and the test waits on):
 | TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
 | ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
 | SYN-ACK, echo reply, a UDP answer | passed |
-| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was silent |
+| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more (in fast mode) and the server is asked over the control connection whether it is there: where it does not answer either, or nothing came through the encrypted tunnel from it yet (right after a start), the test says nothing and the connection passes. In fast mode the same holds for the first 15 s after the tunnel carried first, or carried again after the server was away. [Strict mode](#strict-mode) refuses the connection in all these cases, and remembers nothing |
+
+A test without an answer goes out again after 0.3 s and then every 0.175 s, five
+times in all within the default `check_wait`: a full line loses two in a row
+now and then.
 
 A TCP connection that began in the tunnel (before the breakout was in place)
 is tested as well when it comes to the breakout. The firewall may know it and

@@ -435,7 +435,7 @@ mod tests {
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(spec));
             insns
         }

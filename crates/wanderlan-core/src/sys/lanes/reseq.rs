@@ -1001,7 +1001,8 @@ mod tests {
                     (MAP_RESEQ, maps.state.fd().as_raw_fd()),
                     (MAP_RESEQ_ST, maps.stat.fd().as_raw_fd()),
                 ],
-            );
+            )
+            .unwrap();
             let load = || load(&insns, "test_reseq").unwrap();
             restricted(load)
         }

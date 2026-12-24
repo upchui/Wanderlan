@@ -333,6 +333,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nf_conntrack_netlink", "NF_CT_NETLINK"),
     ("inet_diag", "INET_DIAG"),
     ("tcp_diag", "INET_TCP_DIAG"),
+    ("udp_diag", "INET_UDP_DIAG"),
     ("mptcp_diag", "INET_MPTCP_DIAG"),
 ];
 

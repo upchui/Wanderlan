@@ -909,6 +909,9 @@ impl Intercept {
             Ok(n) => info!("Lane relay: {n} entries of flows nobody relays removed"),
             Err(e) => warn!("Lane relay: the entries of its flows not swept: {e}"),
         }
+        if let Err(e) = self.maps.sweep_past(now_ns()) {
+            debug!("Lane relay: the devices past it not swept: {e}");
+        }
     }
 
     /// The counters, where they changed since they were logged.
@@ -945,6 +948,7 @@ impl Intercept {
         for k in std::mem::take(&mut self.mirror.fdb).into_keys() {
             let _ = self.maps.remove_fdb(k);
         }
+        let _ = self.maps.sweep_past(u64::MAX);
         self.forget_flows(|_| true);
         let veths = std::mem::take(&mut self.veths);
         for (key, pair) in veths {

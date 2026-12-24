@@ -9,6 +9,8 @@ CASE=""
 # Site name -> transport address and VLAN host number.
 declare -A ADDR=([site1]=10.100.1.10 [site2]=10.100.2.10 [site3]=10.100.11.10 [site4]=10.100.12.10 [site5]=10.100.13.10)
 declare -A HOSTNUM=([site1]=1 [site2]=2 [site3]=11 [site4]=12 [site5]=13)
+# The identities of the boxes (see `identities`), by service.
+declare -A IDS=()
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -18,7 +20,10 @@ begin() {
   log "$CASE"
 }
 
-pass() { printf '    \033[32mok\033[0m %s\n' "$*"; }
+pass() {
+  printf '    \033[32mok\033[0m %s\n' "$*"
+  echo >>"$RUN_DIR/passed" # a line each: run.sh counts them per case
+}
 
 fail() {
   printf '    \033[31mFAIL\033[0m %s\n' "$*"
@@ -180,12 +185,17 @@ network_toml() {
   next_revision
   printf '[network]\nrevision = %s\nvlans = "%s"\nmtu_probe_interval = "%s"\ncommit_timeout = "%s"\n' \
     "${REVISION:-$NETWORK_REVISION}" "$vlans" "${PROBE_INTERVAL:-15s}" "${COMMIT_TIMEOUT:-60s}"
-  local spec name site_vlans
+  local spec name site_vlans id
   for spec in "$@"; do
     name="${spec%%=*}"
     site_vlans=""
     [[ "$spec" == *=* ]] && site_vlans="${spec#*=}"
     printf '\n[[site]]\nname = "%s"\naddress = "%s"\n' "$name" "${ADDR[$name]}"
+    # The identity of its box: no daemon takes a key it was not given.
+    id=$(site_id "$name")
+    if [ -n "$id" ]; then
+      printf 'id = "%s"\n' "$id"
+    fi
     if [ -n "$site_vlans" ]; then
       printf 'vlans = "%s"\n' "$site_vlans"
     fi
@@ -193,6 +203,36 @@ network_toml() {
   if [ -n "${NETWORK_EXTRA:-}" ]; then
     printf '\n%s\n' "$NETWORK_EXTRA"
   fi
+}
+
+# site_id <site>: the identity of the box of <site>: from its daemon, else
+# as `identities` found it; empty where neither knows it.
+site_id() {
+  local id
+  id=$(status_json "$1" 2>/dev/null | jq -r '.site_id // empty' 2>/dev/null)
+  echo "${id:-${IDS[$1]:-}}"
+}
+
+# identities <service>...: each box has an identity, known to `site_id`: a
+# daemon that does not run is started (not configured yet, it makes its
+# identity when asked, as `wanderlan status` shows it before a box is set
+# up) and stopped again. That run is the lab's, not one of the box: its
+# note of the boot goes with it, so the start that follows is still the
+# first since the boot (the table of the compression does not wait its
+# hold).
+identities() {
+  local s
+  for s in "$@"; do
+    if x "$s" "wl-daemon status" >/dev/null 2>&1; then
+      IDS[$s]=$(site_id "$s")
+      continue
+    fi
+    x "$s" "wl-daemon start"
+    wait_for 30 "$s tells the identity of its box" eval "[ -n \"\$(status_json $s | jq -r '.site_id // empty')\" ]"
+    IDS[$s]=$(status_json "$s" | jq -r '.site_id // empty')
+    x "$s" "wl-daemon stop"
+    x "$s" "rm -f /var/lib/wanderlan/compress-table"
+  done
 }
 
 # keyed <site>...: waits until each site has confirmed the identity of all
@@ -203,6 +243,25 @@ keyed() {
   for s in "$@"; do
     wait_eq 90 "$s confirmed the identities of all its peers" true \
       jqs "$s" '[.peers[] | .identity_state == "confirmed" and .port_state == "up"] | (length > 0 and all)'
+  done
+}
+
+# five_sites: the network of cases 10 and 20 without their checks, for a
+# chain of cases that starts from it (parts.sh): site1 to site5, each with a
+# tunnel to every other one, and a client in VLAN 20 behind each.
+five_sites() {
+  local s
+  begin "Five sites: the network the next cases start from"
+  identities site1 site2 site3 site4 site5
+  network_toml "10-50" site1 site2 site3 site4 site5 >"$RUN_DIR/network-5.toml"
+  for s in site1 site2 site3 site4 site5; do
+    configure "$s" "$RUN_DIR/network-5.toml"
+    x "$s" "wl-daemon start"
+    client_vlan "c-$s" 20 "10.20.0.${HOSTNUM[$s]}/24"
+  done
+  keyed site1 site2 site3 site4 site5
+  for s in site2 site3 site4 site5; do
+    expect_ping "c-$s" 10.20.0.1 "VLAN 20: $s's client reaches site1's"
   done
 }
 
@@ -450,6 +509,43 @@ takes_boxes() {
   wait_for 60 "$1 runs with a machine id of its own" \
     x "$1" "wanderlan status --json | jq -e '.state == \"running\"'"
   keyed "$1"
+}
+
+# box_users <site> <its address in the VLAN> <client> <its address there>:
+# a box interface serves the programs of every user of the box. The tunnel
+# packets around what they send still have their socket, so nothing that
+# keeps other users from the tunnels may take them for packets sent to a
+# tunnel. (Root's own passed anyway.) With br_netfilter the bridge takes the
+# socket off first, which would hide such a mistake: off meanwhile.
+box_users() {
+  local site=$1 at=$2 client=$3 to=$4 nobody="setpriv --reuid 65534 --regid 65534 --clear-groups" nf
+  nf=$(bridge_nf "$site" 0 0)
+  [[ $nf =~ ^([01]\ [01])?$ ]] || fail "$site: br_netfilter off for its bridge ($nf)"
+  x "$client" "(setsid nc -lk 7070 >/dev/null 2>&1 </dev/null &)"
+  x "$site" "(setsid $nobody nc -lk 7071 >/dev/null 2>&1 </dev/null &)"
+  wait_for 10 "$site: a service of uid 65534 listens" \
+    x "$site" "ss -Hltne | grep ':7071 ' | grep -q 'uid:65534'"
+  # (No lane relay takes a ping, which would send in root's name.)
+  check "a ping of uid 65534 on $site reaches $client through the tunnel" \
+    x "$site" "$nobody ping -c 1 -W 2 -I $at $to"
+  check "a program of uid 65534 on $site reaches $client through the tunnel" \
+    x "$site" "$nobody nc -z -w 3 -s $at $to 7070"
+  check "a service of uid 65534 on $site answers $client through the tunnel" \
+    x "$client" "nc -z -w 3 $at 7071"
+  check "and sends it 1 MB" \
+    x "$site" "$nobody bash -c 'set -o pipefail; head -c 1000000 /dev/zero | nc -N -w 5 -s $at $to 7070'"
+  x "$site" "pkill -f 'nc -lk 7071'; true"
+  x "$client" "pkill -f 'nc -lk 7070'; true"
+  if [[ $nf == [01]\ [01] ]]; then bridge_nf "$site" $nf >/dev/null; fi
+}
+
+# bridge_nf <site> <0|1> <0|1>: whether the bridges of <site> give frames to
+# iptables and ip6tables (/proc/sys has to be writable: takes_boxes). Prints
+# what was set before, nothing without br_netfilter.
+bridge_nf() {
+  xp "$1" "cd /proc/sys/net/bridge 2>/dev/null || exit 0
+    echo \$(cat bridge-nf-call-iptables bridge-nf-call-ip6tables)
+    { echo $2 >bridge-nf-call-iptables && echo $3 >bridge-nf-call-ip6tables; } 2>&1"
 }
 
 dump_logs() {

@@ -1,0 +1,34 @@
+# How long each case takes in CI, in seconds. parts.sh shares the cases out
+# over the parts by it; nothing else reads it. A case without a line counts as
+# 120: it runs all the same, the parts are only less even. The job
+# "integration tests" of a CI run prints the seconds it measured.
+05-first-config 36
+10-two-sites 47
+20-five-sites 47
+25-split-horizon 20
+30-restart 18
+40-vlan-mapping 17
+45-shared-switch 125
+47-storm 9
+48-priority 3
+50-mtu 81
+55-speed 50
+56-pacer 33
+57-box-interface 176
+58-box-default-route 118
+59-box-conflicts 58
+60-commit 18
+80-sync 136
+85-join 371
+86-signed 35
+87-lost-change 143
+92-nat 111
+93-ipv6 71
+94-encrypted 218
+95-breakout 232
+95-strict-box 53
+95-strict 301
+96-relay 1801
+97-networks 132
+98-lane-fragments 270
+99-stop 13

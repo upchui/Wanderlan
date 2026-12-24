@@ -6,7 +6,8 @@ name: Publish
 # apt/<version> first, which scripts/version.sh counts on from (the commits
 # after it are the next version); then the installation from the
 # repository is tested. A push is one version, however many commits it brings.
-# Nothing to do by hand: pushing to main is enough.
+# Nothing to do by hand: pushing to main is enough, unless the environment
+# apt of the repository asks for an approval first (docs/releases.md).
 on:
   workflow_run:
     workflows: [CI]
@@ -17,13 +18,43 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: APT repository
+  # On main CI leaves out the integration tests where a run before it tested
+  # the same files (docs/releases.md). So this looks once more, apart from
+  # what CI said: every job of its run was green, or only those tests were
+  # left out and such a run is there. Without it nothing is published. It
+  # has neither the signing key nor a right to write.
+  tested:
+    name: everything was tested
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: The jobs of the CI run, and what it left out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/tree-tested.sh check "$RUN_ID"
+
+  publish:
+    name: APT repository
+    needs: tested
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    # Holds the signing key, and its rules decide who has to approve before
+    # this job starts, so before the tag. Without any it changes nothing.
+    environment: apt
     permissions:
       actions: read
       contents: write
@@ -35,15 +66,17 @@ jobs:
     outputs:
       deb_version: ${{ steps.v.outputs.deb_version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-          # The tags: tagged releases stay in the repository. (The token it
-          # keeps pushes gh-pages and the tag apt/<version>; a push with
-          # this job's token starts no workflow.)
+          # The tags: tagged releases stay in the repository.
           fetch-depth: 0
+          # No token in the checkout: only the steps that push the tag
+          # apt/<version> and gh-pages get it (ORIGIN_TOKEN). A push with
+          # this job's token starts no workflow.
+          persist-credentials: false
       - name: Packages built by CI
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
@@ -71,6 +104,7 @@ jobs:
         env:
           DEB_VERSION: ${{ steps.v.outputs.deb_version }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          ORIGIN_TOKEN: ${{ github.token }}
         run: scripts/apt-tag.sh push "$DEB_VERSION" "$HEAD_SHA"
       - uses: ./.github/actions/apt-publish
         with:

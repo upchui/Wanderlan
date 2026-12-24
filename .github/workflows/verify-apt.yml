@@ -47,13 +47,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        base: ["debian:13", "ubuntu:24.04"]
+        # (Pinned like the images of docker/Dockerfile.)
+        include:
+          - base: debian:13
+            image: debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+          - base: ubuntu:24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Install with the README commands
         run: |
           docker build -f docker/Dockerfile --target repotest \
-            --build-arg REPOTEST_BASE=${{ matrix.base }} \
+            --build-arg REPOTEST_BASE=${{ matrix.image }} \
             --build-arg REPO_URL="$PAGES_URL" \
             --build-arg MIN_VERSION="$DEB_VERSION" \
             --build-arg CACHE_BUST="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
@@ -83,7 +90,9 @@ jobs:
     needs: install
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Load kernel modules
         run: scripts/load-modules.sh
       - name: Install from the repository and run the example configuration

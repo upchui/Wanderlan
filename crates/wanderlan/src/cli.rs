@@ -30,8 +30,8 @@ use cmd::measure::{perf, speedtest, tune};
 use cmd::networks::{add_chosen_network, networks, remove_added_network};
 use cmd::settings::{set_trunk, settings};
 use cmd::sites::{
-    encrypt, manage, map_command, rename, set_network_vlans, set_online, set_own_vlans, set_role,
-    set_tunnel_vlans, site_command,
+    confirm_identity, encrypt, manage, map_command, rename, set_network_vlans, set_online,
+    set_own_vlans, set_role, set_tunnel_vlans, site_command,
 };
 use cmd::support::support;
 use cmd::system::{kernel, reset};
@@ -192,7 +192,14 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             json,
         }) => speedtest(&socket, &site, seconds, json).await,
         Some(Command::Invite { action, rules }) => invite(&socket, action, rules).await,
-        Some(Command::Online { site, change }) => set_online(&socket, &site, true, change).await,
+        Some(Command::Online {
+            site,
+            identity,
+            change,
+        }) => match identity {
+            Some(key) => confirm_identity(&socket, &site, key, change).await,
+            None => set_online(&socket, &site, true, change).await,
+        },
         Some(Command::Offline { site, change }) => set_online(&socket, &site, false, change).await,
         Some(Command::Role {
             site,
@@ -399,5 +406,18 @@ mod tests {
             format!("{e:#}"),
             "the daemon cannot choose a network: the connection to the daemon was closed"
         );
+    }
+
+    /// A daemon that takes no more connections makes `wanderlan check`
+    /// CRITICAL: the site cannot be told from one that does not answer.
+    #[tokio::test]
+    async fn a_refused_check_is_critical() {
+        let dir = std::env::temp_dir().join(format!("wanderlan-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        crate::client::tests::refusing(&socket);
+        let level = cmd::inspect::check(&socket, true, std::time::Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(level, ExitCode::from(2));
     }
 }

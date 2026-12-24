@@ -171,7 +171,9 @@ impl Handshake {
         Ok(out)
     }
 
-    /// Reads the peer's next message; it must carry an empty payload.
+    /// Reads the peer's next message; it must carry an empty payload, and
+    /// a static key in it must be an identity: the initiator stops before
+    /// it sends its own.
     pub fn read_message(&mut self, message: &[u8]) -> Result<(), ChannelError> {
         if self.is_my_turn() || self.is_finished() {
             return Err(ChannelError::State);
@@ -180,10 +182,13 @@ impl Handshake {
             return Err(ChannelError::Handshake);
         }
         let mut payload = [0u8; HANDSHAKE_MAX];
-        match self.state.read_message(message, &mut payload) {
-            Ok(0) => Ok(()),
-            _ => Err(ChannelError::Handshake),
+        if !matches!(self.state.read_message(message, &mut payload), Ok(0)) {
+            return Err(ChannelError::Handshake);
         }
+        if self.state.get_remote_static().is_some() && self.remote().is_none() {
+            return Err(ChannelError::NoIdentity);
+        }
+        Ok(())
     }
 
     /// The peer's identity, once its message with it was read (the
@@ -466,6 +471,102 @@ mod tests {
         );
     }
 
+    /// A Diffie-Hellman whose public key has the top bit set: X25519
+    /// ignores that bit, so the key works, but it is no identity.
+    struct TopBit {
+        dh: Box<dyn snow::types::Dh>,
+        public: [u8; KEY_LEN],
+    }
+
+    impl TopBit {
+        fn update(&mut self) {
+            self.public.copy_from_slice(self.dh.pubkey());
+            self.public[KEY_LEN - 1] |= 0x80;
+        }
+    }
+
+    impl snow::types::Dh for TopBit {
+        fn name(&self) -> &'static str {
+            self.dh.name()
+        }
+        fn pub_len(&self) -> usize {
+            self.dh.pub_len()
+        }
+        fn priv_len(&self) -> usize {
+            self.dh.priv_len()
+        }
+        fn set(&mut self, privkey: &[u8]) {
+            self.dh.set(privkey);
+            self.update();
+        }
+        fn generate(&mut self, rng: &mut dyn snow::types::Random) -> Result<(), snow::Error> {
+            self.dh.generate(rng)?;
+            self.update();
+            Ok(())
+        }
+        fn pubkey(&self) -> &[u8] {
+            &self.public
+        }
+        fn privkey(&self) -> &[u8] {
+            self.dh.privkey()
+        }
+        fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+            self.dh.dh(pubkey, out)
+        }
+    }
+
+    /// The default primitives, with [`TopBit`] keys.
+    struct TopBitResolver(snow::resolvers::DefaultResolver);
+
+    impl snow::resolvers::CryptoResolver for TopBitResolver {
+        fn resolve_rng(&self) -> Option<Box<dyn snow::types::Random>> {
+            self.0.resolve_rng()
+        }
+        fn resolve_dh(&self, choice: &snow::params::DHChoice) -> Option<Box<dyn snow::types::Dh>> {
+            let dh = self.0.resolve_dh(choice)?;
+            Some(Box::new(TopBit {
+                dh,
+                public: [0; KEY_LEN],
+            }))
+        }
+        fn resolve_hash(
+            &self,
+            choice: &snow::params::HashChoice,
+        ) -> Option<Box<dyn snow::types::Hash>> {
+            self.0.resolve_hash(choice)
+        }
+        fn resolve_cipher(
+            &self,
+            choice: &snow::params::CipherChoice,
+        ) -> Option<Box<dyn snow::types::Cipher>> {
+            self.0.resolve_cipher(choice)
+        }
+    }
+
+    /// A responder whose static key is no identity: the initiator refuses
+    /// it on reading, before it sends its own identity.
+    #[test]
+    fn a_key_that_is_no_identity_ends_the_handshake_before_this_side_answers() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let builder = snow::Builder::with_resolver(
+            CONTROL_PATTERN.parse().unwrap(),
+            Box::new(TopBitResolver(snow::resolvers::DefaultResolver)),
+        )
+        .local_private_key(b.secret_bytes())
+        .and_then(|b| b.prologue(CONTROL_PROLOGUE))
+        .unwrap();
+        let mut responder = Handshake::build(builder, false).unwrap();
+        let mut initiator = Handshake::control_initiator(&a).unwrap();
+        responder
+            .read_message(&initiator.write_message().unwrap())
+            .unwrap();
+        assert_eq!(
+            initiator.read_message(&responder.write_message().unwrap()),
+            Err(ChannelError::NoIdentity)
+        );
+    }
+
     #[test]
     fn only_the_right_code_completes_a_join() {
         let joiner = Identity::from_secret([4; 32]);
@@ -495,5 +596,43 @@ mod tests {
         assert!(b.finish(&[0x41; 32]).is_err());
         assert_eq!(selector("k7-f3q"), Some(*b"K7"));
         assert_eq!(selector("k"), None);
+    }
+
+    /// Whoever recorded a whole join cannot tell the right code from a
+    /// wrong one with it: the key hangs on a secret of each side that never
+    /// left it, not only on the code and the messages. With the right code
+    /// and either side's part played again against the recorded messages
+    /// the recorded handshake opens as little as with any other.
+    #[test]
+    fn a_recorded_join_is_nothing_to_try_codes_on() {
+        const CODE: &str = "K7F3Q-9QX2M";
+        let joiner = Identity::from_secret([4; 32]);
+        let inviter = Identity::from_secret([5; 32]);
+        let (a, msg_a) = JoinPake::joiner(CODE);
+        let (b, msg_b) = JoinPake::inviter(CODE);
+        let (key_a, key_b) = (a.finish(&msg_b).unwrap(), b.finish(&msg_a).unwrap());
+        let mut i = Handshake::join_initiator(&joiner, &key_a).unwrap();
+        let mut r = Handshake::join_responder(&inviter, &key_b).unwrap();
+        let first = i.write_message().unwrap();
+        r.read_message(&first).unwrap();
+
+        let opens = |key: &JoinKey| {
+            Handshake::join_responder(&inviter, key)
+                .unwrap()
+                .read_message(&first)
+                .is_ok()
+        };
+        assert!(opens(&key_b), "the inviting site's own key does");
+        for code in [CODE, "K7F3Q-9QX2N"] {
+            let (joins, _) = JoinPake::joiner(code);
+            let (invites, _) = JoinPake::inviter(code);
+            for (played, recorded) in [(joins, &msg_b), (invites, &msg_a)] {
+                let mut key = played.finish(recorded).unwrap();
+                // (With the recorded messages in the prologue, as there.)
+                key.prologue.clone_from(&key_b.prologue);
+                assert!(!opens(&key), "{code}");
+                assert_ne!(key.psk, key_b.psk, "{code}");
+            }
+        }
     }
 }

@@ -8,10 +8,14 @@
 //!   be rewritten, [`super::breakout_hook`]; not one for the router itself,
 //!   UPnP, NAT-PMP, its address) leaves the MAC it was sent to, the
 //!   gateway of the device at the server site, in [`GW_MAP`] under the
-//!   number of the VLAN, the family and its source MAC: only where the
-//!   entry is missing or holds another MAC (a lookup and a comparison per
-//!   frame; an update only then). The daemon sends its tests to that MAC
-//!   ([`super::breakout::BreakoutOps::check_gateway`]).
+//!   number of the VLAN, the family and its source MAC. A device has two
+//!   places there: a gateway it has is seen anew (written once half of
+//!   [`GW_HOLD_SECS`] passed), another one takes a place only where the
+//!   device did not send through the one there for [`GW_HOLD_SECS`] (a
+//!   lookup and a comparison or two per frame; a write only then). The
+//!   daemon sends its tests to the one it learned first while the device
+//!   uses it ([`crate::fwcheck::gw_of`],
+//!   [`super::breakout::BreakoutOps::check_gateway`]).
 //! * **The catcher** ([`emit_catch`]), outgoing on a trunk port of a segment
 //!   with the check, after the drops of the breakouts: a frame the bridge
 //!   forwards from a tunnel of the segment (where the tests went, so where
@@ -47,8 +51,8 @@
 //! load of its headers (the longest first: up to three tries for a frame
 //! shorter than 70 bytes) and one lookup of the hash, 120 to 155
 //! instructions. Incoming, a frame to the router of a VLAN with the check
-//! one lookup in the map of the gateways more (18 instructions; 24 with
-//! the update where it is new).
+//! one lookup in the map of the gateways and the time of the last tick more
+//! (25 instructions; 30 with the update where it is new).
 //!
 //! The maps are the daemon's, made with the first program that uses them
 //! and kept while the process runs ([`check_maps`]); not pinned, like those
@@ -61,9 +65,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::bpf::*;
 use super::hook::BreakoutHook;
 use crate::fwcheck::{
-    AnswerKind, FAMILY_V4, FAMILY_V6, GW_KEY_SIZE, GW_MAP, GW_MAP_SIZE, GW_VALUE_SIZE, GwKey,
-    PENDING_MAP, PROBE_KEY_SIZE, PROBE_MAP, PROBE_MAP_SIZE, PROBE_VALUE_SIZE, ProbeAnswer,
-    ProbeKey, gw_of,
+    AnswerKind, FAMILY_V4, FAMILY_V6, GW_HOLD_SECS, GW_KEY_SIZE, GW_MAP, GW_MAP_SIZE,
+    GW_VALUE_SIZE, GwKey, PENDING_MAP, PROBE_KEY_SIZE, PROBE_MAP, PROBE_MAP_SIZE, PROBE_VALUE_SIZE,
+    ProbeAnswer, ProbeKey, gw_of,
 };
 
 const ETH_P_IP: u16 = 0x0800;
@@ -133,9 +137,15 @@ const S_PEND: i16 = -472;
 const S_NUM: i16 = -464;
 /// The key and the value of [`GW_MAP`] (incoming): the slots of the router
 /// key and the rewrite of [`super::breakout_hook`] (`S_VAL`, `S_KEY`,
-/// `S_MAC`), written with stores of 8 bytes only there too.
+/// `S_MAC`) and below them those of the counters of [`super::hookgen`],
+/// written with stores of 8 bytes only there too.
 const S_GW_KEY: i16 = -120;
-const S_GW_VAL: i16 = -128;
+const S_GW_VAL: i16 = -152;
+/// The places of a value of [`GW_MAP`]: the gateway, then when it was seen.
+const GW_FIRST: i16 = 0;
+const GW_SECOND: i16 = 16;
+/// [`GW_HOLD_SECS`] in nanoseconds.
+const HOLD_NS: u64 = GW_HOLD_SECS * 1_000_000_000;
 
 /// True if the spec of a program needs the maps of the check: it learns
 /// gateways or catches answers.
@@ -145,11 +155,13 @@ pub fn uses_maps(bo: &BreakoutHook) -> bool {
 
 /// The gateway of a frame on its way to the router of a VLAN with the
 /// check (`id` its number, `family` [`FAMILY_V4`] or [`FAMILY_V6`]), read
-/// (`h`: its MACs at 0 and 6) into [`GW_MAP`] where it is not there yet or
-/// another one: on after it either way. r0 to r5 and r9 used; `h` (r8)
-/// stays.
+/// (`h`: its MACs at 0 and 6) into [`GW_MAP`]: a gateway the device has is
+/// seen now, another one takes the second place where the device did not
+/// send through the one there for [`GW_HOLD_SECS`] (or there is none), and
+/// the entry anew where it did not use the first either. On after it either
+/// way. r0 to r5 and r8, r9 used: `h` is gone (the rewrite follows).
 pub(super) fn learn_gateway(a: &mut Asm, h: Bytes, id: u16, family: u8) {
-    let put = a.label();
+    let new = a.label();
     let done = a.label();
     // The key: the number, the family, the source MAC (its bytes 6 to 10,
     // then 10 and 11, as they are in the frame).
@@ -165,15 +177,48 @@ pub(super) fn learn_gateway(a: &mut Asm, h: Bytes, id: u16, family: u8) {
     h.ldx(a, Size::W, R3, 2);
     a.alui(LSH, R3, 16);
     a.alu(OR, R9, R3);
+    // Now, as of the last tick (r8: nothing more is read of the frame).
+    a.call(KTIME_GET_COARSE_NS);
+    a.mov(R8, R0);
     a.ld_map_fd(R1, MAP_FW_GW);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(S_GW_KEY));
     a.call(MAP_LOOKUP_ELEM);
-    a.jmpi(JEQ, R0, 0, put);
-    a.ldx(Size::DW, R2, R0, 0);
-    a.jmp(JEQ, R2, R9, done);
-    a.bind(put);
+    a.jmpi(JEQ, R0, 0, new);
+    // A gateway the device has: seen now (written once half the hold
+    // passed).
+    for place in [GW_FIRST, GW_SECOND] {
+        let other = a.label();
+        a.ldx(Size::DW, R2, R0, place);
+        a.jmp(JNE, R2, R9, other);
+        a.ldx(Size::DW, R2, R0, place + 8);
+        a.mov(R3, R8);
+        a.alu(SUB, R3, R2);
+        a.jmp64(JLT, R3, HOLD_NS / 2, R4, done);
+        a.stx(Size::DW, R0, place + 8, R8);
+        a.ja(done);
+        a.bind(other);
+    }
+    // Another one: into the second place where the one there is not held
+    // (or there is none), anew where the first is not either; else it
+    // waits.
+    a.ldx(Size::DW, R2, R0, GW_SECOND + 8);
+    a.mov(R3, R8);
+    a.alu(SUB, R3, R2);
+    a.jmp64(JLT, R3, HOLD_NS, R4, done);
+    a.ldx(Size::DW, R2, R0, GW_FIRST + 8);
+    a.mov(R3, R8);
+    a.alu(SUB, R3, R2);
+    a.jmp64(JGE, R3, HOLD_NS, R4, new);
+    a.stx(Size::DW, R0, GW_SECOND + 8, R8);
+    a.stx(Size::DW, R0, GW_SECOND, R9);
+    a.ja(done);
+    a.bind(new);
     a.stx(Size::DW, R10, S_GW_VAL, R9);
+    a.stx(Size::DW, R10, S_GW_VAL + 8, R8);
+    a.movi(R2, 0);
+    a.stx(Size::DW, R10, S_GW_VAL + 16, R2);
+    a.stx(Size::DW, R10, S_GW_VAL + 24, R2);
     a.ld_map_fd(R1, MAP_FW_GW);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(S_GW_KEY));
@@ -588,10 +633,14 @@ impl CheckMaps {
         }
     }
 
-    /// The gateway the device of `key` sent its last frame to the router
-    /// through; `None`: none seen (or the oldest went).
+    /// The gateway of the device of `key` ([`gw_of`]); `None`: none seen
+    /// (or the oldest went).
     pub fn gateway(&self, key: &GwKey) -> Result<Option<[u8; 6]>, String> {
-        Ok(self.gw.lookup(&key.to_bytes())?.and_then(|v| gw_of(&v)))
+        let now = super::netlink_tc::monotonic_ns();
+        Ok(self
+            .gw
+            .lookup(&key.to_bytes())?
+            .and_then(|v| gw_of(&v, now)))
     }
 
     /// A test waits for its answer: its entry, all zero (one there

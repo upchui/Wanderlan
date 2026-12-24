@@ -6,8 +6,9 @@
 //! every reconcile ([`BoxIfs::want`]); the task runs DHCP, the question
 //! whether an address is free and the router advertisements over a packet
 //! socket per interface, and puts the interfaces in place
-//! ([`plan::put_in_place`]). It looks again every [`LOOK`], and at once
-//! when another program took the filter away or changed an address.
+//! ([`plan::put_in_place_from`]), but no address the box has elsewhere
+//! ([`iface::reserve`]). It looks again every [`LOOK`], and at once when
+//! another program took the filter away or changed an address.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -18,14 +19,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use wanderlan_core::boxif::iface::{Iface, foreign_route};
-use wanderlan_core::boxif::plan::{self, Outcome, Step};
+use wanderlan_core::boxif::iface::{self, Iface, foreign_route};
+use wanderlan_core::boxif::plan::{self, BoxOps as _, Outcome, Step};
 use wanderlan_core::boxif::route::{self, Live};
 use wanderlan_core::boxif::status::{BoxHealth, BoxInterfaceStatus};
 use wanderlan_core::boxif::{BoxSpec, Boxes, Common, IpNet};
 use wanderlan_core::sys::linux::LinuxSystem;
-use wanderlan_core::sys::nft_watch::{self, Heard};
 
+use crate::firewall::Looks;
 use crate::logging::log_change;
 use crate::rawframe::{self, BOX_SNAP, BoxTap};
 
@@ -48,8 +49,6 @@ const ROUND: Duration = Duration::from_secs(60);
 const STOP: Duration = Duration::from_secs(5);
 /// Frames waiting for the task (more are dropped: a storm).
 const FRAMES: usize = 256;
-/// The wait until the watch of nftables is tried again.
-const WATCH_AGAIN: Duration = Duration::from_secs(60);
 /// How long one call of `resolvectl` may take.
 const RESOLVE: Duration = Duration::from_secs(5);
 
@@ -58,10 +57,10 @@ enum Order {
     /// What the networks want now; `true`: the reconcile changed the box (a
     /// bridge made anew has lost its ports).
     Want(Boxes, bool),
-    /// Another program took something out of the filter, or may have.
-    Flushed(Heard),
     /// Another program changed a box interface.
     Touched,
+    /// Another interface of the box got this address.
+    Elsewhere(Ipv4Addr),
     /// The user wants the interface to ask for an address now.
     Renew(String),
     /// The daemon stops: everything goes.
@@ -139,7 +138,7 @@ impl BoxIfs {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(order);
-        let task = Task::new(self, tx.clone());
+        let task = Task::new(self);
         tokio::spawn(task.run(rx));
         *sender = Sender::Runs(tx);
     }
@@ -153,6 +152,11 @@ impl BoxIfs {
     /// Another program changed an address or the state of one.
     pub fn touched(&self) {
         self.send(Order::Touched);
+    }
+
+    /// Another interface of the box got `address`: no box interface keeps it.
+    pub fn elsewhere(&self, address: Ipv4Addr) {
+        self.send(Order::Elsewhere(address));
     }
 
     /// The interface `name` asks for an address now; false where there is
@@ -245,8 +249,8 @@ struct Task {
     state_file: PathBuf,
     shown: Arc<Mutex<Shown>>,
     changed: Arc<dyn Fn() + Send + Sync>,
-    /// For the watch of nftables.
-    orders: mpsc::UnboundedSender<Order>,
+    /// When another program changed the firewall.
+    firewall: Looks,
     frames: mpsc::Sender<Frame>,
     frames_in: mpsc::Receiver<Frame>,
     taps: u64,
@@ -259,11 +263,11 @@ struct Task {
     look: Instant,
     /// And once more.
     again: Option<Instant>,
-    /// The filter is to be written anew, whatever its hash says, and why.
-    flushed: Option<Heard>,
+    /// The filter is to be written anew, whatever its hash says: another
+    /// program took something out of it, or may have.
+    flushed: bool,
     /// Nothing of a box interface is in the kernel.
     clean: bool,
-    watch: Option<JoinHandle<()>>,
     /// The interfaces whose failure was logged, with it.
     logged: BTreeMap<String, String>,
 }
@@ -281,7 +285,7 @@ fn random() -> u32 {
 }
 
 impl Task {
-    fn new(shared: &BoxIfs, orders: mpsc::UnboundedSender<Order>) -> Self {
+    fn new(shared: &BoxIfs) -> Self {
         let (frames, frames_in) = mpsc::channel(FRAMES);
         let leased = std::fs::read_to_string(&shared.state_file)
             .ok()
@@ -292,7 +296,7 @@ impl Task {
             state_file: shared.state_file.clone(),
             shown: Arc::clone(&shared.shown),
             changed: Arc::clone(&shared.changed),
-            orders,
+            firewall: crate::firewall::looks(),
             frames,
             frames_in,
             taps: 0,
@@ -302,9 +306,8 @@ impl Task {
             entries: Vec::new(),
             look: Instant::now(),
             again: None,
-            flushed: None,
+            flushed: false,
             clean: false,
-            watch: None,
             logged: BTreeMap::new(),
         }
     }
@@ -325,12 +328,13 @@ impl Task {
                 Some((name, number, frame)) = self.frames_in.recv() => {
                     self.frame(&name, number, &frame);
                 }
+                _ = self.firewall.next(), if !self.entries.is_empty() => {
+                    self.flushed = true;
+                    self.look = Instant::now();
+                }
                 () = tokio::time::sleep_until(wake.into()) => {}
             }
             self.work().await;
-        }
-        if let Some(watch) = self.watch.take() {
-            watch.abort();
         }
     }
 
@@ -354,18 +358,23 @@ impl Task {
                     self.look = now;
                 }
             }
-            Order::Flushed(heard) => {
-                if !self.entries.is_empty() {
-                    if self.flushed != Some(Heard::Taken) {
-                        self.flushed = Some(heard);
-                    }
-                    self.look = now;
-                }
-            }
             Order::Touched => {
                 if !self.entries.is_empty() {
                     self.look = self.look.min(now + SETTLE);
                     self.again = Some(now + AGAIN);
+                }
+            }
+            Order::Elsewhere(address) => {
+                if !self.entries.is_empty() {
+                    // (The uplink's gateway comes a moment later.)
+                    self.again = Some(now + AGAIN);
+                }
+                if self
+                    .entries
+                    .iter()
+                    .any(|e| e.iface.live().v4.is_some_and(|n| n.addr() == address))
+                {
+                    self.look = now;
                 }
             }
             Order::Renew(name) => {
@@ -464,6 +473,12 @@ impl Task {
             return;
         }
         self.look = Instant::now() + LOOK;
+        let state = match tokio::time::timeout(ROUND, self.sys.box_state()).await {
+            Ok(Ok(state)) => state,
+            Ok(Err(e)) => return self.failed(&e.to_string()),
+            Err(_) => return self.failed(&no_answer()),
+        };
+        self.reserve(&state);
         let lives: Vec<Live> = self.entries.iter().map(|e| e.iface.live()).collect();
         let boxes: Vec<(&BoxSpec, &Live)> = self
             .entries
@@ -471,24 +486,14 @@ impl Task {
             .map(|e| e.iface.spec())
             .zip(&lives)
             .collect();
-        let anew = self.flushed.take();
-        match anew {
-            Some(Heard::Taken) => log_change!(
-                "Another program changed the firewall: the filter of the box interfaces is put in place again"
-            ),
-            Some(Heard::Lost) => debug!(
-                "The firewall changed more at once than this daemon could follow: the filter of the box interfaces is written again, to be sure"
-            ),
-            None => {}
+        let anew = std::mem::take(&mut self.flushed);
+        if anew {
+            debug!("The firewall changed: the filter of the box interfaces is written again");
         }
-        let round = plan::put_in_place(&self.sys, &boxes, &self.want.common, anew.is_some());
-        let out = match tokio::time::timeout(ROUND, round).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => return self.failed(&lives, &e.to_string()),
-            Err(_) => {
-                let why = format!("the kernel did not answer within {} s", ROUND.as_secs());
-                return self.failed(&lives, &why);
-            }
+        let common = &self.want.common;
+        let round = plan::put_in_place_from(&self.sys, state, &boxes, common, anew);
+        let Ok(out) = tokio::time::timeout(ROUND, round).await else {
+            return self.failed(&no_answer());
         };
         let (_, doubled) = route::rules(&boxes, &self.want.common);
         self.clean = boxes.is_empty() && out.notes.is_empty() && out.failed.is_empty();
@@ -498,22 +503,31 @@ impl Task {
         }
         self.placed(lives, &out, &doubled);
         self.resolver().await;
-        self.watch();
         self.keep_leases();
     }
 
+    /// No interface has an address from DHCP that the box has elsewhere, as
+    /// `state` says.
+    fn reserve(&mut self, state: &plan::BoxState) {
+        let mut ifaces: Vec<&mut Iface> = self.entries.iter_mut().map(|e| &mut e.iface).collect();
+        let sent = iface::reserve(&mut ifaces, state, &self.want.common, Instant::now());
+        for (name, frames) in sent {
+            send(&name, &frames);
+        }
+    }
+
     /// A round that failed as a whole: every interface says so.
-    fn failed(&mut self, lives: &[Live], why: &str) {
+    fn failed(&mut self, why: &str) {
         self.look = Instant::now() + RETRY;
         if self.entries.is_empty() {
             debug!("Cannot look for box interfaces left over: {why}");
             self.look = Instant::now() + LOOK;
         }
-        for (entry, live) in self.entries.iter_mut().zip(lives) {
-            let up = entry.tap.is_some();
+        for entry in &mut self.entries {
+            let (live, up) = (entry.iface.live(), entry.tap.is_some());
             entry
                 .iface
-                .placed(live.clone(), Some(why.into()), None, Vec::new(), up);
+                .placed(live, Some(why.into()), None, Vec::new(), up);
         }
         self.log_failures();
     }
@@ -593,44 +607,6 @@ impl Task {
             }
         });
         Ok(Reader { tap, number, task })
-    }
-
-    /// Hears when another program takes the filter away, while there are
-    /// interfaces.
-    fn watch(&mut self) {
-        if self.entries.is_empty() {
-            if let Some(watch) = self.watch.take() {
-                watch.abort();
-            }
-            return;
-        }
-        if self.watch.as_ref().is_some_and(|w| !w.is_finished()) {
-            return;
-        }
-        let orders = self.orders.clone();
-        self.watch = Some(tokio::spawn(async move {
-            loop {
-                // (The first call says only that it listens now: the look
-                // after it sees whether the filter is there.)
-                let first = std::sync::atomic::AtomicBool::new(true);
-                let ended = nft_watch::watch(|heard| {
-                    let order = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                        Order::Touched
-                    } else {
-                        Order::Flushed(heard)
-                    };
-                    let _ = orders.send(order);
-                })
-                .await;
-                if let Err(e) = ended {
-                    debug!(
-                        "{e}; a filter taken away by another program comes back within {} s",
-                        LOOK.as_secs()
-                    );
-                }
-                tokio::time::sleep(WATCH_AGAIN).await;
-            }
-        }));
     }
 
     /// Keeps the addresses DHCP gave.
@@ -734,6 +710,11 @@ impl Task {
             Err(e) => warn!("The box interfaces are not removed entirely: {e:#}"),
         }
     }
+}
+
+/// Why a round failed that took longer than [`ROUND`].
+fn no_answer() -> String {
+    format!("the kernel did not answer within {} s", ROUND.as_secs())
 }
 
 /// Sends `frames` out of the interface `name`.

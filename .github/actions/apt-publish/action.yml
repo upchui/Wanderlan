@@ -3,7 +3,8 @@ description: >-
   Adds the .deb packages of a directory to the signed APT repository on the
   gh-pages branch (scripts/apt-repo.sh: the newest builds and every tagged
   release stay) and pushes the result as a single commit. Needs contents:
-  write and a checkout with the tags (fetch-depth: 0).
+  write and a checkout with the tags (fetch-depth: 0); the token goes only
+  to the git commands that reach origin.
 
 inputs:
   dist:
@@ -13,13 +14,17 @@ inputs:
     description: Commit message on gh-pages
     required: true
   signing-key:
-    description: Armored private signing key (secret APT_GPG_PRIVATE_KEY)
+    description: Armored private signing key (secret APT_GPG_PRIVATE_KEY of the environment apt)
     required: false
     default: ""
   passphrase:
     description: Passphrase of the signing key, if it has one
     required: false
     default: ""
+  token:
+    description: Token that pushes gh-pages
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -30,7 +35,7 @@ runs:
         APT_GPG_PRIVATE_KEY: ${{ inputs.signing-key }}
       run: |
         if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
-          echo "::error title=APT signing key missing::The repository secret APT_GPG_PRIVATE_KEY is not set. Add the armored private key under Settings > Secrets and variables > Actions (see docs/releases.md). Nothing was published."
+          echo "::error title=APT signing key missing::The secret APT_GPG_PRIVATE_KEY is neither in the environment apt nor in the repository. Add the armored private key under Settings > Environments > apt (see docs/releases.md). Nothing was published."
           exit 1
         fi
     - name: Build the repository tools image
@@ -43,4 +48,5 @@ runs:
         APT_GPG_PASSPHRASE: ${{ inputs.passphrase }}
         DIST: ${{ inputs.dist }}
         MESSAGE: ${{ inputs.message }}
+        ORIGIN_TOKEN: ${{ inputs.token }}
       run: "$GITHUB_ACTION_PATH/publish.sh"

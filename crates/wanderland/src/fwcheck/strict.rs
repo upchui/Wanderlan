@@ -38,8 +38,8 @@ use wanderlan_core::sys::nfqueue::{Held, Judge, Queue, Verdict as Give, taken as
 
 use super::hold::{Arrived, Due, Hold, TOTAL_PACKETS, Times};
 use super::{
-    Answered, Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway, index_of,
-    recv_found, set_share, sleep_until, statuses, with_status,
+    Answered, Carries, Forget, Found, Heard, Leftover, Table, Target, Targets, Way, gateway,
+    index_of, recv_found, set_share, sleep_until, statuses, with_status,
 };
 use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
@@ -283,6 +283,32 @@ async fn writer(mut writes: mpsc::UnboundedReceiver<Write>, lost: mpsc::Unbounde
     }
 }
 
+/// When the closed routers are written again.
+#[derive(Debug, Default)]
+struct Renewal {
+    last: Option<Instant>,
+    next: Option<Instant>,
+}
+
+impl Renewal {
+    /// True where they are due at `now`: they are written.
+    fn fire(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.last = Some(now);
+        self.next = Some(now + Duration::from_secs(u64::from(strict::CLOSED_RENEW_SECS)));
+        true
+    }
+
+    /// The sets are empty, that of the closed routers too: they are due, but
+    /// [`TICK`] after the last time at the earliest. (While another program
+    /// keeps the table away every write fails, and each failure comes here.)
+    fn lost(&mut self) {
+        self.next = self.last.map(|at| at + TICK);
+    }
+}
+
 /// The thread that reads the queue.
 struct Reader {
     stop: Arc<AtomicBool>,
@@ -406,12 +432,15 @@ pub(super) struct Strict {
     remembered: Remembered,
     /// The closed breakouts: why, and since when.
     shut: HashMap<u16, (Shut, Instant, u64)>,
-    renewed: Option<Instant>,
+    renewal: Renewal,
     /// Servers that did not answer a question, or whose tunnel does not
     /// carry yet (why); those being asked, since when.
     away: HashMap<SiteId, &'static str>,
     asking: HashMap<SiteId, Instant>,
     asked: HashMap<SiteId, Instant>,
+    /// Since when their tunnels carry: no answer to a test counts only a
+    /// while after that ([`super::SETTLE`]).
+    carries: Carries,
     /// When they were heard of last: an answer of their own, or one to a
     /// test that came through the tunnel to them.
     spoke: HashMap<SiteId, Instant>,
@@ -468,10 +497,11 @@ impl Strict {
             released: HashMap::new(),
             remembered: Remembered::default(),
             shut: HashMap::new(),
-            renewed: None,
+            renewal: Renewal::default(),
             away: HashMap::new(),
             asking: HashMap::new(),
             asked: HashMap::new(),
+            carries: Carries::new(now),
             spoke: HashMap::new(),
             tunnel_down: HashMap::new(),
             gateways: HashMap::new(),
@@ -511,6 +541,7 @@ impl Strict {
         taken.send_replace(first);
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut firewall = crate::firewall::looks();
         let mut next: Option<Instant> = None;
         loop {
             // (A moment once set stays, however much arrives before it.)
@@ -549,7 +580,7 @@ impl Strict {
                     // (The sets are empty; the closed routers are in one
                     // too.)
                     self.remembered = Remembered::default();
-                    self.renewed = None;
+                    self.renewal.lost();
                     self.renew_closed();
                 }
                 Some(what) = forget.recv() => self.forget(&what).await,
@@ -559,6 +590,7 @@ impl Strict {
                     self.look_after();
                 }
                 _ = tick.tick() => self.tick().await,
+                _ = firewall.next() => self.look(Instant::now()).await,
                 () = sleep_until(self.rebind) => {
                     self.rebind = None;
                     self.follow_queue().await;
@@ -1049,14 +1081,18 @@ impl Strict {
         let now = Instant::now();
         let mut done: Vec<(To, Verdict)> = Vec::new();
         let mut spoke: BTreeMap<SiteId, Instant> = BTreeMap::new();
+        let mut gateways = Vec::new();
         for (to, w) in self.hold.awaited() {
             let Some(sent) = self.sent.get(to) else {
                 continue;
             };
             match self.sys.check_probe_answer(&w.flow.key) {
                 Ok(Some(answer)) => {
-                    let verdict = self
-                        .is_answer(to, &w.flow, sent, &answer)
+                    let ours = self.is_answer(to, &w.flow, sent, &answer);
+                    if ours {
+                        gateways.push((to.id, answer.mac));
+                    }
+                    let verdict = ours
                         .then(|| fwcheck::strict_verdict(sent.mode, &w.flow.key, &answer))
                         .flatten();
                     match verdict {
@@ -1084,6 +1120,14 @@ impl Strict {
         }
         for (server, at) in spoke {
             self.spoke(server, Some(at));
+        }
+        for (id, mac) in gateways {
+            let router = self.target(id).map(|t| t.router.clone());
+            if let Some(router) = router
+                && let Some(g) = self.gateways.get_mut(&router)
+            {
+                g.spoke(mac);
+            }
         }
         let mut puts = Vec::new();
         for (to, verdict) in done {
@@ -1172,6 +1216,14 @@ impl Strict {
                 })
             }
             Verdict::Unanswered if !w.server_there => Some("server_away"),
+            // The answers to some devices may still be lost on the way: it
+            // is refused, but that says nothing about the target.
+            Verdict::Unanswered
+                if !(sent.as_ref().zip(w.sent))
+                    .is_some_and(|(sent, at)| self.carries.counts(sent.way.server, at)) =>
+            {
+                Some("unsettled")
+            }
             _ => None,
         };
         let made = match &verdict {
@@ -1231,6 +1283,7 @@ impl Strict {
             Verdict::Refused(what) => Some(what.clone()),
             Verdict::Unanswered => Some(match without {
                 Some("server_away") => "the server does not answer".to_string(),
+                Some("unsettled") => super::UNSETTLED.to_string(),
                 Some("no_gateway") => "no gateway to ask".to_string(),
                 Some("not_ready") => "the check does not run".to_string(),
                 Some(_) => "too many at once".to_string(),
@@ -1303,6 +1356,8 @@ impl Strict {
         let Some(asked) = self.asking.remove(&server) else {
             return;
         };
+        let reachable = super::reachable(&self.probes, server);
+        self.carries.asked(server, rtt, reachable, Instant::now());
         match rtt {
             Ok(_) => {
                 self.spoke(server, Some(asked));
@@ -1394,12 +1449,9 @@ impl Strict {
 
     /// The closed ones stay so only while the daemon says it again.
     fn renew_closed(&mut self) {
-        let now = Instant::now();
-        let every = Duration::from_secs(u64::from(strict::CLOSED_RENEW_SECS));
-        if self.shut.is_empty() || self.renewed.is_some_and(|at| now < at + every) {
+        if self.shut.is_empty() || !self.renewal.fire(Instant::now()) {
             return;
         }
-        self.renewed = Some(now);
         let script: String = self
             .targets
             .iter()
@@ -1422,18 +1474,16 @@ impl Strict {
             .filter_map(|t| Some(t.way.as_ref()?.server))
             .collect();
         for server in servers {
-            let silent = self
-                .probes
-                .read()
-                .ok()
-                .and_then(|p| p.get(&server).map(|p| !p.reachable))
-                .unwrap_or(true);
+            let silent = !super::reachable(&self.probes, server);
             // (The probes take a while to see that it is back.)
             let lately = self
                 .asked
                 .get(&server)
                 .is_some_and(|at| now < *at + Duration::from_secs(5));
-            if self.away.contains_key(&server) || (silent && !lately) {
+            // (Also where it is not known yet to carry: the time until no
+            // answer counts does not wait for the first test without one.)
+            let unsure = silent || !self.carries.known(server);
+            if self.away.contains_key(&server) || (unsure && !lately) {
                 self.ask(server);
             }
         }
@@ -1441,24 +1491,7 @@ impl Strict {
         self.doors();
         self.renew_closed();
         if now >= self.looked + LOOK {
-            self.looked = now;
-            match wanderlan_core::sys::fwcheck::strict_table_there().await {
-                Ok(true) if self.written.is_some() => {}
-                Ok(there) => {
-                    if !there && self.written.is_some() {
-                        warn!(
-                            "strict breakout check: its nftables table is gone, it is written again"
-                        );
-                    }
-                    self.write_table(now).await;
-                    self.follow_queue().await;
-                    self.doors();
-                }
-                Err(e) => debug!("strict breakout check: {e}"),
-            }
-            if self.reader.is_none() && self.rebind.is_none() {
-                self.follow_queue().await;
-            }
+            self.look(now).await;
         }
         let looked_at = epoch() < ASKED.load(Ordering::Relaxed) + 10;
         if now >= self.counted + if looked_at { COUNT_SOON } else { COUNT } {
@@ -1467,6 +1500,32 @@ impl Strict {
         }
         for t in self.targets.clone() {
             self.publish(&t, now);
+        }
+    }
+
+    /// Looks whether the table is there as it was written, and reads the
+    /// queue: what is missing comes back.
+    async fn look(&mut self, now: Instant) {
+        if self.targets.is_empty() {
+            return;
+        }
+        self.looked = now;
+        match wanderlan_core::sys::fwcheck::strict_table_there().await {
+            Ok(true) if self.written.is_some() => {}
+            Ok(there) => {
+                if !there && self.written.is_some() {
+                    warn!(
+                        "strict breakout check: its nftables table is gone or changed, it is written again"
+                    );
+                }
+                self.write_table(now).await;
+                self.follow_queue().await;
+                self.doors();
+            }
+            Err(e) => debug!("strict breakout check: {e}"),
+        }
+        if self.reader.is_none() && self.rebind.is_none() {
+            self.follow_queue().await;
         }
     }
 
@@ -1514,7 +1573,7 @@ impl Strict {
         };
         let own = |why: &str| tally.refused.get(why).copied().unwrap_or(0);
         let refused = CheckRefused {
-            server_away: own("server_away") + own("not_ready"),
+            server_away: own("server_away") + own("unsettled") + own("not_ready"),
             no_gateway: own("no_gateway"),
             too_many: kernel(Counted::TooMany) + own("too_many"),
             protocol: kernel(Counted::Protocol) + own("protocol"),
@@ -1661,6 +1720,29 @@ mod tests {
             assert_eq!(left, expected);
             assert_eq!(r.outlast(30, later(10)), (0, 0), "another breakout");
         }
+    }
+
+    /// Without the table each write of the closed routers fails some ms
+    /// later and asks for the next one: `nft` ran without a pause until the
+    /// table was back.
+    #[test]
+    fn closed_routers_are_not_written_in_a_loop_while_the_table_is_gone() {
+        let at = Instant::now();
+        let mut renewal = Renewal::default();
+        assert!(renewal.fire(at));
+        assert!(!renewal.fire(at + TICK), "they are in the set");
+        // Lost later: at once.
+        let later = at + 5 * TICK;
+        renewal.lost();
+        assert!(renewal.fire(later));
+        let written = (0..10_000)
+            .step_by(5)
+            .filter(|ms| {
+                renewal.lost();
+                renewal.fire(later + Duration::from_millis(*ms))
+            })
+            .count();
+        assert_eq!(written, 9, "in ten seconds");
     }
 
     /// A refusal counts the same way whether the server is there or not.

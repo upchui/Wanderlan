@@ -71,7 +71,7 @@ pub const REFLECT_PRIORITY: u32 = RULE_PRIORITY - 1;
 /// too).
 pub const TABLE: &str = "wanderlan-breakout";
 /// Start of the comment of the table; the hash of its rules follows.
-const COMMENT_PREFIX: &str = "wanderlan breakout ";
+pub(super) const COMMENT_PREFIX: &str = "wanderlan breakout ";
 /// Name of the flowtable of the fast path in the table.
 const FLOWTABLE: &str = "ft";
 /// Name of the table [`probe_fastpath`] makes and removes again.
@@ -1933,12 +1933,12 @@ pub trait BreakoutOps: Send + Sync {
     /// [`super::hook::ROUTERS6_TIMEOUT_SECS`]).
     fn routers6(&self) -> impl Future<Output = SysResult<Vec<Router6>>> + Send;
 
-    /// The gateway the device of `key` sent its last frame to the router
-    /// of a breakout through (its destination MAC before the rewrite), as
-    /// the programs of the trunk ports learned it in a VLAN with the check
-    /// ([`crate::fwcheck::GW_MAP`]). `None`: none seen (also before a
-    /// program with the check made the map; an old entry may have gone
-    /// for a new one).
+    /// The gateway the device of `key` sends its frames to the router of a
+    /// breakout through (their destination MAC before the rewrite), as the
+    /// programs of the trunk ports learned it in a VLAN with the check
+    /// ([`crate::fwcheck::GW_MAP`], [`crate::fwcheck::gw_of`]). `None`:
+    /// none seen (also before a program with the check made the map; an old
+    /// entry may have gone for a new one).
     fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>>;
 
     /// A test of the breakout check waits for its answer: its entry in
@@ -1966,6 +1966,9 @@ pub trait BreakoutOps: Send + Sync {
 }
 
 /// An IPv6 router learned in the VLAN of a breakout: IPv6 to it breaks out.
+/// With the MAC [`super::hook::ROUTERS6_FULL`], the VLAN learned its share
+/// of new routers and takes no new one for now (`age`: since its time
+/// began).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Router6 {
     /// The number of the breakout ([`BreakoutSpec::id`]).
@@ -2061,7 +2064,7 @@ impl Sysctls {
 
     fn load(&self) -> Record {
         let boot = self.boot();
-        std::fs::read_to_string(&self.record)
+        let mut record = std::fs::read_to_string(&self.record)
             .ok()
             .and_then(|text| serde_json::from_str::<Record>(&text).ok())
             // From another boot: the kernel has its own values again.
@@ -2069,7 +2072,15 @@ impl Sysctls {
             .unwrap_or(Record {
                 boot_id: boot,
                 changed: BTreeMap::new(),
-            })
+            });
+        record.changed.retain(|path, changed| {
+            let known = is_breakout_entry(path, changed);
+            if !known {
+                tracing::warn!("{}: entry {path:?} ignored", self.record.display());
+            }
+            known
+        });
+        record
     }
 
     fn save(&self, record: &Record) -> SysResult<()> {
@@ -2084,9 +2095,7 @@ impl Sysctls {
         }
         let text = serde_json::to_string_pretty(record)
             .map_err(|e| SysError::new("write the changed sysctls", e))?;
-        let tmp = self.record.with_extension("new");
-        std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::rename(&tmp, &self.record))
+        super::record::write(&self.record, text.as_bytes())
             .map_err(|e| SysError::new(format!("write {}", self.record.display()), e))
     }
 
@@ -2190,6 +2199,34 @@ impl Sysctls {
 
 /// IPv4 forwarding of the whole box.
 const IP_FORWARD: &str = "ipv4/ip_forward";
+
+/// True if a recorded entry is one of the sysctls a breakout sets (see
+/// `desired::breakout_sysctls`), with small numbers as its values. The
+/// record is not trusted beyond that: older versions wrote it writable by
+/// the group.
+fn is_breakout_entry(path: &str, changed: &Changed) -> bool {
+    let mut parts = path.split('/');
+    let (Some(family), Some("conf"), Some(dev), Some(key), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let keys: &[&str] = match family {
+        "ipv4" => &["forwarding", "rp_filter", "arp_ignore", "arp_announce"],
+        "ipv6" => &["forwarding", "disable_ipv6", "accept_ra", "autoconf"],
+        _ => return false,
+    };
+    let number = super::record::is_small_number;
+    keys.contains(&key)
+        && crate::config::ifname_error(dev).is_none()
+        && (changed.original.is_empty() || number(&changed.original))
+        && number(&changed.set)
+        && changed.global.as_deref().is_none_or(number)
+}
 
 /// True for IPv4 forwarding of one interface.
 fn is_v4_forwarding(path: &str) -> bool {
@@ -3150,6 +3187,48 @@ mod tests {
         assert!(!sysctls.changed().is_empty());
         std::fs::write(dir.join("boot"), "b2\n").unwrap();
         assert!(sysctls.changed().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record names the sysctls it puts back: only the keys and values
+    /// a breakout sets are taken from it, never a path outside the sysctls.
+    #[test]
+    fn a_recorded_sysctl_outside_the_breakout_keys_is_not_put_back() {
+        let dir = std::env::temp_dir().join(format!("wl-sysctl-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("net");
+        std::fs::create_dir_all(root.join("ipv4/conf/ens18")).unwrap();
+        std::fs::write(root.join("ipv4/conf/ens18/forwarding"), "1\n").unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, "1\n").unwrap();
+        std::fs::write(dir.join("boot"), "b1\n").unwrap();
+        let changed = |original: &str| Changed {
+            original: original.into(),
+            set: "1".into(),
+            global: None,
+        };
+        let record = Record {
+            boot_id: "b1".into(),
+            changed: [
+                (target.display().to_string(), changed("0")),
+                ("../target".to_string(), changed("0")),
+                (
+                    "ipv4/conf/ens18/forwarding".to_string(),
+                    changed("/etc/passwd"),
+                ),
+            ]
+            .into(),
+        };
+        std::fs::write(dir.join("record"), serde_json::to_string(&record).unwrap()).unwrap();
+        let sysctls = Sysctls::new(&root, dir.join("record"), dir.join("boot"));
+        assert!(sysctls.changed().is_empty(), "{:?}", sysctls.changed());
+        sysctls.apply(&BTreeMap::new()).unwrap();
+        sysctls.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "1\n");
+        assert_eq!(
+            sysctls.read("ipv4/conf/ens18/forwarding").as_deref(),
+            Some("1")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

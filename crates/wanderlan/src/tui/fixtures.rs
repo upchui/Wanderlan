@@ -2,9 +2,9 @@
 //! different states.
 
 use wanderlan_core::api::{
-    ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry, PacerStatus,
-    PeerHistory, PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status, TrafficPoint,
-    VlanPortTraffic, VlanTraffic,
+    BlockedRetry, ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry,
+    PacerStatus, PeerHistory, PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status,
+    TrafficPoint, VlanPortTraffic, VlanTraffic,
 };
 use wanderlan_core::config::{Local, fingerprint, parse_network, render_local, render_network};
 use wanderlan_core::identity::SiteId;
@@ -141,6 +141,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         refused: None,
         sync_error: None,
         identity: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
+        offered_identity: None,
         identity_state: Some(wanderlan_core::api::IdentityState::Confirmed),
         version: Some("0.1.0".into()),
         down_reason: None,
@@ -218,7 +219,7 @@ pub fn summary(name: &str, address: &str, vlans: &str) -> SiteSummary {
         direct: name != "hq",
         uplink: (name == "shop").then(|| "hq".to_string()),
         via: None,
-        id: None,
+        id: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
     }
 }
 
@@ -254,6 +255,7 @@ pub fn status() -> Status {
         tag: 'x',
         networks: vec!["default".into()],
         conflicts: Vec::new(),
+        collisions: Vec::new(),
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,
@@ -265,6 +267,8 @@ pub fn status() -> Status {
             value: "bbr".into(),
             note: "set by wanderlan; was cubic, back when it stops".into(),
         }),
+        guard_problem: None,
+        firewall_problem: None,
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -322,7 +326,13 @@ pub fn status() -> Status {
             summary("shop", "10.8.0.16", "10-50"),
         ],
         blocked: vec!["vx-lab".into()],
+        blocked_retry: vec![BlockedRetry {
+            port: "vx-lab".into(),
+            seconds: 230,
+            count: 3,
+        }],
         suspect_macs: Vec::new(),
+        mac_table_total: None,
         invites: 1,
         trunks: Vec::new(),
     }
@@ -359,6 +369,7 @@ pub fn unconfigured_status() -> Status {
         tag: 'x',
         networks: vec!["default".into()],
         conflicts: Vec::new(),
+        collisions: Vec::new(),
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,
@@ -367,10 +378,14 @@ pub fn unconfigured_status() -> Status {
         signatures: None,
         file_problems: Vec::new(),
         tcp_congestion: None,
+        guard_problem: None,
+        firewall_problem: None,
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),
+        blocked_retry: Vec::new(),
         suspect_macs: Vec::new(),
+        mac_table_total: None,
         invites: 0,
         trunks: Vec::new(),
     }
@@ -580,5 +595,20 @@ pub fn history() -> History {
             peer("cabin", traffic(40_000, 15_000, 500), Vec::new()),
         ],
         trunks: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wanderlan_core::api::Status;
+
+    /// A status as a 1.4.0 daemon sends it still reads, and reads back
+    /// unchanged: new fields need a default and stay out while unset.
+    #[test]
+    fn a_status_of_version_1_4_0_still_reads() {
+        let frozen: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/status-1.4.0.json")).unwrap();
+        let status: Status = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&status).unwrap(), frozen);
     }
 }

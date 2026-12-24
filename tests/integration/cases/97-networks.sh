@@ -6,6 +6,7 @@
 # ports (chosen by the daemon); what the default network has stays its own;
 # a restart brings every network back; removing them leaves the default
 # network as it was.
+# Goes on after: 95-strict
 
 # jqn <site> <network> <filter>: the status of a network of a site.
 jqn() { x "$1" "wanderlan --net $2 status --json" | jq -r "$3"; }

@@ -434,7 +434,7 @@ mod tests {
                     a.exit();
                     a.bind(drop);
                     a.exit();
-                    let insns = a.finish();
+                    let insns = a.finish().unwrap();
                     for port in &ports {
                         assert!(insns.iter().any(|i| i.imm == be16(*port)), "{port}");
                     }
@@ -472,7 +472,7 @@ mod tests {
         emit(&mut a, Access::Direct, &none, next, drop);
         a.bind(next);
         a.exit();
-        assert_eq!(a.finish().len(), 1);
+        assert_eq!(a.finish().unwrap().len(), 1);
     }
 
     #[test]

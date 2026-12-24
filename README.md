@@ -151,12 +151,20 @@ works](docs/how-it-works.md).
 ## Installation
 
 ```
-curl -fsSL https://upchui.github.io/Wanderlan/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/wanderlan.gpg
+sudo sh -c 'set -e; dir=$(mktemp -d); trap "rm -rf $dir" EXIT
+  curl -fsSL https://upchui.github.io/Wanderlan/key.gpg -o $dir/key.asc
+  gpg --homedir $dir --batch --quiet --with-colons --show-keys $dir/key.asc | awk -F: "
+    /^pub:/ {n++; p = 1; next} p && /^fpr:/ {f = \$10; p = 0}
+    END {exit !(n == 1 && f == \"F6C400CF318BFD47E3A6B8A77BC2D7AE669982D4\")}"
+  gpg --dearmor <$dir/key.asc >$dir/key.gpg
+  install -m 644 $dir/key.gpg /usr/share/keyrings/wanderlan.gpg'
 echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] https://upchui.github.io/Wanderlan/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list
 sudo apt update && sudo apt install wanderlan
 ```
 
-(On minimal installations first `sudo apt install curl gpg`.)
+The first command installs the signing key only if it is the one with the
+fingerprint `F6C4 00CF 318B FD47 E3A6  B8A7 7BC2 D7AE 6699 82D4`, and
+fails otherwise. (On minimal installations first `sudo apt install curl gpg`.)
 
 Members of the group `wanderlan` use `wanderlan` without root (`sudo usermod
 -aG wanderlan $USER`, then log in again). Versions and updates, what the
@@ -282,6 +290,7 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 | [Project decisions](docs/design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](docs/development.md) | Building and testing in Docker, benchmarks, the crates. |
 | [Releases](docs/releases.md) | How every green push reaches the APT repository; tagged releases. |
+| [Security](SECURITY.md) | How to report a vulnerability in private. |
 
 ## Development
 

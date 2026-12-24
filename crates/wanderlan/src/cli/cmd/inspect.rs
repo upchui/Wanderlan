@@ -62,6 +62,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             others.join(", ")
         );
     }
+    for collision in &st.collisions {
+        println!("CRITICAL: an identity collides, its tunnels are not built: {collision}");
+    }
     for conflict in &st.conflicts {
         println!("LEFT OUT (another network of this box has it): {conflict}");
     }
@@ -109,6 +112,12 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     for problem in &st.file_problems {
         println!("WARNING: files of the box: {problem}");
     }
+    if let Some(why) = &st.guard_problem {
+        println!("WARNING: other users of the box are not kept from the tunnels: {why}");
+    }
+    if let Some(problem) = &st.firewall_problem {
+        println!("WARNING: {problem}");
+    }
     if let Some(signatures) = &st.signatures {
         println!("{}", signatures.summary());
         for problem in &signatures.problems {
@@ -120,6 +129,32 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     }
     for suspect in &st.suspect_macs {
         println!("WARNING: {suspect}");
+    }
+    // Sites added by hand: the identity a box offers, in full on a line of
+    // its own, to compare with the one `wanderlan status` shows there.
+    for peer in &st.peers {
+        if let Some(key) = &peer.offered_identity {
+            println!(
+                "WARNING: site \"{}\" offers an identity that is not confirmed here:",
+                peer.name
+            );
+            println!("    {key}");
+            println!(
+                "  Compare it with the identity `wanderlan status` shows on that box, then {}",
+                wl(&format!("online {} --identity <key>", peer.name))
+            );
+        }
+    }
+    for site in st
+        .sites
+        .iter()
+        .filter(|s| s.online && !s.is_self && s.id.is_none())
+    {
+        println!(
+            "WARNING: site \"{}\" is online without a confirmed identity: its tunnels come up once a user confirms the key of its box ({})",
+            site.name,
+            wl(&format!("online {} --identity <key>", site.name))
+        );
     }
     for other in st.peers.iter().filter_map(|p| p.other_version(&st.version)) {
         println!("WARNING: {other}; this site runs {}", st.version);
@@ -160,7 +195,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("{} open invitation(s) ({})", st.invites, wl("invite list"));
     }
     for t in &st.trunks {
-        if let Some(note) = t.mapped_drops_note() {
+        for note in t.mapped_drops_note().into_iter().chain(t.hop_note()) {
             println!("Trunk {}: {note}", t.name);
         }
     }
@@ -426,6 +461,7 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
         traffic = client.call(only()).await?;
     }
     let macs: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    say_if_newest_only(&client, &macs).await;
     let ports: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();
     let macs: Vec<&MacEntry> = macs.iter().filter(|m| m.vlan == Some(vid)).collect();
     // No traffic per VLAN, or the VLAN on no port: a failure, in JSON too.
@@ -501,12 +537,31 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
     Ok(ExitCode::SUCCESS)
 }
 
+/// Says on stderr where the MAC table holds the newest entries of the
+/// daemon only ([`api::MAC_TABLE_MAX`]), and how many it has (the status).
+async fn say_if_newest_only(client: &crate::client::Client, entries: &[MacEntry]) {
+    if entries.len() < api::MAC_TABLE_MAX {
+        return;
+    }
+    let total = client
+        .call::<Status>(Request::Status)
+        .await
+        .ok()
+        .and_then(|st| st.mac_table_total);
+    let of = total.map_or_else(|| "more".to_string(), |n| n.to_string());
+    eprintln!(
+        "The daemon lists the newest {} of {of} MAC addresses only.",
+        entries.len()
+    );
+}
+
 /// `wanderlan macs [FILTER]`: the learned MAC addresses with the IP
 /// addresses, names and vendors of the devices, grouped by VLAN, those
 /// that match the search of the MAC table of the terminal UI.
 pub(crate) async fn macs(socket: &Path, filter: &[String], json: bool) -> Result<ExitCode> {
     let client = connect(socket).await?;
     let entries: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    say_if_newest_only(&client, &entries).await;
     let words = tui_macs::words(&filter.join(" "));
     let list = tui_macs::arrange(&entries, &words, Group::Vlan, SortKey::Mac, false);
     if json {
@@ -624,7 +679,8 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
                     ClientError::NotRunning { .. }
                     | ClientError::KernelTooOld { .. }
                     | ClientError::Connect { .. }
-                    | ClientError::Closed,
+                    | ClientError::Closed
+                    | ClientError::Refused(_),
                 ) => Level::Critical,
                 _ => Level::Unknown,
             };

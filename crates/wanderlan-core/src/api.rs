@@ -358,6 +358,21 @@ pub struct ValidateParams {
     /// run is refused where the change would be.
     #[serde(default)]
     pub base_revision: Option<u64>,
+    /// The identity a user confirms with the change, as for
+    /// [`ApplyParams`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SiteIdentity>,
+}
+
+/// The identity of the box of a site added by hand, confirmed by a user
+/// (`wanderlan online <site> --identity <key>`): the daemon takes the
+/// network and the tunnels of that site only from the box that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteIdentity {
+    /// The site (its name: no box has joined as it yet).
+    pub site: String,
+    /// The identity ([`crate::identity::SiteId`] as text).
+    pub identity: String,
 }
 
 /// Parameters of [`Request::Apply`].
@@ -375,6 +390,11 @@ pub struct ApplyParams {
     /// Confirmation timeout in seconds; defaults to `commit_timeout`.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The identity of the box of a site added by hand that a user
+    /// confirms with the change; none: none. A daemon before 1.5.2 ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SiteIdentity>,
 }
 
 /// Parameters of [`Request::ApplyFiles`].
@@ -515,14 +535,23 @@ impl SiteRules {
 }
 
 /// Parameters of [`Request::DeleteInvite`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteParams {
     /// The invitation code.
     pub code: String,
 }
 
+/// Without the code.
+impl std::fmt::Debug for InviteParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteParams")
+            .field("code", &"(secret)")
+            .finish()
+    }
+}
+
 /// Parameters of [`Request::Join`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinParams {
     /// Site that created the invitation: `<address>` or `<address>:<port>`.
     pub target: String,
@@ -538,16 +567,31 @@ pub struct JoinParams {
     pub trunk: String,
 }
 
+/// Without the code.
+impl std::fmt::Debug for JoinParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinParams")
+            .field("target", &self.target)
+            .field("code", &"(secret)")
+            .field("name", &self.name)
+            .field("name_is_default", &self.name_is_default)
+            .field("trunk", &self.trunk)
+            .finish()
+    }
+}
+
 /// An open invitation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
     /// The code, e.g. `K7F3Q-9QX2M`.
     pub code: String,
     /// The command to run on the new site.
     pub command: String,
-    /// Where the address in the command is a private one: that a new site
-    /// outside the LAN or VPN of this site joins at the public address of
-    /// the router in front of it, and which ports that forwards.
+    /// For an invitation that names an existing site: that the box that
+    /// joins with it takes over that site, with the role of a server where
+    /// it is one. Where the address in the command is a private one: that a
+    /// new site outside the LAN or VPN of this site joins at the public
+    /// address of the router in front of it, and which ports that forwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Unix time the invitation was created.
@@ -561,6 +605,21 @@ pub struct Invitation {
     /// Unix time it expires; none: valid until it is used or deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
+}
+
+/// Without the code (also in the command).
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invitation")
+            .field("code", &"(secret)")
+            .field("command", &"(secret)")
+            .field("note", &self.note)
+            .field("created_secs", &self.created_secs)
+            .field("in_use", &self.in_use)
+            .field("rules", &self.rules)
+            .field("expires_secs", &self.expires_secs)
+            .finish()
+    }
 }
 
 /// Result of [`Request::Join`].
@@ -622,6 +681,11 @@ pub struct ApiError {
     /// Validation problems, if the error is about an invalid configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    /// The daemon closes the connection after this error, which is for no
+    /// request (id 0): it has no room for the connection, or a request
+    /// line was too long or did not end in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 impl ApiError {
@@ -630,6 +694,7 @@ impl ApiError {
         Self {
             message: message.into(),
             diagnostics: Vec::new(),
+            closed: false,
         }
     }
 }
@@ -1081,6 +1146,16 @@ pub struct PortTraffic {
     /// changes).
     #[serde(default)]
     pub mapped_drops: Option<u64>,
+    /// Frames the bridge would have forwarded out of it untagged with a
+    /// VLAN tag (802.1Q or 0x9100) inside, dropped (another switch would
+    /// take them into that VLAN), since this daemon put its program in
+    /// place. `None`: it carries no tagged VLAN beside its untagged one, or
+    /// a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_drops: Option<u64>,
+    /// The same with a tag of 802.1ad inside: passed, counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_seen: Option<u64>,
 }
 
 impl PortTraffic {
@@ -1091,6 +1166,26 @@ impl PortTraffic {
             "{n} frame{} tagged with a mapped source VLAN dropped",
             if n == 1 { "" } else { "s" }
         ))
+    }
+
+    /// The frames with a VLAN tag inside that would have left untagged,
+    /// where there were any.
+    pub fn hop_note(&self) -> Option<String> {
+        let plural = |n: u64| if n == 1 { "" } else { "s" };
+        let dropped = self.hop_drops.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with an inner VLAN tag dropped (VLAN hopping)",
+                plural(n)
+            )
+        });
+        let seen = self.hop_seen.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with an inner 802.1ad tag passed untagged",
+                plural(n)
+            )
+        });
+        let notes: Vec<String> = dropped.into_iter().chain(seen).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 }
 
@@ -1119,8 +1214,9 @@ pub struct PeerStatus {
     /// For a client of this site: why its last change was not taken over.
     #[serde(default)]
     pub refused: Option<String>,
-    /// Its configuration came but cannot be applied here, and why (changes
-    /// here wait for it).
+    /// Its configuration came but cannot be applied here (changes here wait
+    /// for it), or its revision is too far ahead of this one to be taken,
+    /// and why.
     #[serde(default)]
     pub sync_error: Option<String>,
     /// The peer answers control probes.
@@ -1190,6 +1286,12 @@ pub struct PeerStatus {
     /// The short form of the peer's identity, if it has one.
     #[serde(default)]
     pub identity: Option<String>,
+    /// For a peer known by its name only (added by hand): the identity its
+    /// box proved in full, which this site takes only once a user confirms
+    /// it (`wanderlan online <site> --identity <key>`). Missing where none
+    /// was offered, and from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_identity: Option<String>,
     /// For a tunnel with a key: whether the peer proved its identity.
     #[serde(default)]
     pub identity_state: Option<IdentityState>,
@@ -2118,6 +2220,12 @@ pub struct RelayStatus {
     /// lane lacked its subflow a while after the hello.
     #[serde(default)]
     pub replaced: u64,
+    /// The legs the peer opened that this box reset since the start
+    /// because it had as many splits and legs with this box as one peer
+    /// may (its share of the splits, `relay_share`, and a quarter of it
+    /// beyond, 64 at least). None from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub capped: u64,
     /// The send buffers of this box's legs to the peer together (bytes as
     /// set; the kernel holds twice that): as much as gives the round trip
     /// aimed at (`rtt_aim_us`), by a transfer lately; none: not capped.
@@ -2164,6 +2272,14 @@ pub struct RelayStatus {
     /// Of `splits`, those of IPv6.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
+    /// The devices here (`<MAC> in VLAN <n>`, by the MAC they send from)
+    /// whose new connections go the plain way: a server answered to another
+    /// MAC than that, so the other box refused a split of theirs. A router
+    /// with a shared address (VRRP, CARP), a host that sends from another
+    /// port than it receives at (teaming), or one with the address of
+    /// another device. For a day; none from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<String>,
     /// The packets of the legs go without the MPTCP option both ways, each
     /// with 28 bytes more of data (both boxes take them so), on every lane
     /// whose data gets answers; false: with it, or on some lane that carries
@@ -2280,6 +2396,13 @@ impl RelayStatus {
                 self.replaced
             ));
         }
+        if self.capped > 0 {
+            out.push_str(&format!(
+                "; {} leg{} of the peer reset: it had as many splits and legs as one may",
+                self.capped,
+                if self.capped == 1 { "" } else { "s" }
+            ));
+        }
         if let Some(queue) = self.queue_ms {
             let by = match (self.queue_set, self.queue_env) {
                 (true, _) => "set here".to_string(),
@@ -2312,6 +2435,12 @@ impl RelayStatus {
             (Some(false), Some(why)) => out.push_str(&format!("; IPv4 only ({why})")),
             (Some(false), None) => out.push_str("; IPv4 only"),
             (None, _) => {}
+        }
+        if !self.past.is_empty() {
+            out.push_str(&format!(
+                "; the plain way for {} (servers answer to another MAC)",
+                self.past.join(", ")
+            ));
         }
         match (self.short, &self.short_why) {
             (Some(true), Some(why)) => out.push_str(&format!(
@@ -2384,6 +2513,59 @@ pub fn sentence(text: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
+}
+
+/// A port the loop guard shut down that comes up again on its own: after
+/// 1 minute the first time, then twice as long each time, up to an hour, or
+/// as the box has it ([`crate::config::LoopReturn`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedRetry {
+    /// The port (as in [`Status::blocked`]).
+    pub port: String,
+    /// Seconds until it comes up again.
+    pub seconds: u64,
+    /// How often the loop guard shut it down, the first time 1 (a day
+    /// without a shutdown starts the count anew).
+    pub count: u32,
+}
+
+impl BlockedRetry {
+    /// When it comes up again, and the how-many-th time it was shut down:
+    /// "again in 4m (3rd)".
+    pub fn again(&self) -> String {
+        let when = match self.seconds {
+            s @ ..60 => format!("{s}s"),
+            // (An hour and a half as minutes: "90m".)
+            s @ ..7200 => format!("{}m", s.div_ceil(60)),
+            s @ ..172_800 => format!("{}h", s.div_ceil(3600)),
+            s => format!("{}d", s.div_ceil(86_400)),
+        };
+        format!("again in {when} ({})", self.ordinal())
+    }
+
+    /// The how-many-th time it was shut down: "3rd".
+    pub fn ordinal(&self) -> String {
+        let n = self.count;
+        let suffix = match (n % 10, n % 100) {
+            (_, 11..=13) => "th",
+            (1, _) => "st",
+            (2, _) => "nd",
+            (3, _) => "rd",
+            _ => "th",
+        };
+        format!("{n}{suffix}")
+    }
+}
+
+impl Status {
+    /// A port of [`Self::blocked`], with when it comes up again where it
+    /// does: "vx-lab, again in 4m (3rd)".
+    pub fn blocked_label(&self, port: &str) -> String {
+        match self.blocked_retry.iter().find(|r| r.port == port) {
+            Some(retry) => format!("{port}, {}", retry.again()),
+            None => port.to_string(),
+        }
+    }
 }
 
 /// The broadcasts and multicasts of one VLAN that the program of a tunnel
@@ -3073,6 +3255,9 @@ pub struct SiteSummary {
     pub id: Option<String>,
 }
 
+/// Entries of the answer to [`Request::MacTable`] at most: the newest.
+pub const MAC_TABLE_MAX: usize = 16384;
+
 /// Result of [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
@@ -3113,12 +3298,21 @@ pub struct Status {
     pub sites: Vec<SiteSummary>,
     /// Ports shut down by the loop guard.
     pub blocked: Vec<String>,
+    /// Those of [`Self::blocked`] that come up again on their own (all
+    /// but those a daemon before 1.5.2 shut down).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_retry: Vec<BlockedRetry>,
     /// Addresses the loop guard saw moving between a tunnel and the trunk
     /// (or two tunnels) in the last minutes while the others stayed put:
     /// most likely the same MAC address at two sites (no port is shut down
     /// for them), a sentence each.
     #[serde(default)]
     pub suspect_macs: Vec<String>,
+    /// The entries of the MAC table at its last answer (`mac_table`) where
+    /// that answer held only the newest [`MAC_TABLE_MAX`] of them; none
+    /// where it held all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_table_total: Option<usize>,
     /// Open invitations of this site.
     #[serde(default)]
     pub invites: usize,
@@ -3175,6 +3369,12 @@ pub struct Status {
     /// What this network lost to an earlier network on the box.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// Tunnels not built because an identity collides with another one:
+    /// the same VNI, inner address or WireGuard key as another tunnel of
+    /// this site, as this box, or as a tunnel of an earlier network of the
+    /// box. Missing where none, and from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<String>,
     /// Trunks in one switch network with a peer, by mapped VLAN.
     #[serde(default)]
     pub shared_switch: Vec<SharedSwitch>,
@@ -3211,6 +3411,16 @@ pub struct Status {
     /// an older daemon).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub box_interfaces: Vec<crate::boxif::status::BoxInterfaceStatus>,
+    /// Why other users of the box are not kept from the tunnels' inner
+    /// addresses and ports (no cgroup v2 hierarchy, a kernel without the
+    /// cgroup programs); none where they are, or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_problem: Option<String>,
+    /// The program that takes wanderlan's rules out of nftables again and
+    /// again, and which tables (none while no one does, or from an older
+    /// daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_problem: Option<String>,
 }
 
 /// The TCP congestion control of the box (`tcp_congestion`): the default
@@ -3537,6 +3747,11 @@ pub struct BreakoutStatus {
     /// out): IPv6 to them breaks out, the youngest first.
     #[serde(default)]
     pub routers6: Vec<Router6>,
+    /// Why the VLAN learns no new IPv6 router for now: it learned as many
+    /// new ones within the hour as a VLAN may (forged advertisements?);
+    /// missing where it learns them, and from a daemon before 1.5.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routers6_full: Option<String>,
     /// Its fast path: "on" (established connections skip connection
     /// tracking, routing and the firewall of the box), or "off: <why>"
     /// (the setting, the kernel); `None` from an older daemon.
@@ -3715,7 +3930,8 @@ pub struct CheckHeld {
 /// again counts again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRefused {
-    /// The server was away, or the check did not run.
+    /// The server was away, its tunnel came up a moment ago and a test got no
+    /// answer, or the check did not run.
     pub server_away: u64,
     /// No gateway answered.
     pub no_gateway: u64,
@@ -4622,11 +4838,13 @@ mod tests {
             Request::Validate(ValidateParams {
                 config: texts.clone(),
                 base_revision: None,
+                identity: None,
             })
         );
         let with_base = Request::Validate(ValidateParams {
             config: texts.clone(),
             base_revision: Some(7),
+            identity: None,
         });
         let text = serde_json::to_string(&with_base).unwrap();
         assert_eq!(
@@ -4758,6 +4976,8 @@ mod tests {
             tx_bps: 0,
             traffic: Traffic::default(),
             mapped_drops,
+            hop_drops: None,
+            hop_seen: None,
         };
         assert_eq!(trunk(None).mapped_drops_note(), None);
         assert_eq!(trunk(Some(0)).mapped_drops_note(), None);
@@ -4769,6 +4989,23 @@ mod tests {
             trunk(Some(7)).mapped_drops_note().as_deref(),
             Some("7 frames tagged with a mapped source VLAN dropped")
         );
+        // The guard against VLAN hopping: only what it saw, missing from a
+        // daemon before.
+        let hops = |hop_drops, hop_seen| PortTraffic {
+            hop_drops,
+            hop_seen,
+            ..trunk(None)
+        };
+        assert_eq!(hops(None, None).hop_note(), None);
+        assert_eq!(hops(Some(0), Some(0)).hop_note(), None);
+        assert_eq!(
+            hops(Some(2), Some(1)).hop_note().as_deref(),
+            Some(
+                "2 frames with an inner VLAN tag dropped (VLAN hopping); 1 frame with an inner 802.1ad tag passed untagged"
+            )
+        );
+        let json = serde_json::to_string(&hops(None, None)).unwrap();
+        assert!(!json.contains("hop_"), "{json}");
     }
 
     /// The pacer in words: why it measures nothing, nothing to measure yet,
@@ -4980,6 +5217,17 @@ mod tests {
             replaced.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
         );
+        // The devices that go past the relay.
+        let past = RelayStatus {
+            past: vec![
+                "02:00:5e:00:53:01 in VLAN 10".into(),
+                "02:00:5e:00:53:02 in VLAN 20".into(),
+            ],
+            ..on.clone()
+        };
+        assert!(past.text().ends_with(
+            "; the plain way for 02:00:5e:00:53:01 in VLAN 10, 02:00:5e:00:53:02 in VLAN 20 (servers answer to another MAC)"
+        ));
         // The box's TCP memory: said where new connections go the plain
         // way now or did.
         let mut memory = RelayMemory {
@@ -5017,6 +5265,14 @@ mod tests {
             ..on.clone()
         };
         assert_eq!(fine.text(), on.text());
+        let reset = RelayStatus {
+            capped: 3,
+            ..on.clone()
+        };
+        assert_eq!(
+            reset.text(),
+            "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; 3 legs of the peer reset: it had as many splits and legs as one may"
+        );
         let capped = RelayStatus {
             cap_bytes: Some(302_250),
             rate_bps: Some(100_000_000),
@@ -5219,5 +5475,62 @@ mod tests {
             of(false, Some("no leg yet")),
             "; packets with the MPTCP option (no leg yet)"
         );
+    }
+
+    #[test]
+    fn a_blocked_port_says_when_it_comes_up_again() {
+        let retry = |seconds, count| BlockedRetry {
+            port: "vx-lab".into(),
+            seconds,
+            count,
+        };
+        assert_eq!(retry(230, 3).again(), "again in 4m (3rd)");
+        assert_eq!(retry(45, 1).again(), "again in 45s (1st)");
+        assert_eq!(retry(3600, 12).again(), "again in 60m (12th)");
+        assert_eq!(retry(60, 22).again(), "again in 1m (22nd)");
+        // (As long as `loop_guard_return` has it.)
+        assert_eq!(retry(7200, 1).again(), "again in 2h (1st)");
+        assert_eq!(retry(604_800, 1).again(), "again in 7d (1st)");
+        let json = serde_json::to_value(retry(230, 3)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"port": "vx-lab", "seconds": 230, "count": 3})
+        );
+    }
+
+    /// Older clients reject a status that holds a variant they do not know,
+    /// so new states go into new fields. Each match is exhaustive: a new
+    /// variant fails to compile here.
+    #[test]
+    fn status_enums_keep_the_variants_older_clients_read() {
+        macro_rules! pinned {
+            ($ty:ident { $($variant:ident => $name:literal),+ $(,)? }) => {{
+                let name = |v: $ty| match v {
+                    $($ty::$variant => $name),+
+                };
+                for v in [$($ty::$variant),+] {
+                    assert_eq!(serde_json::to_value(v).unwrap(), name(v));
+                }
+            }};
+        }
+        pinned!(SiteState { Unconfigured => "unconfigured", Running => "running", Error => "error" });
+        pinned!(PortState {
+            Up => "up",
+            Down => "down",
+            Blocked => "blocked",
+            Missing => "missing",
+            Offline => "offline",
+        });
+        pinned!(IdentityState { Waiting => "waiting", Confirmed => "confirmed", WrongKey => "wrong_key" });
+        pinned!(TuningState {
+            Running => "running",
+            Done => "done",
+            Failed => "failed",
+            Unchangeable => "unchangeable",
+        });
+        pinned!(FindingLevel { Problem => "problem", Hint => "hint", Ok => "ok" });
+        pinned!(Level { Info => "info", Warn => "warn", Error => "error" });
+        pinned!(BpfWay { Direct => "direct", Helper => "helper" });
+        pinned!(ChangeKind { Local => "local", Sync => "sync", Join => "join", Files => "files" });
     }
 }

@@ -40,12 +40,18 @@
 //! (the checks of a neighbour that is reachable) and DHCP requests to a
 //! server (renewing a lease) are not looked at: a device sends to a group
 //! and to everyone too, when it comes and now and then.
+//!
+//! The block also counts the broadcast and multicast frames that come in,
+//! per interface ([`Count::Flood`], where the program counts): the loop
+//! guard of the daemon shuts a port down only while a storm of them comes
+//! in there. A unicast frame passes the count after 2 instructions, from
+//! the metadata; a broadcast costs a lookup of the map and an add.
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use super::bpf::*;
-use super::hook::{DHCP_OPTIONS_MAX, NEIGH_REFRESH_SECS, Neigh};
+use super::hook::{Count, DHCP_OPTIONS_MAX, NEIGH_REFRESH_SECS, Neigh};
 
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
@@ -85,8 +91,17 @@ const S_DKEY: i16 = -296;
 const S_ZERO: i16 = -304;
 
 /// The block, r6 the skb: on to `next` with the frame as it was, always.
+/// With `count` the broadcast and multicast frames are counted first.
 /// Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, next: Label) {
+pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next: Label) {
+    if count {
+        let counted = a.label();
+        a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
+        a.jmpi(JEQ, R2, PACKET_HOST, counted);
+        a.jmpi(JGT, R2, PACKET_MULTICAST, counted);
+        super::hookgen::count(a, Count::Flood);
+        a.bind(counted);
+    }
     let untagged = neigh
         .untagged_vid
         .map(i32::from)
@@ -615,7 +630,7 @@ mod tests {
                 a.call(SKB_CHANGE_TYPE);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(&spec));
             set_maps(
                 &mut insns,
@@ -624,7 +639,8 @@ mod tests {
                     (MAP_DHCP_SEEN, maps.dhcp.fd().as_raw_fd()),
                     (MAP_DHCP_SCRATCH, maps.scratch.fd().as_raw_fd()),
                 ],
-            );
+            )
+            .unwrap();
             restricted(|| crate::sys::bpf::load(&insns, "test_neigh"))
                 .unwrap_or_else(|e| panic!("{e}"))
         }
@@ -747,6 +763,95 @@ mod tests {
                 assert_eq!(at(&maps), before);
                 send(None, arp(OTHER, [10, 30, 0, 5], 1));
                 assert_eq!(maps.addresses()[&(30, v4(10, 30, 0, 5))], OTHER);
+            }
+        }
+
+        /// The broadcast and multicast frames that come in are counted
+        /// under the interface, of every kind, unicast ones (to this host
+        /// or another) not (`BPF_PROG_TEST_RUN`, in both variants, with the
+        /// capabilities of the service); without counting, none.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn broadcasts_and_multicasts_are_counted_as_they_come_in() {
+            use crate::sys::hook::{COUNT_MAP, COUNT_MAP_SIZE, Count};
+            for (access, count) in Access::ALL
+                .into_iter()
+                .flat_map(|a| [(a, true), (a, false)])
+            {
+                let maps = Maps::new();
+                let counts =
+                    restricted(|| Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE)).unwrap();
+                let spec = HookSpec {
+                    neigh: Some(Neigh {
+                        untagged_vid: Some(30),
+                    }),
+                    count,
+                    access,
+                    ..HookSpec::new(Direction::Ingress)
+                };
+                // As the loopback of a test run takes them: all ones is a
+                // multicast there, zeros its own address; a broadcast as
+                // an Ethernet device takes one.
+                let run = |frame: Vec<u8>, kind: Option<i32>| {
+                    let mut a = Asm::default();
+                    a.mov(R6, R1);
+                    if let Some(kind) = kind {
+                        a.movi(R2, kind);
+                        a.call(SKB_CHANGE_TYPE);
+                        a.mov(R1, R6);
+                    }
+                    let mut insns = a.finish().unwrap();
+                    insns.extend(hookgen::program(&spec));
+                    set_maps(
+                        &mut insns,
+                        &[
+                            (MAP_NEIGH, maps.neigh.fd().as_raw_fd()),
+                            (MAP_DHCP_SEEN, maps.dhcp.fd().as_raw_fd()),
+                            (MAP_DHCP_SCRATCH, maps.scratch.fd().as_raw_fd()),
+                            (MAP_COUNTERS, counts.fd().as_raw_fd()),
+                        ],
+                    )
+                    .unwrap();
+                    let prog = restricted(|| crate::sys::bpf::load(&insns, "test_flood"))
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    assert_eq!(
+                        test_run_from(&prog, &frame, 0).unwrap(),
+                        (PASS, frame),
+                        "{access:?}"
+                    );
+                };
+                let ip = |to: [u8; 6]| {
+                    let mut f = eth(to, DEVICE, 0x0800);
+                    f.resize(60, 0);
+                    f
+                };
+                run(arp(DEVICE, [10, 30, 0, 5], 1), Some(PACKET_BROADCAST));
+                run(ip([0xff; 6]), None);
+                run(ip([1, 0, 0x5e, 0, 0, 0xfb]), None);
+                run(ip([0x33, 0x33, 0, 0, 0, 1]), None);
+                run(ip([2, 0, 0, 0, 0x0d, 9]), None);
+                run(ip([0; 6]), None);
+                run(ip([2, 0, 0, 0, 0x0d, 9]), Some(PACKET_HOST));
+                let flood: u64 = counts
+                    .entries()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        let key = u64::from_ne_bytes(key[..].try_into().unwrap());
+                        Count::from_u32(u32::try_from(key >> 32).unwrap()) == Some(Count::Flood)
+                    })
+                    .flat_map(|(_, values)| {
+                        values
+                            .chunks(8)
+                            .map(|v| u64::from_ne_bytes(v.try_into().unwrap()))
+                            .collect::<Vec<_>>()
+                    })
+                    .sum();
+                assert_eq!(
+                    flood,
+                    if count { 4 } else { 0 },
+                    "{access:?}, count {count}"
+                );
             }
         }
     }

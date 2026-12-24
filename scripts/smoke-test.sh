@@ -20,7 +20,7 @@ dist="$(cd "${1:?usage: smoke-test.sh <dist-dir> <deb-version> [testnode-image]}
 deb_version="${2:?usage: smoke-test.sh <dist-dir> <deb-version> [testnode-image]}"
 version="${deb_version%-*}"
 image="${3:-}"
-slim_image="${DEBIAN_IMAGE:-debian:trixie-slim}"
+slim_image="${DEBIAN_IMAGE:-debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979}"
 
 echo "== package wanderlan ${deb_version} in ${dist}"
 commit="${WANDERLAN_COMMIT:-}"

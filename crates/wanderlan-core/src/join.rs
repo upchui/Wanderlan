@@ -37,7 +37,7 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const CODE_LEN: usize = 10;
 
 /// The request a joining site sends (one JSON line after `JOIN `).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequest {
     /// Protocol version, [`PROTOCOL`].
     pub protocol: u32,
@@ -63,6 +63,22 @@ pub struct JoinRequest {
     /// base64. Only sent when asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<String>,
+}
+
+/// Without the code and what proves to know it.
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("protocol", &self.protocol)
+            .field("code", &"(secret)")
+            .field("name", &self.name)
+            .field("name_is_default", &self.name_is_default)
+            .field("version", &self.version)
+            .field("id", &self.id)
+            .field("proof", &self.proof.as_ref().map(|_| "(secret)"))
+            .field("takeover", &self.takeover)
+            .finish()
+    }
 }
 
 /// The proof of a joining box: the tag over [`proof_parts`] with the keys of
@@ -187,6 +203,17 @@ pub enum JoinError {
         /// Its name.
         site: String,
     },
+    /// The joiner would take over the entry of another box with an
+    /// invitation that does not name that site.
+    #[error(
+        "site \"{site}\" at {address} belongs to another box; a box takes it over only with an invitation for it: `wanderlan invite --name {site}`"
+    )]
+    NotNamed {
+        /// The site.
+        site: String,
+        /// Its address.
+        address: IpAddr,
+    },
     /// The resulting configuration would be invalid.
     #[error("the network configuration would become invalid: {0}")]
     Invalid(String),
@@ -197,6 +224,16 @@ pub enum JoinError {
     /// of a site named by hand, or a point anyone could sign for).
     #[error("the joining box sent no wanderlan identity")]
     InvalidIdentity,
+    /// The identity of the joiner gives it the inner address of a site.
+    #[error(
+        "the identity of this box gives it the inner address {address}, which site \"{site}\" has: run `wanderlan reset` on this box first, which gives it another identity"
+    )]
+    Collides {
+        /// The site with that address.
+        site: String,
+        /// The address.
+        address: Ipv4Addr,
+    },
 }
 
 /// What [`add_site`] decided.
@@ -314,12 +351,13 @@ pub struct Joiner<'a> {
 ///   still running at another address, the joiner is a copy of it (a cloned
 ///   machine) and is refused.
 /// * A site at the joiner's address with the same name (or the joiner uses
-///   its default name) is taken over if it does not answer any more: the box
-///   was reset (new identity) and joins again. If it still answers, another
-///   box at the same address is refused (every box needs its own address).
-///   A client behind a NAT, which shares the address with other boxes, is
-///   taken over only by a box of its name. A site of an older version
-///   without identity is taken over as before.
+///   its default name) is taken over if it does not answer any more and the
+///   invitation names it: the box was reset (new identity) and joins again.
+///   If it still answers, another box at the same address is refused (every
+///   box needs its own address). A client behind a NAT, which shares the
+///   address with other boxes, is taken over only by a box of its name. A
+///   site without identity (of an older version, or added by hand) is taken
+///   over the same way.
 /// * A client joining through another site now hangs off that site.
 /// * The new site is a client of the inviting site (`uplink`); its tunnel
 ///   there runs through WireGuard unless the rules say `plain`. A site that
@@ -397,7 +435,17 @@ pub fn add_site(
                     site: existing.name.clone(),
                 });
             }
-            return checked(join_again(network, inviter, existing.id, id, address));
+            // Its entry with its role and rules: only for the box the user
+            // invited as that site.
+            if rules.name.as_deref() != Some(existing.name.as_str()) {
+                return Err(JoinError::NotNamed {
+                    site: existing.name.clone(),
+                    address,
+                });
+            }
+            let admission = join_again(network, inviter, existing.id, id, address);
+            no_twin(&admission.network, id)?;
+            return checked(admission);
         }
         if !shared {
             return Err(JoinError::AddressTaken {
@@ -447,6 +495,7 @@ pub fn add_site(
             shared: t.shared,
         });
     }
+    no_twin(&new, id)?;
     // The other sites would not take it.
     Limits::for_site_with(Some(network))
         .check(&new)
@@ -470,9 +519,38 @@ pub fn add_site(
     })
 }
 
+/// Refuses the new identity `id` of `network` if another site of it has
+/// its inner address (WireGuard gives an address to one peer only). The
+/// entry it takes over is not in that network any more.
+fn no_twin(network: &Network, id: SiteId) -> Result<(), JoinError> {
+    match crate::topology::inner_twin(network, id) {
+        Some(twin) => Err(JoinError::Collides {
+            site: twin.name.clone(),
+            address: crate::topology::inner_address(&id),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Checks the rules of a new invitation against the network as it is now,
-/// with an address no site has (of the family of the inviting site).
+/// with an address no site has (of the family of the inviting site). One
+/// that names an existing site lets a box take over that entry with the
+/// rules it has: it carries no others.
 pub fn check_rules(network: &Network, inviter: SiteId, rules: &SiteRules) -> Result<(), JoinError> {
+    if let Some(name) = rules.name.as_deref()
+        && network.named(name).next().is_some()
+    {
+        let only_named = SiteRules {
+            name: rules.name.clone(),
+            valid_secs: rules.valid_secs,
+            ..SiteRules::default()
+        };
+        if *rules != only_named {
+            return Err(JoinError::InvalidRules(format!(
+                "site \"{name}\" exists: the box that joins with an invitation for it takes over its entry with the rules it has; create it with nothing but the name"
+            )));
+        }
+    }
     let v6 = network.site(inviter).is_some_and(|s| s.address.is_ipv6());
     let candidate = |last: u8| -> IpAddr {
         if v6 {
@@ -497,6 +575,30 @@ pub fn check_rules(network: &Network, inviter: SiteId, rules: &SiteRules) -> Res
         id,
     };
     add_site(network, inviter, joiner, &BTreeSet::new(), rules).map(|_| ())
+}
+
+/// What an invitation that names an existing site does, told with it: the
+/// box that joins with it at the address of that site takes over its entry,
+/// with the role of a server where the site is one.
+pub fn takeover_note(network: &Network, rules: &SiteRules) -> Option<String> {
+    let name = rules.name.as_deref()?;
+    let named: Vec<&Site> = network.named(name).collect();
+    if named.is_empty() {
+        return None;
+    }
+    let role = if named.iter().any(|s| crate::topology::is_server(s)) {
+        "its role as a server with its clients and its tunnels to the other servers"
+    } else if named
+        .iter()
+        .any(|s| crate::topology::has_clients(network, s.id))
+    {
+        "its role as the server of its clients"
+    } else {
+        "its rules and its tunnel"
+    };
+    Some(format!(
+        "Site \"{name}\" exists: a box that joins with this invitation from its address takes over its entry once the box there no longer answers, and with it {role}."
+    ))
 }
 
 /// `base-2`, `base-3`, ... (shortened to fit) that is not used yet.
@@ -747,6 +849,56 @@ pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
 mod tests {
     use super::*;
     use crate::config::VlanSet;
+
+    /// The Debug of a join request shows no code, nor what proves it.
+    #[test]
+    fn a_join_request_shows_no_code() {
+        let request = JoinRequest {
+            protocol: PROTOCOL,
+            code: "K7F3Q-9QX2M".into(),
+            name: "lab".into(),
+            name_is_default: false,
+            version: "1.4.0".into(),
+            id: "x".into(),
+            proof: Some(JoinProof {
+                nonce: "ab".into(),
+                tag: "cd".into(),
+            }),
+            takeover: None,
+        };
+        let shown = format!("{request:?}");
+        assert!(
+            !shown.contains("K7F3Q") && !shown.contains("cd\""),
+            "{shown}"
+        );
+        assert!(shown.contains("lab"), "{shown}");
+        let params = crate::api::JoinParams {
+            target: "192.0.2.1".into(),
+            code: "K7F3Q-9QX2M".into(),
+            name: "lab".into(),
+            name_is_default: false,
+            trunk: "ens19".into(),
+        };
+        let invitation = crate::api::Invitation {
+            code: "K7F3Q-9QX2M".into(),
+            command: "wanderlan join 192.0.2.1 K7F3Q-9QX2M".into(),
+            note: None,
+            created_secs: 1,
+            in_use: false,
+            rules: Default::default(),
+            expires_secs: None,
+        };
+        let delete = crate::api::InviteParams {
+            code: "K7F3Q-9QX2M".into(),
+        };
+        for shown in [
+            format!("{:?}", crate::api::Request::Join(params)),
+            format!("{invitation:?}"),
+            format!("{:?}", crate::api::Request::DeleteInvite(delete)),
+        ] {
+            assert!(!shown.contains("K7F3Q"), "{shown}");
+        }
+    }
 
     /// The identity of the test box at `address`: one box per address.
     fn id_of(address: Ipv4Addr) -> SiteId {
@@ -1035,9 +1187,14 @@ mod tests {
         ));
 
         // Another box at the address of site2 (it was reset, or sits behind
-        // the same NAT): taken over only if site2 does not answer.
+        // the same NAT): taken over only if site2 does not answer, with an
+        // invitation for it.
         let reset = SiteId::from_bytes([200; 32]);
-        let took = add_site(&base, site1(), at(NEW, reset, "site2"), &nobody, &none()).unwrap();
+        let for_site2 = SiteRules {
+            name: Some("site2".into()),
+            ..SiteRules::default()
+        };
+        let took = add_site(&base, site1(), at(NEW, reset, "x"), &nobody, &for_site2).unwrap();
         assert!(took.changed && !took.added);
         assert_eq!(took.took_over, Some(site2));
         assert_eq!(took.site, reset);
@@ -1072,14 +1229,166 @@ mod tests {
             Err(JoinError::AddressTaken { .. })
         ));
 
-        // A site of an older version without identity is taken over as
-        // before, and gets the identity.
+        // A site without identity (of an older version, or added by hand)
+        // is taken over the same way, and gets the identity.
         let mut legacy = base.clone();
         legacy.rekey(site2, SiteId::provisional("site2"));
-        let claimed = add_site(&legacy, site1(), at(NEW, reset, "x"), &alive, &none()).unwrap();
+        assert!(matches!(
+            add_site(&legacy, site1(), at(NEW, reset, "x"), &alive, &none()),
+            Err(JoinError::NotNamed { .. })
+        ));
+        let claimed = add_site(&legacy, site1(), at(NEW, reset, "x"), &alive, &for_site2).unwrap();
         assert_eq!(claimed.network.site(reset).unwrap().name, "site2");
         assert_eq!(claimed.took_over, None);
         assert!(claimed.changed);
+    }
+
+    #[test]
+    fn only_an_invitation_that_names_a_site_lets_another_box_take_it_over() {
+        // site3 is a server that does not answer any more.
+        let site3 = Ipv4Addr::new(10, 13, 0, 105);
+        let mut base = network();
+        base.sites.push(server("site3", site3));
+        let nobody = BTreeSet::new();
+        let reset = SiteId::from_bytes([200; 32]);
+        let at = |name, name_is_default| Joiner {
+            name,
+            name_is_default,
+            address: site3.into(),
+            id: reset,
+        };
+        // An invitation without its name: neither the name the box asks for
+        // nor its host name takes the entry, and the answer tells the way.
+        for joiner in [at("site3", false), at("box", true)] {
+            let refused = add_site(&base, site1(), joiner, &nobody, &none());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("`wanderlan invite --name site3`")),
+                "{refused:?}"
+            );
+        }
+        // One that names it.
+        let named = SiteRules {
+            name: Some("site3".into()),
+            ..SiteRules::default()
+        };
+        let took = add_site(&base, site1(), at("box", true), &nobody, &named).unwrap();
+        assert_eq!(took.took_over, Some(id_of(site3)));
+        assert_eq!(took.name, "site3");
+        assert_eq!(took.network.site(reset).unwrap().uplink, None, "a server");
+
+        // Such an invitation carries no other rules: the box takes the
+        // entry with the rules it has.
+        assert!(check_rules(&base, site1(), &named).is_ok());
+        for rules in [
+            SiteRules {
+                vlans: Some("10-20".into()),
+                ..named.clone()
+            },
+            SiteRules {
+                plain: true,
+                ..named.clone()
+            },
+            SiteRules {
+                changes: Some(crate::config::Changes::Both),
+                ..named.clone()
+            },
+        ] {
+            assert!(
+                matches!(
+                    check_rules(&base, site1(), &rules),
+                    Err(JoinError::InvalidRules(_))
+                ),
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invitation_for_an_existing_site_tells_what_the_box_takes_over() {
+        let mut base = network();
+        let client = Ipv4Addr::new(10, 13, 0, 105);
+        base.sites.push(Site {
+            uplink: Some(site1()),
+            ..server("branch", client)
+        });
+        let named = |name: &str| SiteRules {
+            name: Some(name.into()),
+            ..SiteRules::default()
+        };
+        let server = takeover_note(&base, &named("site1")).unwrap();
+        assert!(server.contains("its role as a server"), "{server}");
+        let branch = takeover_note(&base, &named("branch")).unwrap();
+        assert!(branch.contains("Site \"branch\" exists"), "{branch}");
+        assert!(!branch.contains("server"), "{branch}");
+        assert_eq!(takeover_note(&base, &named("new")), None);
+        assert_eq!(takeover_note(&base, &none()), None);
+    }
+
+    #[test]
+    fn a_box_takes_over_the_site_whose_inner_address_its_identity_has() {
+        // The identity of the reset box gives the inner address of the
+        // entry it takes over (found by a search): no other site has it.
+        let mut seen = std::collections::HashMap::new();
+        let (old, reset) = (0u32..)
+            .find_map(|n| {
+                let mut bytes = [9u8; 32];
+                bytes[28..].copy_from_slice(&n.to_be_bytes());
+                let id = SiteId::from_bytes(bytes);
+                seen.insert(crate::topology::inner_address(&id), id)
+                    .map(|other| (other, id))
+            })
+            .unwrap();
+        let mut base = network();
+        base.sites.push(Site {
+            id: old,
+            uplink: Some(site1()),
+            ..Site::new("site2", NEW)
+        });
+        let joiner = Joiner {
+            name: "box",
+            name_is_default: true,
+            address: NEW.into(),
+            id: reset,
+        };
+        let for_site2 = SiteRules {
+            name: Some("site2".into()),
+            ..SiteRules::default()
+        };
+        let took = add_site(&base, site1(), joiner, &BTreeSet::new(), &for_site2).unwrap();
+        assert_eq!(took.took_over, Some(old));
+        assert_eq!(took.site, reset);
+    }
+
+    #[test]
+    fn an_identity_with_the_inner_address_of_a_site_does_not_join() {
+        // Two identities with one inner address (found by a search).
+        let mut seen = std::collections::HashMap::new();
+        let (taken, joining) = (0u32..)
+            .find_map(|n| {
+                let mut bytes = [7u8; 32];
+                bytes[28..].copy_from_slice(&n.to_be_bytes());
+                let id = SiteId::from_bytes(bytes);
+                seen.insert(crate::topology::inner_address(&id), id)
+                    .map(|other| (other, id))
+            })
+            .unwrap();
+        let mut base = network();
+        base.sites.push(Site {
+            id: taken,
+            uplink: Some(site1()),
+            ..Site::new("site2", NEW)
+        });
+        let joiner = Joiner {
+            name: "site3",
+            name_is_default: false,
+            address: Ipv4Addr::new(10, 13, 0, 105).into(),
+            id: joining,
+        };
+        let err = add_site(&base, site1(), joiner, &BTreeSet::new(), &none()).unwrap_err();
+        assert!(matches!(err, JoinError::Collides { .. }), "{err}");
+        assert!(err.to_string().contains("site \"site2\""), "{err}");
     }
 
     #[test]
@@ -1120,12 +1429,17 @@ mod tests {
         };
         let three = add_site(&two.network, site1(), named, &alive, &none()).unwrap();
         assert!(three.added);
-        // The second box joins again after a reset: its own entry.
+        // The second box joins again after a reset, with an invitation for
+        // it: its own entry.
         let reset = Joiner {
             id: SiteId::from_bytes([34; 32]),
             ..second
         };
-        let again = add_site(&three.network, site1(), reset, &nobody, &none()).unwrap();
+        let for_other = SiteRules {
+            name: Some("other".into()),
+            ..SiteRules::default()
+        };
+        let again = add_site(&three.network, site1(), reset, &nobody, &for_other).unwrap();
         assert_eq!(again.name, "other");
         assert_eq!(again.took_over, Some(second.id));
         assert_eq!(again.network.sites.len(), three.network.sites.len());
@@ -1133,7 +1447,7 @@ mod tests {
         let mut servers = three.network.clone();
         let site3 = Ipv4Addr::new(10, 13, 0, 105);
         servers.sites.push(server("site3", site3));
-        let elsewhere = add_site(&servers, id_of(site3), reset, &nobody, &none()).unwrap();
+        let elsewhere = add_site(&servers, id_of(site3), reset, &nobody, &for_other).unwrap();
         assert!(!elsewhere.added);
         assert_eq!(elsewhere.name, "other");
         assert_eq!(

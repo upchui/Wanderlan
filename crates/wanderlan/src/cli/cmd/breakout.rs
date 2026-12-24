@@ -409,6 +409,9 @@ pub(crate) fn print_breakouts(st: &Status) {
             if b.ipv6.dev.is_some() {
                 println!("    {}", crate::tui::format::routers6(&b.routers6));
             }
+            if let Some(why) = &b.routers6_full {
+                println!("    WARNING: {why}");
+            }
         } else if b.ipv4.dev.is_some() || b.ipv6.dev.is_some() {
             println!("    {}: being set up", b.router);
         }

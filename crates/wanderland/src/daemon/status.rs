@@ -252,6 +252,12 @@ impl Controller {
             first: p.previous.is_none(),
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
+        let blocked_retry: Vec<api::BlockedRetry> = self
+            .loop_retries
+            .waiting(std::time::Instant::now())
+            .into_iter()
+            .filter(|r| self.runtime.blocked.contains(&r.port))
+            .collect();
         let suspect_macs: Vec<String> = self
             .suspects
             .values()
@@ -280,7 +286,9 @@ impl Controller {
                 peers: Vec::new(),
                 sites: Vec::new(),
                 blocked,
+                blocked_retry,
                 suspect_macs,
+                mac_table_total: self.mac_table_total,
                 invites: 0,
                 trunks: Vec::new(),
                 trunk_ports: Vec::new(),
@@ -297,6 +305,7 @@ impl Controller {
                 tag: self.tag,
                 networks: self.host.networks(),
                 conflicts: Vec::new(),
+                collisions: Vec::new(),
                 shared_switch: Vec::new(),
                 kernel: self.kernel_notes(&programs),
                 bpf_access: self.sys.bpf_access(),
@@ -306,6 +315,8 @@ impl Controller {
                 file_problems: self.host.file_problems(),
                 tcp_congestion: crate::congestion::status(&self.network),
                 box_interfaces: Vec::new(),
+                guard_problem: crate::guard::problem(),
+                firewall_problem: crate::firewall::problem(),
             };
         };
         let desired = derived
@@ -413,7 +424,8 @@ impl Controller {
                     .iter()
                     .find(|d| d.name == port)
                     .and_then(|d| d.down_reason.clone())
-                    .or_else(|| desired.unbuilt.get(&id).cloned());
+                    .or_else(|| desired.unbuilt.get(&id).cloned())
+                    .or_else(|| self.wg_key_refused.get(&id).cloned());
                 // Packets split by this box before the tunnel, or why not.
                 let split_error = desired
                     .frag
@@ -545,14 +557,15 @@ impl Controller {
                     tx_bps,
                     revision: announce.map(|a| a.revision),
                     in_sync,
-                    refused: self.sync.refused.get(&id).map(|r| r.reason.clone()),
-                    sync_error: self.sync.sync_failed.get(&id).map(|f| {
-                        format!(
-                            "its configuration (revision {}) cannot be applied here: {}",
-                            f.revision, f.why
+                    refused: self.sync.refused.get(&id).map(|r| {
+                        wanderlan_core::text::cut_bytes(
+                            &r.reason,
+                            wanderlan_core::text::REASON_BYTES,
                         )
                     }),
+                    sync_error: self.sync_error(id, announce.map(|a| a.revision)),
                     identity: t.peer.own_id().map(|id| id.fingerprint()),
+                    offered_identity: self.sync.offered.get(&id).map(ToString::to_string),
                     version: self.runtime.peer_versions.get(&id).cloned(),
                     identity_state: self.peer_keys.contains_key(&id).then(|| {
                         self.runtime
@@ -641,7 +654,15 @@ impl Controller {
                 })
                 .map(|(direction, what)| counted(l.index, direction, what))
                 .collect();
+                // What its guard against VLAN hopping saw, where it has one.
+                let hops = |what| {
+                    wanderlan_core::datapath::guards_hops(t)
+                        .then(|| counted(l.index, Direction::Egress, what))
+                        .flatten()
+                };
                 PortTraffic {
+                    hop_drops: hops(hook::Count::HopDrop),
+                    hop_seen: hops(hook::Count::HopSeen),
                     name: l.name.clone(),
                     rx_bps,
                     tx_bps,
@@ -717,7 +738,9 @@ impl Controller {
             peers,
             sites,
             blocked,
+            blocked_retry,
             suspect_macs,
+            mac_table_total: self.mac_table_total,
             invites: self.invites.list().len(),
             trunks,
             sync_problem: self.sync.sync_problem.clone(),
@@ -739,6 +762,21 @@ impl Controller {
             tag: self.tag,
             networks: self.host.networks(),
             conflicts: self.conflicts.clone(),
+            collisions: desired
+                .collisions
+                .iter()
+                .filter_map(|id| {
+                    let why = desired.unbuilt.get(id)?;
+                    Some(format!("\"{}\": {why}", cfg.network.label(*id)))
+                })
+                .chain(
+                    self.wg_key_refused
+                        .iter()
+                        .filter(|(id, _)| cfg.network.site(**id).is_some())
+                        .map(|(id, why)| format!("\"{}\": {why}", cfg.network.label(*id))),
+                )
+                .chain(self.box_collisions.iter().cloned())
+                .collect(),
             shared_switch: self.shared_switch_status(),
             bpf_access: self.sys.bpf_access(),
             kernel: {
@@ -754,6 +792,8 @@ impl Controller {
             file_problems: self.host.file_problems(),
             tcp_congestion: crate::congestion::status(&self.network),
             box_interfaces: self.box_status(),
+            guard_problem: crate::guard::problem(),
+            firewall_problem: crate::firewall::problem(),
         }
     }
 
@@ -1033,6 +1073,10 @@ impl Controller {
         ) else {
             self.wg_ready.clear();
             self.wg_watch.feed(&[]);
+            if !self.wg_endpoints.is_empty() {
+                self.wg_endpoints.clear();
+                self.publish();
+            }
             if let Some(relay) = &self.relay {
                 relay.feed(&self.network, None);
             }
@@ -1112,6 +1156,19 @@ impl Controller {
             });
         }
         self.wg_ready = ready;
+        // Where WireGuard found the peers (their handshakes prove their
+        // keys): their probes from there are challenged first.
+        let endpoints: BTreeMap<SiteId, std::net::IpAddr> = seen
+            .iter()
+            .filter_map(|s| {
+                let at = s.wg.endpoint.as_deref()?.parse::<std::net::SocketAddr>();
+                Some((s.peer, at.ok()?.ip().to_canonical()))
+            })
+            .collect();
+        if endpoints != self.wg_endpoints {
+            self.wg_endpoints = endpoints;
+            self.publish();
+        }
         for news in self.wg_watch.feed(&seen) {
             let level = if news.warn { Level::Warn } else { Level::Info };
             self.events.emit(level, Some(&news.peer), news.text);
@@ -1209,9 +1266,15 @@ impl Controller {
             .map(|b| {
                 let runs = self.runs(b);
                 let router = links.iter().find(|l| runs && l.name == b.router);
+                let full = wanderlan_core::sys::hook::ROUTERS6_FULL;
                 let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
                     routers6.iter().filter(|r| runs && r.id == b.id).collect();
                 learned.sort_by_key(|r| r.age);
+                let routers6_full = learned
+                    .iter()
+                    .find(|r| r.mac == full)
+                    .map(|r| routers6_full_text(r.age));
+                learned.retain(|r| r.mac != full);
                 let rate = rates.get(&b.router).filter(|_| runs);
                 let (rx_bps, tx_bps) = rate.copied().unwrap_or_default();
                 BreakoutStatus {
@@ -1245,6 +1308,7 @@ impl Controller {
                             age_secs: r.age.as_secs(),
                         })
                         .collect(),
+                    routers6_full,
                     fastpath: Some(super::fastpath_status(
                         b.fastpath,
                         cfg.local.breakout_fastpath,
@@ -1459,7 +1523,7 @@ impl Controller {
     ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
         let counts = view.counts.clone();
         // Where something is counted: the tunnels that split, the trunk
-        // ports whose VLAN rules drop.
+        // ports whose VLAN rules drop or that guard against VLAN hopping.
         let places: BTreeSet<(&str, Direction)> = desired
             .frag
             .keys()
@@ -1469,6 +1533,13 @@ impl Controller {
                     .filter(|r| r.action == TcAction::Drop)
                     .map(|r| (t.name.as_str(), r.direction))
             }))
+            .chain(
+                desired
+                    .trunks
+                    .iter()
+                    .filter(|t| wanderlan_core::datapath::guards_hops(t))
+                    .map(|t| (t.name.as_str(), Direction::Egress)),
+            )
             .collect();
         let mut own = BTreeSet::new();
         for (name, direction) in places {
@@ -1564,6 +1635,18 @@ impl Controller {
             .map(|(key, state)| state.status(key, self.runtime.dhcp_broadcast.contains(key)))
             .collect()
     }
+}
+
+/// Why a VLAN learns no new IPv6 router for now, its share used up `since`
+/// ago ([`wanderlan_core::sys::hook::ROUTERS6_PER_VLAN`] in half of
+/// [`wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS`]).
+fn routers6_full_text(since: std::time::Duration) -> String {
+    let window = wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS / 2;
+    let left = window.saturating_sub(since.as_secs()).div_ceil(60);
+    format!(
+        "{} new IPv6 routers learned within the hour (forged advertisements?): no new one is learned for {left} more minutes",
+        wanderlan_core::sys::hook::ROUTERS6_PER_VLAN
+    )
 }
 
 #[cfg(test)]

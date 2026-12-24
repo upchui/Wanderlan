@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
 use wanderlan_core::config::{BreakoutCheck, CheckGateway, VlanSet};
+use wanderlan_core::identity::SiteId;
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -243,10 +244,17 @@ pub enum Command {
         rules: RuleArgs,
     },
     /// Take a site online: its tunnels come up (sites that joined with an
-    /// invitation start offline).
+    /// invitation start offline). A site added by hand goes online with the
+    /// key of its box (--identity).
     Online {
         /// The site.
         site: String,
+        /// The identity of the box of a site added by hand, confirmed: the
+        /// key `wanderlan status` shows on that box (44 characters). Its
+        /// network and its tunnels are taken only from the box that holds
+        /// it; the status here shows the key the site offers.
+        #[arg(long, value_name = "KEY", value_parser = parse_identity)]
+        identity: Option<SiteId>,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -670,7 +678,7 @@ pub enum Command {
 
 /// How a change is applied: the flags every command that changes the
 /// configuration takes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct ChangeArgs {
     /// Confirm the change right away.
     ///
@@ -692,6 +700,10 @@ pub struct ChangeArgs {
     /// Time to confirm, e.g. 60s (default: the commit timeout).
     #[arg(long, value_parser = humantime::parse_duration, conflicts_with = "confirm")]
     pub timeout: Option<Duration>,
+    /// The identity a user confirms for a site with the change (`wanderlan
+    /// online <site> --identity <key>`): no flag of its own.
+    #[arg(skip)]
+    pub identity: Option<api::SiteIdentity>,
 }
 
 /// The breakout check of `wanderlan breakout`: each one left out stays as
@@ -1081,7 +1093,10 @@ pub enum NetworksAction {
 /// Rules for the site that joins with a new invitation.
 #[derive(Debug, clap::Args)]
 pub struct RuleArgs {
-    /// Name of the new site (default: its host name).
+    /// Name of the new site (default: its host name). The name of an
+    /// existing site lets a box at its address take that site over once its
+    /// box no longer answers (it was reset), with its rules and its role:
+    /// then without other rules.
     #[arg(long)]
     name: Option<String>,
     /// VLANs of the new site, e.g. native,10-50 (default: the network's).
@@ -1124,6 +1139,15 @@ impl RuleArgs {
     }
 }
 
+/// The identity of a box as `wanderlan status` shows it there (decoded:
+/// written back in its one form).
+pub fn parse_identity(text: &str) -> Result<SiteId, String> {
+    text.parse::<SiteId>()
+        .ok()
+        .filter(|id| !id.is_provisional() && wanderlan_core::xeddsa::is_key(id.as_bytes()))
+        .ok_or_else(|| format!("\"{text}\" is not the identity of a box (44 characters of base64, as `wanderlan status` shows it there)"))
+}
+
 /// `never` (0) or a duration of at least a minute, in seconds.
 pub fn parse_validity(text: &str) -> Result<u64, String> {
     if text.trim() == "never" {
@@ -1158,7 +1182,9 @@ fn parse_translation(text: &str) -> Result<api::Translation, String> {
 /// What `wanderlan site` does.
 #[derive(Debug, Subcommand)]
 pub enum SiteAction {
-    /// Add a site by hand: online right away and managed by this site.
+    /// Add a site by hand, managed by this site: online with the key of its
+    /// box (--identity), else offline until that key is confirmed
+    /// (`wanderlan online <name> --identity <key>`).
     Add {
         /// Its name (a-z, 0-9 and -, at most 12 characters).
         name: String,
@@ -1176,6 +1202,11 @@ pub enum SiteAction {
         /// its tunnels to the other servers).
         #[arg(long)]
         plain: bool,
+        /// The identity of its box: the key `wanderlan status` shows on that
+        /// box (44 characters). Without it the site starts offline, and no
+        /// key is taken for it until a user confirms one.
+        #[arg(long, value_name = "KEY", value_parser = parse_identity)]
+        identity: Option<SiteId>,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -1335,6 +1366,34 @@ pub enum SettingName {
     /// The limit of one VLAN instead of that of every VLAN: `<vlan>
     /// <frames/s>`, `<vlan> off` (none), `<vlan> default`.
     StormVlan,
+    /// From how many broadcast and multicast frames a second through a port
+    /// the loop guard shuts it down while addresses move there: auto (1000,
+    /// in a VLAN with a storm limit half of it where that is less), off (it
+    /// only warns), or a number.
+    LoopGuard,
+    /// When a port the loop guard shut down comes up again on its own: auto
+    /// (after a minute, then twice as long each time, up to an hour), never
+    /// (only with `wanderlan unblock` or a confirmed change), or a time such
+    /// as 5m (10s to 7days), always the same.
+    LoopGuardReturn,
+    /// Whether other users of this box are kept from the tunnels: on (only
+    /// root sends to the inner addresses and binds a port of wanderlan) or
+    /// off (with several networks once each of them has off).
+    UserGuard,
+    /// Whether ICMP messages that a packet was too big are dropped where they
+    /// would lower the path MTU of wanderlan's packets below what this box
+    /// measured: on, or off (every such message counts, also a forged one).
+    PmtuGuard,
+    /// How many connections the lane relay of this box carries for one peer
+    /// at once at most: auto (what the open files of the box allow, shared
+    /// among the peers) or a number (16 to 1000000). The lower number of the
+    /// two boxes counts. New ones beyond it go through the tunnel unsplit.
+    RelayShare,
+    /// Whether the lane relay opens a connection to a server at this site
+    /// only where the server answers to the MAC of the device that asked:
+    /// on, or off (a device can use the address of another one of its VLAN;
+    /// for routers with a shared address that need the speed of all lanes).
+    RelayMacCheck,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
     Priority,
@@ -1611,6 +1670,21 @@ mod tests {
                 "{wrong:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_identity_is_read_in_its_one_form() {
+        let key = "YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DQ=";
+        let id = parse_identity(key).unwrap();
+        assert_eq!(id.to_string(), key);
+        assert!(parse_identity("YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DR=").is_err());
+        assert!(parse_identity("office").is_err());
+        assert!(parse_identity(&SiteId::provisional("lab").to_string()).is_err());
+        let args = Args::try_parse_from(["wanderlan", "online", "lab", "--identity", key]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Command::Online { identity: Some(i), .. }) if i == id
+        ));
     }
 
     /// docs/cli.md names every command, its subcommands and their flags;

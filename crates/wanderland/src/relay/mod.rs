@@ -193,6 +193,12 @@ pub struct NetInput {
     /// The tunnels with lanes that do not (by the inner address of the
     /// peer), and why: lanes set at an end stay without the relay.
     pub unrelayed: BTreeMap<Ipv4Addr, String>,
+    /// The splits and legs each peer may have here (`relay_share` in
+    /// `local.toml`); `None`: as many as the descriptors leave room for.
+    pub share: Option<u32>,
+    /// A server here has to answer to the MAC of the device that asked
+    /// (`relay_mac_check` in `local.toml`).
+    pub mac_check: bool,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -666,6 +672,24 @@ impl Relay {
             .await;
     }
 
+    /// Another program changed the firewall, and the reconcile put the table
+    /// of the guards back: they are compared now and not within
+    /// [`setup::CHECK_EVERY`]; where it took something out (`taken`), they
+    /// are written anew (a chain may be there without its rules).
+    pub async fn firewall_changed(&self, taken: bool) {
+        let mut setup = self.inner.setup.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(input) = self.applied().clone() else {
+            return;
+        };
+        setup.look_again(taken);
+        setup
+            .apply(&self.inner.net, &self.inner.record, Some(&input))
+            .await;
+    }
+
     /// The bridge learned a MAC at its tunnel port `port`: where the relay
     /// splits into that tunnel, the mirror of the FDBs is read again now and
     /// not at the next tick ([`intercept::Intercept::mirror`]). Until then a
@@ -770,7 +794,7 @@ impl Relay {
                     && !plain
                     && attached.contains(&p)
                     && legs.ready(p)
-                    && splitter.is_some_and(|s| !s.tripped(p))
+                    && splitter.is_some_and(|s| !s.tripped(p) && !s.full(p))
             };
             let ipv6 = |p: Ipv4Addr| legs.takes_ipv6(p) == Some(true);
             if i.tick(
@@ -1037,6 +1061,7 @@ impl Relay {
             .splitter
             .as_ref()
             .is_some_and(|s| s.tripped(peer));
+        let full = self.inner.splitter.as_ref().is_some_and(|s| s.full(peer));
         let degraded = pool.degraded.is_some();
         let why = if ready {
             pool.degraded.map(|d| format!("degraded: {d}"))
@@ -1044,6 +1069,10 @@ impl Relay {
             Some("this box does not split (see its log)".to_string())
         } else {
             Some(match pool.failed {
+                _ if full => {
+                    "as many connections with the peer as one may have at once (relay_share, here or there): new ones pass unsplit"
+                        .to_string()
+                }
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
                 _ if pool.lacking > 0 && pool.settled == 0 && !degraded => format!(
@@ -1118,6 +1147,7 @@ impl Relay {
             rx_bytes: count.back,
             warm: u64::try_from(warm).unwrap_or(u64::MAX),
             replaced: pool.replaced,
+            capped: pool.capped,
             cap_bytes: caps.map(|c| c.cap),
             rate_bps: caps.map(|c| c.rate.saturating_mul(8)),
             rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),
@@ -1128,6 +1158,12 @@ impl Relay {
             lanes: on_lanes,
             ipv6,
             ipv6_why,
+            past: self
+                .inner
+                .splitter
+                .as_ref()
+                .map(|s| s.past(peer))
+                .unwrap_or_default(),
             ipv6_splits: count.v6,
             outages: outages.count,
             outage_ms: (outages.count > 0)
@@ -1613,6 +1649,8 @@ mod tests {
                 .collect(),
             segments: BTreeMap::new(),
             unrelayed: BTreeMap::new(),
+            share: None,
+            mac_check: true,
         }
     }
 

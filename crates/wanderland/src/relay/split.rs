@@ -20,7 +20,15 @@
 //!   address and port connects to the server (3 s); the outcome is the
 //!   reply; on OK the splicing both ways. B does not ask whether the next
 //!   hop is local (v0): what the header names is connected, a server behind
-//!   another tunnel takes that tunnel unsplit.
+//!   another tunnel takes that tunnel unsplit. The server's answer counts
+//!   only where it goes to the MAC the device's SYN came from
+//!   ([`DivValue::check`]): else the split is refused
+//!   ([`Status::OtherMac`]), and A leaves the connections of that MAC alone
+//!   for [`PAST_FOR`] ([`Splitter::go_past`]). So a device gets nothing here
+//!   under the address of another one that it would not get without the
+//!   relay. (A router with a shared address, or a host that sends from
+//!   another port than it receives at, loses one connection that way, and
+//!   the relay's speed.)
 //! - The end: the entries of a flow stay [`LINGER`] after its end (late
 //!   segments), [`FAIL_LINGER`] after a split that failed before its
 //!   splicing (the reset of its socket goes out through them) or that was
@@ -36,17 +44,26 @@
 //!   since the start and those that failed, and the bytes each way.
 //! - The send caps of the legs ([`super::cap`], [`Splitter::steer`]): per
 //!   peer at every tick, a new split's at its start.
-//! - Descriptors: a box near its limit (6 per split) or out of them (an
-//!   accept that failed for it within [`FD_HOLD`]) is ready for no peer
-//!   ([`Splitter::short_of_fds`]): new connections pass unsplit; the log
-//!   says so once a minute at most.
+//! - Descriptors: a box near its limit (6 per split, 1 per leg that waits)
+//!   or out of them (an accept that failed for it within [`FD_HOLD`]) is
+//!   ready for no peer ([`Splitter::short_of_fds`]): new connections pass
+//!   unsplit; the log says so once a minute at most.
+//! - Each peer has a share of the descriptors ([`limits`]): so many splits
+//!   (of devices here and there), [`SHARE_MIN`] at least. Each box tells its
+//!   share in the OK to a hello ([`relay::Takes::share`]), and at the lower
+//!   of the two a peer is not ready ([`Splitter::full`]), from the split on
+//!   that reaches it: new connections to it pass unsplit. What the kernel
+//!   accepted by then still becomes a split, and the warm legs stay: the
+//!   peer may have [`BEYOND_MIN`] splits and legs here beyond the share at
+//!   least ([`Splitter::leg_cap`]). A leg it opens beyond those is reset at
+//!   once ([`leg`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
@@ -55,11 +72,12 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
+use wanderlan_core::breakout::mac_text;
 use wanderlan_core::relay::{
     self, Header, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
-    AnyFlow, DivKey, DivKey6, DivValue, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
+    AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
     RelayMaps, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
@@ -92,6 +110,12 @@ pub const FAIL_LINGER: Duration = Duration::from_secs(5);
 /// how long.
 pub const TRIP_AFTER: u32 = 3;
 pub const TRIP_FOR: Duration = Duration::from_secs(30);
+/// How long the connections of a device a server answered at another MAC go
+/// past the relay ([`Splitter::go_past`]).
+const PAST_FOR: Duration = Duration::from_secs(24 * 3600);
+/// The first and the longest wait between two looks at whether the server
+/// answered to another MAC ([`Splitter::other_mac`]).
+const LOOK: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(200));
 /// How long a prune waits for the workers to reset the splits.
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 /// How long a leg that answered a header with a refusal stays open (the
@@ -104,6 +128,15 @@ const FDS_PER_SPLIT: u64 = 6;
 /// The descriptors kept free for the rest of the daemon: a box with fewer
 /// left takes no new splits.
 const FDS_SPARE: u64 = 256;
+/// The splits each peer may have with this box at least, however many peers
+/// share its descriptors ([`limits`]).
+pub const SHARE_MIN: usize = 64;
+/// The splits and legs a peer may have here beyond its share at least, a
+/// quarter of it where that is more: the warm legs of both boxes
+/// ([`relay::POOL_MAX`] each), and the connections the kernel accepted
+/// before the interception knew that the share is reached.
+pub const BEYOND_MIN: usize = 64;
+const _: () = assert!(BEYOND_MIN >= 4 * relay::POOL_MAX);
 /// How long a box whose accept ran out of descriptors takes no new splits.
 const FD_HOLD: Duration = Duration::from_secs(10);
 /// How often the log says that an accept fails (at most).
@@ -131,6 +164,9 @@ struct Ctx {
     vlan: u16,
     device: SocketAddr,
     server: SocketAddr,
+    /// The MAC the device's SYN came from (a router's, where it is behind
+    /// one).
+    mac: [u8; 6],
     /// The flow into the relay (held), its entries, and their times.
     keys: FlowKeys,
     div_t: u64,
@@ -138,6 +174,55 @@ struct Ctx {
     began: Instant,
     /// What it moved so far (its worker counts).
     counts: Arc<Counts>,
+}
+
+/// The splits with each peer, from their start to their end.
+type Loads = Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>;
+
+/// One of them: it counts until this drops.
+#[derive(Debug)]
+struct Load {
+    loads: Loads,
+    peer: Ipv4Addr,
+}
+
+impl Load {
+    fn new(loads: &Loads, peer: Ipv4Addr) -> Self {
+        *lock(loads).entry(peer).or_default() += 1;
+        Self {
+            loads: loads.clone(),
+            peer,
+        }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        let mut loads = lock(&self.loads);
+        if let Some(n) = loads.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                loads.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// A split the workers have.
+#[derive(Debug)]
+struct Running {
+    ctx: Ctx,
+    /// (Counts it for its peer as long as it is here.)
+    _load: Load,
+}
+
+/// How many splits a peer may have ([`limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    /// The splits at which new connections pass unsplit.
+    share: usize,
+    /// The splits and legs beyond which its legs are reset.
+    legs: usize,
 }
 
 impl Ctx {
@@ -195,18 +280,29 @@ struct Counted {
 #[derive(Debug, Default)]
 struct View {
     own: Option<Ipv4Addr>,
+    /// The splits each peer may have, where the box sets it
+    /// (`relay_share`).
+    share: Option<u32>,
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
+    /// The server's answers are not looked at ([`NetInput::mac_check`]).
+    unchecked: bool,
 }
 
 /// A listener of the interception: its network VLAN (bridge, VLAN) and
 /// whether it is that of IPv6.
 type ListenerKey = ((u32, u16), bool);
 
-/// The accept of a listener.
+/// The accept of a listener: its task ends when this goes.
 #[derive(Debug)]
 struct Accept {
     listener: Arc<OwnedFd>,
     task: JoinHandle<()>,
+}
+
+impl Drop for Accept {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// The splits of a run.
@@ -219,7 +315,9 @@ pub struct Splitter {
     settings: Settings,
     engine: Engine,
     view: Mutex<View>,
-    splits: Mutex<HashMap<u64, Ctx>>,
+    splits: Mutex<HashMap<u64, Running>>,
+    /// How many splits begin or run with each peer.
+    loads: Loads,
     /// Per peer: the splits begun and failed, the bytes of those ended.
     /// Locked before [`Self::splits`] where both are (an ended split
     /// moves its bytes from the one to the other at once).
@@ -309,6 +407,7 @@ impl Splitter {
             engine,
             view: Mutex::default(),
             splits: Mutex::default(),
+            loads: Loads::default(),
             counted: Mutex::default(),
             accepts: Mutex::default(),
             refusals: Mutex::default(),
@@ -354,6 +453,8 @@ impl Splitter {
         {
             let mut v = lock(&self.view);
             v.own = input.map(|i| i.own);
+            v.share = input.and_then(|i| i.share);
+            v.unchecked = input.is_some_and(|i| !i.mac_check);
             v.tunnels = input
                 .map(|i| {
                     i.peers
@@ -422,13 +523,9 @@ impl Splitter {
             .collect();
         let mut accepts = lock(&self.accepts);
         accepts.retain(|key, a| {
-            let same = listeners
+            listeners
                 .get(key)
-                .is_some_and(|l| Arc::ptr_eq(l, &a.listener));
-            if !same {
-                a.task.abort();
-            }
-            same
+                .is_some_and(|l| Arc::ptr_eq(l, &a.listener))
         });
         for ((key, v6), listener) in listeners {
             if accepts.contains_key(&(key, v6)) {
@@ -436,7 +533,7 @@ impl Splitter {
             }
             match watch(listener.clone()) {
                 Ok(fd) => {
-                    let task = tokio::spawn(self.clone().accept(fd, key));
+                    let task = tokio::spawn(Self::accept(Arc::downgrade(self), fd, key));
                     accepts.insert((key, v6), Accept { listener, task });
                 }
                 Err(e) => warn!(
@@ -461,7 +558,7 @@ impl Splitter {
         };
         let gone: BTreeSet<u64> = lock(&self.splits)
             .iter()
-            .filter(|(_, c)| !keep.contains(&c.peer))
+            .filter(|(_, r)| !keep.contains(&r.ctx.peer))
             .map(|(id, _)| *id)
             .collect();
         if gone.is_empty() {
@@ -528,7 +625,7 @@ impl Splitter {
     fn running(&self) -> Vec<cap::Leg> {
         lock(&self.splits)
             .iter()
-            .map(|(id, c)| (*id, c.peer, c.counts.clone()))
+            .map(|(id, r)| (*id, r.ctx.peer, r.ctx.counts.clone()))
             .collect()
     }
 
@@ -741,14 +838,62 @@ impl Splitter {
         lock(&self.caps).queue(peer)
     }
 
-    /// The box is near its limit of descriptors, or an accept ran out of
-    /// them lately: no peer is ready for new splits.
+    /// The box is near its limit of descriptors (its splits, and the legs
+    /// that wait), or an accept ran out of them lately: no peer is ready
+    /// for new splits.
     pub fn short_of_fds(&self) -> bool {
         let used = u64::try_from(lock(&self.splits).len())
             .unwrap_or(u64::MAX)
-            .saturating_mul(FDS_PER_SPLIT);
+            .saturating_mul(FDS_PER_SPLIT)
+            .saturating_add(u64::try_from(self.legs.held()).unwrap_or(u64::MAX));
         used.saturating_add(FDS_SPARE) >= self.nofile
             || lock(&self.fds_out).is_some_and(|at| at.elapsed() < FD_HOLD)
+    }
+
+    /// What each peer may have with this box ([`limits`] of the peers it
+    /// serves now).
+    fn limits(&self) -> Limits {
+        let view = lock(&self.view);
+        limits(self.nofile, view.tunnels.len(), view.share)
+    }
+
+    /// The splits and legs each peer may have with this box: its legs beyond
+    /// them are reset.
+    pub fn leg_cap(&self) -> usize {
+        self.limits().legs
+    }
+
+    /// The splits each peer may have with this box, as the OK to a hello
+    /// tells it ([`relay::Takes::share`]).
+    pub fn share(&self) -> u32 {
+        u32::try_from(self.limits().share).unwrap_or(u32::MAX)
+    }
+
+    /// The splits with `peer` that run now or begin (of devices here and
+    /// there).
+    pub fn splits_with(&self, peer: Ipv4Addr) -> usize {
+        lock(&self.loads).get(&peer).copied().unwrap_or(0)
+    }
+
+    /// `peer` has as many splits with this box as it may, here or there
+    /// ([`Self::share`], what the peer told): it is not ready, new
+    /// connections to it pass unsplit.
+    pub fn full(&self, peer: Ipv4Addr) -> bool {
+        let there = self
+            .legs
+            .share(peer)
+            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        self.splits_with(peer) >= self.limits().share.min(there)
+    }
+
+    /// Where `peer` is [`Self::full`] now: the interception lets new
+    /// connections to it pass at once, not only from the next tick on (which
+    /// makes it ready again once a split ended).
+    fn stop_where_full(&self, peer: Ipv4Addr) {
+        if self.full(peer) {
+            let _ = self.maps.clear_ready(peer);
+            let _ = self.maps.clear_ready6(peer);
+        }
     }
 
     /// An accept on the listener of VLAN `vlan` failed with `e`: said once
@@ -811,9 +956,7 @@ impl Splitter {
 
     /// At the stop: nothing accepted any more, every split reset.
     pub fn stop(&self) {
-        for (_, a) in std::mem::take(&mut *lock(&self.accepts)) {
-            a.task.abort();
-        }
+        lock(&self.accepts).clear();
         self.engine.stop();
     }
 
@@ -823,7 +966,8 @@ impl Splitter {
     pub fn count(&self, peer: Ipv4Addr) -> Count {
         let counted = lock(&self.counted);
         let mut c = counted.peers.get(&peer).copied().unwrap_or_default();
-        for ctx in lock(&self.splits).values().filter(|c| c.peer == peer) {
+        let splits = lock(&self.splits);
+        for ctx in splits.values().map(|r| &r.ctx).filter(|c| c.peer == peer) {
             c.active += 1;
             c.out += ctx.counts.out.load(Ordering::Relaxed);
             c.back += ctx.counts.back.load(Ordering::Relaxed);
@@ -844,15 +988,22 @@ impl Splitter {
     }
 
     /// The listener of the network VLAN `key` (bridge, VLAN): every
-    /// connection it accepts begins a split.
-    async fn accept(self: Arc<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
+    /// connection it accepts begins a split, while the splits are there.
+    async fn accept(splitter: Weak<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
         let e = accept_all(
             &fd,
             accept4,
-            |conn| {
-                tokio::spawn(self.clone().begin_a(conn, key));
+            |conn| match splitter.upgrade() {
+                Some(s) => {
+                    tokio::spawn(s.begin_a(conn, key));
+                }
+                None => reset(std::net::TcpStream::from(conn)),
             },
-            |e| self.accept_failed(key.1, e),
+            |e| {
+                if let Some(s) = splitter.upgrade() {
+                    s.accept_failed(key.1, e);
+                }
+            },
         )
         .await;
         warn!(
@@ -937,12 +1088,15 @@ impl Splitter {
             vlan,
             device,
             server,
+            mac: inj.dst,
             keys,
             div_t: div.t,
             inj_t: inj.t,
             began: Instant::now(),
             counts: Arc::default(),
         };
+        let load = Load::new(&self.loads, ctx.peer);
+        self.stop_where_full(ctx.peer);
         self.counted(ctx.peer, |c| {
             c.begun += 1;
             c.v6 += u64::from(device.is_ipv6());
@@ -1032,6 +1186,7 @@ impl Splitter {
         };
         self.run(
             ctx,
+            load,
             Job {
                 id,
                 lan: OwnedFd::from(conn),
@@ -1047,8 +1202,15 @@ impl Splitter {
         );
     }
 
-    /// B: a split header `header` on the leg `stream` of `peer`.
-    pub async fn begin_b(self: Arc<Self>, mut stream: TcpStream, header: Header, peer: Ipv4Addr) {
+    /// B: a split header `header` on the leg `stream` of `peer`, which
+    /// counts for the peer (`held`) until the split runs or the leg goes.
+    pub async fn begin_b(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        header: Header,
+        peer: Ipv4Addr,
+        held: leg::Held,
+    ) {
         let device = header.device;
         let server = header.server;
         let vlan = header.vlan;
@@ -1065,14 +1227,14 @@ impl Splitter {
         if header.is_ipv6() && !self.settings.ipv6 {
             debug!("Lane relay: {what} refused: this box does not split IPv6");
             self.counted(peer, |c| c.failed += 1);
-            refuse(stream, Reply::new(Status::Version, header.split_id));
+            refuse(stream, held, Reply::new(Status::Version, header.split_id));
             return;
         }
         let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
         let Some(tunnel) = tunnel.filter(|t| t.vlans.contains(&vlan)) else {
             debug!("Lane relay: {what} refused: its tunnel does not carry the VLAN here");
             self.counted(peer, |c| c.failed += 1);
-            refuse(stream, Reply::new(Status::Policy, header.split_id));
+            refuse(stream, held, Reply::new(Status::Policy, header.split_id));
             return;
         };
         let veth = self.shared.veth(tunnel.bridge, vlan);
@@ -1084,7 +1246,7 @@ impl Splitter {
                 "Lane relay: {what} refused: not ready for it (no veth, or the tunnel's programs are not yet there)"
             );
             self.counted(peer, |c| c.failed += 1);
-            refuse(stream, Reply::new(Status::Busy, header.split_id));
+            refuse(stream, held, Reply::new(Status::Busy, header.split_id));
             return;
         };
         // The server's frames into the relay, the relay's to the server.
@@ -1130,7 +1292,7 @@ impl Splitter {
             _ => {
                 debug!("Lane relay: {what} refused: the addresses are of two families");
                 self.counted(peer, |c| c.failed += 1);
-                refuse(stream, Reply::new(Status::Version, header.split_id));
+                refuse(stream, held, Reply::new(Status::Version, header.split_id));
                 return;
             }
         };
@@ -1139,6 +1301,8 @@ impl Splitter {
             wlr: veth.wlr,
             rv_mac: veth.rv_mac,
             vx: tunnel.vx,
+            check: !lock(&self.view).unchecked,
+            other: false,
             t,
         };
         let inj = InjValue {
@@ -1152,7 +1316,7 @@ impl Splitter {
         if let Err(e) = self.maps.add_flow_keys(&keys, &div, &inj) {
             debug!("Lane relay: {what} refused: its entries: {e}");
             self.counted(peer, |c| c.failed += 1);
-            refuse(stream, Reply::new(Status::Busy, header.split_id));
+            refuse(stream, held, Reply::new(Status::Busy, header.split_id));
             return;
         }
         self.shared.hold(keys.flow());
@@ -1163,6 +1327,7 @@ impl Splitter {
             vlan,
             device,
             server,
+            mac: header.device_mac,
             keys,
             div_t: t,
             inj_t: t,
@@ -1173,7 +1338,7 @@ impl Splitter {
             Ok(fd) => fd,
             Err(e) => {
                 self.fail(&ctx, &e);
-                refuse(stream, Reply::new(Status::Busy, header.split_id));
+                refuse(stream, held, Reply::new(Status::Busy, header.split_id));
                 return;
             }
         };
@@ -1192,13 +1357,18 @@ impl Splitter {
             debug!("Lane relay: the MSS of {what}: {e}");
         }
         let socket = TcpSocket::from_std_stream(std::net::TcpStream::from(onward));
-        let connected = timeout(CONNECT_WAIT, socket.connect(server)).await;
-        let (status, icmp_type, icmp_code) = match &connected {
-            Ok(Ok(_)) => (Status::Ok, 0, 0),
-            Ok(Err(e)) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
-            Err(_) => relay::connect_status(None),
+        let connected = tokio::select! {
+            biased;
+            c = timeout(CONNECT_WAIT, socket.connect(server)) => Some(c),
+            () = self.other_mac(&keys) => None,
         };
-        let Ok(Ok(conn)) = connected else {
+        let (status, icmp_type, icmp_code) = match &connected {
+            Some(Ok(Ok(_))) => (Status::Ok, 0, 0),
+            Some(Ok(Err(e))) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
+            Some(Err(_)) => relay::connect_status(None),
+            None => (Status::OtherMac, 0, 0),
+        };
+        let Some(Ok(Ok(conn))) = connected else {
             // (The entries stay a while: a late SYN-ACK of the server gets
             // the relay's reset.)
             self.forget_after(&ctx, FAIL_LINGER);
@@ -1207,12 +1377,14 @@ impl Splitter {
                 "Lane relay: {what}: {} ({})",
                 status.as_str(),
                 match connected {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
+                    Some(Ok(Err(e))) => e.to_string(),
+                    Some(_) => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
+                    None => format!("than {}", mac_text(&ctx.mac)),
                 }
             );
             refuse(
                 stream,
+                held,
                 Reply {
                     icmp_type,
                     icmp_code,
@@ -1221,6 +1393,10 @@ impl Splitter {
             );
             return;
         };
+        // (Where that fails, its frames go on being checked.)
+        if let Err(e) = self.maps.opened(&keys, &div) {
+            debug!("Lane relay: {what}: its entry stays to be checked: {e}");
+        }
         if let Err(e) =
             sock::split_options(&stream, split_opts(SplitSocket::Leg, self.settings.nodelay))
         {
@@ -1247,8 +1423,10 @@ impl Splitter {
             }
         };
         let id = self.next_id();
+        let load = Load::new(&self.loads, peer);
         self.run(
             ctx,
+            load,
             Job {
                 id,
                 lan,
@@ -1262,6 +1440,73 @@ impl Splitter {
                 send: buffers.send,
             },
         );
+        // (The split counts for the peer from now on.)
+        drop(held);
+    }
+
+    /// Until the server answered the connection of `keys` at another MAC than
+    /// the device's: B1 says so in the entry.
+    async fn other_mac(&self, keys: &FlowKeys) {
+        let (mut wait, longest) = LOOK;
+        loop {
+            tokio::time::sleep(wait).await;
+            if let Ok(Some(div)) = self.maps.div_keys_of(keys)
+                && div.other
+            {
+                return;
+            }
+            wait = (wait * 2).min(longest);
+        }
+    }
+
+    /// The server of the split `ctx` of a device here answered to another
+    /// MAC than the one its SYN came from: the new connections from this MAC
+    /// in this VLAN go past the relay for [`PAST_FOR`].
+    fn go_past(&self, ctx: &Ctx) {
+        let (net, vlan) = match &ctx.keys {
+            FlowKeys::V4(d, _) => (d.net, d.vlan),
+            FlowKeys::V6(d, _) => (d.net, d.vlan),
+        };
+        let key = FdbKey {
+            net,
+            vlan,
+            mac: ctx.mac,
+        };
+        let until = now_ns().saturating_add(u64::try_from(PAST_FOR.as_nanos()).unwrap_or(u64::MAX));
+        match self.maps.set_past(key, until) {
+            Ok(true) => info!(
+                "Lane relay: {} answers {} at another MAC than {}, which it sends from in VLAN {vlan}: the connections from there go past the relay for {} h",
+                ctx.server.ip(),
+                ctx.device.ip(),
+                mac_text(&ctx.mac),
+                PAST_FOR.as_secs() / 3600
+            ),
+            Ok(false) => {}
+            Err(e) => debug!("Lane relay: {} not put past it: {e}", mac_text(&ctx.mac)),
+        }
+    }
+
+    /// The devices here whose new connections to `peer` go past the relay
+    /// (the status).
+    pub fn past(&self, peer: Ipv4Addr) -> Vec<String> {
+        let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
+        let Some(tunnel) = tunnel else {
+            return Vec::new();
+        };
+        let mut past: Vec<FdbKey> = self
+            .maps
+            .past()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, until)| {
+                k.net == tunnel.bridge && tunnel.vlans.contains(&k.vlan) && *until > now_ns()
+            })
+            .map(|(k, _)| k)
+            .collect();
+        past.sort_unstable();
+        past.iter()
+            .map(|k| format!("{} in VLAN {}", mac_text(&k.mac), k.vlan))
+            .collect()
     }
 
     /// The buffers of a new split's leg `leg` and its connection in the LAN:
@@ -1317,8 +1562,9 @@ impl Splitter {
         }
     }
 
-    /// Hands a split to the workers.
-    fn run(&self, ctx: Ctx, mut job: Job) {
+    /// Hands a split to the workers; it counts for its peer (`load`) until
+    /// it ends.
+    fn run(&self, ctx: Ctx, load: Load, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
         let floor = lock(&self.floors).get(&ctx.peer).copied();
@@ -1338,11 +1584,11 @@ impl Splitter {
             };
         }
         debug!("Lane relay: {} begins", ctx.name());
-        lock(&self.splits).insert(id, ctx);
+        lock(&self.splits).insert(id, Running { ctx, _load: load });
         if let Err(job) = self.engine.add(job) {
             // (Not under the lock of the splits: the failure is counted,
             // whose lock comes first.)
-            let ctx = lock(&self.splits).remove(&id);
+            let ctx = lock(&self.splits).remove(&id).map(|r| r.ctx);
             if let Some(ctx) = ctx {
                 self.fail(&ctx, "no splice worker");
             }
@@ -1356,7 +1602,7 @@ impl Splitter {
         // Its bytes go over to those ended at once (see `count`).
         let ctx = {
             let mut counted = lock(&self.counted);
-            let Some(ctx) = lock(&self.splits).remove(&end.id) else {
+            let Some(ctx) = lock(&self.splits).remove(&end.id).map(|r| r.ctx) else {
                 return;
             };
             let c = counted.peers.entry(ctx.peer).or_default();
@@ -1371,6 +1617,7 @@ impl Splitter {
         if ctx.side == Side::Device {
             // (The peer's own refusals count, not the server's answers.)
             match &end.how {
+                How::Refused(r) if r.status == Status::OtherMac => self.go_past(&ctx),
                 How::Refused(r) => self.refused(
                     ctx.peer,
                     !matches!(
@@ -1471,13 +1718,14 @@ fn reset(conn: std::net::TcpStream) {
 
 /// Answers a header on a leg with `reply` and resets the leg after a while
 /// (the other box closes first, also on what it sent behind the header:
-/// this box never reads it).
-fn refuse(mut stream: TcpStream, reply: Reply) {
+/// this box never reads it). The leg counts for its peer until then.
+fn refuse(mut stream: TcpStream, held: leg::Held, reply: Reply) {
     tokio::spawn(async move {
         let _ = timeout(leg::HEADER_WAIT, stream.write_all(&reply.encode())).await;
         let _ = stream.shutdown().await;
         tokio::time::sleep(REFUSED_HOLD).await;
         sock::abort(&stream);
+        drop(held);
     });
 }
 
@@ -1578,6 +1826,31 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
     (rc == 0).then_some(b)
 }
 
+/// What each of `peers` may have with a box whose process may open `nofile`
+/// descriptors: the splits those leave room for beside the spare ones,
+/// shared alike, are its splits and legs, four fifths of them its splits
+/// ([`SHARE_MIN`] at least, [`BEYOND_MIN`] fewer); or the `share` set, and a
+/// quarter of it ([`BEYOND_MIN`] at least) beyond. (Whatever is set, no new
+/// split begins once the descriptors run short: [`Splitter::short_of_fds`].)
+fn limits(nofile: u64, peers: usize, share: Option<u32>) -> Limits {
+    if let Some(n) = share {
+        let share = usize::try_from(n).unwrap_or(usize::MAX);
+        return Limits {
+            share,
+            legs: share.saturating_add((share / 4).max(BEYOND_MIN)),
+        };
+    }
+    let splits = nofile.saturating_sub(FDS_SPARE) / FDS_PER_SPLIT;
+    let each = splits / u64::try_from(peers.max(1)).unwrap_or(u64::MAX);
+    let legs = usize::try_from(each)
+        .unwrap_or(usize::MAX)
+        .max(SHARE_MIN + BEYOND_MIN);
+    Limits {
+        share: legs - (legs / 5).max(BEYOND_MIN),
+        legs,
+    }
+}
+
 /// The descriptors this process may open: as many as the box lets it (6
 /// per split). How many that is (unknown: unlimited).
 #[allow(unsafe_code)]
@@ -1612,6 +1885,79 @@ mod tests {
         assert_eq!(bytes(5), "5 bytes");
         assert_eq!(bytes(64 << 20), "64.0 MiB");
         assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+
+    /// The descriptors beside the spare ones, by the splits they make,
+    /// shared alike among the peers; 64 splits each at least, and room
+    /// beyond them for the warm legs and for what comes at once.
+    #[test]
+    fn each_peer_has_its_share_of_the_descriptors() {
+        let nofile = 1 << 20;
+        let splits = usize::try_from((nofile - FDS_SPARE) / FDS_PER_SPLIT).unwrap();
+        let auto = |nofile, peers| limits(nofile, peers, None);
+        assert_eq!(auto(nofile, 1).legs, splits);
+        assert_eq!(auto(nofile, 1).share, splits - splits / 5);
+        assert_eq!(auto(nofile, 4).legs, splits / 4);
+        assert_eq!(auto(nofile, 0), auto(nofile, 1));
+        let least = Limits {
+            share: SHARE_MIN,
+            legs: SHARE_MIN + BEYOND_MIN,
+        };
+        assert_eq!(auto(1024, 1), least);
+        assert_eq!(auto(1024, 3), least);
+        assert_eq!(auto(100, 1), least, "fewer than the spare ones");
+        // A number of the user's holds for each peer, however many there are.
+        let set = |share, legs| Limits { share, legs };
+        assert_eq!(limits(nofile, 4, Some(16)), set(16, 80));
+        assert_eq!(limits(1024, 3, Some(500)), set(500, 625));
+        // The warm legs alone never fill it, nor do they and a share of
+        // splits, whatever the numbers.
+        for (nofile, peers, n) in [(1024, 9, None), (1 << 19, 64, None), (1024, 1, Some(16))] {
+            let l = limits(nofile, peers, n);
+            assert!(l.share + 2 * relay::POOL_MAX + 40 <= l.legs, "{l:?}");
+        }
+    }
+
+    /// A split counts for its peer from its start until it ends, however it
+    /// ends.
+    #[test]
+    fn the_splits_with_a_peer_count_until_they_end() {
+        let loads = Loads::default();
+        let [a, b] = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+        let with = |peer| lock(&loads).get(&peer).copied().unwrap_or(0);
+        let first = Load::new(&loads, a);
+        let second = Load::new(&loads, a);
+        let other = Load::new(&loads, b);
+        assert_eq!((with(a), with(b)), (2, 1));
+        drop(first);
+        drop(other);
+        assert_eq!((with(a), with(b)), (1, 0));
+        drop(second);
+        assert!(lock(&loads).is_empty());
+    }
+
+    /// The accept of a listener that goes (dropped) ends its task.
+    #[tokio::test]
+    async fn an_accept_that_goes_ends_its_task() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Arc::new(OwnedFd::from(listener));
+        let held = Arc::new(());
+        let task = {
+            let held = held.clone();
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(Accept { listener, task });
+        for _ in 0..100 {
+            if Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&held), 1, "the task ended");
     }
 
     /// A device whose connection the other box's restart reset may connect

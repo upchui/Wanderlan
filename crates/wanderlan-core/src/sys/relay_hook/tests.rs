@@ -12,6 +12,21 @@ fn flow() -> Flow {
     }
 }
 
+/// No pin stays behind, nor one of a version that pins other maps.
+#[test]
+fn every_pin_goes_with_its_directory() {
+    let dir = std::env::temp_dir().join(format!("wl-relay-pins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!remove_pins(&dir), "there is none");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [DIV_MAP, CNT_MAP, "wl_rl_of_another"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    assert!(remove_pins(&dir));
+    assert!(!dir.exists());
+    assert!(!remove_pins(&dir));
+}
+
 /// The entries are laid out as the blocks read and write them: the
 /// integers in the byte order of the box, the addresses and ports as in
 /// the frame; a key of the veths is the start of a key of the flows, and
@@ -40,12 +55,25 @@ fn the_entries_are_laid_out_as_the_blocks_read_them() {
         wlr: 11,
         rv_mac: [2, 0x77, 0x6c, 0x72, 2, 0],
         vx: 5,
+        check: false,
+        other: false,
         t: 99,
     };
     let b = dv.bytes();
     assert_eq!(b[..4], 11u32.to_ne_bytes());
+    assert_eq!(b[10..12], [0, 0]);
     assert_eq!(b[12..16], 5u32.to_ne_bytes());
     assert_eq!(DivValue::of(&b), dv);
+    // To be checked, it names no tunnel there is; what B1 says of it.
+    let checked = DivValue {
+        check: true,
+        other: true,
+        ..dv
+    };
+    let b = checked.bytes();
+    assert_eq!(b[10..12], 1u16.to_ne_bytes());
+    assert_eq!(b[12..16], (5u32 | 1 << 31).to_ne_bytes());
+    assert_eq!(DivValue::of(&b), checked);
     let vv = VethValue {
         wlr: 11,
         rv_mac: dv.rv_mac,
@@ -120,7 +148,7 @@ fn a_test_of_the_breakout_check_is_never_split() {
         a.bind(drop);
         a.movi(R0, 2);
         a.exit();
-        let insns = a.finish();
+        let insns = a.finish().unwrap();
         let at = insns
             .windows(2)
             .position(|w| {
@@ -157,6 +185,66 @@ fn a_key_of_the_fdb_mirror_reads_back() {
     assert_eq!(FdbKey::of(&b), key);
 }
 
+/// The entries of a split go where there are none, or over those of a
+/// split before of the same peer, VLAN, tunnel and veth: not over another
+/// peer's, nor over those of a device's connection of this box.
+#[test]
+fn a_split_goes_only_over_entries_of_its_own() {
+    let div = DivValue {
+        wlr: 11,
+        rv_mac: [2, 0, 0, 0, 0, 1],
+        vx: 5,
+        check: true,
+        other: false,
+        t: 1,
+    };
+    let inj = InjValue {
+        peer: Ipv4Addr::new(240, 0, 0, 2),
+        vlan: 20,
+        dst: [2, 0, 0, 0, 0, 2],
+        src: [2, 0, 0, 0, 0, 3],
+        vx: 5,
+        t: 1,
+    };
+    assert!(same_split((None, None), &div, &inj));
+    let again = (
+        DivValue { t: 9, ..div },
+        InjValue {
+            t: 9,
+            dst: [2, 0, 0, 0, 0, 4],
+            ..inj
+        },
+    );
+    assert!(same_split((Some(div), Some(inj)), &again.0, &again.1));
+    let other = InjValue {
+        peer: Ipv4Addr::new(240, 0, 0, 3),
+        vx: 6,
+        ..inj
+    };
+    let open = DivValue {
+        check: false,
+        ..div
+    };
+    assert!(
+        same_split((Some(open), Some(inj)), &again.0, &again.1),
+        "over an open one of its own"
+    );
+    let other_div = DivValue { vx: 6, ..div };
+    assert!(
+        !same_split((Some(div), Some(inj)), &other_div, &other),
+        "another peer's"
+    );
+    assert!(
+        !same_split((None, Some(other)), &div, &inj),
+        "another peer's reply"
+    );
+    let device = DivValue { wlr: 12, ..div };
+    assert!(
+        !same_split((Some(device), None), &div, &inj),
+        "another veth"
+    );
+}
+
 /// The tests that need a real kernel (see the tests of
 /// [`crate::sys::frag`]).
 mod in_kernel {
@@ -182,6 +270,8 @@ mod in_kernel {
     const S_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 2];
     const D2_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 3];
     const S2_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 4];
+    /// Another MAC the server may know the second device by.
+    const O2_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 5];
     const DEV2: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 3);
     const SRV2: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 4);
     const PEER: Ipv4Addr = Ipv4Addr::new(10, 97, 0, 2);
@@ -903,8 +993,8 @@ mod in_kernel {
         let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         for access in Access::ALL {
             for (what, mut insns) in [
-                ("inject", inject_program(access)),
-                ("assign", assign_program(access, LISTEN_PORT)),
+                ("inject", inject_program(access).unwrap()),
+                ("assign", assign_program(access, LISTEN_PORT).unwrap()),
             ] {
                 set_maps(
                     &mut insns,
@@ -913,7 +1003,8 @@ mod in_kernel {
                         (MAP_RL_INJ6, maps.fds().inj6.as_raw_fd()),
                         (MAP_RL_CNT, maps.fds().cnt.as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let load = || crate::sys::bpf::load(&insns, "test_relay");
                 let got = if access == Access::Direct && !direct_without {
                     restricted_perfmon(load)
@@ -925,6 +1016,100 @@ mod in_kernel {
                 }
             }
         }
+    }
+
+    /// The server's side writes the entries of a split where there are
+    /// none, or over those of a split before of the same peer; where
+    /// another peer's split has them, nothing of it. (The maps only: any
+    /// kernel.)
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn a_split_writes_no_entries_over_another_flow() {
+        let maps = restricted(RelayMaps::create).unwrap();
+        let f = flow();
+        let dk = DivKey {
+            net: 7,
+            vlan: 20,
+            flow: f,
+        };
+        let ik = InjKey {
+            wlr: 11,
+            flow: f.reversed(),
+        };
+        let keys = FlowKeys::V4(dk, ik);
+        let div = |vx, t| DivValue {
+            wlr: 11,
+            rv_mac: [2, 0, 0, 0, 0, 1],
+            vx,
+            check: true,
+            other: false,
+            t,
+        };
+        let inj = |peer, vx, t| InjValue {
+            peer,
+            vlan: 20,
+            dst: [2, 0, 0, 0, 0, 2],
+            src: [2, 0, 0, 0, 0, 3],
+            vx,
+            t,
+        };
+        let (a, b) = (Ipv4Addr::new(240, 0, 0, 2), Ipv4Addr::new(240, 0, 0, 3));
+        maps.add_flow_keys(&keys, &div(5, 1), &inj(a, 5, 1))
+            .unwrap();
+        assert!(
+            maps.add_flow_keys(&keys, &div(6, 2), &inj(b, 6, 2))
+                .is_err(),
+            "another peer's split"
+        );
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(div(5, 1)));
+        assert_eq!(maps.inj_of(&ik).unwrap(), Some(inj(a, 5, 1)));
+        maps.add_flow_keys(&keys, &div(5, 3), &inj(a, 5, 3))
+            .unwrap();
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(div(5, 3)), "its own again");
+        assert_eq!(maps.inj_of(&ik).unwrap(), Some(inj(a, 5, 3)));
+        // Open: checked no more, but only the entry this split wrote.
+        assert!(maps.opened(&keys, &div(5, 1)).is_err(), "one before it");
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(div(5, 3)));
+        maps.opened(&keys, &div(5, 3)).unwrap();
+        let open = DivValue {
+            check: false,
+            ..div(5, 3)
+        };
+        assert_eq!(maps.div_of(&dk).unwrap(), Some(open));
+    }
+
+    /// The devices whose connections go past the relay: a new one takes the
+    /// place of the one that would go first where the map is full, and they
+    /// go when their time is over. (The map only: any kernel.)
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_devices_past_the_relay_are_bounded_and_go_in_time() {
+        let maps = restricted(RelayMaps::create).unwrap();
+        let key = |n: u32| {
+            let [_, _, a, b] = n.to_be_bytes();
+            FdbKey {
+                net: 7,
+                vlan: 20,
+                mac: [2, 0, 0, 0, a, b],
+            }
+        };
+        for n in 0..PAST_MAX {
+            assert!(maps.set_past(key(n), u64::from(1000 + n)).unwrap());
+        }
+        assert!(!maps.set_past(key(0), 5000).unwrap(), "there already");
+        assert!(maps.set_past(key(PAST_MAX), 6000).unwrap());
+        let mut past = maps.past().unwrap();
+        past.sort_by_key(|(_, until)| *until);
+        assert_eq!(past.len(), PAST_MAX as usize);
+        assert_eq!(past[0], (key(2), 1002), "the first to go went");
+        assert_eq!(
+            past[past.len() - 2..],
+            [(key(0), 5000), (key(PAST_MAX), 6000)]
+        );
+        maps.sweep_past(5000).unwrap();
+        assert_eq!(maps.past().unwrap(), [(key(PAST_MAX), 6000)]);
+        maps.sweep_past(u64::MAX).unwrap();
+        assert_eq!(maps.past().unwrap(), []);
     }
 
     /// A bridge with a trunk port (`wlrt0`, VLANs 20 and 30 tagged) and a
@@ -944,7 +1129,10 @@ mod in_kernel {
     /// tunnel as they were. The server's side of a split (the daemon's
     /// entries, an onward socket as the device): its SYN leaves through
     /// the trunk port as the device's, and the server's SYN-ACK comes back
-    /// to the socket, which connects. The listener's own port is in the way
+    /// to the socket, which connects; one to another MAC than the device's
+    /// goes into the tunnel instead, until the connection is open. The SYN
+    /// of a device whose connections go past the relay does so too. The
+    /// listener's own port is in the way
     /// of neither side: not as the port of the device, not as the server's.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
@@ -1164,6 +1352,25 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::NotReady), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Flood), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
+            // A device whose connections go past the relay, until its time is
+            // over: of its MAC and VLAN only.
+            let past = |mac, vlan, until| {
+                maps.set_past(FdbKey { net: br, vlan, mac }, until).unwrap();
+            };
+            let far = now_ns() + 600_000_000_000;
+            past(D2_MAC, VID, far);
+            past(D_MAC, VID_OTHER, far);
+            past(D_MAC, VID, far);
+            let beside = other(40008, &|_| {});
+            send(&dev, &beside);
+            assert!(
+                received(&tun).contains(&beside),
+                "a SYN of a device past the relay: into the tunnel as it was"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before_rest, &now, Counter::Past), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
+            past(D_MAC, VID, now_ns());
 
             // A device's SYN to the port the listener itself has: as any
             // other.
@@ -1187,44 +1394,40 @@ mod in_kernel {
             // of no device.
             let (d2, s2) = (at(DEV2, LISTEN_PORT), at(SRV2, 8080));
             let t = now_ns();
-            maps.add_flow(
-                (
-                    &DivKey {
-                        net: br,
-                        vlan: VID,
-                        flow: Flow {
-                            saddr: SRV2,
-                            daddr: DEV2,
-                            sport: 8080,
-                            dport: LISTEN_PORT,
-                        },
-                    },
-                    &DivValue {
-                        wlr: v.wlr,
-                        rv_mac: v.rv_mac,
-                        vx: x0,
-                        t,
-                    },
-                ),
-                (
-                    &InjKey {
-                        wlr: v.wlr,
-                        flow: Flow {
-                            saddr: DEV2,
-                            daddr: SRV2,
-                            sport: LISTEN_PORT,
-                            dport: 8080,
-                        },
-                    },
-                    &InjValue {
-                        peer: PEER,
-                        vlan: VID,
-                        dst: S2_MAC,
-                        src: D2_MAC,
-                        vx: x0,
-                        t,
-                    },
-                ),
+            let key2 = DivKey {
+                net: br,
+                vlan: VID,
+                flow: Flow {
+                    saddr: SRV2,
+                    daddr: DEV2,
+                    sport: 8080,
+                    dport: LISTEN_PORT,
+                },
+            };
+            let div2 = DivValue {
+                wlr: v.wlr,
+                rv_mac: v.rv_mac,
+                vx: x0,
+                check: true,
+                other: false,
+                t,
+            };
+            let back2 = InjKey {
+                wlr: v.wlr,
+                flow: key2.flow.reversed(),
+            };
+            let keys2 = FlowKeys::V4(key2, back2);
+            maps.add_flow_keys(
+                &keys2,
+                &div2,
+                &InjValue {
+                    peer: PEER,
+                    vlan: VID,
+                    dst: S2_MAC,
+                    src: D2_MAC,
+                    vx: x0,
+                    t,
+                },
             )
             .unwrap();
             let onward = relay_net::onward_socket(ns, 0, d2).unwrap();
@@ -1251,6 +1454,30 @@ mod in_kernel {
                 opts: vec![2, 4, 5, 0xb4],
                 data: Vec::new(),
             };
+            // The server answers another MAC than the device's: into the
+            // tunnel as it was, and the entry says so.
+            let elsewhere = frame(&Seg {
+                dst_mac: O2_MAC,
+                ..synack2.clone()
+            });
+            send(&dev, &elsewhere);
+            assert!(
+                received(&tun).contains(&elsewhere),
+                "an answer to another MAC: into the tunnel as it was"
+            );
+            let entry = || maps.div_keys_of(&keys2).unwrap().unwrap();
+            assert_eq!(
+                entry(),
+                DivValue {
+                    other: true,
+                    ..div2
+                }
+            );
+            let quiet = segs(&received(&dev), d2, s2);
+            assert!(
+                quiet.iter().all(|(a, _)| a.flags == SYN_F),
+                "the onward socket has no answer: {quiet:?}"
+            );
             send(&dev, &frame(&synack2));
             assert!(wait(&onward, libc::POLLOUT), "the onward socket connects");
             assert_eq!(so_error(&onward), 0, "the onward socket connects");
@@ -1264,6 +1491,26 @@ mod in_kernel {
                 segs(&received(&tun), s2, d2).is_empty(),
                 "the server's SYN-ACK is not in the tunnel"
             );
+            // Open, a MAC the server changes to is no matter.
+            maps.opened(&keys2, &entry()).unwrap();
+            let open = DivValue {
+                check: false,
+                ..div2
+            };
+            assert_eq!(entry(), open);
+            send(
+                &dev,
+                &frame(&Seg {
+                    dst_mac: O2_MAC,
+                    flags: ACK_F | PSH_F,
+                    seq: 5001,
+                    opts: Vec::new(),
+                    data: b"moved".to_vec(),
+                    ..synack2.clone()
+                }),
+            );
+            assert_eq!(read_some(&onward), b"moved");
+            assert_eq!(entry(), open);
 
             let now = counters(&maps);
             eprintln!(
@@ -1276,6 +1523,7 @@ mod in_kernel {
             );
             assert_eq!(delta(&before, &now, Counter::InjMiss), 0, "{now:?}");
             assert_eq!(delta(&before, &now, Counter::OtherVx), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::OtherMac), 1, "{now:?}");
             assert_eq!(delta(&before, &now, Counter::AssignMiss), 0, "{now:?}");
 
             drop((conn, onward, listener));
@@ -1295,7 +1543,7 @@ mod in_kernel {
     /// address, one behind a hop-by-hop header and one while the peer is
     /// ready for IPv4 only go into the tunnel as they were. The server's
     /// side: an onward socket of IPv6 as the device connects through the
-    /// trunk port.
+    /// trunk port, by an answer to the device's MAC only.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
     fn a_device_s_connection_of_ipv6_ends_in_the_relay_and_the_rest_passes() {
@@ -1499,6 +1747,25 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::NotReady6), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::NotReady), 0, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split6), 0, "{now:?}");
+            // A device whose connections go past the relay, until its time is
+            // over: of its MAC and VLAN only.
+            let past = |mac, vlan, until| {
+                maps.set_past(FdbKey { net: br, vlan, mac }, until).unwrap();
+            };
+            let far = now_ns() + 600_000_000_000;
+            past(D2_MAC, VID, far);
+            past(D_MAC, VID_OTHER, far);
+            past(D_MAC, VID, far);
+            let beside = frame(&other(41008, &|_| {}));
+            send(&dev, &beside);
+            assert!(
+                received(&tun).contains(&beside),
+                "a SYN of a device past the relay: into the tunnel as it was"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before_rest, &now, Counter::Past), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::Split6), 0, "{now:?}");
+            past(D_MAC, VID, now_ns());
 
             // A device's SYN to the port the listener itself has.
             let (d1, s1) = (at(DEV6, 41007), at(SRV6, LISTEN_PORT));
@@ -1526,24 +1793,28 @@ mod in_kernel {
                 sport: 8080,
                 dport: LISTEN_PORT,
             };
-            maps.add_flow_keys(
-                &FlowKeys::V6(
-                    DivKey6 {
-                        net: br,
-                        vlan: VID,
-                        flow: flow2,
-                    },
-                    InjKey6 {
-                        wlr: v.wlr,
-                        flow: flow2.reversed(),
-                    },
-                ),
-                &DivValue {
-                    wlr: v.wlr,
-                    rv_mac: v.rv_mac,
-                    vx: x0,
-                    t,
+            let keys2 = FlowKeys::V6(
+                DivKey6 {
+                    net: br,
+                    vlan: VID,
+                    flow: flow2,
                 },
+                InjKey6 {
+                    wlr: v.wlr,
+                    flow: flow2.reversed(),
+                },
+            );
+            let div2 = DivValue {
+                wlr: v.wlr,
+                rv_mac: v.rv_mac,
+                vx: x0,
+                check: true,
+                other: false,
+                t,
+            };
+            maps.add_flow_keys(
+                &keys2,
+                &div2,
                 &InjValue {
                     peer: PEER,
                     vlan: VID,
@@ -1578,6 +1849,30 @@ mod in_kernel {
                 opts: vec![2, 4, 5, 0xa0],
                 data: Vec::new(),
             };
+            // The server answers another MAC than the device's: into the
+            // tunnel as it was, and the entry says so.
+            let elsewhere = frame(&Seg {
+                dst_mac: O2_MAC,
+                ..synack2.clone()
+            });
+            send(&dev, &elsewhere);
+            assert!(
+                received(&tun).contains(&elsewhere),
+                "an answer to another MAC: into the tunnel as it was"
+            );
+            let entry = || maps.div_keys_of(&keys2).unwrap().unwrap();
+            assert_eq!(
+                entry(),
+                DivValue {
+                    other: true,
+                    ..div2
+                }
+            );
+            let quiet = segs(&received(&dev), d2, s2);
+            assert!(
+                quiet.iter().all(|(a, _)| a.flags == SYN_F),
+                "the onward socket has no answer: {quiet:?}"
+            );
             send(&dev, &frame(&synack2));
             assert!(wait(&onward, libc::POLLOUT), "the onward socket connects");
             assert_eq!(so_error(&onward), 0, "the onward socket connects");
@@ -1591,6 +1886,26 @@ mod in_kernel {
                 segs(&received(&tun), s2, d2).is_empty(),
                 "the server's SYN-ACK is not in the tunnel"
             );
+            // Open, a MAC the server changes to is no matter.
+            maps.opened(&keys2, &entry()).unwrap();
+            let open = DivValue {
+                check: false,
+                ..div2
+            };
+            assert_eq!(entry(), open);
+            send(
+                &dev,
+                &frame(&Seg {
+                    dst_mac: O2_MAC,
+                    flags: ACK_F | PSH_F,
+                    seq: 5001,
+                    opts: Vec::new(),
+                    data: b"moved".to_vec(),
+                    ..synack2.clone()
+                }),
+            );
+            assert_eq!(read_some(&onward), b"moved");
+            assert_eq!(entry(), open);
 
             let now = counters(&maps);
             eprintln!(
@@ -1603,6 +1918,7 @@ mod in_kernel {
             );
             assert_eq!(delta(&before, &now, Counter::InjMiss), 0, "{now:?}");
             assert_eq!(delta(&before, &now, Counter::OtherVx), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::OtherMac), 1, "{now:?}");
             assert_eq!(delta(&before, &now, Counter::AssignMiss), 0, "{now:?}");
 
             drop((conn, onward, listener));

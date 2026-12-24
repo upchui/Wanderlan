@@ -11,6 +11,7 @@
 # counts) what natc1 sends to site3's own address; it keeps that address
 # and reaches site3 only there. (After 20; 92 leaves natc1 and natc2 at
 # site1. At the end they leave site3 again: 95 makes site3 a client.)
+# Goes on after: 92-nat
 
 enc_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 enc_peer() { # enc_peer <site> <peer> <jq expression on the peer>
@@ -276,6 +277,50 @@ check "site3's lanes carried flows of natc1 (${before:-?} → ${after:-?} bytes)
 # refused.
 check "site3: the guard of the inner port lets in wlgx and its lanes, each by its name" \
   x site3 "nft -a list chain ip wanderlan pre | grep 'udp dport 51824' | grep -q 'wl guard 51824 wlgx,wlgx1,wlgx2'"
+check "site3: nothing is forwarded into a WireGuard device (wl forward)" \
+  x site3 "nft list chain ip wanderlan wl-forward | grep -q 'oifname \"wlg\\*\" drop'"
+check "site3: nothing goes to the inner addresses with IP options (wl options), no rule asks for a user" \
+  x site3 "nft list chain ip wanderlan wl-local | grep 'wl options' | grep -q 'ip hdrlength != 5 drop' && ! nft list table ip wanderlan | grep -q skuid"
+check "site3: no base chain of its table at input and one at output, whatever its rules" \
+  x site3 "nft list table ip wanderlan | grep -oE 'hook (input|output) ' | sort | tr -d '\n' | grep -qx 'hook output '"
+check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
+  x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'iifname . ip daddr . ip saddr . @th,96,32 {.*\"wlgx2\" . .* notrack accept' && nft list chain ip wanderlan wl-input | grep 'wl others' | grep -q drop"
+# What only this rule is for: natc1, a member of the network, sends site3
+# packets for the tunnel to natc2, in fragments too. The rules see each
+# fragment before the kernel puts them together, and it cuts one that is not
+# the last to a multiple of 8 bytes first: of a first fragment of 15 bytes,
+# which ends right after the VNI, 8 stay, and the VNI comes with the second.
+# (Only without connection tracking, which puts them together before any
+# rule. Docker's rules for its DNS server bring it: site3 asks for no name.)
+x site3 "nft list tables | awk '\$3 == \"nat\" {print \$2}' | while read -r family; do nft delete table \$family nat; done"
+vni94() { x site3 "ip -d -j link show \$(tun $1) | jq -r '.[0].linkinfo.info_data.id'"; }
+inner94() { x "$1" "ip -4 -br a show dev wlgx | awk '{print \$3}'" | cut -d/ -f1; }
+x site3 "for p in natc1 natc2; do (setsid wl-fragments hear 8 \$(tun \$p) >/tmp/fragments94.\$p 2>&1 </dev/null &); done; sleep 1"
+sent=$(x natc1 "wl-fragments send $(inner94 natc1) $(inner94 site3) 51824 $(vni94 natc1) $(vni94 natc2)")
+sleep 8
+own=$(x site3 "cat /tmp/fragments94.natc1") others=$(x site3 "cat /tmp/fragments94.natc2")
+check "site3 takes natc1's packets, whole and in fragments, for its tunnel to natc1" \
+  eval 'grep -qx 1 <<<"$own" && grep -qx 3 <<<"$own"'
+if grep -qx 4 <<<"$own"; then
+  info "connection tracking is on in site3 all the same: fragments show nothing here"
+else
+  pass "site3's rules see the fragments before the kernel puts them together"
+fi
+check "none of the $(wc -l <<<"$sent") packets of natc1 comes in as one of natc2, however it is cut" \
+  eval '[ -z "$others" ] || { for n in $others; do grep "^$n " <<<"$sent"; done; false; }'
+peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
+check "another user of site3 does not send to natc1's inner address (${peer3%/*})" \
+  x site3 "! setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/${peer3%/*}/51824'"
+# A box interface over the encrypted tunnel, for every user of the box.
+takes_boxes site3
+wait_for 90 "VLAN 20: natc1 reaches site3's client after its restart" ping_once c-natc1 10.20.0.11
+check "site3 gets an address in VLAN 20" \
+  x site3 "wanderlan interface add 20 --ipv4 10.20.0.91/24 --allow ping,tcp/7071 --confirm"
+wait_for 30 "site3 reaches natc1's client from it" x site3 "ping -c 1 -W 1 -I 10.20.0.91 10.20.0.31"
+box_users site3 10.20.0.91 c-natc1 10.20.0.31
+check "and gives it back" x site3 "wanderlan interface remove 20 --confirm"
+xp site3 "mount -o remount,ro /proc/sys"
+wait_eq 120 "natc1: its lanes 1 and 2 are up" "up up" lanes94 natc1 site3
 check "site3: its lane devices carry the inner address of wlgx" \
   x site3 "a=\$(ip -4 -br a show dev wlgx | awk '{print \$3}'); [ -n \"\$a\" ] && ip -4 -br a show dev wlgx1 | grep -qF \"\$a\" && ip -4 -br a show dev wlgx2 | grep -qF \"\$a\""
 check "site3: no lane hands on to wlgx (no redirect)" \

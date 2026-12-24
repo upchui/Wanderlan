@@ -48,7 +48,7 @@ UBUNTU=https://ports.ubuntu.com/ubuntu-ports
 # (inet_diag, tcp_diag, mptcp_diag: the lane relay's subflows and its
 # sockets in TIME_WAIT; ifb: the device of the hold.)
 MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard sch_fq sch_cake
-  inet_diag tcp_diag mptcp_diag ifb)
+  inet_diag tcp_diag udp_diag mptcp_diag ifb)
 # For a script: what its tools load themselves on a box (no modprobe here).
 [ ! -f /kernel-script ] || MODULES+=(nfnetlink nf_tables)
 # (All of the tests took 30 minutes in the emulation of Ubuntu's 6.8; the
@@ -253,6 +253,9 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 # (For the pins of the TCX links.)
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null || echo "no BPF file system"
+# (For the guard of other users, whose programs attach to the root of the
+# cgroup v2 hierarchy.)
+mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || echo "no cgroup2"
 # lo up, as on any running box (a test of the relay's routes has it stand
 # in for a lane device, and a route through a device that is down is
 # refused: ENETDOWN).

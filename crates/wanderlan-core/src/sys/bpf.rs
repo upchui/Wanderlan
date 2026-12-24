@@ -241,6 +241,9 @@ pub(super) const MAP_RL_FDB: i32 = 25;
 pub(super) const MAP_RL_DIV6: i32 = 34;
 pub(super) const MAP_RL_INJ6: i32 = 35;
 pub(super) const MAP_RL_READY6: i32 = 36;
+/// The devices whose connections go past the lane relay
+/// ([`super::relay_hook::PAST_MAP`]).
+pub(super) const MAP_RL_PAST: i32 = 56;
 /// The maps of the breakout check ([`super::fwcheck_hook`]): the gateways
 /// of the devices ([`crate::fwcheck::GW_MAP`]), the tests waiting for an
 /// answer ([`crate::fwcheck::PROBE_MAP`]) and how many wait
@@ -583,28 +586,18 @@ impl Asm {
         self.jumps.iter().any(|(_, l)| l.0 == label.0)
     }
 
-    /// The instructions, jumps resolved, of a program whose size the config
-    /// does not decide: a jump too far or to a place never bound is a
-    /// mistake of the code, which the tests find ([`Asm::try_finish`] for
-    /// the others).
-    pub(super) fn finish(mut self) -> Vec<Insn> {
-        self.step_jumps();
-        let resolved = self.resolve();
-        debug_assert!(resolved.is_ok(), "{resolved:?}");
-        self.insns
-    }
-
     /// The instructions, jumps resolved, those of a large program with steps
     /// on the way ([`Asm::step_jumps`]); an error where a jump does not
     /// reach its place even so (an offset of 16 bits, and no place for a
-    /// step) or goes to a place never bound.
-    pub(super) fn try_finish(mut self) -> Result<Vec<Insn>, String> {
+    /// step) or goes to a place never bound (a mistake of the code, which
+    /// the tests find).
+    pub(super) fn finish(mut self) -> Result<Vec<Insn>, String> {
         self.step_jumps();
         self.resolve()?;
         Ok(self.insns)
     }
 
-    /// [`Asm::try_finish`] without the steps.
+    /// [`Asm::finish`] without the steps.
     #[cfg(test)]
     pub(super) fn without_steps(mut self) -> Result<Vec<Insn>, String> {
         self.resolve()?;
@@ -907,24 +900,30 @@ pub(super) fn write_mac(a: &mut Asm, mac: [u8; 6], at: i16, next: Label) {
 /// `insns` (placeholder [`MAP_LEARN`]): how many there are (the tests).
 #[cfg(test)]
 pub(super) fn set_map(insns: &mut [Insn], fd: i32) -> usize {
-    set_maps(insns, &[(MAP_LEARN, fd)])
+    set_maps(insns, &[(MAP_LEARN, fd)]).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Puts the maps `fds` (placeholder, descriptor) into the loads of maps in
 /// `insns` ([`Asm::ld_map_fd`]; all in one pass, so a descriptor that
-/// equals another placeholder stays): how many there are.
-pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> usize {
+/// equals another placeholder stays): how many there are. A load whose
+/// placeholder is not in `fds` is an error (the kernel would take the
+/// placeholder for a descriptor of the process).
+pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> Result<usize, String> {
     let mut n = 0;
     for insn in insns {
-        if insn.code == LD | IMM | Size::DW as u8
-            && insn.regs >> 4 == PSEUDO_MAP_FD
-            && let Some(&(_, fd)) = fds.iter().find(|(placeholder, _)| *placeholder == insn.imm)
-        {
+        if insn.code == LD | IMM | Size::DW as u8 && insn.regs >> 4 == PSEUDO_MAP_FD {
+            let Some(&(_, fd)) = fds.iter().find(|(placeholder, _)| *placeholder == insn.imm)
+            else {
+                return Err(format!(
+                    "the program loads the map {} without its descriptor",
+                    insn.imm
+                ));
+            };
             insn.imm = fd;
             n += 1;
         }
     }
-    n
+    Ok(n)
 }
 
 // Fields of `struct __sk_buff`.
@@ -1028,6 +1027,10 @@ pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 /// in the frame): a store to [`SKB_TSTAMP`] sets the time of that, without
 /// its clock.
 pub(super) const SKB_SET_TSTAMP: i32 = 192;
+/// `bpf_ktime_get_coarse_ns()`: the time of [`KTIME_GET_NS`] at the last
+/// tick (1 to 10 ms ago). It is read from memory, not from the clock: for
+/// what counts seconds, once per frame.
+pub(super) const KTIME_GET_COARSE_NS: i32 = 160;
 /// The clock of [`SKB_SET_TSTAMP`] that the departure times of TCP and
 /// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`;
 /// `BPF_SKB_TSTAMP_DELIVERY_MONO` in the headers up to 6.10).
@@ -1069,7 +1072,11 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 /// new one.
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
-const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+/// A program's type and the attach type the kernel expects at its load
+/// (`BPF_PROG_TYPE_*`, `BPF_*`).
+pub(super) type Kind = (u32, u32);
+/// The programs on the interfaces (tc, TCX).
+const SCHED_CLS: Kind = (3, 0);
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
 /// or a longer one, the rest zero).
 pub(super) const ATTR_SIZE: usize = 128;
@@ -1777,13 +1784,18 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
 /// [`load`], with an error that tells a refusal of the verifier from other
 /// failures ([`LoadError::refused`]).
 pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
+    load_kind(insns, name, SCHED_CLS)
+}
+
+/// [`load_program`] for a program of another `kind`.
+pub(super) fn load_kind(insns: &[Insn], name: &str, kind: Kind) -> Result<OwnedFd, LoadError> {
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
-    let e = match prog_load(&code, name, None) {
+    let e = match prog_load(&code, name, kind, None) {
         Ok(fd) => return Ok(fd),
         Err(e) => e,
     };
     let mut log = vec![0u8; LOG_SIZE];
-    let again = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)));
+    let again = prog_load(&code, name, kind, Some((&mut log, BPF_LOG_STATS)));
     let text = String::from_utf8_lossy(&log);
     let lines: Vec<&str> = text
         .trim_end_matches('\0')
@@ -1817,12 +1829,15 @@ pub fn probe_program() -> Result<OwnedFd, LoadError> {
     let mut a = Asm::default();
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
-    load_program(&a.finish(), "wl_probe")
+    let insns = a
+        .finish()
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+    load_program(&insns, "wl_probe")
 }
 
 /// A program with the direct access of [`Access::Direct`]: a [`read`]
 /// (its bounds check against `data_end`, its fallback to the helper).
-pub(super) fn direct_probe_program() -> Vec<Insn> {
+pub(super) fn direct_probe_program() -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let next = a.label();
     a.mov(R6, R1);
@@ -1839,7 +1854,7 @@ pub(super) fn direct_probe_program() -> Vec<Insn> {
 /// ([`Access::Direct`]) with the capabilities of the caller. The error says
 /// why not, in the verifier's words.
 pub fn probe_direct() -> Result<(), String> {
-    load(&direct_probe_program(), "wl_probe_direct").map(drop)
+    load(&direct_probe_program()?, "wl_probe_direct").map(drop)
 }
 
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
@@ -1854,12 +1869,13 @@ pub(super) fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
 fn prog_load(
     insns: &[u8],
     name: &str,
+    (prog_type, attach_type): Kind,
     log: Option<(&mut Vec<u8>, u32)>,
 ) -> std::io::Result<OwnedFd> {
     let license = c"Dual MIT/GPL";
     let name = &name.as_bytes()[..name.len().min(15)];
     let mut attr = [0u8; ATTR_SIZE];
-    put32(&mut attr, 0, BPF_PROG_TYPE_SCHED_CLS);
+    put32(&mut attr, 0, prog_type);
     put32(&mut attr, 4, u32::try_from(insns.len() / 8).unwrap_or(0));
     put64(&mut attr, 8, insns.as_ptr() as u64);
     put64(&mut attr, 16, license.as_ptr() as u64);
@@ -1869,6 +1885,7 @@ fn prog_load(
         put64(&mut attr, 32, log.as_mut_ptr() as u64);
     }
     attr[48..48 + name.len()].copy_from_slice(name);
+    put32(&mut attr, 68, attach_type);
     // SAFETY: `attr` is a zeroed `union bpf_attr` prefix of `ATTR_SIZE`
     // bytes for BPF_PROG_LOAD; the pointers in it (instructions, license,
     // log) refer to buffers that live for the duration of the call, with
@@ -1891,7 +1908,7 @@ fn prog_load(
 pub(super) fn load_stats(insns: &[Insn], name: &str) -> Result<(OwnedFd, String), String> {
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let mut log = vec![0u8; LOG_SIZE];
-    let fd = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)))
+    let fd = prog_load(&code, name, SCHED_CLS, Some((&mut log, BPF_LOG_STATS)))
         .map_err(|e| format!("load the BPF program: {e}"))?;
     let text = String::from_utf8_lossy(&log);
     // The rest of the line after `prefix`, and its first word.
@@ -2140,7 +2157,7 @@ mod tests {
         let one = |emit: &dyn Fn(&mut Asm)| {
             let mut a = Asm::default();
             emit(&mut a);
-            let insns = a.finish();
+            let insns = a.finish().unwrap();
             assert_eq!(insns.len(), 1);
             insns[0].bytes()
         };
@@ -2206,7 +2223,40 @@ mod tests {
         let before = a.label();
         a.jmp32i(JGE, R2, 0x8000_0000, before);
         a.bind(before);
-        assert_eq!(a.finish()[0].bytes(), [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]);
+        assert_eq!(
+            a.finish().unwrap()[0].bytes(),
+            [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]
+        );
+    }
+
+    /// Every load of a map gets its descriptor, or the program none: a
+    /// placeholder is no descriptor.
+    #[test]
+    fn a_map_without_its_descriptor_is_an_error() {
+        let mut a = Asm::default();
+        a.ld_map_fd(R1, MAP_LEARN);
+        a.ld_map_fd(R1, MAP_COUNTERS);
+        a.movi(R0, 0);
+        a.exit();
+        let insns = a.finish().unwrap();
+        let mut one = insns.clone();
+        assert_eq!(
+            set_maps(&mut one, &[(MAP_LEARN, 5)]),
+            Err(format!(
+                "the program loads the map {MAP_COUNTERS} without its descriptor"
+            ))
+        );
+        let mut both = insns;
+        assert_eq!(
+            set_maps(&mut both, &[(MAP_LEARN, 5), (MAP_COUNTERS, 6)]),
+            Ok(2)
+        );
+        assert_eq!((both[0].imm, both[2].imm), (5, 6));
+        // More descriptors than loads: as many as there are.
+        let mut a = Asm::default();
+        a.movi(R0, 0);
+        a.exit();
+        assert_eq!(set_maps(&mut a.finish().unwrap(), &[(MAP_LEARN, 5)]), Ok(0));
     }
 
     /// Where the jump at `at` leads: past the steps on its way.
@@ -2252,7 +2302,7 @@ mod tests {
         for (n, far, steps) in [(20, 5, false), (300, 299, true), (600, 550, true)] {
             let plain = program(n, far).0.insns;
             let (a, jumps) = program(n, far);
-            let insns = a.try_finish().unwrap();
+            let insns = a.finish().unwrap();
             assert_eq!(insns.len() > plain.len(), steps, "{n} blocks");
             let without: Vec<Insn> = insns
                 .iter()
@@ -2381,7 +2431,7 @@ mod tests {
             a.bind(shot);
             a.movi(R0, TC_ACT_SHOT);
             a.exit();
-            a.finish()
+            a.finish().unwrap()
         }
 
         /// An Ethernet frame with IPv4 and UDP, 100 bytes.

@@ -5,7 +5,7 @@
 //! The maps of the programs go with the daemon, and a device sends its name
 //! only when it asks for an address. The names are kept in `names.json`
 //! for the next start: as long as the device is in the MAC table, and a
-//! day after it was last seen there.
+//! day after it was last seen there; [`MAX_NAMES`] at most.
 //!
 //! The vendors come from the IEEE list of the package ieee-data
 //! ([`OUI_FILE`], some 6 MB of text), read once the MAC table first asks
@@ -26,6 +26,12 @@ pub const OUI_FILE: &str = "/usr/share/ieee-data/oui.txt";
 
 /// How long a name stays after its device was last in the MAC table.
 const KEEP_SECS: u64 = 24 * 3600;
+
+/// The most names kept: a new one comes only where there is room, and no
+/// name gives way to one that comes (requests from ever new MAC addresses
+/// fill neither the memory nor `names.json`, nor take the names of devices
+/// that are offline for a while).
+pub const MAX_NAMES: usize = 8192;
 
 /// The time of a name is kept in hours: the file changes at most once an
 /// hour while the same devices are there.
@@ -60,20 +66,30 @@ impl Names {
     /// The devices in the MAC table now (`present`, with the name of their
     /// latest DHCP request where it had one) at `now` (seconds since the
     /// epoch): a new name replaces the old one, a device there keeps its
-    /// name, the names of devices gone for a day go. True if that changed
-    /// anything.
+    /// name, the names of devices gone for a day go, and a device not named
+    /// yet gets its name where there is room ([`MAX_NAMES`]). True if that
+    /// changed anything.
     pub fn update(&mut self, present: &BTreeMap<Device, Option<String>>, now: u64) -> bool {
         let hour = now / HOUR * HOUR;
         let before = self.clone();
         for (device, name) in present {
-            if let Some(name) = name {
-                self.names.insert(*device, (name.clone(), hour));
-            } else if let Some((_, seen)) = self.names.get_mut(device) {
+            if let Some((old, seen)) = self.names.get_mut(device) {
+                if let Some(name) = name {
+                    old.clone_from(name);
+                }
                 *seen = hour;
             }
         }
         self.names
             .retain(|_, (_, seen)| now.saturating_sub(*seen) < KEEP_SECS);
+        for (device, name) in present {
+            if let Some(name) = name
+                && self.names.len() < MAX_NAMES
+                && !self.names.contains_key(device)
+            {
+                self.names.insert(*device, (name.clone(), hour));
+            }
+        }
         *self != before
     }
 }
@@ -283,5 +299,59 @@ mod tests {
         save(&path, &names).unwrap();
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names are a few thousand at most: a new one comes only where
+    /// there is room, which those of devices gone for a day make.
+    #[test]
+    fn names_are_capped_and_those_known_stay() {
+        let max = u32::try_from(MAX_NAMES).unwrap();
+        let device = |n: u32| -> Device {
+            let [a, b, c, d] = n.to_be_bytes();
+            (20, [0x02, 0, a, b, c, d])
+        };
+        let named = |from: u32, to: u32| -> BTreeMap<Device, Option<String>> {
+            (from..to)
+                .map(|n| (device(n), Some(format!("pc-{n}"))))
+                .collect()
+        };
+        let t = 1_800_000_000;
+        let mut names = Names::default();
+        assert!(names.update(&named(0, max + 10), t));
+        assert_eq!(names.names.len(), MAX_NAMES);
+        assert_eq!(names.get(&device(max)), None);
+        // Others an hour later: no room.
+        names.update(&named(max + 10, max + 20), t + HOUR);
+        assert_eq!(names.names.len(), MAX_NAMES);
+        assert_eq!(names.get(&device(max + 10)), None);
+        // Those of the first ten are there a day later, the rest gone:
+        // room for the others.
+        names.update(&named(0, 10), t + 20 * HOUR);
+        names.update(&named(max + 10, max + 20), t + 25 * HOUR);
+        assert_eq!(names.names.len(), 20);
+        assert_eq!(names.get(&device(9)), Some("pc-9"));
+        let last = format!("pc-{}", max + 19);
+        assert_eq!(names.get(&device(max + 19)), Some(last.as_str()));
+    }
+
+    /// A flood of devices with names in the table takes no name of a real
+    /// device that is offline for a while: a new name comes only where
+    /// there is room.
+    #[test]
+    fn a_flood_of_new_devices_takes_no_name_of_another() {
+        let max = u32::try_from(MAX_NAMES).unwrap();
+        let printer = (20, [0xb8, 0x27, 0xeb, 1, 2, 3]);
+        let t = 1_800_000_000;
+        let mut names = Names::default();
+        names.update(&BTreeMap::from([(printer, Some("printer".into()))]), t);
+        let flood: BTreeMap<Device, Option<String>> = (0..max)
+            .map(|n| {
+                let [a, b, c, d] = n.to_be_bytes();
+                ((20, [0x02, 0, a, b, c, d]), Some(format!("pc-{n}")))
+            })
+            .collect();
+        names.update(&flood, t + HOUR);
+        assert_eq!(names.get(&printer), Some("printer"));
+        assert_eq!(names.names.len(), MAX_NAMES);
     }
 }

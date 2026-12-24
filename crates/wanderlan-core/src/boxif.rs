@@ -41,6 +41,7 @@ pub mod filter;
 pub mod hardware;
 pub mod iface;
 pub mod plan;
+pub mod reserved;
 pub mod route;
 pub mod slaac;
 pub mod status;

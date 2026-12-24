@@ -28,6 +28,7 @@
 //! up to 10 s after the first. So no answer counts only from [`SETTLE`]
 //! after the tunnel carried first ([`Carries`]). A test that passed before
 //! proves nothing for another device: its answers may take another lane.
+//! (Strict mode refuses the connection in that time, and remembers nothing.)
 //!
 //! A TCP connection that ran already when it came here (it began in the
 //! tunnel) may get no answer because the firewall knows it
@@ -67,9 +68,6 @@ mod strict;
 
 /// How often the answers of waiting tests are read.
 const POLL: Duration = Duration::from_millis(5);
-/// A test goes out a second time this long after the first, unless an
-/// answer came: one lost packet makes no verdict.
-const RESEND_AFTER: Duration = Duration::from_millis(300);
 /// How long the NFLOG thread waits for packets before it looks whether it
 /// should stop.
 const NFLOG_WAIT: Duration = Duration::from_millis(500);
@@ -89,6 +87,10 @@ const LAST: Duration = Duration::from_millis(100);
 const LOOK: Duration = Duration::from_secs(30);
 /// How soon the NFLOG group is bound again where another has it.
 const REBIND: Duration = Duration::from_secs(1);
+/// How often the log tells of the verdicts of one router at most (a device
+/// that opens many connections fills it no more): a line, those in between
+/// counted into the next.
+const TOLD_EVERY: Duration = Duration::from_secs(1);
 
 /// How long [`forget`] waits for the tables.
 const FORGET_WAIT: Duration = Duration::from_secs(10);
@@ -107,7 +109,7 @@ fn is_silence(paused: Option<&str>) -> bool {
 }
 
 /// How long after a tunnel carried first (or again, after its server was
-/// silent) no answer to a test says nothing. The server takes the new run
+/// away) no answer to a test says nothing. The server takes the new run
 /// of this box, and with it its lanes, up to 10 s after the start
 /// (`NONCE_SWITCH` of [`crate::probe`]); the first lane may carry at once.
 const SETTLE: Duration = Duration::from_secs(15);
@@ -128,9 +130,12 @@ impl Carries {
         Self { began, since }
     }
 
-    /// `server` was asked and its tunnel looked at ([`answers`]).
-    fn asked(&mut self, server: SiteId, answer: Answered, now: Instant) {
+    /// `server` was asked and its tunnel looked at ([`answers`]);
+    /// `reachable`: it answers the control probes all the time. A question
+    /// that got no answer then was lost on the way: the server was not away.
+    fn asked(&mut self, server: SiteId, answer: Answered, reachable: bool, now: Instant) {
         let since = match (answer, self.since.get(&server)) {
+            (Err(why), Some(Some(since))) if why == SERVER_SILENT && reachable => Some(*since),
             (Err(_), _) => None,
             (Ok(_), Some(Some(since))) => Some(*since),
             (Ok(_), Some(None)) => Some(now),
@@ -373,6 +378,8 @@ struct Pending {
     vid: u16,
     isn: u32,
     began: Instant,
+    /// How often it went out while it waits, and when it does again.
+    tests: u32,
     resend: Option<Instant>,
     stage: Stage,
     /// The connections that wait for this verdict (none for a destination
@@ -388,6 +395,17 @@ impl Pending {
     fn answered_by(&self, answer: &ProbeAnswer) -> bool {
         answer.is_about(&self.key, self.isn)
             && index_of(&self.way.tunnel).is_ok_and(|index| index == answer.tunnel)
+    }
+
+    /// The same, and with `check_gateway` from one of them only: that one is
+    /// there then ([`gateway::Gateways::spoke`]).
+    fn answered(
+        &self,
+        answer: &ProbeAnswer,
+        gateways: &mut HashMap<String, gateway::Gateways>,
+    ) -> bool {
+        self.answered_by(answer)
+            && (gateways.get_mut(&self.router)).is_none_or(|g| g.spoke(answer.mac))
     }
 
     /// Its connections pass untested: why no answer to it says nothing.
@@ -509,6 +527,16 @@ fn answers(
             (Some(rtt), true) => Ok(rtt),
         }
     }
+}
+
+/// True while `server` answers the control probes (three lost in a row: it
+/// does not).
+fn reachable(probes: &ProbeTable, server: SiteId) -> bool {
+    probes
+        .read()
+        .ok()
+        .and_then(|t| t.get(&server).map(|p| p.reachable))
+        .unwrap_or(false)
 }
 
 /// Whether a WireGuard device whose peers received and sent this much (key,
@@ -749,6 +777,8 @@ struct Check {
     gateways: HashMap<String, gateway::Gateways>,
     found: mpsc::UnboundedSender<Found>,
     founds: Option<mpsc::UnboundedReceiver<Found>>,
+    /// The verdicts told in the log, per router.
+    told: HashMap<String, Told>,
 }
 
 impl Check {
@@ -781,6 +811,7 @@ impl Check {
             recent: Recent::default(),
             routers: HashMap::new(),
             rate: HashMap::new(),
+            told: HashMap::new(),
         }
     }
 
@@ -796,6 +827,7 @@ impl Check {
         taken.send_replace(first);
         let mut look = tokio::time::interval_at(tokio::time::Instant::now() + LOOK, LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut firewall = crate::firewall::looks();
         // When the waiting tests are read next (`None`: none waits): that
         // moment stays, however many connections are reported before it.
         let mut next: Option<Instant> = None;
@@ -843,6 +875,7 @@ impl Check {
                     self.poll().await;
                 }
                 _ = look.tick() => self.look().await,
+                _ = firewall.next() => self.look().await,
                 () = sleep_until(self.rebind) => {
                     self.rebind = None;
                     let list = self.targets.clone();
@@ -872,7 +905,9 @@ impl Check {
             match wanderlan_core::sys::fwcheck::table_there().await {
                 Ok(true) => {}
                 Ok(false) => {
-                    warn!("breakout check: its nftables table is gone, it is written again");
+                    warn!(
+                        "breakout check: its nftables table is gone or changed, it is written again"
+                    );
                     self.written = None;
                 }
                 Err(e) => debug!("breakout check: {e}"),
@@ -901,11 +936,7 @@ impl Check {
 
     /// True while `server` answers the control probes.
     fn reachable(&self, server: SiteId) -> bool {
-        self.probes
-            .read()
-            .ok()
-            .and_then(|t| t.get(&server).map(|p| p.reachable))
-            .unwrap_or(false)
+        reachable(&self.probes, server)
     }
 
     /// Takes the breakouts of the controller that are in fast mode: the
@@ -1260,7 +1291,8 @@ impl Check {
                 vid: target.vid,
                 isn,
                 began: now,
-                resend: (RESEND_AFTER < wait).then(|| now + RESEND_AFTER),
+                tests: 1,
+                resend: Some(now + hold::resend_after(1)),
                 stage: Stage::Waiting(now + wait),
                 conns,
                 again,
@@ -1335,10 +1367,8 @@ impl Check {
             let Some(p) = self.pending.get_mut(&vk) else {
                 continue;
             };
-            // With `check_gateway` only they answer.
-            let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
-                Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
+                Ok(Some(answer)) if p.answered(&answer, &mut self.gateways) => {
                     done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
                 }
@@ -1355,11 +1385,13 @@ impl Check {
                 Due::Unanswered => done.push((vk, Verdict::Unanswered)),
                 Due::Ask => {
                     p.stage = Stage::Asking(now);
+                    p.resend = None;
                     let _ = rawframe::send_marked(&p.way.tunnel, &p.frame, PROBE_MARK);
                     ask.insert(p.way.server);
                 }
                 Due::No if p.resend.is_some_and(|at| now >= at) => {
-                    p.resend = None;
+                    p.tests = p.tests.saturating_add(1);
+                    p.resend = Some(now + hold::resend_after(p.tests));
                     let _ = rawframe::send_marked(&p.way.tunnel, &p.frame, PROBE_MARK);
                 }
                 Due::No => {}
@@ -1428,12 +1460,15 @@ impl Check {
             if p.again {
                 // Still refused: the block in the table stands.
                 if allow {
-                    info!(
-                        "Breakout check: {} to {} ({}) passes the firewall of the server site again",
-                        vk.device,
-                        vk.destination(),
-                        fwcheck::proto_name(vk.proto),
-                    );
+                    if let Some(more) = self.told.entry(p.router.clone()).or_default().note(now) {
+                        info!(
+                            "Breakout check: {} to {} ({}) passes the firewall of the server site again{}",
+                            vk.device,
+                            vk.destination(),
+                            fwcheck::proto_name(vk.proto),
+                            more_text(more, &p.router),
+                        );
+                    }
                     self.recent.insert(vk, true, now + remember, now);
                     script.push((vk, Put::Release, p.remember));
                 }
@@ -1463,13 +1498,16 @@ impl Check {
                 }
             });
             if !allow {
-                info!(
-                    "Breakout check: {} to {} ({}) refused by the firewall of the server site ({}): cut",
-                    vk.device,
-                    vk.destination(),
-                    fwcheck::proto_name(vk.proto),
-                    answer.as_deref().unwrap_or("")
-                );
+                if let Some(more) = self.told.entry(p.router.clone()).or_default().note(now) {
+                    info!(
+                        "Breakout check: {} to {} ({}) refused by the firewall of the server site ({}): cut{}",
+                        vk.device,
+                        vk.destination(),
+                        fwcheck::proto_name(vk.proto),
+                        answer.as_deref().unwrap_or(""),
+                        more_text(more, &p.router),
+                    );
+                }
                 cuts.extend(p.conns.iter().copied());
             }
             self.recent.insert(vk, allow, now + remember, now);
@@ -1507,7 +1545,8 @@ impl Check {
             return;
         };
         let now = Instant::now();
-        self.carries.asked(server, rtt, now);
+        let reachable = self.reachable(server);
+        self.carries.asked(server, rtt, reachable, now);
         let mut silent = Vec::new();
         let mut more = false;
         for (vk, p) in &mut self.pending {
@@ -1566,6 +1605,41 @@ impl Drop for Check {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.table.id);
+    }
+}
+
+/// The verdicts of a router told in the log: a line per [`TOLD_EVERY`] at
+/// most.
+#[derive(Debug, Default)]
+struct Told {
+    /// When the last line was written.
+    last: Option<Instant>,
+    /// The verdicts since, not told.
+    since: u64,
+}
+
+impl Told {
+    /// Notes one at `now`: where a line is due, how many were not told
+    /// before it.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < TOLD_EVERY)
+        {
+            self.since += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.since))
+    }
+}
+
+/// What a line adds of the verdicts of `router` not told before it.
+fn more_text(more: u64, router: &str) -> String {
+    if more == 0 {
+        String::new()
+    } else {
+        format!(" (and {more} more at {router} since the last line)")
     }
 }
 
@@ -1880,10 +1954,8 @@ mod tests {
         }
     }
 
-    /// What the programs caught under the key of a test is its answer only
-    /// with its number and from the tunnel it went into.
-    #[test]
-    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+    /// A test through `lo` that waits, and an answer to it.
+    fn a_test() -> (Pending, ProbeAnswer) {
         let packet = {
             let mut p = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, fwcheck::PROTO_TCP, 0, 0];
             p.extend_from_slice(&[10, 20, 0, 5, 203, 0, 113, 5]);
@@ -1910,6 +1982,7 @@ mod tests {
             vid: 20,
             isn: 7,
             began: Instant::now(),
+            tests: 1,
             resend: None,
             stage: Stage::Waiting(Instant::now()),
             conns: HashSet::new(),
@@ -1926,6 +1999,14 @@ mod tests {
             mac: [2, 0, 0, 0, 0, 1],
             number: 7,
         };
+        (test, answer)
+    }
+
+    /// What the programs caught under the key of a test is its answer only
+    /// with its number and from the tunnel it went into.
+    #[test]
+    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+        let (test, answer) = a_test();
         assert!(test.answered_by(&answer));
         let another = ProbeAnswer {
             number: 8,
@@ -1954,6 +2035,52 @@ mod tests {
         assert!(!new.says_nothing(&Verdict::Unanswered));
     }
 
+    /// With `check_gateway` only they answer, and one that does is there: it
+    /// is forgotten after three questions in a row without an answer, but
+    /// not while it answers the tests. What is no answer to the test says
+    /// nothing about it.
+    #[test]
+    fn an_answer_to_a_test_shows_its_gateway_is_there() {
+        let (test, answer) = a_test();
+        let now = Instant::now();
+        let mut known = HashMap::new();
+        assert!(test.answered(&answer, &mut known), "any without it");
+        let setting = CheckGateway::parse("10.20.0.1").unwrap();
+        let mut g = gateway::Gateways::new(setting);
+        let address: IpAddr = "10.20.0.1".parse().unwrap();
+        let heard = BTreeMap::from([(address, BTreeSet::from([answer.mac]))]);
+        g.ask();
+        g.heard(Some(&heard), now);
+        known.insert(test.router.clone(), g);
+        let lost = |known: &mut HashMap<String, gateway::Gateways>| {
+            let g = known.get_mut(&test.router).unwrap();
+            g.ask();
+            g.heard(Some(&BTreeMap::new()), now);
+            g.missing().is_none()
+        };
+        for _ in 0..9 {
+            assert!(lost(&mut known), "it answered a test since");
+            assert!(test.answered(&answer, &mut known));
+        }
+        // It goes. Neither an answer to another test nor one of another
+        // device keeps it.
+        let late = ProbeAnswer {
+            number: 8,
+            ..answer
+        };
+        let device = ProbeAnswer {
+            mac: [2, 0, 0, 0, 0, 9],
+            ..answer
+        };
+        for _ in 0..2 {
+            assert!(lost(&mut known));
+            assert!(!test.answered(&late, &mut known));
+            assert!(!test.answered(&device, &mut known));
+        }
+        assert!(!lost(&mut known), "gone after the third");
+        assert!(!test.answered(&answer, &mut known));
+    }
+
     #[test]
     fn no_answer_counts_a_while_after_the_tunnel_carried_first() {
         let start = Instant::now();
@@ -1962,27 +2089,36 @@ mod tests {
         let mut carries = Carries::new(start);
         let rtt = Ok(Duration::from_millis(20));
         assert!(!carries.counts(server, later(0)), "never heard of");
-        carries.asked(server, Err(TUNNEL_SILENT), later(0));
+        carries.asked(server, Err(TUNNEL_SILENT), true, later(0));
         assert!(!carries.counts(server, later(60_000)));
         // It carries: a while after that, however often it is asked.
-        carries.asked(server, rtt, later(1000));
-        carries.asked(server, rtt, later(9000));
+        carries.asked(server, rtt, true, later(1000));
+        carries.asked(server, rtt, true, later(9000));
         assert!(!carries.counts(server, later(15_999)));
         assert!(carries.counts(server, later(16_000)));
         assert!(!carries.counts(other, later(16_000)));
+        // One question got lost, the server answers its probes: it counts on.
+        carries.asked(server, Err(SERVER_SILENT), true, later(18_000));
+        assert!(carries.counts(server, later(18_000)) && carries.known(server));
         // The server is silent (it starts anew): from the beginning.
-        carries.asked(server, Err(SERVER_SILENT), later(20_000));
+        carries.asked(server, Err(SERVER_SILENT), false, later(20_000));
         assert!(!carries.counts(server, later(25_000)));
-        carries.asked(server, rtt, later(26_000));
+        // (No question lost on the way makes it known.)
+        carries.asked(server, Err(SERVER_SILENT), true, later(25_000));
+        assert!(!carries.known(server));
+        carries.asked(server, rtt, true, later(26_000));
         assert!(!carries.counts(server, later(40_999)));
         assert!(carries.counts(server, later(41_000)));
+        // Nothing comes out of its tunnel, whatever the probes say.
+        carries.asked(server, Err(TUNNEL_SILENT), true, later(42_000));
+        assert!(!carries.known(server));
         // It carries when it is looked at for the first time: since the
         // start at the earliest, however late the check was set.
-        carries.asked(other, rtt, later(500));
+        carries.asked(other, rtt, true, later(500));
         assert!(!carries.counts(other, later(14_999)));
         assert!(carries.counts(other, later(15_000)));
         let third = SiteId::from_bytes([3; 32]);
-        carries.asked(third, rtt, later(60_000));
+        carries.asked(third, rtt, true, later(60_000));
         assert!(carries.counts(third, later(60_000)));
     }
 
@@ -2085,5 +2221,24 @@ mod tests {
         let (why, soon) = unbound(&std::io::Error::from_raw_os_error(libc::EPERM));
         assert!(!soon);
         assert!(why.contains("nfnetlink_log"), "{why}");
+    }
+
+    /// A router's verdicts take a line a second at most: those in between
+    /// are counted into the next one.
+    #[test]
+    fn the_verdicts_of_a_router_take_a_line_a_second() {
+        let now = Instant::now();
+        let mut told = Told::default();
+        assert_eq!(told.note(now), Some(0));
+        for ms in [1, 200, 999] {
+            assert_eq!(told.note(now + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(told.note(now + TOLD_EVERY), Some(3));
+        assert_eq!(told.note(now + TOLD_EVERY), None);
+        assert_eq!(more_text(0, "wlbo30"), "");
+        assert_eq!(
+            more_text(3, "wlbo30"),
+            " (and 3 more at wlbo30 since the last line)"
+        );
     }
 }

@@ -2254,8 +2254,8 @@ pub(super) mod tests {
                 empty.exit();
                 let loaded = restricted(|| {
                     Ok::<_, String>((
-                        crate::sys::bpf::load(&a.finish(), "test_comp")?,
-                        crate::sys::bpf::load(&empty.finish(), "test_empty")?,
+                        crate::sys::bpf::load(&a.finish()?, "test_comp")?,
+                        crate::sys::bpf::load(&empty.finish()?, "test_empty")?,
                         hookgen::load(&spec(Direction::Ingress, access), maps)
                             .map_err(|e| e.message)?,
                     ))
@@ -2319,7 +2319,7 @@ pub(super) mod tests {
                     a.bind(end);
                     a.movi(R0, TC_ACT_UNSPEC);
                     a.exit();
-                    let mut insns = a.finish();
+                    let mut insns = a.finish().unwrap();
                     let t = table.fds();
                     crate::sys::bpf::set_maps(
                         &mut insns,
@@ -2330,7 +2330,8 @@ pub(super) mod tests {
                             (MAP_CT_RX, t.rx.as_raw_fd()),
                             (MAP_CT_CNT, t.cnt.as_raw_fd()),
                         ],
-                    );
+                    )
+                    .unwrap();
                     restricted(|| crate::sys::bpf::load(&insns, "test_tab"))
                 };
                 // Only this test has both blocks in one program, on the same

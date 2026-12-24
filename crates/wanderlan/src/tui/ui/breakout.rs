@@ -383,9 +383,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             .map(format::check_runs);
         let mut info = Vec::new();
         let mut checked = Vec::new();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now = format::now();
         for b in states {
             // Several segments: each named by its bridge.
             let at = if several {
@@ -414,6 +412,13 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                                 format!("{at} {}", format::routers6(&b.routers6)),
                                 theme::dim(),
                             ));
+                        }
+                        // It learns no new router for now (forged
+                        // advertisements?).
+                        if name == "IPv6"
+                            && let Some(why) = &b.routers6_full
+                        {
+                            lines.push(Line::styled(format!("{at} {why}"), theme::warn()));
                         }
                     }
                     (None, Some(why)) => lines.push(Line::styled(
@@ -545,6 +550,7 @@ fn as_status(b: &ReportedBreakout) -> BreakoutStatus {
         traffic: wanderlan_core::api::Traffic::default(),
         upnp: None,
         routers6: Vec::new(),
+        routers6_full: None,
         fastpath: None,
         check: b.check.clone(),
         notes: b.notes.clone(),
@@ -627,9 +633,7 @@ pub fn ports(frame: &mut Frame, app: &App, router: &str, selected: usize, area: 
         .and_then(|s| s.breakout.iter().find(|b| b.router == router));
     let upnp = live.and_then(|b| b.upnp.as_ref());
     let mappings = upnp.map_or(&[][..], |u| u.mappings.as_slice());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = format::now();
     let width = usize::from(area.width.min(110).saturating_sub(4)).max(20);
     let mut head: Vec<String> = Vec::new();
     if let Some(u) = upnp {

@@ -15,7 +15,15 @@
 //! `NO <why>`, a join an error (JSON), both saying that this site talks to
 //! other sites only encrypted. A site of this version that meets one of an
 //! older version finds the connection closed at the first line: it says
-//! that the peer runs an older wanderlan ([`OLDER`]).
+//! that the peer runs an older wanderlan ([`OLDER`]) where its probes say
+//! so, else that it closed the connection at once ([`CLOSED`]): a site
+//! closes it so also when it has no slot free for it.
+//!
+//! Before a connection proves anything it holds one of a few slots, shared
+//! by the control port and the former ones ([`Slots`]): a source (an IPv4
+//! address, an IPv6 /64) gets a few of them, an IPv6 /48 some more, and the
+//! last ones are kept for the addresses of known peers. Its first request
+//! comes within seconds ([`PRE_AUTH`]).
 //!
 //! Inside the channel:
 //!
@@ -96,6 +104,7 @@ use wanderlan_core::join::{JoinReply, JoinRequest, normalize_code};
 
 use crate::daemon::Input;
 use crate::former::Formers;
+use crate::net::{Prefix, source_prefix};
 use crate::probe::Me;
 use crate::secure::{self, Closed, read_frame, write_frame};
 
@@ -115,17 +124,41 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// for a server that stops reading a push.
 pub(crate) const EXCHANGE_TIMEOUT: Duration =
     Duration::from_secs(4 * TIMEOUT.as_secs() + JOIN_TIMEOUT.as_secs());
-/// Connections served at the same time at most; more are closed at once.
+/// Connections served at the same time at most, at the control port and
+/// the former ones together ([`Slots`]); more are closed at once.
 const MAX_CONNECTIONS: usize = 64;
-/// Connections from one address at the same time at most (clients behind
-/// one NAT share it).
-const MAX_PER_ADDRESS: usize = 8;
+/// Of them, those only a connection from the address of a known peer gets
+/// ([`Offer::knows`]): a flood from elsewhere never takes the last.
+const RESERVED: usize = 16;
+/// Connections from one source at the same time at most (an IPv4 address,
+/// an IPv6 /64; clients behind one NAT share it), of the reserved ones
+/// per address too.
+const MAX_PER_SOURCE: usize = 8;
+/// Connections from one IPv6 /48 at the same time at most.
+const MAX_PER_SITE: usize = 32;
 /// The longest one connection may take, whatever it does.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The time from the connection to the request inside the channel (to the
+/// first message of a join): an honest peer sends all of it at once, in a
+/// few round trips. A connection that proves nothing holds a slot no
+/// longer.
+const PRE_AUTH: Duration = Duration::from_secs(5);
+/// Connections closed for the limits are logged at most this often (with
+/// how many came since).
+const REFUSED_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The end of what a site of this version says of a peer that closed the
-/// connection at the start of the encrypted exchange.
+/// connection at the start of the encrypted exchange and runs a version
+/// before it ([`with_version`]).
 pub const OLDER: &str = "runs an older wanderlan";
+/// What a site of this version says of a peer that closed the connection
+/// at the start of the encrypted exchange: it has no slot free, or a
+/// firewall closes it (a version before the channel too, see
+/// [`with_version`]).
+pub const CLOSED: &str = "closed the connection at once (busy or a firewall)";
+/// The first release with the encrypted channel: one before closes the
+/// connection at its first line.
+const CHANNEL_SINCE: (u32, u32) = (1, 2);
 /// The first line of a join ([`join`]).
 const JOIN: &str = "WLJ5";
 /// The longest reason in the clear why an inviting site refuses (more is
@@ -182,6 +215,17 @@ pub struct Unnamed {
     /// The identities sites of the network have: none of them is taken as
     /// the claim of another site.
     pub taken: Arc<std::collections::BTreeSet<SiteId>>,
+}
+
+impl Offer {
+    /// Whether `ip` is the address of a peer: in the network, where this
+    /// box reaches it, or of a site known by its name only.
+    fn knows(&self, ip: IpAddr) -> bool {
+        self.keyed
+            .values()
+            .any(|k| k.address == ip || k.reached == Some(ip))
+            || self.unnamed.sites.contains_key(&ip)
+    }
 }
 
 impl Unnamed {
@@ -282,7 +326,10 @@ impl PushAnswer {
         match text.trim() {
             "ok" => Self::Ok,
             "busy" => Self::Busy,
-            other => Self::Refused(other.strip_prefix("refused: ").unwrap_or(other).to_string()),
+            other => {
+                let reason = other.strip_prefix("refused: ").unwrap_or(other);
+                Self::Refused(wanderlan_core::text::said(reason))
+            }
         }
     }
 }
@@ -295,6 +342,8 @@ pub fn spawn(offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) -> Join
 async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
     // The listeners of former control ports, serving on.
     let mut formers = Formers::default();
+    // (One pool for every listener.)
+    let slots = Arc::new(Slots::default());
     loop {
         let current = offer.borrow_and_update().clone();
         retire_formers(&mut formers, &current).await;
@@ -316,13 +365,11 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
             }
         };
         info!("Serving the network configuration to peers on {bind} (TCP)");
-        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        let per_address: PerAddress = Arc::new(Mutex::new(HashMap::new()));
         let mut gone = false;
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    accept(accepted, &slots, &per_address, &offer, &inputs).await;
+                    accept(accepted, &slots, &offer, &inputs).await;
                 }
                 r = offer.changed() => {
                     if r.is_err() {
@@ -344,13 +391,13 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
         // while the daemon keeps it, a peer may still fetch there.
         let next = offer.borrow().clone();
         if next.former.contains(&bind) && next.bind.is_some_and(|b| b.port() != bind.port()) {
-            let (offer, inputs) = (offer.clone(), inputs.clone());
+            let (offer, inputs, slots) = (offer.clone(), inputs.clone(), slots.clone());
             formers.push(
                 bind,
                 tokio::spawn(async move {
                     loop {
                         let accepted = listener.accept().await;
-                        accept(accepted, &slots, &per_address, &offer, &inputs).await;
+                        accept(accepted, &slots, &offer, &inputs).await;
                     }
                 }),
             );
@@ -372,8 +419,7 @@ async fn retire_formers(formers: &mut Formers, offer: &Offer) {
 /// Serves one accepted connection, within the limits.
 async fn accept(
     accepted: std::io::Result<(TcpStream, SocketAddr)>,
-    slots: &Arc<tokio::sync::Semaphore>,
-    per_address: &PerAddress,
+    slots: &Arc<Slots>,
     offer: &watch::Receiver<Offer>,
     inputs: &mpsc::Sender<Input>,
 ) {
@@ -381,20 +427,15 @@ async fn accept(
         Ok((stream, from)) => {
             // (A peer of IPv4 on a socket of IPv6: its IPv4 address.)
             let from = crate::net::canonical(from);
+            let current = offer.borrow().clone();
             // Too many at once from there, or at all (a flood): close this
             // one.
-            let Some(per) = AddressSlot::take(per_address, from.ip()) else {
-                debug!("sync request from {from} refused: too many connections from there");
+            let Some(slot) = slots.take(from.ip(), current.knows(from.ip())) else {
                 return;
             };
-            let Ok(slot) = slots.clone().try_acquire_owned() else {
-                debug!("sync request from {from} refused: too many connections");
-                return;
-            };
-            let current = offer.borrow().clone();
             let inputs = inputs.clone();
             tokio::spawn(async move {
-                let _slots = (slot, per);
+                let _slot = slot;
                 match tokio::time::timeout(
                     CONNECTION_TIMEOUT,
                     serve(stream, from, &current, &inputs),
@@ -415,38 +456,125 @@ async fn accept(
     }
 }
 
-/// Open connections per address.
-type PerAddress = Arc<Mutex<HashMap<IpAddr, usize>>>;
+/// The connections served at once, at every listener: at most
+/// [`MAX_CONNECTIONS`], of which [`RESERVED`] only for connections from
+/// the address of a known peer (at most [`MAX_PER_SOURCE`] per address);
+/// of the others one source ([`Prefix::HOST`]) at most
+/// [`MAX_PER_SOURCE`], an IPv6 /48 at most [`MAX_PER_SITE`].
+#[derive(Debug, Default)]
+struct Slots(Mutex<Taken>);
 
-/// One connection of an address; given back when dropped.
-struct AddressSlot {
-    map: PerAddress,
-    address: IpAddr,
+/// What [`Slots`] gave out.
+#[derive(Debug, Default)]
+struct Taken {
+    /// Of the slots for everyone, in all, by source and by /48.
+    open: usize,
+    by_source: HashMap<IpAddr, usize>,
+    by_site: HashMap<IpAddr, usize>,
+    /// Of the reserved ones, in all and by address.
+    reserved: usize,
+    by_peer: HashMap<IpAddr, usize>,
+    /// The last warning about connections closed for the limits, and how
+    /// many came since.
+    warned: Option<std::time::Instant>,
+    refused: u32,
 }
 
-impl AddressSlot {
-    fn take(map: &PerAddress, address: IpAddr) -> Option<Self> {
-        let mut counts = map.lock().ok()?;
-        let count = counts.entry(address).or_default();
-        if *count >= MAX_PER_ADDRESS {
+/// One slot of [`Slots`]; given back when dropped.
+#[derive(Debug)]
+struct Slot {
+    slots: Arc<Slots>,
+    of: SlotOf,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SlotOf {
+    /// One for everyone: the source and the /48 it counts for.
+    Open { source: IpAddr, site: IpAddr },
+    /// A reserved one, of a known peer at this address.
+    Reserved(IpAddr),
+}
+
+impl Slots {
+    /// A slot for a connection from `from` (`known`: the address of a known
+    /// peer), `None` if there is none free for it (logged, at most once in
+    /// [`REFUSED_WARN_EVERY`]).
+    fn take(self: &Arc<Self>, from: IpAddr, known: bool) -> Option<Slot> {
+        let mut taken = self.0.lock().ok()?;
+        let source = source_prefix(from, Prefix::HOST);
+        let site = source_prefix(from, Prefix::SITE);
+        let count = |map: &HashMap<IpAddr, usize>, key| map.get(&key).copied().unwrap_or(0);
+        let of = if taken.open < MAX_CONNECTIONS - RESERVED
+            && count(&taken.by_source, source) < MAX_PER_SOURCE
+            && count(&taken.by_site, site) < MAX_PER_SITE
+        {
+            taken.open += 1;
+            *taken.by_source.entry(source).or_default() += 1;
+            *taken.by_site.entry(site).or_default() += 1;
+            SlotOf::Open { source, site }
+        } else if known && taken.reserved < RESERVED && count(&taken.by_peer, from) < MAX_PER_SOURCE
+        {
+            taken.reserved += 1;
+            *taken.by_peer.entry(from).or_default() += 1;
+            SlotOf::Reserved(from)
+        } else {
+            taken.refuse(from);
             return None;
-        }
-        *count += 1;
-        Some(Self {
-            map: map.clone(),
-            address,
+        };
+        Some(Slot {
+            slots: self.clone(),
+            of,
         })
     }
 }
 
-impl Drop for AddressSlot {
-    fn drop(&mut self) {
-        if let Ok(mut counts) = self.map.lock()
-            && let Some(count) = counts.get_mut(&self.address)
+impl Taken {
+    /// A connection from `from` closed for the limits: told, at most once
+    /// in [`REFUSED_WARN_EVERY`] (with how many came since).
+    fn refuse(&mut self, from: IpAddr) {
+        let now = std::time::Instant::now();
+        self.refused += 1;
+        if self
+            .warned
+            .is_some_and(|at| now.duration_since(at) < REFUSED_WARN_EVERY)
         {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.address);
+            debug!("Connection from {from} to the control port closed: too many at once");
+            return;
+        }
+        self.warned = Some(now);
+        match std::mem::take(&mut self.refused) {
+            1 => warn!(
+                "Closed a connection from {from} to the control port: too many at once from its network, or from everywhere"
+            ),
+            n => warn!(
+                "Closed {n} connections to the control port within a minute, the last from {from}: too many at once from their networks, or from everywhere"
+            ),
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let Ok(mut taken) = self.slots.0.lock() else {
+            return;
+        };
+        let less = |map: &mut HashMap<IpAddr, usize>, key: IpAddr| {
+            if let Some(count) = map.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&key);
+                }
+            }
+        };
+        match self.of {
+            SlotOf::Open { source, site } => {
+                taken.open = taken.open.saturating_sub(1);
+                less(&mut taken.by_source, source);
+                less(&mut taken.by_site, site);
+            }
+            SlotOf::Reserved(at) => {
+                taken.reserved = taken.reserved.saturating_sub(1);
+                less(&mut taken.by_peer, at);
             }
         }
     }
@@ -458,6 +586,7 @@ async fn serve(
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
+    let pre_auth = tokio::time::Instant::now() + PRE_AUTH;
     // (What the peer sent behind its first line stays in the buffer.)
     let mut stream = BufReader::new(stream);
     let line = read_line(&mut stream, LINE_TIMEOUT).await?;
@@ -467,8 +596,11 @@ async fn serve(
             bail!("{from} asked for the channel, but this site has no identity yet");
         };
         nodelay(stream.get_ref(), from);
-        let (plain, remote, pump) = secure::accept(stream, &me.0, LINE_TIMEOUT).await?;
-        let served = serve_channel(plain, remote, from, offer, inputs).await;
+        let (plain, remote, pump) =
+            tokio::time::timeout_at(pre_auth, secure::accept(stream, &me.0, LINE_TIMEOUT))
+                .await
+                .context("timeout")??;
+        let served = serve_channel(plain, remote, from, pre_auth, offer, inputs).await;
         // The connection closes after the end of the peer (or after a
         // moment), within its slot: also for a box that is no site of the
         // network (any key gets through the handshake).
@@ -476,7 +608,7 @@ async fn serve(
         return served;
     }
     if line == JOIN {
-        return serve_join(stream, from, offer, inputs).await;
+        return serve_join(stream, from, pre_auth, offer, inputs).await;
     }
     if let Some(args) = line.strip_prefix(crate::speedtest::BULK) {
         return crate::speedtest::bulk(args, from, stream);
@@ -484,8 +616,24 @@ async fn serve(
     // A site of an older version, in the clear: told why not, where it
     // shows it.
     let word = line.split_whitespace().next().unwrap_or_default();
-    let own = wanderlan_core::version_line();
-    let text = match word {
+    let Some(text) = in_the_clear(word, wanderlan_core::version_line())? else {
+        bail!(
+            "unknown request {:?}",
+            wanderlan_core::text::cut(&wanderlan_core::text::line(line), 64)
+        );
+    };
+    stream.write_all(text.as_bytes()).await?;
+    stream.shutdown().await?;
+    bail!("{from} asked in the clear ({word}): a site of an older version");
+}
+
+/// What this site answers a request `word` in the clear, of a site of an
+/// older version: why not, with the release of this one (of `own`, its
+/// version line; a site that proved nothing does not learn the commit).
+/// `None`: no such request.
+fn in_the_clear(word: &str, own: &str) -> Result<Option<String>> {
+    let own = wanderlan_core::release(own);
+    Ok(Some(match word {
         "SYNC" | "STATE" | "SPEED" => format!(
             "NO this site runs wanderlan {own}, which talks to other sites only encrypted: update wanderlan on this site\n"
         ),
@@ -500,26 +648,26 @@ async fn serve(
             text.push('\n');
             text
         }
-        _ => bail!("unknown request {line:?}"),
-    };
-    stream.write_all(text.as_bytes()).await?;
-    stream.shutdown().await?;
-    bail!("{from} asked in the clear ({word}): a site of an older version");
+        _ => return Ok(None),
+    }))
 }
 
 /// Serves the requests inside the channel of a site whose identity the
 /// handshake proved (`remote`): the identity a request names must be
-/// that one.
+/// that one. The request comes by `pre_auth`.
 async fn serve_channel(
     plain: tokio::io::DuplexStream,
     remote: SiteId,
     from: SocketAddr,
+    pre_auth: tokio::time::Instant,
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
     let (read, mut write) = tokio::io::split(plain);
     let mut reader = BufReader::new(read);
-    let line = read_line(&mut reader, LINE_TIMEOUT).await?;
+    let line = tokio::time::timeout_at(pre_auth, read_line(&mut reader, LINE_TIMEOUT))
+        .await
+        .context("timeout")??;
     let line = line.trim();
     let (word, args) = line.split_once(' ').unwrap_or((line, ""));
     let named = args
@@ -535,6 +683,13 @@ async fn serve_channel(
             remote.fingerprint()
         );
     }
+    // Where a peer asks from: its probes from there are challenged first.
+    if offer.keyed.contains_key(&remote) {
+        let _ = inputs.try_send(Input::Channel {
+            id: remote,
+            from: from.ip(),
+        });
+    }
     match word {
         "SYNC" => serve_sync(args, from, offer, inputs, &mut reader, &mut write).await,
         "SPEED" => {
@@ -546,16 +701,17 @@ async fn serve_channel(
 }
 
 /// Serves a join (`WLJ5`, see the module doc): the exchange over the code
-/// of the invitation the first characters choose, then the request inside
-/// the channel it gives.
+/// of the invitation the first characters choose (its first message by
+/// `pre_auth`), then the request inside the channel it gives.
 async fn serve_join(
     mut stream: BufReader<TcpStream>,
     from: SocketAddr,
+    pre_auth: tokio::time::Instant,
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
-    let first = tokio::time::timeout(
-        LINE_TIMEOUT,
+    let first = tokio::time::timeout_at(
+        pre_auth.min(tokio::time::Instant::now() + LINE_TIMEOUT),
         read_frame(&mut stream, SELECTOR_LEN + PAKE_MESSAGE_LEN),
     )
     .await
@@ -996,11 +1152,16 @@ async fn ask_controller(
 
 /// Asks the inviting site at `target` to let this box (`me`) join with
 /// the code in `request` (see the module doc). Its answer, and the identity
-/// of the inviting site, which the exchange over the code proved.
+/// of the inviting site, which the exchange over the code proved. A site
+/// that closes the connection at once is busy, or a firewall closes it
+/// ([`CLOSED`]), or it runs an older version where `version`, what the
+/// probes of this box say it runs (a box that joins again knows it), says
+/// so ([`with_version`]).
 pub async fn join(
     target: SocketAddr,
     me: &Identity,
     request: &JoinRequest,
+    version: Option<&str>,
 ) -> Result<(JoinReply, SiteId)> {
     let chars = selector(&request.code).context("not an invitation code")?;
     // A private address (the one an invitation shows of a server behind a
@@ -1026,6 +1187,10 @@ pub async fn join(
         Err(_) => return Err(hint(format!("timeout while connecting to {target}"))),
     };
     let older = || {
+        let closed = format!("the site at {target} {CLOSED}");
+        if with_version(closed.clone(), version) == closed {
+            return anyhow!(closed);
+        }
         anyhow!(
             "the site at {target} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",
             wanderlan_core::join::PROTOCOL
@@ -1247,8 +1412,9 @@ fn nodelay(stream: &TcpStream, peer: SocketAddr) {
 
 /// Connects the channel to the site at `peer` (over IPv6 from `local`),
 /// which must prove `expect` if given: its plain end and the identity the
-/// site proved. A site that closes at once runs an older version
-/// ([`OLDER`]).
+/// site proved. A site that closes at once is busy, or a firewall closes
+/// the connection ([`CLOSED`]; or it runs an older version, see
+/// [`with_version`]).
 pub(crate) async fn connect_channel(
     peer: SocketAddr,
     local: Option<IpAddr>,
@@ -1261,9 +1427,7 @@ pub(crate) async fn connect_channel(
         .await
         .map_err(|e| {
             if e.is::<Closed>() {
-                anyhow!(
-                    "{peer} closed the connection at the start of the encrypted exchange: it {OLDER}"
-                )
+                anyhow!("{peer} {CLOSED}")
             } else {
                 e.context(format!(
                     "no encrypted channel to {peer}{}",
@@ -1271,6 +1435,39 @@ pub(crate) async fn connect_channel(
                 ))
             }
         })
+}
+
+/// `error` of an exchange with a peer whose probes say it runs `version`
+/// (empty: they say none, a version before that); where the peer closed
+/// the connection at once ([`CLOSED`]) and runs a version before the
+/// encrypted channel, it says that instead.
+pub fn with_version(error: String, version: Option<&str>) -> String {
+    match (error.strip_suffix(CLOSED), version) {
+        (Some(peer), Some(version)) if before_channel(version) => {
+            let version = if version.is_empty() {
+                String::new()
+            } else {
+                format!(" ({version})")
+            };
+            format!(
+                "{peer}closed the connection at the start of the encrypted exchange: it {OLDER}{version}"
+            )
+        }
+        _ => error,
+    }
+}
+
+/// Whether `version` (as the probes of a peer say it) is a release before
+/// the encrypted channel ([`CHANNEL_SINCE`]); empty: they say none, it runs
+/// a version before that.
+fn before_channel(version: &str) -> bool {
+    let mut parts = wanderlan_core::release(version)
+        .split('.')
+        .map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) < CHANNEL_SINCE,
+        _ => version.is_empty(),
+    }
 }
 
 /// The steps of [`exchange`].
@@ -1309,7 +1506,10 @@ async fn exchange_steps(
     let line = read_line(&mut reader, TIMEOUT).await?;
     let line = line.trim();
     if let Some(reason) = line.strip_prefix("NO ") {
-        bail!("{peer} refused the authenticated sync: {reason}");
+        bail!(
+            "{peer} refused the authenticated sync: {}",
+            wanderlan_core::text::said(reason)
+        );
     }
     let mut parts = line
         .strip_prefix("OK ")
@@ -1366,6 +1566,42 @@ mod tests {
     /// A peer server asks from its address in the network or from where
     /// this box reaches it (a router in front of it that masquerades what it
     /// sends); a client from anywhere.
+    /// Why the uplink refuses a change goes to the log on one line and
+    /// without anything a terminal acts on.
+    #[test]
+    fn a_refusal_holds_nothing_for_the_terminal() {
+        let answer = PushAnswer::parse("refused: a\u{1b}[2J\u{202e}b\tc");
+        assert_eq!(answer, PushAnswer::Refused("a?[2J?b c".into()));
+    }
+
+    /// Why the uplink refuses a change takes 1 KiB at most here, however
+    /// long it says it.
+    #[test]
+    fn a_refusal_takes_1_kib_at_most() {
+        let answer = PushAnswer::parse(&format!("refused: {}", "\u{20ac}".repeat(1000)));
+        let PushAnswer::Refused(reason) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(reason.len() <= 1024, "{}", reason.len());
+        assert!(reason.ends_with("\u{20ac}\u{2026}"), "{reason}");
+        assert_eq!(
+            PushAnswer::parse("refused: site \"x\" is already used"),
+            PushAnswer::Refused("site \"x\" is already used".into())
+        );
+    }
+
+    /// A site that asks in the clear learns the release of this one, not
+    /// the commit it was built from.
+    #[test]
+    fn in_the_clear_a_site_tells_its_release_only() {
+        for word in ["SYNC", "STATE", "SPEED", "JOIN"] {
+            let text = in_the_clear(word, "1.4.0 (c463aa1)").unwrap().unwrap();
+            assert!(text.contains("wanderlan 1.4.0, which"), "{text}");
+            assert!(!text.contains("c463aa1"), "{text}");
+        }
+        assert!(in_the_clear("NETWORK", "1.4.0").unwrap().is_none());
+    }
+
     #[test]
     fn a_peer_asks_from_its_addresses() {
         let a = Identity::from_secret([1; 32]);
@@ -1391,6 +1627,70 @@ mod tests {
         assert!(!at_home.may_ask_from(at(203, 0, 113, 20)));
         let client = Keyed { client: true, ..dc };
         assert!(client.may_ask_from(at(198, 51, 100, 7)));
+    }
+
+    /// The addresses of one IPv6 network (one host may have all of its /64)
+    /// share the connections of one source, an IPv6 /48 has a few more,
+    /// and the last connections are kept for the addresses of known peers.
+    #[test]
+    fn connections_from_one_ipv6_network_share_the_limit_of_one_source() {
+        let slots = Arc::new(Slots::default());
+        let host = |net: u16, i: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, i]);
+        let one: Vec<Slot> = (1..=9)
+            .filter_map(|i| slots.take(host(1, i), false))
+            .collect();
+        assert_eq!(one.len(), MAX_PER_SOURCE);
+        // 32 from one /48, the first 8 of them above.
+        let site: Vec<Slot> = (2..=10)
+            .flat_map(|net| (1..=8).map(move |i| (net, i)))
+            .filter_map(|(net, i)| slots.take(host(net, i), false))
+            .collect();
+        assert_eq!(one.len() + site.len(), MAX_PER_SITE);
+        // Everyone else gets the others but the reserved ones.
+        let v4 = |c: u8, d: u8| IpAddr::from([198, 51, c, d]);
+        let others: Vec<Slot> = (0..=3)
+            .flat_map(|c| (1..=8).map(move |d| (c, d)))
+            .filter_map(|(c, d)| slots.take(v4(c, d), false))
+            .collect();
+        assert_eq!(
+            one.len() + site.len() + others.len(),
+            MAX_CONNECTIONS - RESERVED
+        );
+        assert!(slots.take(v4(9, 9), false).is_none());
+        // A known peer gets one of them (8 per address at most).
+        let peer = IpAddr::from([203, 0, 113, 7]);
+        let reserved: Vec<Slot> = (0..10).filter_map(|_| slots.take(peer, true)).collect();
+        assert_eq!(reserved.len(), MAX_PER_SOURCE);
+        // Given back as they close.
+        drop(one);
+        assert!(slots.take(host(1, 1), false).is_some());
+        drop((site, others, reserved));
+        let taken = slots.0.lock().unwrap();
+        assert_eq!((taken.open, taken.reserved), (0, 0));
+        assert!(taken.by_source.is_empty() && taken.by_site.is_empty() && taken.by_peer.is_empty());
+    }
+
+    /// A peer that closes the connection at once runs an older version only
+    /// where its probes say so (none, or one before the channel); else it
+    /// is busy, or a firewall closes it.
+    #[test]
+    fn a_peer_that_closes_at_once_runs_an_older_version_only_where_its_probes_say_so() {
+        let closed = format!("203.0.113.7:51821 {CLOSED}");
+        let older = "203.0.113.7:51821 closed the connection at the start of the encrypted exchange: it runs an older wanderlan";
+        assert_eq!(with_version(closed.clone(), None), closed);
+        assert_eq!(
+            with_version(closed.clone(), Some("1.4.0 (e666b68)")),
+            closed
+        );
+        assert_eq!(with_version(closed.clone(), Some("1.2.0")), closed);
+        assert_eq!(with_version(closed.clone(), Some("?")), closed);
+        assert_eq!(
+            with_version(closed.clone(), Some("1.1.5 (c463aa1)")),
+            format!("{older} (1.1.5 (c463aa1))")
+        );
+        assert_eq!(with_version(closed, Some("")), older);
+        let other = "cannot connect to 203.0.113.7:51821".to_string();
+        assert_eq!(with_version(other.clone(), Some("1.1.5")), other);
     }
 
     /// A network that is too long says so where it is fetched, and where it
@@ -1628,6 +1928,46 @@ mod tests {
         server.abort();
     }
 
+    /// An inviting site that closes the connection at once is busy, or a
+    /// firewall closes it: the joining box does not say that it runs an
+    /// older version.
+    #[tokio::test]
+    async fn an_inviting_site_that_closes_at_once_is_not_called_older() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let me = Identity::from_secret([3; 32]);
+        let request = JoinRequest {
+            protocol: wanderlan_core::join::PROTOCOL,
+            code: "AB234-CDEFG".into(),
+            name: "x".into(),
+            name_is_default: false,
+            version: "1.4.1".into(),
+            id: me.id().to_string(),
+            proof: None,
+            takeover: None,
+        };
+        let err = join(addr, &me, &request, None).await.unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("the site at {addr} {CLOSED}"));
+        let err = join(addr, &me, &request, Some("1.4.0 (e666b68)"))
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("the site at {addr} {CLOSED}"));
+        // Where the probes of this box say that it runs a version before.
+        let err = join(addr, &me, &request, Some("1.1.5")).await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "the site at {addr} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",
+                wanderlan_core::join::PROTOCOL
+            )
+        );
+    }
+
     #[tokio::test]
     async fn only_the_code_opens_the_join_and_a_wrong_one_counts() {
         let inviter = Arc::new(Identity::from_secret([1; 32]));
@@ -1688,7 +2028,7 @@ mod tests {
             takeover: None,
         };
         // Written another way, the same code.
-        let (reply, proved) = join(addr, &joiner, &request("ab7k mn3p qr8t"))
+        let (reply, proved) = join(addr, &joiner, &request("ab7k mn3p qr8t"), None)
             .await
             .unwrap();
         assert!(matches!(reply, JoinReply::Ok { site, .. } if site == "lab"));
@@ -1696,7 +2036,7 @@ mod tests {
         assert!(failed.try_recv().is_err());
         // The same first characters, another code: the exchange fails, and
         // it counts as a wrong code.
-        let err = join(addr, &joiner, &request("AB7K-MN3P-QR8X"))
+        let err = join(addr, &joiner, &request("AB7K-MN3P-QR8X"), None)
             .await
             .unwrap_err();
         assert!(
@@ -1707,7 +2047,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(failed.try_recv().ok(), Some(IpAddr::from([127, 0, 0, 1])));
         // Other first characters: the site says why not, in the clear.
-        let err = join(addr, &joiner, &request("ZZ7K-MN3P-QR8T"))
+        let err = join(addr, &joiner, &request("ZZ7K-MN3P-QR8T"), None)
             .await
             .unwrap_err();
         assert!(

@@ -247,10 +247,19 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// A worker's thread: it ends, its splits reset, when this goes (also
+/// without [`Engine::stop`], or where the start of the others failed).
 struct Worker {
     tx: mpsc::Sender<Msg>,
     /// Its eventfd.
     wake: OwnedFd,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Stop);
+        wake(&self.wake);
+    }
 }
 
 enum Msg {
@@ -2418,6 +2427,22 @@ mod tests {
         let (mut device, _server) = split(&e, 5, None);
         e.stop();
         let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end.how, How::Stopped);
+        let mut b = [0u8; 1];
+        assert_eq!(
+            device.read(&mut b).map_err(|e| e.kind()),
+            Err(io::ErrorKind::ConnectionReset)
+        );
+    }
+
+    /// An engine dropped without a stop resets its splits all the same:
+    /// its workers end.
+    #[test]
+    fn a_dropped_engine_resets_its_splits() {
+        let (e, ended) = engine();
+        let (mut device, _server) = split(&e, 5, None);
+        drop(e);
+        let end = ended.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(end.how, How::Stopped);
         let mut b = [0u8; 1];
         assert_eq!(

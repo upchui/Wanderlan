@@ -577,7 +577,7 @@ fn check_changes(
     }
     // The settings of `[network]` would change those of every other site
     // (where it has none of its own): each site sets its own.
-    if settings(old) != settings(new) {
+    if !same_settings(old, new) {
         return Err(
             "the ports, the commit timeout, the path MTU check and the MSS are set per site, each on itself (`wanderlan settings`, or Settings in the terminal UI); the values of [network] are only the defaults"
                 .to_string(),
@@ -699,6 +699,12 @@ fn settings(n: &Network) -> (u16, Option<u16>, Duration, Duration, Option<u16>) 
     )
 }
 
+/// True if `old` and `new` have the same settings of `[network]` besides
+/// its VLANs (which nobody changes).
+pub fn same_settings(old: &Network, new: &Network) -> bool {
+    settings(old) == settings(new)
+}
+
 /// True if `signer` may sign `unit` as it is in `new` ([`crate::signed`]):
 /// the rules above, judged by the sites and rights in `old`, cut along the
 /// units.
@@ -728,7 +734,7 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
         Unit::Network => {
             old.site(signer).is_some()
                 && may_change_network_vlans_from(old, signer)
-                && settings(old) == settings(new)
+                && same_settings(old, new)
         }
         Unit::Site(id) => match (old.site(id), new.site(id)) {
             (Some(site), Some(_)) => may_manage(old, site, signer),
@@ -854,11 +860,14 @@ fn check_server_maps(old: &Network, new: &Network) -> Result<(), String> {
 }
 
 /// The sites that get another identity ([`crate::rename::rekeys`]): a site
-/// claims its own once (a site of an older version that had none), its
-/// server passes the claim on. Another identity for a site with one comes
-/// only with a join, decided by the site that invited it; when that is a
-/// client, its server gets the change from it. Nobody removes an identity.
-/// A site of an older version renamed is a rename.
+/// claims its own once (a site of an older version that had none, a site
+/// added by hand), and its server takes the claim with its view
+/// ([`check_relayed`]); no edit gives another site a key (the daemon takes
+/// the claim of a site added by hand once a user confirmed its key).
+/// Another identity for a site with one comes only with a join, decided by
+/// the site that invited it; when that is a client, its server gets the
+/// change from it. Nobody removes an identity. A site of an older version
+/// renamed is a rename.
 fn check_rekeys(
     old: &Network,
     new: &Network,
@@ -873,7 +882,7 @@ fn check_rekeys(
         let itself = editors.has(*from) || editors.has(*to);
         let allowed = match (site.has_identity(), now.has_identity()) {
             (false, false) => editors.may_rename(old, *from) || editors.has(*to),
-            (false, true) => itself || its_server,
+            (false, true) => itself,
             (true, true) => its_server,
             (true, false) => false,
         };
@@ -883,6 +892,11 @@ fn check_rekeys(
         let speaker = editors.speaker(*from);
         return Err(if !site.has_identity() && !now.has_identity() {
             why_not_rename(old, *from, speaker)
+        } else if !site.has_identity() {
+            let name = old.label(*from);
+            format!(
+                "site \"{name}\" has no confirmed identity: no edit gives it a key; a user confirms the one of its box (`wanderlan status` there shows it): `wanderlan online {name} --identity <key>`"
+            )
         } else {
             let speaker = old.label(speaker);
             format!(
@@ -1264,6 +1278,26 @@ mod tests {
     }
 
     #[test]
+    fn a_site_added_by_hand_gets_no_key_with_an_edit() {
+        let real = |n: u8| SiteId::from_bytes([n; 32]);
+        // c is a client of a, added by hand: no box has joined as it.
+        let old = network();
+        let mut keyed = old.clone();
+        keyed.rekey(id("c"), real(3));
+        // Not even by its server: a key is taken once a user confirms it.
+        let err = check_edit(&old, &keyed, id("a")).unwrap_err();
+        assert!(
+            err.contains("`wanderlan online c --identity <key>`"),
+            "{err}"
+        );
+        assert!(check_edit(&old, &keyed, id("b")).is_err());
+        // Its box claims its own, and its server takes that claim with its
+        // view.
+        assert!(check_edit(&old, &keyed, real(3)).is_ok());
+        assert!(check_relayed(&old, &keyed, id("c")).is_ok());
+    }
+
+    #[test]
     fn a_site_claims_its_identity_its_server_passes_it_on() {
         let real = |n: u8| SiteId::from_bytes([n; 32]);
         let mut old = network();
@@ -1280,12 +1314,12 @@ mod tests {
             "by its new identity"
         );
         assert!(
-            check_edit(&old, &claimed, id("a")).is_ok(),
-            "its server passes it on"
+            check_relayed(&old, &claimed, id("c")).is_ok(),
+            "its server takes it with its view"
         );
         let err = check_edit(&old, &claimed, id("b")).unwrap_err();
         assert!(
-            err.contains("may not change the identity of site \"c\""),
+            err.contains("site \"c\" has no confirmed identity"),
             "{err}"
         );
         // Another identity for a known site: only by its server, through a

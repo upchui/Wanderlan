@@ -140,11 +140,27 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
     match &app.conn {
-        Conn::Down { error, retry_in } => {
-            return offline(frame, app, error, Some(*retry_in), area);
+        Conn::Down {
+            error,
+            refused,
+            retry_in,
+        } => {
+            let title = if *refused {
+                " Daemon refused the connection "
+            } else {
+                " Daemon not reachable "
+            };
+            return offline(frame, app, title, error, Some(*retry_in), area);
         }
         Conn::Connecting if app.attempts > 0 => {
-            return offline(frame, app, "connecting...", None, area);
+            return offline(
+                frame,
+                app,
+                " Daemon not reachable ",
+                "connecting...",
+                None,
+                area,
+            );
         }
         Conn::Connecting | Conn::Connected => {}
     }
@@ -179,7 +195,14 @@ pub fn clear_around(frame: &mut Frame, popup: Rect) {
 }
 
 /// The "daemon not reachable" screen. The TUI stays usable and retries.
-fn offline(frame: &mut Frame, app: &App, error: &str, retry_in: Option<u32>, area: Rect) {
+fn offline(
+    frame: &mut Frame,
+    app: &App,
+    title: &str,
+    error: &str,
+    retry_in: Option<u32>,
+    area: Rect,
+) {
     let journal = app.diagnosis.as_ref().map_or(&[][..], |d| &d.journal[..]);
     let extra = app.diagnosis.as_ref().map_or(0, |d| {
         d.summary().map_or(0, |_| 3)
@@ -217,7 +240,7 @@ fn offline(frame: &mut Frame, app: &App, error: &str, retry_in: Option<u32>, are
         ),
         theme::dim(),
     ));
-    let block = titled(" Daemon not reachable ").border_style(theme::bad());
+    let block = titled(title).border_style(theme::bad());
     clear_around(frame, popup);
     frame.render_widget(
         Paragraph::new(lines)

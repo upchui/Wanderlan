@@ -813,6 +813,7 @@ impl Controller {
                             handshake_ago: s.handshake.map(|h| h.elapsed().unwrap_or_default()),
                             rx: s.rx_bytes,
                             tx: s.tx_bytes,
+                            endpoint: s.endpoint,
                         })
                     });
                     Some((l.lane, (set_at, sample)))
@@ -1062,6 +1063,8 @@ impl Controller {
             peers,
             segments,
             unrelayed,
+            share: cfg.local.relay_share.count(),
+            mac_check: cfg.local.relay_mac_check == config::RelayMacCheck::On,
         })
     }
 

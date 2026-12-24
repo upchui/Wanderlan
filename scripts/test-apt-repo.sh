@@ -23,9 +23,17 @@ mkdir -p "$pages" "$debs"
 # Throwaway signing key, generated for this run only.
 export GNUPGHOME="$work/gnupg"
 mkdir -m 700 "$GNUPGHOME"
-gpg --batch --quiet --passphrase '' --quick-gen-key 'wanderlan test <test@example.invalid>' ed25519 sign never
+gpg --batch --quiet --passphrase '' --quick-gen-key 'wanderlan test <test@example.org>' ed25519 sign never
 APT_GPG_PRIVATE_KEY=$(gpg --batch --armor --export-secret-keys)
-export APT_GPG_PRIVATE_KEY KEEP=3 KEEP_FOREVER="0.1.0 1.0.5"
+APT_KEY_FPR=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+APT_KEY_FILE="$work/key.gpg"
+gpg --batch --armor --export "$APT_KEY_FPR" > "$APT_KEY_FILE"
+export APT_GPG_PRIVATE_KEY APT_KEY_FPR APT_KEY_FILE KEEP=3 KEEP_FOREVER="0.1.0 1.0.5"
+# Another key, of no one the repository trusts.
+other="$work/other"
+mkdir -m 700 "$other"
+gpg --homedir "$other" --batch --quiet --passphrase '' --quick-gen-key 'other <other@example.org>' ed25519 sign never
+other_fpr=$(gpg --homedir "$other" --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
 
 # Builds a minimal package wanderlan_<version>_<arch>.deb.
 mkdeb() {
@@ -36,7 +44,7 @@ mkdeb() {
 Package: wanderlan
 Version: $version
 Architecture: $arch
-Maintainer: test <test@example.invalid>
+Maintainer: test <test@example.org>
 Description: dummy package for the repository test
 EOF
   dpkg-deb --root-owner-group -b "$dir" "$debs/wanderlan_${version}_${arch}.deb" >/dev/null
@@ -113,12 +121,75 @@ grep -q 'is not newer than 1.0.12' "$work/publish.log" || { cat "$work/publish.l
 [ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] || fail "a refused version changed the repository"
 echo "versions OK: an older version is refused"
 
+# The published repository is checked against the signing key first: a
+# publication never signs what the key did not sign before.
+rel="$pages/apt/dists/stable"
+refused() { # <reason> <deb>...: refused for <reason>, the repository unchanged
+  local reason="$1" before
+  shift
+  before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+  if (cd "$work" && /w/scripts/apt-repo.sh pages "$@") > "$work/publish.log" 2>&1; then
+    fail "published although $reason"
+  fi
+  grep -qF "$reason" "$work/publish.log" || { cat "$work/publish.log" >&2; fail "no reason given: $reason"; }
+  [ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] \
+    || fail "a refused publication changed the repository ($reason)"
+}
+next=$(mkdeb 1.0.13 amd64)
+unlisted="not one the signed indices list"
+cp "$(mkdeb 1.0.4 amd64)" "$pool/"
+refused "$unlisted" "$next"
+rm "$pool/wanderlan_1.0.4_amd64.deb"
+cp "$pool/wanderlan_1.0.12_amd64.deb" "$work/published.deb"
+cp "$work/rebuilt/wanderlan_1.0.12_amd64.deb" "$pool/"
+refused "$unlisted" "$next"
+cp "$work/published.deb" "$pool/wanderlan_1.0.12_amd64.deb"
+mkdir "$pages/apt/pool/main/x"
+cp "$(mkdeb 1.0.99 amd64)" "$pages/apt/pool/main/x/"
+refused "files no publication makes" "$next"
+rm -r "$pages/apt/pool/main/x"
+ln -s ../../../../../key.gpg "$pool/wanderlan_1.0.98_amd64.deb"
+refused "symbolic link" "$next"
+rm "$pool/wanderlan_1.0.98_amd64.deb"
+cp "$rel/main/binary-amd64/Packages.gz" "$rel/main/binary-amd64/Packages.xz"
+refused "files no publication makes" "$next"
+rm "$rel/main/binary-amd64/Packages.xz"
+printf '* text eol=crlf\n' > "$pages/.gitattributes"
+refused "files no publication makes" "$next"
+rm "$pages/.gitattributes"
+printf '*.deb\n' > "$pool/.gitignore"
+refused "files no publication makes" "$next"
+rm "$pool/.gitignore"
+cp "$rel/main/binary-amd64/Packages" "$work/Packages"
+printf '\n' >> "$rel/main/binary-amd64/Packages"
+refused "is not the one InRelease signs" "$next"
+cp "$work/Packages" "$rel/main/binary-amd64/Packages"
+cp "$rel/InRelease" "$work/InRelease"
+gpg --homedir "$other" --batch --yes --clearsign -o "$rel/InRelease" "$rel/Release" 2>/dev/null
+refused "exactly one good signature of $APT_KEY_FPR" "$next"
+both="$work/both"
+mkdir -m 700 "$both"
+gpg --batch --armor --export-secret-keys | gpg --homedir "$both" --batch --quiet --import
+gpg --homedir "$other" --batch --armor --export-secret-keys | gpg --homedir "$both" --batch --quiet --import
+gpg --homedir "$both" --batch --yes -u "$APT_KEY_FPR" -u "$other_fpr" --clearsign -o "$rel/InRelease" "$rel/Release" 2>/dev/null
+refused "exactly one good signature of $APT_KEY_FPR" "$next"
+rm "$rel/InRelease"
+refused "packages but no InRelease" "$next"
+cp -a "$pages" "$work/bootstrap"
+(cd "$work" && APT_BOOTSTRAP=1 /w/scripts/apt-repo.sh bootstrap "$next") > "$work/publish.log" 2>&1 \
+  || { cat "$work/publish.log" >&2; fail "APT_BOOTSTRAP=1 did not take the packages there"; }
+rm -r "$work/bootstrap"
+cp "$work/InRelease" "$rel/InRelease"
+APT_KEY_FPR=$other_fpr refused "holds other keys than $other_fpr" "$next"
+APT_GPG_PRIVATE_KEY=$(gpg --homedir "$other" --batch --armor --export-secret-keys) \
+  refused "is not $APT_KEY_FPR" "$next"
+echo "trust OK: only what the key signed is signed again"
+
 # Signatures, checked in a keyring that holds only the exported public key.
 verify_home="$work/verify"
 mkdir -m 700 "$verify_home"
 gpg --homedir "$verify_home" --batch --quiet --import "$pages/key.gpg" 2>/dev/null
 good() { gpg --homedir "$verify_home" --batch --status-fd 1 --verify "$@" 2>/dev/null | grep -q '^\[GNUPG:\] GOODSIG '; }
-rel="$pages/apt/dists/stable"
 good "$rel/InRelease" || fail "InRelease signature"
 good "$rel/Release.gpg" "$rel/Release" || fail "Release.gpg signature"
 grep -qx 'Suite: stable' "$rel/Release" || fail "Release lacks Suite: stable"
@@ -128,7 +199,48 @@ for arch in amd64 arm64; do
   grep -q " $sum .* main/binary-$arch/Packages\$" "$rel/Release" || fail "Release lacks the hash of Packages ($arch)"
 done
 test -f "$pages/index.html" -a -f "$pages/.nojekyll" || fail "index.html or .nojekyll missing"
+cmp -s "$pages/key.gpg" "$APT_KEY_FILE" || fail "key.gpg is not the key file of the repository"
 echo "indices and signatures OK"
+
+# The install commands of index.html install the signing key and refuse
+# any other (the download is a copy here: the image has no curl).
+install_key() { # <key file>
+  local commands
+  commands=$(sed -n "/^sudo sh -c 'set -e/,/wanderlan.gpg'\$/p" "$pages/index.html" \
+    | sed -e 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g; s/^sudo //' \
+      -e "s|curl -fsSL https://upchui.github.io/Wanderlan/key.gpg -o|cp $1|")
+  [ -n "$commands" ] || fail "index.html has no commands that install the key"
+  rm -f /usr/share/keyrings/wanderlan.gpg
+  bash -c "$commands" 2>/dev/null
+}
+install_key "$pages/key.gpg" || fail "the install commands of index.html failed"
+gpgv --keyring /usr/share/keyrings/wanderlan.gpg "$rel/InRelease" 2>/dev/null \
+  || fail "the key the install commands installed does not verify InRelease"
+gpg --homedir "$other" --batch --armor --export > "$work/other.asc"
+install_key "$work/other.asc" && fail "the install commands of index.html took another key"
+[ ! -e /usr/share/keyrings/wanderlan.gpg ] || fail "another key was installed"
+cat "$pages/key.gpg" "$work/other.asc" > "$work/both.asc"
+install_key "$work/both.asc" && fail "the install commands of index.html took a second key along"
+[ ! -e /usr/share/keyrings/wanderlan.gpg ] || fail "a second key was installed"
+echo "install commands OK: only the signing key"
+
+# One signing key everywhere: key.gpg, apt-repo.sh, the install commands of
+# the README and of docker/Dockerfile, and the fingerprint in the README,
+# docs/releases.md and docs/installation.md.
+fpr=$(sed -n 's/^KEY_FPR=//p' scripts/apt-repo.sh)
+spaced=$(sed -E 's/(.{4})/\1 /g; s/ $//; s/^(.{24}) /\1  /' <<<"$fpr")
+repo_key="$work/repo-key"
+mkdir -m 700 "$repo_key"
+gpg --homedir "$repo_key" --batch --quiet --import key.gpg 2>/dev/null
+[ "$(gpg --homedir "$repo_key" --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10}')" = "$fpr" ] \
+  || fail "key.gpg is not only the key $fpr"
+for file in README.md docker/Dockerfile; do
+  grep -qF -- "f == \\\"$fpr\\\"" "$file" || fail "$file installs another key than $fpr"
+done
+for file in README.md docs/releases.md docs/installation.md; do
+  grep -qF -- "$spaced" "$file" || fail "$file names another fingerprint than $spaced"
+done
+echo "signing key OK: $spaced everywhere"
 
 # The indices by hash: Release says so and lists only SHA256 (not itself),
 # and each index is there under its hash.
@@ -171,6 +283,15 @@ for arch in amd64 arm64; do
   [ "$(grep -c . <<<"$expected")" = 4 ] || fail "by-hash ($arch): not the new and the replaced indices"
 done
 grep -q "/binary-amd64/by-hash/SHA256/" "$pages/apt/by-hash.replaced" || fail "by-hash.replaced lists nothing"
+# by-hash.replaced comes from the published branch: a line that is not a
+# time and the path of an index by hash is dropped, never evaluated.
+index=$(sha256sum < "$rel/main/binary-amd64/Packages" | cut -d' ' -f1)
+printf '%s\n' "now[\$(id>$work/evaluated)] dists/stable/main/binary-amd64/by-hash/SHA256/$index" \
+  "1 dists/stable/main/binary-amd64/../../../../../w/key.gpg" >> "$pages/apt/by-hash.replaced"
+publish "$(mkdeb 1.0.14 amd64)" "$(mkdeb 1.0.14 arm64)"
+[ ! -e "$work/evaluated" ] || fail "a line of by-hash.replaced was evaluated"
+grep -q 'evaluated\|\.\./' "$pages/apt/by-hash.replaced" && fail "by-hash.replaced kept a line that is no time and index"
+[ -f "$rel/main/binary-amd64/by-hash/SHA256/$index" ] || fail "the index replaced now is gone"
 echo "by-hash OK: indices by hash, those of the last hour kept, older ones gone"
 
 # The last version for kernels before 6.6: nothing newer is published while

@@ -407,7 +407,8 @@ async fn teardown_removes_everything_we_created() {
     run(&net, &desired("heim")).await;
     net.take_calls();
     let changes = teardown(&net, |_| {}).await.unwrap();
-    assert_eq!(changes.len(), 4, "bridge and three tunnels");
+    assert_eq!(changes.len(), 5, "bridge, three tunnels and the table");
+    assert!(changes.contains(&Change::DeleteLearn));
     // The rules of the breakouts in Docker's chain go also without one in
     // place (they go in while one is configured).
     assert!(
@@ -1093,12 +1094,15 @@ async fn removing_the_mapping_removes_rules_and_qdisc() {
         [(31, TcAction::Translate(131))]
     );
 
-    // Only the native mapping left: only its drop rule, no egress filter.
+    // Only the native mapping left: only its drop rule, no egress rules
+    // (the guard against VLAN hopping stays: the trunk carries tagged
+    // VLANs beside the untagged one).
     let network = NETWORK.replace("[[map]]\nsite = \"haus3\"\nlocal = 130\nshared = 30\n", "");
     let d = derive(&config_from(&network, "haus3"), &Runtime::default());
     run(&net, &d).await;
     assert_eq!(rules(&net, Direction::Ingress), [(20, TcAction::Drop)]);
-    assert!(!net.tc("ens19").hooks.contains_key(&Direction::Egress));
+    let egress = net.hook("ens19", Direction::Egress).unwrap();
+    assert!(egress.vlan.is_empty() && egress.hops, "{egress:?}");
     // No mapping at all: nothing left.
     let network = network.replace(
         "[[map]]\nsite = \"haus3\"\nlocal = \"native\"\nshared = 20\n",
@@ -1189,13 +1193,16 @@ async fn only_a_clsact_qdisc_wanderlan_added_goes_with_its_programs() {
 }
 
 /// The program of a trunk port in a direction with these rules, in place
-/// of the VLAN filter of an older version with the same rules.
+/// of the VLAN filter of an older version with the same rules (on its
+/// egress the guard against VLAN hopping: it carries tagged VLANs beside
+/// the untagged one).
 fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
     Change::SetHook {
         dev: "ens19".into(),
         spec: HookSpec {
             vlan: vlan.to_vec(),
             count: true,
+            hops: direction == Direction::Egress,
             ..HookSpec::new(direction)
         },
         old: Some(HookName {
@@ -1567,6 +1574,55 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
     );
 }
 
+/// A new floor of the guard of the path MTU (the paths measured anew)
+/// rewrites its rules alone, not the rest of the tables.
+#[tokio::test]
+async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
+    let all = |pmtu: u16| {
+        let mut runtime = Runtime::default();
+        for peer in ["buero", "haus2", "haus3"] {
+            runtime.df_pmtu.insert(peer.into(), pmtu);
+        }
+        derive(&config_from(NETWORK, "heim"), &runtime)
+    };
+    // (Only the changes of the tables count here.)
+    let tables = |changes: Vec<Change>| -> Vec<Change> {
+        changes
+            .into_iter()
+            .filter(|c| c.to_string().contains("wanderlan)"))
+            .collect()
+    };
+    let net = fresh();
+    run(&net, &all(1500)).await;
+    // Within 8 bytes: nothing; more: the rules of the floor alone.
+    assert!(tables(run(&net, &all(1495)).await).is_empty());
+    let changes = tables(run(&net, &all(1400)).await);
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    assert!(
+        !changes.iter().any(|c| matches!(c, Change::SetLearn { .. })),
+        "the tables are not written anew: {text:#?}"
+    );
+    assert!(
+        matches!(&changes[..], [Change::SetPmtu { .. }]),
+        "{text:#?}"
+    );
+    assert!(
+        text[0].contains("path MTU of its ports and to its peers below 1320 bytes"),
+        "{text:#?}"
+    );
+    assert!(tables(run(&net, &all(1400)).await).is_empty());
+    // Switched off, what leads to them goes with them: the whole.
+    let mut off = config_from(NETWORK, "heim");
+    off.local.pmtu_guard = crate::config::PathGuard::Off;
+    let changes = tables(run(&net, &derive(&off, &Runtime::default())).await);
+    assert!(
+        matches!(&changes[..], [Change::SetLearn { table }] if table.shield.pmtu.is_none()),
+        "{changes:#?}"
+    );
+    assert!(!changes[0].to_string().contains("path MTU"));
+    assert!(tables(run(&net, &derive(&off, &Runtime::default())).await).is_empty());
+}
+
 #[tokio::test]
 async fn mss_clamping_follows_measurements() {
     let net = fresh();
@@ -1586,11 +1642,13 @@ async fn mss_clamping_follows_measurements() {
         6,
         "both ways on each of the three tunnels: {text:#?}"
     );
+    // Nothing in the table bridge wanderlan, nor in the others (the floor of
+    // the path MTU follows the search with DF alone).
     assert!(
         changes
             .iter()
             .all(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. })),
-        "nothing in nftables: {text:#?}"
+        "{text:#?}"
     );
     assert!(!net.state().nft_table);
     for direction in [Direction::Ingress, Direction::Egress] {
@@ -2435,7 +2493,9 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     // Its uplink learns where the client is, by the VNI of its tunnel.
     let learn = net.hook("eth0", Direction::Ingress).and_then(|h| h.learn);
     assert_eq!(learn.map(|l| l.ports), Some([(51822, [vni].into())].into()));
-    assert!(net.state().learn.is_none(), "no table: nothing to track");
+    let table = net.state().learn.unwrap().table;
+    assert!(table.notrack.is_empty(), "nothing to track");
+    assert_eq!(table.shield.plain, [51822].into());
     let index = net.link("vx-haus3").unwrap().index;
     assert!(!net.state().remotes.contains_key(&index));
 
@@ -2841,11 +2901,17 @@ async fn the_rules_of_an_older_version_go_once_the_programs_do_it() {
     assert!(left.holds(&server.learn), "{left:?}");
     assert_eq!(left.table.notrack, [51822].into());
     assert!(run(&net, &server).await.is_empty());
-    // Nothing to track: the table goes, also with what 1.1.x left.
+    // Nothing to track: only the shield is left, also of what 1.1.x left.
     let (net, server) = server_with_client(&Runtime::default()).await;
     run(&net, &server).await;
     net.add_old_learn(&server.learn);
-    assert_eq!(run(&net, &server).await, [Change::DeleteLearn]);
+    assert_eq!(
+        run(&net, &server).await,
+        [Change::SetLearn {
+            table: server.learn.exceptions()
+        }]
+    );
+    assert!(server.learn.exceptions().notrack.is_empty());
 }
 
 #[tokio::test]
@@ -3366,13 +3432,23 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
 fn an_uplink_the_rules_cannot_name_never_gets_into_them() {
     use crate::sys::breakout::{Egress, nft_script};
     // VLAN 20 out of `dev`, VLAN 30 by the default route; and the box has
-    // an interface with that name.
+    // an interface with that name. (No configuration gets one with other
+    // characters than letters, digits and . - _ @ any more: set here behind
+    // that check, which this does not rely on.)
     let with = |dev: &str| {
-        let network = with_breakout(&format!("{{ 20 = {{ uplink = '{dev}' }}, 30 = {{}} }}"));
+        let network = with_breakout("{ 20 = { uplink = 'eth1' }, 30 = {} }");
+        let mut cfg = config_from(&network, "haus2");
+        let mut uplinks = cfg
+            .network
+            .sites
+            .iter_mut()
+            .filter_map(|s| s.breakout.get_mut(&20));
+        uplinks.next().unwrap().uplink = Some(dev.into());
+        assert!(uplinks.next().is_none());
         let mut runtime = breakout_runtime();
         let line = runtime.uplinks.by_name["eth1"].clone();
         runtime.uplinks.by_name.insert(dev.into(), line);
-        (config_from(&network, "haus2"), runtime)
+        (cfg, runtime)
     };
     let dev = |egress: &Result<Egress, String>| -> Result<String, String> {
         egress

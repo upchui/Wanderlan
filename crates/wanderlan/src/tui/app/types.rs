@@ -139,6 +139,9 @@ pub enum Conn {
     Down {
         /// Why (user-friendly message of the client).
         error: String,
+        /// The daemon answered and refused the connection (it takes no
+        /// more).
+        refused: bool,
         /// Ticks until the next attempt.
         retry_in: u32,
     },
@@ -202,6 +205,14 @@ pub enum AskAction {
     /// Let every tunnel this site may change run through WireGuard
     /// (`true`) or in the clear, in the draft.
     EncryptAll(bool),
+    /// Take a site added by hand online with the identity its box offers
+    /// (at once, see `App::confirm_identity`).
+    ConfirmIdentity {
+        /// The site (its placeholder).
+        site: SiteId,
+        /// The identity.
+        key: SiteId,
+    },
     /// Remove everything wanderlan set up on this site.
     Reset,
     /// Roll the pending change back now.

@@ -49,35 +49,68 @@ once more before every start in case that could not run):
   240.0.0.0/5, derived from its identity: a reserved range no LAN,
   provider or CGNAT uses, which never leaves the box but encrypted) and a
   route (/32, `proto static`) to the inner address of every encrypted
-  peer. Its private key is derived from the identity; each peer has the
-  public key from its probes, the preshared key of the pair and its inner
-  address as allowed IP (/32). A server or a client has the address and WireGuard
-  port of its server as endpoint (a client with a keepalive every 25 s),
-  as do servers among each other; a server has none for its clients and
-  takes the address their packets come from. WireGuard also follows a
-  server whose packets come from elsewhere (a NAT in front of it that
-  gives them another source port): the endpoint is left there while the
-  session lives, and set again at once where another one is wanted, or
-  once there was no handshake for three minutes. (A server that moves its
-  ports says so a moment before it moves: what it still sent from the old
-  one draws the endpoint back there. So it is set once more three seconds
-  later, where it is the one it was before.) A peer whose probes say
-  it restarted is set anew at once (no wait for the next handshake), and
-  again every second for 10 s, where no handshake followed: the peer
-  learns this site's key from the same probe whose answer tells of its new
-  run, so the first handshake may come before it put this site into its
-  device, and WireGuard itself would try again only 5 s later. (Where the
-  round trip is more than half a second, twice that apart: set anew, the
-  peer drops the answer on its way.) A device of the run before is taken
-  over as it is, its sessions kept. A rule in
-  the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
-  tunnel port + 2 that did not come in at the device or, with
+  peer, added only where the box has no route to that address through
+  another interface (it replaces only one of its own). Only root sends to
+  the inner addresses (240.0.0.0/4, the box's own and the limited
+  broadcast 255.255.255.255 excepted) and binds a port of wanderlan:
+  cgroup programs on the connect, sendmsg and bind calls keep other users
+  of the box from the tunnels, as from the peers of
+  plain tunnels at their tunnel port. Where the kernel cannot run them
+  (no cgroup v2, a kernel without the programs), nothing keeps other users
+  of the box from the tunnels, and `wanderlan status` warns. The programs
+  see the destination a program names, not the tunnel packets: what a
+  program sends to another site from an [address of the box in a
+  VLAN](box-interfaces.md) passes, whoever runs it. The chains `wl-forward`
+  and `wl-local` of the nftables
+  table `ip wanderlan` drop what the box would forward into a WireGuard
+  device (comment `wl forward`), and what it sends to an inner address
+  with IP options (`wl options`: a source route would take it past the
+  programs). The chain `wl-input` takes
+  at the inner port only what comes out of a WireGuard device of the
+  network to the box's inner address from the
+  inner address of a peer with the VNI of the tunnel to that peer (comment
+  `wl senders 51824`, which also exempts it from connection
+  tracking) and drops all else to the box (`wl others`): a VXLAN socket
+  tells its tunnels apart by the VNI alone, and a peer could otherwise
+  send into the tunnel to another peer. A packet in fragments needs the whole
+  VXLAN header in the first of them. Where nftables refuses that rule
+  (it reads the VNI as raw payload), the other chains go in all the same
+  and the reconcile reports the error. Its private key is derived from the
+  identity; each peer has the public key from its probes, the preshared
+  key of the pair and its inner address as allowed IP (/32). A server or a
+  client has the address and WireGuard port of its server as endpoint (a
+  client with a keepalive every 25 s), as do servers among each other; a
+  server has none for its clients and takes the address their packets come
+  from. WireGuard also follows a server whose packets come from elsewhere
+  (a NAT in front of it that gives them another source port): the endpoint
+  is left there while the session lives, and set again at once where
+  another one is wanted, or once there was no handshake for three minutes.
+  (A server that moves its ports says so a moment before it moves: what it
+  still sent from the old one draws the endpoint back there. So it is set
+  once more three seconds later, where it is the one it was before.) A
+  peer whose probes say it restarted is set anew at once (no wait for the
+  next handshake), and again every second for 10 s, where no handshake
+  followed: the peer learns this site's key from the same probe whose
+  answer tells of its new run, so the first handshake may come before it
+  put this site into its device, and WireGuard itself would try again only
+  5 s later. (Where the round trip is more than half a second, twice that
+  apart: set anew, the peer drops the answer on its way.) A device of the
+  run before is taken over as it is, its sessions kept. A rule in the
+  chain `pre` of the nftables table `ip wanderlan` drops UDP to the tunnel
+  port + 2 that did not come in at the device or, with
   [lanes](#wireguard-lanes), at one of its lane devices that takes in what
   it decrypts (comment `wl guard 51824 wlgx`, `wl guard 51824
   wlgx,wlgx1,wlgx2`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
   off (`ipv6.disable=1`, or `disable_ipv6` and a read-only /proc/sys)
-  runs it. Two peers with one inner address (by chance): the tunnel to
-  the second stays down and says so;
+  runs it. Two peers with one inner address, one VNI or one WireGuard
+  key, or a peer with those of this box (by chance, or an identity chosen
+  for it): neither tunnel is built, and the status says so as CRITICAL
+  (`collisions`). Between the networks of a box the inner addresses of the
+  network added first stay its own: a later one loses the tunnels to them.
+  A server refuses a join, a site added with `--identity` and a confirmed
+  identity whose inner address a site has or whose tunnel to it would get
+  the VNI of another of its tunnels; a peer that announces the WireGuard
+  key of another peer or of this box gets no tunnel;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
@@ -285,7 +318,9 @@ What it does is constants in
   daemon builds the test: a frame of the device (its MAC and address) to
   the destination, to the MAC of its gateway (which the program of the
   trunk port writes into the map `wl_bo_gw` where it sends a frame of such
-  a VLAN to the router), tagged with the VLAN, with the TTL of the way,
+  a VLAN to the router; a device has two places there, and another
+  gateway takes the place of one only once the device has not sent
+  through it for 30 seconds), tagged with the VLAN, with the TTL of the way,
   without payload, and sends it into the tunnel to the server (marked
   `0x57480001`: the lane relay leaves it alone). The egress programs of the
   trunk ports catch the answer before it reaches the device (the map
@@ -298,17 +333,19 @@ What it does is constants in
   too, and tested, and the block goes where the firewall lets it out now.
   Before no answer counts as a refusal, the daemon asks the server over the
   control port whether it is there, and looks whether anything came from it
-  through the WireGuard device yet. And in fast mode only tests count that
-  began 15 s after something did or later (`SETTLE`), and again after the
-  server was silent: a server that did not start anew itself spreads its
-  packets over the [WireGuard lanes](#wireguard-lanes) of the run before for
-  up to 10 s, until the box that did has them again, and an answer on such a
-  lane is lost. A TCP connection whose first packet here
+  through the WireGuard device yet. And only tests count that began 15 s
+  after something did or later (`SETTLE`), and again after the server was
+  away (it did not answer, and three of the control probes in a row got lost:
+  one question lost on a full line is not enough): a server that did not
+  start anew itself spreads its packets over the
+  [WireGuard lanes](#wireguard-lanes) of the run before for up to 10 s, until
+  the box that did has them again, and an answer on such a lane is lost. A
+  TCP connection whose first packet here
   is no SYN began in the tunnel: where its test gets no answer, the firewall
   may know it, and only this connection goes into a set of its own (`reset`)
   for a minute, by its addresses and ports; its next packet gets a TCP
   reset. A table that is gone (a `nft flush
-  ruleset`) is written again within half a minute. The maps are the
+  ruleset`) is [written again at once](#nftables-watch). The maps are the
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;
@@ -320,8 +357,9 @@ What it does is constants in
   mark `0x574a…` ("held"). To a target in the set `allow` it passes, to one
   in `block` it is refused; any other goes into a queue of the kernel
   (NFQUEUE 22344), which keeps the packet whole and gives the daemon its
-  headers. The daemon sends the test as above and answers the queue: the
-  packet runs through the same chain once more, with a mark that lets it
+  headers. The daemon sends the test as above and answers the queue. In the
+  15 s after the tunnel carried first, no answer refuses only what waits;
+  nothing is remembered. The packet runs through the same chain once more, with a mark that lets it
   through (the connection gets the mark of the breakout there) or has it
   refused (a TCP reset or an ICMP message). Datagrams that waited behind the
   first one of their connection keep its port at the uplink
@@ -349,11 +387,38 @@ What it does is constants in
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
-  guard in `ip wanderlan`; each table, and each of its chains `pre` and
-  `out`, only while it has rules: a base chain hooks every packet, even
-  an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
-  `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
-  next reconcile, after the programs that do it now are in place;
+  guard in `ip wanderlan`; each table, and each of its chains, only while it
+  has rules). A base chain costs every packet of the box a call, even an
+  empty one, so there is one at each hook: `pre` (prerouting), `out`
+  (output) and `wl-forward`, and none at input, as `pre` sees what comes to
+  the box too; only the fragments have one of
+  their own before connection tracking (`wl-fragments`). Its first rules
+  (comments `wl way …`) lead a packet to the chain for its kind: `wl-local`
+  (IP options, or to the box itself), `wl-input` (the inner port),
+  `wl-pmtu` (ICMP to the box, over IPv6 also to a multicast or anycast
+  address) and those of the lane relay, `wl-relay-pre`
+  and `wl-relay-out` (TCP). WireGuard's own packets match
+  none of them and meet one rule for all its ports. With plain tunnels, a rule
+  in the chain `wl-local` drops what the box sends to itself at their
+  tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
+  packet to that port. The rule `wl peers` in `wl-forward`
+  drops what the box forwards or masquerades to a plain tunnel's peer at
+  its tunnel port, and over IPv4 `wl peer options` in `wl-local` what it
+  sends there with IP options. What 1.1.x had there besides (the rules
+  `wl learn` with their sets `ep-<tunnel>` and gates, `wl fixed` for the
+  source port) goes with the next reconcile, after the programs that do it
+  now are in place;
+* <a id="nftables-watch"></a>a watch over all its nftables tables (`ip`
+  and `ip6 wanderlan`, `inet wanderlan-breakout`, `wanderlan-upnp`,
+  `wanderlan-fwcheck` and `wanderlan-strict`, and those of the box
+  interfaces, `wanderlan-box`): the kernel tells of every change of
+  nftables, and where another program empties or deletes one of them (`nft
+  flush ruleset`, `nft delete table`, a restart of `nftables.service`) or
+  empties one of their chains, the rules come back at once, not with the
+  next look half a minute later. A program that does so all the time is not
+  raced: after six looks, 0.25 s apart at least, there is one every 5 s,
+  and the status names the program. One that does so every 5 s or less
+  often is answered at once each time;
 * with `shape` on an encrypted tunnel (see [The send
   limit](performance.md#the-send-limit)): a block at the end of the program
   on the way out of the network's WireGuard device and of each of its lane
@@ -494,7 +559,14 @@ the version of wanderlan it runs (the status shows it per neighbour and
 warns where one runs another version). An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
-is asked there and answers its server from there.
+is asked there and answers its server from there. A copy of a request may
+come from anywhere: a server challenges a client at once where its
+requests come from, with a probe no larger than the request (at most once
+a second per address, and four times a second per client at addresses
+that do not vouch for it; the endpoint WireGuard learned for it and the
+source of its last channel do), and tests its tunnel only where it
+answered. Once a neighbour answered a probe, only the requests of the run
+of its daemon that answered count (its answers carry a tag of the run).
 
 A neighbour whose identity a site does not know yet (a site written by
 hand with its name, until the sites have exchanged their claims; one that
@@ -514,7 +586,20 @@ of a neighbour, it sends it requests with a tag only; a request with a
 tag of a neighbour whose identity the receiver does not know yet is
 answered with the keys of the identity it claims, and of it too only what
 it announces counts (anyone may send one from the neighbour's address,
-with a key of its own).
+with a key of its own). The keys of a new claimed identity cost curve
+math: a site derives them at most 8 times a second per network of the
+source (an IPv4 /24, an IPv6 /64) and 64 times in all, and keeps those of
+the last 64. A site answers what proves nothing of its source (a hello, a
+request that does not open, a copy of one, a request of a neighbour whose
+identity it does not know, anything at a former control port) at most 4
+times a second per network of the source (an IPv4 /24, an IPv6 /64 and
+/48) and 256 times in all: no box gets a flood of answers to what others
+sent in its name. The identity that answered a hello of the site at the
+address of such a neighbour (it got the hello there) is not limited: its
+keys are always derived and its requests answered, so others who claim
+identities from that address do not keep it out. At a former control
+port only hellos count against the limit; a request that opens with the
+key of a neighbour is answered.
 
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and
@@ -548,22 +633,26 @@ fingerprint of the configuration.
 Older versions (`WLP1` to `WLP3`) do not read them, and a site of this
 version answers none of theirs: it reads only the version a `WLP3` probe
 names, for the status and the log ("… runs wanderlan 1.1.N, which sends
-its control traffic in the clear …"). A request counts only if it is
-newer than every one of the same run of the peer before it (nonce and
-sequence number), so a copy sent again changes nothing; after a change of
-the control port the old socket answers on and sends the peer a request
-with the new ports, until every neighbour uses them (over a restart of
-the daemon too: a neighbour that is off finds the site there when it comes
-back). Where the site needs the old port for its tunnels now, it tells the
-clients the new ports from there and closes it at once. A server never
-contacts a client first, so a client looks for a server that did not
-answer two probes in a row: it also asks (with every probe for a minute,
-then with every sixth) at the control port of the server's entry in its
-own network and at the last eight where it knew the server (it keeps them
-over a restart), where a server is that took a change back, and at the
-ports (up to six below) from which a site needs the one it was at for its
-tunnels, where a server is that moved while the client was off. Where the
-server is, it answers with a request of its own, with the ports it uses.
+its control traffic in the clear …"). Anyone may send such a probe from
+the address of a neighbour: while the probes of version 4 of a neighbour
+count (one counted within the last minute), those of an older version say
+nothing of it, and one that names no version is only logged. A request
+counts only if it is newer than every one of the same run of the peer
+before it (nonce and sequence number), so a copy sent again changes
+nothing; after a change of the control port the old socket answers on and
+sends the peer a request with the new ports, until every neighbour uses
+them (over a restart of the daemon too: a neighbour that is off finds the
+site there when it comes back). Where the site needs the old port for its
+tunnels now, it tells the clients the new ports from there and closes it
+at once. A server never contacts a client first, so a client looks for a
+server that did not answer two probes in a row: it also asks (with every
+probe for a minute, then with every sixth) at the control port of the
+server's entry in its own network and at the last eight where it knew the
+server (it keeps them over a restart), where a server is that took a
+change back, and at the ports (up to six below) from which a site needs
+the one it was at for its tunnels, where a server is that moved while the
+client was off. Where the server is, it answers with a request of its own,
+with the ports it uses.
 
 ## Synchronisation
 
@@ -581,14 +670,18 @@ channel encrypted between the two identities (Noise XX: `WLC1`, then the
 handshake; the identity a peer names must be the key it holds), with an
 authenticated exchange (`SYNC`): a site gives it to a neighbour whose
 identity it knows, which proves it holds its key. A site that does not
-know the identity of the neighbour yet (one written by hand with its name)
-takes the one the neighbour answers with; and a neighbour that a site
-knows only by its name gets what it may see from that site when it asks
-from its address, with the identity it claims (a key that no site of the
-network has, which it proves; the address is all such a site is known
-by). So two sites that know each other only by their names (the start of
-a network written by hand) exchange their claims; there is no
-unauthenticated request any more. Only a client sends its network to its
+know the identity of the neighbour yet (one added or written by hand with
+its name) learns the one the neighbour proves, and takes its network only
+where a user confirmed that identity (`wanderlan online <site> --identity
+<key>`); otherwise it only shows it (the log, the status) and asks again
+after a while. A neighbour that a site knows only by its name gets what it
+may see from that site when it asks from its address, with the identity
+it claims (a key that no site of the network has, which it proves; the
+address is all such a site is known by). So a network written by hand
+names the sites with the identities of their boxes (`[site."<key>"]`,
+which `wanderlan status` shows on each box before it is configured), or
+each site confirms those of its neighbours; there is no unauthenticated
+request any more. Only a client sends its network to its
 server (a client known only by its name sends nothing). Each
 neighbour is told the version it should have: servers and the uplink the
 whole configuration of this site, a client only its own part. A site that sees a newer version fetches it over
@@ -600,6 +693,16 @@ received this way are confirmed automatically as soon as a neighbour answers
 with them in effect. A newer revision with the same content (a change
 elsewhere in the network that does not concern this site) is taken over
 without applying anything.
+
+A site serves 64 connections at its control port at once (with the former
+ports): 8 from one source (an IPv4 address, an IPv6 /64), 32 from one IPv6
+/48, and the last 16 only for connections from the address of a known
+peer. Until it named its request in the channel (or sent the first message
+of a join), a connection has 5 s; a site closes one beyond the limits at
+once and logs that once a minute at most. A site that finds the
+connection closed at once says so ("… closed the connection at once (busy
+or a firewall)"), or that the peer runs an older wanderlan where its
+probes say so.
 
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
@@ -615,9 +718,11 @@ over IPv4 and IPv6 alike. Only the first two characters of the code go
 in the clear (they choose the invitation); the exchange runs over the
 whole code, so only a box with the code gets through the handshake, and
 a wrong code counts like one typed wrong ("… did not accept the
-invitation code: wrong, expired or already used"). An inviting site of
-an older version closes the connection ("… runs an older wanderlan that
-does not join encrypted (join protocol 5); update it first"); an
+invitation code: wrong, expired or already used"). An inviting site that
+closes the connection at once is busy or behind a firewall ("… closed the
+connection at once (busy or a firewall)"), or, where the probes of the
+joining box say so, runs an older wanderlan ("… runs an older wanderlan
+that does not join encrypted (join protocol 5); update it first"); an
 inviting site refuses a joining box of an older version (it asks in the
 clear) and an identity of the joining box that is no key (the
 placeholder of a site named by hand, a point of small order).
@@ -690,9 +795,11 @@ most 10,000 VLAN mappings, tunnel limits, encrypted tunnels and port
 forwards together: a larger one is refused before anything is done with
 it, so that no site can keep another one busy with it. (1 MiB, the most
 the sites send each other, has room for some 600 sites with their
-signatures.) A join or a change that would make the network larger is
-refused too. A site whose own network is larger already goes on with it,
-and takes one as large.
+signatures.) A network text that nests tables, keys and arrays deeper than
+32 levels is refused before it is read (the files of wanderlan take five).
+A join or a change that would make the network larger is refused too. A
+site whose own network is larger already goes on with it, and takes one as
+large.
 
 A change that is based on an outdated revision of this site is refused
 ("reload it and try again"). One made while a peer has a newer network
@@ -700,7 +807,12 @@ that this site has not fetched yet waits for it: the daemon fetches it at
 once, and once it is confirmed here the change goes onto it, part by part,
 and is applied (the command waits up to 15 s). It is refused where both
 changed the same part, or where the newer network does not come in time
-("try again in a moment"). Changes made at two servers at the same time
+("try again in a moment"). It waits only for a network that this site
+fetches: not for another network that a client with a key announces (the
+client sends its changes itself, and they go onto the network here), one
+refused here, one too far ahead, or one that a server announced and a
+fetch did not bring; the log tells of such a peer once an hour at most.
+Changes made at two servers at the same time
 (neither knew the other's yet) are put together: every network carries the
 fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);
@@ -780,7 +892,35 @@ last value and is made again after 30 s. A path that takes less than the
 box sends (the size above the result left the box and was lost on the
 way) is measured again after 30 s, then at twice the pause each time up
 to `mtu_probe_interval`, so that a value lowered by losses that were not
-the path's comes back up. TCP SYNs (and SYN-ACKs)
+the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
+"packet too big") to the box that reports more than 80 bytes below the
+narrowest path the probes measured (at least 553 bytes, over IPv6 1281,
+never above the path itself; 1280 before a measurement, and with a fixed
+`mss` at most that) is dropped in the chain `wl-pmtu` (comments `wl pmtu
+<floor> ports`, `wl pmtu <floor> other` and `wl pmtu <floor> peers`; a new
+floor writes this chain
+alone, in a transaction of its own; one that comes in fragments is dropped
+whatever it says, `wl pmtu <floor> fragments`) where it quotes a UDP packet
+from a port of wanderlan (control, tunnel, WireGuard, lanes), a ping of
+the box, UDP behind IP options or extension headers, or any packet to the
+address of a peer:
+the kernel keeps the path MTU per destination, whatever the packet was,
+and such a message from
+anywhere would lower it towards a peer for ten minutes. (So `ping -M do`
+on the box gets no answer instead of the size where a path takes less than
+the floor.) The chain also sees the messages about masqueraded connections,
+of devices behind a local breakout and of containers, since the kernel
+translates them back only later: of those too it drops the ones in
+fragments and the ones below the floor that quote any of these packets, the
+others reach the device. What the kernel keeps for a route does not lower
+the floor.
+It moves
+only by 8 bytes or more. Where the rules drop one, the daemon measures
+the paths again (at most once in 5 minutes): a path that really got
+narrower is found that way. Messages about other tunnels of the box
+(IPsec, GRE, 6in4), about TCP and about other UDP ports pass where those
+go to other addresses than the peers'. TCP SYNs
+(and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
@@ -1887,8 +2027,33 @@ their MACs and VLAN and hands them to the tunnel's way in); the server's
 answers to the device go into B's relay (B1 of B's tunnel). B tries for
 10 s (a lost SYN is sent again after 1, 3 and 7 s) and answers A with a
 status of 8 bytes before any byte of the server: OK, or refused,
-unreachable, timeout, busy or policy, on which A resets the device's
-connection.
+unreachable, timeout, busy, policy or another MAC (next), on which A resets
+the device's connection.
+
+**The server has to mean this device.** The relay gives a device nothing
+it would not get without it. Until the connection to the server is open, B1
+of B's tunnel takes an answer of the server only where it goes to the MAC
+the device's SYN came from. An answer to another MAC goes into the tunnel
+as without the relay, to whoever has the address there, B refuses the
+split, and A resets the device's connection. So a device that uses the
+address of another one opens no connection through the relay, as long as
+the server knows the right MAC of that address. This also meets devices
+that do nothing wrong but send from another MAC than they are answered at:
+a router with a shared address (VRRP, CARP, HSRP) whose frames carry the MAC
+of its port, a network with one gateway out and another one back, or a host
+with several ports that sends from one and receives at another (load
+balancing without LACP, as `balance-alb`). After the first refusal A
+therefore leaves the new connections of that MAC in that VLAN alone for 24
+hours: they work and pass unsplit, at the speed of one lane. The status
+names it (`the plain way for 02:00:5e:00:53:01 in VLAN 10 …`), and the log
+says which server answered it. A restart of the daemon forgets it: the next
+such connection is reset once again. Where such a device needs the speed of all
+lanes and every device of its VLAN is trusted, `relay_mac_check = "off"` at
+the site of the servers (`wanderlan settings relay-mac-check off`) takes
+every answer; restart the daemon at the device's site then, so that it
+forgets the refusal. An open connection is not looked at any more, so one that moves to another MAC goes on, and it costs its packets
+nothing. A MAC that moves to another port or site, and VLANs with another
+number at the other site, are no matter here.
 
 **IPv6.** A device's connection of IPv6 is split the same way, with
 maps of its own in the kernel (those of IPv4 are as before). The legs
@@ -1915,7 +2080,12 @@ host that does not answer after 10 s), and the ICMP of the server's side
 does not come back (a smaller MTU there, or an unreachable host, shows
 as a timeout). A peer that refuses three splits in a row (busy, policy,
 no reply: not the server's answers) gets no new splits for 30 s; the
-devices' connections pass unsplit meanwhile.
+devices' connections pass unsplit meanwhile. So do new connections while
+as many are split with the peer as one of the two boxes allows
+(`relay_share`; from 1.5.2 on each tells the other its number in the
+answer to the hello). Those a box accepted just before are still split:
+it takes a quarter of the number beyond it, 64 at least, with the warm
+legs, and resets the legs that come beyond these.
 
 **The payload stays in the kernel.** Each split joins its two sockets
 with `splice(2)` through a pipe (1 MiB), both ways, each pipe taken while
@@ -1960,7 +2130,7 @@ kernel joins those of the lane server: subflow `n` has the port of its
 number at one end. (The endpoints are as many as a leg of this box can
 have, and stay until the box is no longer a lane server and no
 leg has a join there. A client with no such joins has no endpoints. The kernel announces them one after the other, 51825 first, so
-a leg with fewer subflows has its own at once. The chain `relay-out`
+a leg with fewer subflows has its own at once. The chain `wl-relay-out`
 keeps from each peer what it has no
 use for: the announcements of endpoints above the subflows of its leg, all
 of them where this box is the lane client, and refuses joins above that
@@ -2001,7 +2171,7 @@ kept that MTU for ten minutes for everything to the peer's address in
 WireGuard. Each
 box takes the TCP timestamps out of the SYNs that come to its leg ports
 through WireGuard (`reset tcp option timestamp`, comment `wl relay ts` in
-the chain `relay-pre`) and answers without them, so the legs run without
+the chain `wl-relay-pre`) and answers without them, so the legs run without
 them, whichever version opened them: 12 bytes more payload in every
 segment. What they guard against, an old segment arriving after the
 sequence numbers wrapped, cannot get through WireGuard's replay window,
@@ -2474,7 +2644,9 @@ relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
 both ends reset the tunnel's splits, and its new connections pass
 unsplit. A box splits toward a peer only while the peer
 answered a hello with OK, the relay's blocks are
-in the programs of the tunnel both ways, a warm leg is there, and the
+in the programs of the tunnel both ways, a warm leg is there, fewer
+connections are split with the peer than `relay_share` allows here and
+there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.
 
@@ -2499,10 +2671,13 @@ in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
 **What it changes on the box**, while a network has tunnels with lanes:
-the MPTCP path manager's three signal endpoints (only while the box is
-the lane server of a peer), which it announces on every MPTCP connection
-of the box, those of other programs too; its limits, raised to 6 subflows and 3 accepted announcements per connection
-(never lowered); `net.mptcp.add_addr_timeout` at 1 s;
+the MPTCP path manager's signal endpoints, one for each subflow but the
+first that a leg of this box can have: seven, or fifteen from Linux 7.2 on
+(only while the box is the lane server of a peer), which it announces on
+every MPTCP connection of the box, those of other programs too; its limits
+per connection, raised to 6 subflows and 3 accepted announcements with legs of
+four subflows, 8 and 7 with eight, 30 and 15 with sixteen (never lowered);
+`net.mptcp.add_addr_timeout` at 1 s;
 `net.mptcp.blackhole_timeout` at 0 (the detection of MPTCP blackholes
 off, for the box's other programs too: one that dials MPTCP over a path
 that really drops it waits about 3 s for each connection, which then
@@ -2666,7 +2841,7 @@ the kernel may take the connection for plain TCP, and two mappings for
 one byte make it reset the subflow. Where a box lost its table, it
 answers with an ACK without the mark, and the peer sends whole packets.
 nftables drops what comes out of WireGuard in this format where
-no program restored it (the chain `relay-pre`).
+no program restored it (the chain `wl-relay-pre`).
 
 The kernel refuses one of the programs: the box does without all of them
 and tells its peers so. The packets of the tunnels themselves (VXLAN) and
@@ -2901,11 +3076,27 @@ the others stay put is most likely the same MAC address at two sites (a
 cloned VM, say): the guard only warns, in the log and in `wanderlan status`
 (once in 10 minutes per address). In a loop every address that sends a
 broadcast moves: if 3 addresses move 5 times each within 10 s, or all
-addresses together 1000 times, it shuts a port down: the
-tunnel; between trunk ports only the further one, never the main trunk
-port. It logs it with the command that takes the port up again and shows it
-in the TUI until `wanderlan unblock <site|port>` (`u` on the peer in the TUI;
-a blocked trunk port: `U`) or a confirmed change.
+addresses together 1000 times, it looks at the port it would shut down
+(the tunnel; between trunk ports only the further one, never the main
+trunk port). Only where at least 1000 broadcast and multicast frames come
+in there within a second (the program of every trunk port and tunnel
+counts them as they come in) does it shut the port down: a loop sends the
+broadcasts round as fast as its slowest link takes them, and addresses
+that move without such a storm (forged ones can) only give a warning. With
+too few of them it counts again every few seconds while the addresses
+move, as a loop that only begins grows. A `storm` limit also holds a loop
+down, so at a tunnel half the limit of the VLAN is enough where that is
+less than 1000: round the ring no direction carries more than the lowest
+limit of its boxes, so the box with the lowest one always gets that much
+back and shuts its port. [`loop_guard`](configuration.md) sets another
+number, or `off` for only the warning. A port it shut down comes up again
+on its own after a minute, after each further shutdown twice as long, up
+to an hour; a day without one starts at a minute again
+(`loop_guard_return` sets a fixed time, or `never`). While the loop is
+there the guard shuts it down again. It logs it with the command that takes the port up
+again at once and shows it in the TUI ("vx-lab, again in 4m (3rd)") until
+then, `wanderlan unblock <site|port>` (`u` on the peer in the TUI; a
+blocked trunk port: `U`) or a confirmed change.
 
 ## Operation
 

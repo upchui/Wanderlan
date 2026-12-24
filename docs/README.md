@@ -24,3 +24,4 @@ details.
 | [Project decisions](design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](development.md) | Building and testing in Docker, the benchmarks and the crates. |
 | [Releases](releases.md) | How every green push to `main` becomes a version in the APT repository, tagged releases and the signing key. |
+| [Security](../SECURITY.md) | How to report a vulnerability in private, and which versions get fixes. |

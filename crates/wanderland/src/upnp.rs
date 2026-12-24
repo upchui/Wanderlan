@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 use wanderlan_core::api::{UpnpDevice, UpnpStatus};
 use wanderlan_core::breakout::mac_text;
@@ -42,6 +42,9 @@ use crate::sockopt;
 
 /// HTTP connections of one gateway at once (more are closed).
 const HTTP_CONNECTIONS: usize = 16;
+/// HTTP connections of one device at once, all its addresses together
+/// (more are told to come back: one device cannot keep the others out).
+const HTTP_PER_DEVICE: usize = 4;
 /// How long one HTTP request may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a device with ports may not answer ARP before they go.
@@ -53,6 +56,10 @@ pub const GONE_ENV: &str = "WANDERLAND_UPNP_GONE_SECS";
 const LOCATIONS: usize = 4;
 /// How long the answers of an ARP check are waited for.
 const ARP_WAIT: Duration = Duration::from_secs(2);
+/// How often a gateway reports what its devices changed at most: a device
+/// that asks without end has the rules written no more often (what it
+/// changes meanwhile goes with the next report).
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 fn gone_after() -> u64 {
     std::env::var(GONE_ENV)
@@ -415,6 +422,8 @@ struct State {
     at_router: Option<(String, Ipv4Addr)>,
     /// Why the router in front refused one, by port.
     refused: BTreeMap<(Proto, u16), String>,
+    /// Why NAT-PMP does not listen, where it is on.
+    natpmp_down: Option<String>,
     /// The devices with ports.
     devices: BTreeMap<Ipv4Addr, Device>,
     /// What went by itself since the last report (for the log).
@@ -638,28 +647,57 @@ fn publish(claims: &mut BTreeMap<(String, u64), (String, Ports)>, state: &State,
 struct Sockets {
     ssdp: Arc<UdpSocket>,
     http: TcpListener,
-    /// NAT-PMP, and the tap that sees who sends its requests.
-    natpmp: Option<(UdpSocket, Tap)>,
+    /// NAT-PMP, and the tap that sees who sends its requests; an error
+    /// where it cannot listen (UPnP runs all the same), `None` where it is
+    /// off.
+    natpmp: Option<std::io::Result<(UdpSocket, Tap)>>,
 }
 
 fn open(target: &Target) -> std::io::Result<Sockets> {
-    let mark = Some(target.mark);
-    let ssdp = sockopt::bound_socket(false, upnp::SSDP_PORT, &target.router, mark)?;
+    // (No mark: none set.)
+    let mark = (target.mark != 0).then_some(target.mark);
+    // SSDP shares its port with the other services of the box that listen
+    // to the group.
+    let ssdp = sockopt::bound_socket(false, upnp::SSDP_PORT, &target.router, mark, true)?;
     sockopt::join_group(&ssdp, upnp::SSDP_GROUP, sockopt::ifindex(&target.router))?;
-    let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark)?;
-    let natpmp = if target.natpmp {
-        // The tap first: it sees every request the socket gets.
-        let tap = Tap::open_natpmp(&target.router)?;
-        let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark)?;
-        Some((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
-    } else {
-        None
-    };
+    let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark, true)?;
     Ok(Sockets {
         ssdp: Arc::new(UdpSocket::from_std(std::net::UdpSocket::from(ssdp))?),
         http: TcpListener::from_std(std::net::TcpListener::from(http))?,
-        natpmp,
+        natpmp: target.natpmp.then(|| open_natpmp(target)),
     })
+}
+
+/// The socket of NAT-PMP at the router end of `target`, and the tap that
+/// sees who sends its requests.
+fn open_natpmp(target: &Target) -> std::io::Result<(UdpSocket, Tap)> {
+    // The tap first: it sees every request the socket gets.
+    let tap = Tap::open_natpmp(&target.router)?;
+    // Its port alone: no socket of another program gets the requests of
+    // the devices, or answers them.
+    let mark = (target.mark != 0).then_some(target.mark);
+    let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark, false)?;
+    Ok((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
+}
+
+/// Notes why NAT-PMP does not listen (`None`: it does, or it is off): in
+/// the status, and in the log where that is new.
+fn natpmp_down(state: &Mutex<State>, why: Option<String>) {
+    let mut s = lock(state);
+    if let Some(why) = &why
+        && s.natpmp_down.as_ref() != Some(why)
+    {
+        s.notes.push(why.clone());
+    }
+    s.natpmp_down = why;
+}
+
+/// Why NAT-PMP cannot listen at the router end of `target`.
+fn natpmp_why(target: &Target, e: &std::io::Error) -> String {
+    format!(
+        "NAT-PMP cannot listen at {} ({e}); UPnP answers all the same",
+        target.router
+    )
 }
 
 /// Tells the controller the mappings, the state, and what went by itself.
@@ -669,6 +707,9 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
         let mut upstream = s.upstream.clone();
         for (port, why) in &s.refused {
             upstream.push_str(&format!("; {} {}: {why}", port.0.upper(), port.1));
+        }
+        if let Some(why) = &s.natpmp_down {
+            upstream.push_str(&format!("; {why}"));
         }
         let devices = s
             .devices
@@ -702,6 +743,30 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
         .await;
 }
 
+/// When a gateway reports what its devices changed ([`REPORT_EVERY`]).
+#[derive(Debug, Default)]
+struct Pace {
+    /// The last report.
+    last: Option<Instant>,
+    /// The next one, where changes wait for it.
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// A change at `now`: reported at once after a quiet
+    /// [`REPORT_EVERY`], else that long after the last report.
+    fn changed(&mut self, now: Instant) {
+        let next = self.last.map_or(now, |last| (last + REPORT_EVERY).max(now));
+        self.due.get_or_insert(next);
+    }
+
+    /// Reported at `now`.
+    fn reported(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.due = None;
+    }
+}
+
 /// What the servers of a gateway share.
 #[derive(Clone)]
 struct Shared {
@@ -711,19 +776,44 @@ struct Shared {
     claims: Claims,
     changed: mpsc::Sender<()>,
     started: Instant,
+    /// Set once the gateway ends ([`Stopped`]).
+    stopped: Arc<AtomicBool>,
+}
+
+/// Marks its gateway stopped once it ends, also by an abort or a panic: a
+/// request still under way changes nothing then ([`Shared::with_table`]),
+/// as the ports of the gateway went with it.
+struct Stopped(Arc<AtomicBool>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Shared {
     /// Runs `f` on the table with the context of `requester`, then notes
     /// the ports given out; a change is announced. Check and claim under
     /// one lock of the ports of all gateways. The device that asks is
-    /// there.
-    fn with_table<R>(&self, requester: Ipv4Addr, f: impl FnOnce(&mut Context<'_>) -> R) -> R {
+    /// there where its request came from its MAC address (`checked`): the
+    /// sender address of any other is only a claim, and a request over UPnP
+    /// may come from a host that took the device's address (the device
+    /// check asks it). `None` once the gateway stopped.
+    fn with_table<R>(
+        &self,
+        requester: Ipv4Addr,
+        checked: bool,
+        f: impl FnOnce(&mut Context<'_>) -> R,
+    ) -> Option<R> {
         let listening = listening_recent();
         let now = now();
         let (result, change) = {
             let mut claims = lock(&self.claims);
             let mut guard = lock(&self.state);
+            // (The gateway clears its table under this lock as it ends.)
+            if self.stopped.load(Ordering::Relaxed) {
+                return None;
+            }
             let s = &mut *guard;
             let reserved = reserved_for(&claims, s, &self.router, &listening);
             let before = s.table.mappings.clone();
@@ -738,17 +828,18 @@ impl Shared {
             };
             let result = f(&mut ctx);
             s.tidy(now);
-            if let Some(d) = s.devices.get_mut(&requester) {
+            let change = s.table.mappings != before;
+            if checked && let Some(d) = s.devices.get_mut(&requester) {
                 d.seen = now;
                 d.missing_since = None;
             }
             publish(&mut claims, s, &self.router);
-            (result, s.table.mappings != before)
+            (result, change)
         };
         if change {
             let _ = self.changed.try_send(());
         }
-        result
+        Some(result)
     }
 }
 
@@ -935,7 +1026,9 @@ async fn gateway(
         claims: claims.clone(),
         changed: changed_tx,
         started,
+        stopped: Arc::default(),
     };
+    let stopped = Stopped(shared.stopped.clone());
     // A device is asked a few times before its time is up.
     let every = (gone_after() / 4).clamp(5, 60);
     // Its sockets, anew when its router end was created anew (they are
@@ -980,18 +1073,26 @@ async fn gateway(
         let ssdp = sockets.ssdp.clone();
         let mut tasks = vec![
             tokio::spawn(answer_searches(sockets.ssdp.clone(), base.clone())),
-            tokio::spawn(serve_http(sockets.http, shared.clone())),
+            tokio::spawn(serve_http(sockets.http, shared.clone(), net.clone(), index)),
         ];
-        if let Some((socket, tap)) = sockets.natpmp {
-            tasks.push(tokio::spawn(serve_natpmp(
-                socket,
-                tap,
-                shared.clone(),
-                net.clone(),
-                index,
-            )));
+        // NAT-PMP where it can listen (else tried again every 30 s).
+        let mut natpmp_runs = false;
+        match sockets.natpmp {
+            Some(Ok((socket, tap))) => {
+                tasks.push(tokio::spawn(serve_natpmp(
+                    socket,
+                    tap,
+                    shared.clone(),
+                    net.clone(),
+                    index,
+                )));
+                natpmp_runs = true;
+                natpmp_down(&state, None);
+            }
+            Some(Err(e)) => natpmp_down(&state, Some(natpmp_why(&target, &e))),
+            None => natpmp_down(&state, None),
         }
-        let tasks = Tasks(tasks);
+        let mut tasks = Tasks(tasks);
         outward(&target, &state).await;
         notify(&ssdp, &base, true).await;
         report(&inputs, &target, &state).await;
@@ -1003,6 +1104,7 @@ async fn gateway(
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_notify = Instant::now();
         let mut last_outward = Instant::now();
+        let mut pace = Pace::default();
         loop {
             tokio::select! {
                 _ = stop.changed() => {
@@ -1040,6 +1142,12 @@ async fn gateway(
                 }
                 Some(()) = changed.recv() => {
                     while changed.try_recv().is_ok() {}
+                    pace.changed(Instant::now());
+                }
+                () = tokio::time::sleep_until(pace.due.unwrap_or_else(Instant::now).into()),
+                    if pace.due.is_some() =>
+                {
+                    pace.reported(Instant::now());
                     // The rules at once, the router in front after.
                     report(&inputs, &target, &state).await;
                     outward(&target, &state).await;
@@ -1067,6 +1175,23 @@ async fn gateway(
                         last_notify = Instant::now();
                         notify(&ssdp, &base, true).await;
                     }
+                    if target.natpmp && !natpmp_runs {
+                        match open_natpmp(&target) {
+                            Ok((socket, tap)) => {
+                                tasks.0.push(tokio::spawn(serve_natpmp(
+                                    socket,
+                                    tap,
+                                    shared.clone(),
+                                    net.clone(),
+                                    index,
+                                )));
+                                natpmp_runs = true;
+                                natpmp_down(&state, None);
+                            }
+                            Err(e) => natpmp_down(&state, Some(natpmp_why(&target, &e))),
+                        }
+                        report(&inputs, &target, &state).await;
+                    }
                     // The router end created anew: its sockets are dead.
                     if sockopt::ifindex(&target.router) != index {
                         tasks.stop().await;
@@ -1078,6 +1203,7 @@ async fn gateway(
     }
     {
         let mut s = lock(&state);
+        drop(stopped);
         s.table.mappings.clear();
         s.devices.clear();
     }
@@ -1120,11 +1246,17 @@ async fn answer_searches(socket: Arc<UdpSocket>, base: String) {
     }
 }
 
-/// The descriptions and the control of the gateway: a few connections at
-/// once, each for a few seconds.
-async fn serve_http(listener: TcpListener, shared: Shared) {
+/// The descriptions and the control of the gateway at the router end
+/// `index`: a few connections at once ([`HTTP_PER_DEVICE`] of one device),
+/// each for a few seconds.
+async fn serve_http(listener: TcpListener, shared: Shared, net: Option<Netlink>, index: u32) {
     let limit = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
+    let serving = Serving::default();
+    // The connections end with the server (and the server with its
+    // gateway): none is served for a gateway that is gone.
+    let mut connections = JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -1132,19 +1264,79 @@ async fn serve_http(listener: TcpListener, shared: Shared) {
         let SocketAddr::V4(peer) = peer else {
             continue;
         };
+        // More of one device: it is told to come back (the answer fits the
+        // buffer of a new connection). A device by the MAC address the box
+        // knows for the address (its addresses are one device), else by
+        // the address.
+        let who = known_mac(&shared.state, net.as_ref(), index, *peer.ip())
+            .await
+            .map_or(Who::Address(*peer.ip()), Who::Mac);
+        let Some(slot) = Slot::take(&serving, who) else {
+            let _ = stream.try_write(BUSY.as_bytes());
+            continue;
+        };
         // More at once: closed.
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };
         let shared = shared.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
+        connections.spawn(async move {
+            let _held = (permit, slot);
             let served =
                 tokio::time::timeout(HTTP_TIMEOUT, serve_one(stream, *peer.ip(), &shared)).await;
             if !matches!(served, Ok(Ok(()))) {
                 debug!("UPnP request of {peer} not answered");
             }
         });
+    }
+}
+
+/// The answer to a connection of a device that has [`HTTP_PER_DEVICE`].
+const BUSY: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nCONTENT-LENGTH: 0\r\nCONNECTION: close\r\n\r\n";
+
+/// A device with connections: by its MAC address, or where the box knows
+/// none, by its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    Mac([u8; 6]),
+    Address(Ipv4Addr),
+}
+
+/// The connections of each device served now.
+type Serving = Arc<Mutex<BTreeMap<Who, usize>>>;
+
+/// A connection of a device, counted while it is served.
+struct Slot {
+    serving: Serving,
+    device: Who,
+}
+
+impl Slot {
+    /// One of `device`; `None` where it has [`HTTP_PER_DEVICE`] already.
+    fn take(serving: &Serving, device: Who) -> Option<Self> {
+        let mut count = lock(serving);
+        let n = count.entry(device).or_default();
+        if *n >= HTTP_PER_DEVICE {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            serving: serving.clone(),
+            device,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut count = lock(&self.serving);
+        if let Some(n) = count.get_mut(&self.device) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                count.remove(&self.device);
+            }
+        }
     }
 }
 
@@ -1259,15 +1451,17 @@ async fn serve_one(
                 "500 Internal Server Error",
                 upnp::soap_fault(401, "Invalid Action"),
             ),
-            Some(call) => match shared.with_table(requester, |ctx| upnp::handle(&call, ctx)) {
-                Ok(values) => xml(
+            Some(call) => match shared.with_table(requester, false, |ctx| upnp::handle(&call, ctx))
+            {
+                Some(Ok(values)) => xml(
                     "200 OK",
                     upnp::soap_response(upnp::WANIP, &call.action, &values),
                 ),
-                Err(e) => {
+                Some(Err(e)) => {
                     let (code, text) = upnp::fault_of(&call, e);
                     xml("500 Internal Server Error", upnp::soap_fault(code, text))
                 }
+                None => BUSY.to_string(),
             },
         },
         // Events are not sent; a subscription is taken all the same.
@@ -1289,7 +1483,8 @@ async fn serve_one(
 /// from the device of its sender address ([`Sender`]): one of another
 /// device gets no answer, nor one while the box does not know the device
 /// yet (asked by ARP meanwhile: a client asks again after 250 ms, then
-/// after twice as long each time).
+/// after twice as long each time). Only such a request shows that its
+/// device is there.
 async fn serve_natpmp(
     socket: UdpSocket,
     tap: Tap,
@@ -1317,7 +1512,8 @@ async fn serve_natpmp(
         if packet.get(1).is_none_or(|op| op & 0x80 != 0) {
             continue;
         }
-        if upnp::natpmp_changes(packet) {
+        let checked = upnp::natpmp_changes(packet);
+        if checked {
             let known = known_mac(&shared.state, net.as_ref(), index, *from.ip()).await;
             match frames.sender(from, packet, known) {
                 Sender::Device => {}
@@ -1336,7 +1532,9 @@ async fn serve_natpmp(
             }
         }
         let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
-        let answer = shared.with_table(*from.ip(), |ctx| upnp::natpmp(packet, ctx, epoch));
+        let answer = shared
+            .with_table(*from.ip(), checked, |ctx| upnp::natpmp(packet, ctx, epoch))
+            .flatten();
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, from).await;
         }
@@ -1812,7 +2010,7 @@ async fn search_front(
     to: SocketAddrV4,
     wait: Duration,
 ) -> Option<Front> {
-    let socket = sockopt::bound_socket(false, 0, uplink, None).ok()?;
+    let socket = sockopt::bound_socket(false, 0, uplink, None, false).ok()?;
     sockopt::multicast_out(&socket, sockopt::ifindex(uplink)).ok()?;
     let socket = UdpSocket::from_std(std::net::UdpSocket::from(socket)).ok()?;
     let search = format!(
@@ -2777,7 +2975,7 @@ mod tests {
     async fn a_port_is_closed_at_the_router_that_has_it() {
         // Every search at `lo` is answered by the router at the moment,
         // with as many LOCATIONs as are taken (so it is over at once).
-        let search = sockopt::bound_socket(false, upnp::SSDP_PORT, "lo", None).unwrap();
+        let search = sockopt::bound_socket(false, upnp::SSDP_PORT, "lo", None, true).unwrap();
         sockopt::join_group(&search, upnp::SSDP_GROUP, sockopt::ifindex("lo")).unwrap();
         let search = UdpSocket::from_std(std::net::UdpSocket::from(search)).unwrap();
         let there = Arc::new(Mutex::new(None::<(Ipv4Addr, u16)>));
@@ -2884,14 +3082,7 @@ mod tests {
     /// 10.44.0.3 with these lines before the body, and the ports open
     /// after it.
     async fn asked(head: &[&str], body: &str) -> (String, Vec<u16>) {
-        let shared = Shared {
-            router: "wlbo44".into(),
-            base: upnp::uuid_base(b"test"),
-            state: Arc::default(),
-            claims: Arc::default(),
-            changed: mpsc::channel(1).0,
-            started: Instant::now(),
-        };
+        let shared = shared();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut device = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -3182,5 +3373,277 @@ mod tests {
         assert_eq!(now["wlbo20"], [18081]);
         drop(targets);
         task.await.unwrap();
+    }
+
+    /// A gateway's servers, with nothing given out yet.
+    fn shared() -> Shared {
+        Shared {
+            router: "wlbo44".into(),
+            base: upnp::uuid_base(b"test"),
+            state: Arc::default(),
+            claims: Arc::default(),
+            changed: mpsc::channel(1).0,
+            started: Instant::now(),
+            stopped: Arc::default(),
+        }
+    }
+
+    /// A device is there where the device check finds it, or where its
+    /// request came from its MAC address. No other request keeps it: its
+    /// sender address is only a claim, and a device that is gone keeps its
+    /// ports no longer.
+    #[test]
+    fn only_a_checked_request_keeps_a_device() {
+        let device = Ipv4Addr::new(10, 44, 0, 3);
+        let shared = shared();
+        let missing = Device {
+            mac: Some(DEVICE_MAC),
+            seen: 100,
+            missing_since: Some(100),
+        };
+        {
+            let mut s = lock(&shared.state);
+            s.table.mappings.push(PortMapping {
+                proto: Proto::Udp,
+                external: 18080,
+                client: device,
+                port: 8080,
+                description: String::new(),
+                expires: Some(now() + 3600),
+                via: Via::NatPmp,
+            });
+            s.devices.insert(device, missing.clone());
+        }
+        let call = |action: &str, args: &[(&str, &str)]| upnp::SoapCall {
+            action: action.into(),
+            args: args
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let device_now = || lock(&shared.state).devices[&device].clone();
+        // The address outside, as anyone may ask for it, and a look at its
+        // ports: still missing.
+        let answer = shared.with_table(device, false, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
+        assert!(answer.flatten().is_some());
+        let look = call(
+            "GetGenericPortMappingEntry",
+            &[("NewPortMappingIndex", "0")],
+        );
+        assert!(
+            shared
+                .with_table(device, false, |ctx| upnp::handle(&look, ctx))
+                .is_some_and(|r| r.is_ok())
+        );
+        assert_eq!(device_now(), missing);
+        // A request from its MAC address.
+        shared.with_table(device, true, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
+        assert_eq!(device_now().missing_since, None);
+    }
+
+    /// The address of the server at `listener`, which it serves now.
+    async fn serving(listener: TcpListener, shared: Shared) -> (SocketAddr, JoinHandle<()>) {
+        let at = listener.local_addr().unwrap();
+        (at, tokio::spawn(serve_http(listener, shared, None, 0)))
+    }
+
+    /// A connection to `at` from `from`.
+    async fn connect(from: Ipv4Addr, at: SocketAddr) -> TcpStream {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(from.into(), 0)).unwrap();
+        socket.connect(at).await.unwrap()
+    }
+
+    /// One device holds a few connections of the gateway at most: it is
+    /// told to come back for more (503), and another device still gets
+    /// its own.
+    #[tokio::test]
+    async fn a_device_holds_a_few_connections_at_most() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, server) = serving(listener, shared()).await;
+        let device = Ipv4Addr::LOCALHOST;
+        let mut held = Vec::new();
+        for _ in 0..HTTP_PER_DEVICE {
+            held.push(connect(device, at).await);
+        }
+        let mut more = connect(device, at).await;
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(2), more.read_to_string(&mut answer))
+            .await
+            .expect("no answer")
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        let mut other = connect(Ipv4Addr::new(127, 0, 0, 2), at).await;
+        other
+            .write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        other.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        // One of its own ends: the next is served.
+        held.pop();
+        let mut again = None;
+        for _ in 0..20 {
+            let mut next = connect(device, at).await;
+            let _ = next.write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n").await;
+            let mut answer = String::new();
+            let _ = next.read_to_string(&mut answer).await;
+            if answer.starts_with("HTTP/1.1 200 OK\r\n") {
+                again = Some(answer);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(again.is_some(), "not served again");
+        server.abort();
+    }
+
+    /// A request under way when its gateway stops is not served: the
+    /// gateway took its ports along, and a late request would give some out
+    /// again, for a gateway that is gone.
+    #[tokio::test]
+    async fn a_request_does_not_outlive_its_gateway() {
+        let shared = shared();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, server) = serving(listener, shared.clone()).await;
+        let mut device = connect(Ipv4Addr::LOCALHOST, at).await;
+        device
+            .write_all(b"POST /ctl/IPConn HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The gateway stops its servers (see `Tasks::stop`).
+        server.abort();
+        let _ = server.await;
+        let body = "<u:GetExternalIPAddress></u:GetExternalIPAddress>";
+        let rest = format!(
+            "SOAPAction: \"{}#GetExternalIPAddress\"\r\nContent-Length: {}\r\n\r\n{body}",
+            upnp::WANIP,
+            body.len()
+        );
+        let _ = device.write_all(rest.as_bytes()).await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), device.read_to_end(&mut answer)).await;
+        assert_eq!(String::from_utf8_lossy(&answer), "");
+        assert!(lock(&shared.claims).is_empty());
+        // Nor is one that came to the table meanwhile: the gateway ended.
+        drop(Stopped(shared.stopped.clone()));
+        let asked = shared.with_table(Ipv4Addr::new(10, 44, 0, 3), true, |ctx| {
+            upnp::natpmp(&[0, 0], ctx, 0)
+        });
+        assert_eq!(asked, None);
+        assert!(lock(&shared.claims).is_empty());
+    }
+
+    /// What the devices change is reported once a second at most: the
+    /// first change after a quiet second at once, those after it together,
+    /// a second after the report before.
+    #[test]
+    fn the_changes_of_the_devices_are_reported_once_a_second_at_most() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        pace.changed(t);
+        assert_eq!(pace.due, Some(t));
+        pace.reported(t);
+        pace.changed(t + ms(100));
+        pace.changed(t + ms(600));
+        assert_eq!(pace.due, Some(t + REPORT_EVERY));
+        pace.reported(t + REPORT_EVERY);
+        assert_eq!(pace.due, None);
+        pace.changed(t + ms(5000));
+        assert_eq!(pace.due, Some(t + ms(5000)));
+    }
+
+    /// One host with several addresses (one MAC address for all of them)
+    /// holds a few connections in all: another device still gets its own.
+    #[tokio::test]
+    async fn a_host_with_several_addresses_holds_a_few_connections() {
+        let shared = shared();
+        let host = [0x02, 0, 0, 0, 0x44, 0x07];
+        let addresses: Vec<Ipv4Addr> = (1..=4).map(|k| Ipv4Addr::new(127, 0, 0, k)).collect();
+        for address in &addresses {
+            lock(&shared.state).devices.insert(
+                *address,
+                Device {
+                    mac: Some(host),
+                    ..Device::default()
+                },
+            );
+        }
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (_, server) = serving(listener, shared).await;
+        let mut held = Vec::new();
+        for address in &addresses {
+            for _ in 0..HTTP_PER_DEVICE {
+                held.push(connect(*address, at).await);
+            }
+        }
+        let mut other = connect(Ipv4Addr::new(127, 0, 0, 5), at).await;
+        let _ = other.write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n").await;
+        let mut answer = String::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), other.read_to_string(&mut answer)).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        server.abort();
+    }
+
+    /// A port a device renews over UPnP does not show that the device is
+    /// there (another host may have its address now): the device check
+    /// asks it all the same.
+    #[test]
+    fn a_renewal_over_upnp_keeps_no_device() {
+        let device = Ipv4Addr::new(10, 44, 0, 3);
+        let shared = shared();
+        let missing = Device {
+            mac: Some(DEVICE_MAC),
+            seen: 100,
+            missing_since: Some(100),
+        };
+        lock(&shared.state).devices.insert(device, missing.clone());
+        let add = upnp::SoapCall {
+            action: "AddPortMapping".into(),
+            args: [
+                ("NewExternalPort", "18081"),
+                ("NewInternalPort", "18081"),
+                ("NewProtocol", "UDP"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        };
+        let _ = shared.with_table(device, false, |ctx| upnp::handle(&add, ctx));
+        let _ = shared.with_table(device, false, |ctx| upnp::handle(&add, ctx));
+        assert_eq!(lock(&shared.state).table.mappings.len(), 1);
+        assert_eq!(lock(&shared.state).devices[&device], missing);
+    }
+
+    /// Where NAT-PMP cannot listen (its port is another program's), SSDP
+    /// and the control of UPnP still do, and the gateway says why NAT-PMP
+    /// does not answer.
+    #[tokio::test]
+    async fn a_taken_port_of_nat_pmp_leaves_upnp_running() {
+        let _taken = std::net::UdpSocket::bind(("0.0.0.0", upnp::NATPMP_PORT)).unwrap();
+        let target = Target {
+            router: "lo".into(),
+            natpmp: true,
+            ..target()
+        };
+        let opened = open(&target);
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(opened.is_ok_and(|s| matches!(s.natpmp, Some(Err(_)))));
+        let state = Mutex::new(State::default());
+        let why = natpmp_why(
+            &target,
+            &std::io::Error::from_raw_os_error(libc::EADDRINUSE),
+        );
+        natpmp_down(&state, Some(why.clone()));
+        natpmp_down(&state, Some(why.clone()));
+        assert_eq!(lock(&state).notes, [why]);
+        natpmp_down(&state, None);
+        assert_eq!(lock(&state).natpmp_down, None);
     }
 }

@@ -412,6 +412,17 @@ impl Controller {
                 .chain(responders.keys())
                 .map(|id| (*id, self.peer_label(*id)))
                 .collect(),
+            vouched: passive
+                .iter()
+                .map(|peer| {
+                    let vouched = probe::Vouched {
+                        wireguard: self.wg_endpoints.get(peer).copied(),
+                        channel: self.channel_from.get(peer).copied(),
+                    };
+                    (*peer, vouched)
+                })
+                .filter(|(_, v)| *v != probe::Vouched::default())
+                .collect(),
             passive,
             tests,
             direct: self
