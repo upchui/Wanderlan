@@ -78,8 +78,10 @@ UDP packets arrive in order on more lines.
 ### The send limit, large packets and the number of lanes
 
 - `shape = "auto"` no longer takes lost acknowledgements of an upload for the
-  limit of the line. After one such moment the limit could be a few Mbit/s,
-  and uploads towards this box were slower from then on.
+  limit of the line, however long the line loses up to a tenth of them. The
+  limit could fall from 100 to 2 Mbit/s that way on a line that loses 1 % at
+  any rate, and the upload and the downloads after it were slower until it was
+  back.
 - `shape = "auto"` is back at the rate of the line sooner after that carried
   less for a moment: a pause in the traffic no longer throws away how far a try
   for more had come, and what is lost far below the known rate right after the
