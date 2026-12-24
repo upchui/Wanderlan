@@ -693,9 +693,9 @@ impl Relay {
 
     /// Another program changed the firewall, and the reconcile put the table
     /// of the guards back: they are compared now and not within
-    /// [`setup::CHECK_EVERY`]; where it took something out (`taken`), they
+    /// [`setup::CHECK_EVERY`]; where it `changed` a table of wanderlan, they
     /// are written anew (a chain may be there without its rules).
-    pub async fn firewall_changed(&self, taken: bool) {
+    pub async fn firewall_changed(&self, changed: bool) {
         let mut setup = self.inner.setup.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
@@ -703,7 +703,7 @@ impl Relay {
         let Some(input) = self.applied().clone() else {
             return;
         };
-        setup.look_again(taken);
+        setup.look_again(changed);
         setup
             .apply(&self.inner.net, &self.inner.record, Some(&input))
             .await;

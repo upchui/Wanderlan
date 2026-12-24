@@ -421,10 +421,16 @@ What it does is constants in
   and `ip6 wanderlan`, `inet wanderlan-breakout`, `wanderlan-upnp`,
   `wanderlan-fwcheck` and `wanderlan-strict`, and those of the box
   interfaces, `wanderlan-box`): the kernel tells of every change of
-  nftables, and where another program empties or deletes one of them (`nft
-  flush ruleset`, `nft delete table`, a restart of `nftables.service`) or
-  empties one of their chains, the rules come back at once, not with the
-  next look half a minute later. A program that does so all the time is not
+  nftables, and where another program changes one of them, they are written
+  anew at once, not with the next look half a minute later: after `nft flush
+  ruleset`, `nft delete table` or a restart of `nftables.service` (also one
+  that loads a saved ruleset with older rules of wanderlan), and after a
+  single chain, rule or set element deleted or replaced, or a rule put into
+  one of the chains. So rules of your own belong into a table of your own. (A
+  chain of its own that somebody adds to `ip wanderlan` stays. It can open
+  nothing: what the other chains drop is dropped.) The daemon also writes the rules
+  anew once at its start, so none of another version stay. A program that
+  changes them all the time is not
   raced: after six looks, 0.25 s apart at least, there is one every 5 s,
   and the status names the program. One that does so every 5 s or less
   often is answered at once each time;

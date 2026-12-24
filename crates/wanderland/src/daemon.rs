@@ -5105,7 +5105,7 @@ impl Controller {
         }
         self.reconcile().await;
         if let Some(relay) = self.relay.clone() {
-            relay.firewall_changed(look.taken).await;
+            relay.firewall_changed(look.changed).await;
         }
     }
 

@@ -804,8 +804,9 @@ pub struct LearnState {
     pub learn_chain: bool,
     /// A base chain or a chain of the shield without rules is there (older
     /// versions kept both `pre` and `out` while the table was there; another
-    /// program may flush one), or a rule in the form of an older version: to
-    /// be written anew.
+    /// program may flush one), or a rule in the form of an older version; or
+    /// this process did not write the tables yet, or another program changed
+    /// them since ([`LearnCli`]): to be written anew.
     pub empty_chain: bool,
     /// The chain of the guards of the fragments is there.
     pub frag_chain: bool,
@@ -1476,8 +1477,8 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 /// Changes of other programs that may be some of the tables [`TABLE`]
 /// ([`forget`]): what [`LearnCli`] remembers of them from before is old.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
-/// The tables another program took something out of, which this process did
-/// not write anew since: each with the count of [`WRITES`] at that.
+/// The tables another program changed, which this process did not write anew
+/// since: each with the count of [`WRITES`] at that.
 static TOUCHED: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 /// The last runs of `nft` that change something: their processes, and when
 /// they began.
@@ -1496,34 +1497,34 @@ fn touched_lock() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, u64>>
 
 /// What was read of the tables is old: another program changed something.
 /// Where it is known what, those `tables` count as changed until they are
-/// written anew ([`apply_script`]), also where the table itself is there
-/// still: what is judged by the hash in its comment ([`list_tables`]) or by
-/// its presence ([`is_touched`]) lacks a chain or a rule.
+/// written anew ([`apply_script`], [`LearnCli::set_learn`]), also where the
+/// table itself is there still: what is judged by the hash in its comment
+/// ([`list_tables`]) or by its presence ([`is_touched`]) lacks a chain or a
+/// rule, or has another one. So do the tables [`TABLE`] where it is not known
+/// (`None`): most of their rules are known by their comment alone.
 pub(super) fn forget(tables: Option<&BTreeSet<&'static str>>) {
     let now = WRITES.fetch_add(1, Ordering::SeqCst);
-    if tables.is_none_or(|t| t.contains(TABLE)) {
-        CHANGES.fetch_add(1, Ordering::SeqCst);
-    }
     let mut touched = touched_lock();
-    for table in tables.into_iter().flatten() {
-        // (The rules of these are read one by one.)
-        if *table != TABLE {
-            touched.insert(*table, now);
-        }
+    touched.extend(tables.into_iter().flatten().map(|table| (*table, now)));
+    if tables.is_none_or(|t| t.contains(TABLE)) {
+        touched.insert(TABLE, now);
+        CHANGES.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// Another program took something out of the table `name`, which was not
-/// written anew since.
+/// Another program changed the table `name`, which was not written anew
+/// since.
 pub(super) fn is_touched(name: &str) -> bool {
     touched_lock().contains_key(name)
 }
 
 /// A script that began at the count `began` and went through: the tables it
-/// makes anew are as they should be, but for what was taken since.
+/// makes anew are as they should be, but for what was changed since. (Not
+/// [`TABLE`]: that takes more than one, [`LearnCli::set_learn`].)
 fn written_anew(touched: &mut BTreeMap<&'static str, u64>, script: &str, began: u64) {
     touched.retain(|table, at| {
         *at >= began
+            || *table == TABLE
             || !script.lines().any(|line| {
                 line.strip_prefix("delete table ")
                     .and_then(|rest| rest.split_once(' '))
@@ -1994,9 +1995,16 @@ fn presence(state: Option<&LearnState>) -> (bool, bool) {
 /// is remembered for a while (every reconcile asks for it, and a read runs
 /// `nft` twice), with a look at the list of the tables (one run of `nft`)
 /// every few seconds; not beyond a change of another program ([`forget`]).
+///
+/// Many rules are told by their comment, not by what they do. So what
+/// another program changed is written anew whole, whatever is read, and so
+/// are once the rules this process finds at its start: another version may
+/// have written them.
 #[derive(Debug, Clone, Default)]
 pub struct LearnCli {
     cache: std::sync::Arc<std::sync::Mutex<Option<CachedState>>>,
+    /// This process wrote the tables.
+    written: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LearnCli {
@@ -2049,9 +2057,24 @@ impl LearnCli {
             }
             None => present().await?,
         };
-        let state = read_tables(there).await?;
+        let mut state = read_tables(there).await?;
+        if let Some(state) = &mut state {
+            state.empty_chain |= self.foreign();
+        }
         self.store(changes, state.clone());
         Ok(state)
+    }
+
+    /// The rules there are not all this process's.
+    fn foreign(&self) -> bool {
+        !self.written.load(Ordering::SeqCst) || is_touched(TABLE)
+    }
+
+    /// The tables were written whole, from the count `began` of [`WRITES`]
+    /// on: they are this process's, but for what was changed since.
+    fn wrote(&self, began: u64) {
+        self.written.store(true, Ordering::SeqCst);
+        touched_lock().retain(|table, at| *table != TABLE || *at >= began);
     }
 
     /// See [`LearnOps::set_learn`].
@@ -2071,6 +2094,7 @@ impl LearnCli {
 
     async fn write_learn(&self, table: &LearnTable) -> SysResult<()> {
         let changes = CHANGES.load(Ordering::SeqCst);
+        let began = WRITES.load(Ordering::SeqCst);
         let left = read_tables(present().await?).await?.unwrap_or_default();
         let script = learn_script(table, &left);
         let what = if table.has_v6() || left.ip6 {
@@ -2097,7 +2121,10 @@ impl LearnCli {
             }
         }
         match &shielded {
-            Ok(()) => self.store(changes, Some(LearnState::written(table))),
+            Ok(()) => {
+                self.wrote(began);
+                self.store(changes, Some(LearnState::written(table)));
+            }
             Err(_) => self.forget(),
         }
         shielded
@@ -2282,12 +2309,16 @@ mod tests {
         );
     }
 
+    /// For the tests of what is remembered, which is one for the process.
+    static MEMORY: Mutex<()> = Mutex::new(());
+
     /// Every reconcile asks for the state, mostly from memory: after another
     /// program took something out of the tables it is read again at once.
     /// (The reconcile after a second `nft flush ruleset` within 5 s took the
     /// tables for there, and they stayed away until the next.)
     #[test]
     fn what_is_remembered_of_the_tables_ends_with_a_change_of_another_program() {
+        let _one = MEMORY.lock();
         let cli = LearnCli::default();
         let changes = || CHANGES.load(Ordering::SeqCst);
         cli.store(changes(), Some(LearnState::written(&table())));
@@ -2304,6 +2335,34 @@ mod tests {
         assert!(cli.remembered().is_none());
         cli.store(changes(), None);
         assert!(cli.remembered().is_some_and(|c| c.state.is_none()));
+    }
+
+    /// A rule with other content under the same comment (of another version,
+    /// of a saved ruleset, put in by hand) is not seen by reading: the whole
+    /// is written anew after each change, and once after the start.
+    #[test]
+    fn the_rules_are_written_anew_at_the_start_and_after_a_change_of_another_program() {
+        let _one = MEMORY.lock();
+        let cli = LearnCli::default();
+        let writes = || WRITES.load(Ordering::SeqCst);
+        assert!(cli.foreign(), "whoever wrote them");
+        cli.wrote(writes());
+        assert!(!cli.foreign());
+        forget(Some(&[crate::boxif::filter::TABLE].into()));
+        assert!(!cli.foreign(), "another table");
+        for change in [Some(&[TABLE].into()), None] {
+            // A write that began before the change may not have it.
+            let before = writes();
+            forget(change);
+            cli.wrote(before);
+            assert!(cli.foreign());
+            cli.wrote(writes());
+            assert!(!cli.foreign());
+        }
+        // Nor does one transaction of several count for all of them.
+        let mut touched = BTreeMap::from([(TABLE, 1)]);
+        written_anew(&mut touched, "delete table ip wanderlan\n", 2);
+        assert_eq!(touched.len(), 1);
     }
 
     fn table() -> LearnTable {
