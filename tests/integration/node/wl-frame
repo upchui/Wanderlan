@@ -6,13 +6,17 @@
 #   from, to      MAC addresses
 #   src, dst      addresses (both IPv4 or both IPv6)
 #   proto         tcp (default), udp, gre, or exceeded: an ICMP time exceeded
-#                 about a packet to what the other end tested
-#   sport, dport  ports (exceeded: those of the packet it quotes)
+#                 about a packet to what the other end tested, or toobig:
+#                 "packet too big" (IPv4: "fragmentation needed") about one
+#   sport, dport  ports (exceeded, toobig: those of the packet it quotes)
 #   flags         of TCP, letters of FSRPA (default S)
 #   seq, ack      numbers of TCP (exceeded: seq of the quoted one)
-#   qsrc, qdst, qproto  exceeded: addresses and protocol of the quoted one
+#   qsrc, qdst, qproto  addresses and protocol of the quoted one
+#   mtu           toobig: the size it reports (default 1280)
 #   data          the payload (text)
 #   ext           1: IPv6 with a destination options header in front
+#   frag          bytes (a multiple of 8): in two fragments, so many of what
+#                 comes after the IP header in the first (default 0: whole)
 #   count, every  how often (default 1), and the seconds between them
 use strict;
 use warnings;
@@ -20,7 +24,8 @@ use Socket qw(SOCK_RAW AF_INET AF_INET6 inet_pton);
 
 my $dev = shift // die "usage: wl-frame <interface> <key>=<value>...\n";
 my %o = (proto => 'tcp', flags => 'S', seq => 1, ack => 0, data => '', ext => 0,
-  sport => 40000, dport => 9, count => 1, every => 0, qproto => 'tcp');
+  sport => 40000, dport => 9, count => 1, every => 0, qproto => 'tcp',
+  mtu => 1280, frag => 0);
 for (@ARGV) {
   /^(\w+)=(.*)$/s or die "not <key>=<value>: $_\n";
   $o{$1} = $2;
@@ -78,15 +83,47 @@ sub packet {
   return pack('NnCC', 6 << 28, length $l4, $next, $ttl) . $src . $dst . $l4;
 }
 
+# A packet in two fragments.
+sub fragments {
+  my $p = shift;
+  my $n = $o{frag};
+  if (ord($p) >> 4 == 4) {
+    my ($ip, $data) = (substr($p, 0, 20), substr $p, 20);
+    return map {
+      my ($at, $flags) = @$_;
+      my $part = $at ? substr($data, $n) : substr($data, 0, $n);
+      my $h = $ip;
+      substr($h, 2, 2) = pack 'n', 20 + length $part;
+      substr($h, 6, 2) = pack 'n', $flags | $at / 8;
+      substr($h, 10, 2) = "\0\0";
+      substr($h, 10, 2) = pack 'n', checksum($h);
+      $h . $part;
+    } [0, 0x2000], [$n, 0];
+  }
+  my ($ip, $data, $id) = (substr($p, 0, 40), substr($p, 40), int rand 2**32);
+  my $next = ord substr $ip, 6, 1;
+  substr($ip, 6, 1) = chr 44;
+  return map {
+    my ($at, $more) = @$_;
+    my $part = pack('CCnN', $next, 0, $at | $more, $id) . ($at ? substr($data, $n) : substr($data, 0, $n));
+    my $h = $ip;
+    substr($h, 4, 2) = pack 'n', length $part;
+    $h . $part;
+  } [0, 1], [$n, 0];
+}
+
 my ($src, $dst) = ($address->('src'), $address->('dst'));
 length($src) == length($dst) or die "src and dst of one family\n";
 my $v6 = length($src) == 16;
 my $packet;
-if ($o{proto} eq 'exceeded') {
+if ($o{proto} eq 'exceeded' || $o{proto} eq 'toobig') {
   my ($qsrc, $qdst) = ($address->('qsrc'), $address->('qdst'));
   my $quoted = packet($o{qproto}, $qsrc, $qdst, 1, transport($o{qproto}, $qsrc, $qdst, 'S', ''));
   $quoted = substr $quoted, 0, ($v6 ? 40 : 20) + 8;
-  my $icmp = pack('CCnN', $v6 ? 3 : 11, 0, 0, 0) . $quoted;
+  my $head = $o{proto} eq 'exceeded'
+    ? pack('CCnN', $v6 ? 3 : 11, 0, 0, 0)
+    : pack('CCnN', $v6 ? (2, 0) : (3, 4), 0, $o{mtu});
+  my $icmp = $head . $quoted;
   my $pseudo = $v6 ? $src . $dst . pack('NN', length $icmp, 58) : '';
   substr($icmp, 2, 2) = pack 'n', checksum($pseudo . $icmp);
   $packet = packet($v6 ? 'icmp6' : 'icmp', $src, $dst, 64, $icmp);
@@ -95,7 +132,7 @@ if ($o{proto} eq 'exceeded') {
   $packet = packet($o{proto}, $src, $dst, 64, transport($o{proto}, $src, $dst, $o{flags}, $o{data}));
 }
 my $type = $v6 ? 0x86dd : 0x0800;
-my $frame = $mac->('to') . $mac->('from') . pack('n', $type) . $packet;
+my @frames = map { $mac->('to') . $mac->('from') . pack('n', $type) . $_ } $o{frag} ? fragments($packet) : $packet;
 
 open(my $f, '<', "/sys/class/net/$dev/ifindex") or die "$dev: $!\n";
 chomp(my $index = <$f>);
@@ -103,6 +140,6 @@ chomp(my $index = <$f>);
 socket(my $s, 17, SOCK_RAW, 0) or die "socket: $!\n";
 my $sll = pack 'SnlSCCa8', 17, $type, $index, 0, 0, 6, $mac->('to');
 for my $n (1 .. $o{count}) {
-  send($s, $frame, 0, $sll) or die "send: $!\n";
+  for my $frame (@frames) { send($s, $frame, 0, $sll) or die "send: $!\n"; }
   select undef, undef, undef, $o{every} if $o{every} && $n < $o{count};
 }

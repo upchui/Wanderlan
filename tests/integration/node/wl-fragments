@@ -1,0 +1,101 @@
+#!/usr/bin/perl
+# VXLAN packets in IPv4 fragments cut where no kernel cuts them, and with
+# another VNI in the second fragment than in the first: what a peer can send
+# through its WireGuard tunnel by hand (raw sockets), to see with which VNI
+# the other box takes it.
+#
+#   wl-fragments send <from> <to> <port> <VNI> <other VNI>
+#       sends them once and prints a line for each: its number and what it is
+#   wl-fragments hear <seconds> <device>
+#       prints the numbers of those that come out of a VXLAN device
+#
+# The number is in the frame inside (ethertype 0x88b5, for experiments). The
+# first ones tell whether the others say anything:
+#   1  whole, with the VNI                       has to come in
+#   2  whole, with the other VNI                 must not
+#   3  the VNI in a first fragment of 16 bytes   has to come in
+#   4  the VNI after a first fragment of 8 bytes comes in only where the box
+#      puts fragments together before its rules see them (connection
+#      tracking): there the others show nothing
+use strict;
+use warnings;
+use Socket;
+
+my $what = shift // '';
+
+if ($what eq 'hear') {
+  my ($seconds, $device) = @ARGV;
+  open(my $f, '<', "/sys/class/net/$device/ifindex") or die "$device: $!\n";
+  chomp(my $index = <$f>);
+  # AF_PACKET (17), every protocol (ETH_P_ALL), struct sockaddr_ll.
+  my $all = pack 'n', 3;
+  socket(my $s, 17, SOCK_RAW, unpack 'S', $all) or die "socket: $!\n";
+  bind($s, pack 'Sa2lSCCa8', 17, $all, $index, 0, 0, 0, '') or die "bind: $!\n";
+  my $end = time + $seconds;
+  while (time < $end) {
+    my $ready = '';
+    vec($ready, fileno $s, 1) = 1;
+    next unless select($ready, undef, undef, 0.2) > 0;
+    my $from = recv($s, my $frame, 2000, 0) // next;
+    next if unpack('C', substr $from, 10, 1) == 4;    # (what goes out)
+    print unpack('n', substr $frame, 14, 2), "\n" if substr($frame, 12, 2) eq "\x88\xb5";
+  }
+  exit;
+}
+
+$what eq 'send' && @ARGV == 5 or die "usage: see the comment in $0\n";
+my ($from, $to, $port, $vni, $other) = @ARGV;
+socket(my $s, PF_INET, SOCK_RAW, 255) or die "socket: $!\n";
+setsockopt($s, 0, 3, pack 'i', 1) or die "IP_HDRINCL: $!\n";
+
+# The UDP packet number $n with VNI $v.
+sub vxlan {
+  my ($n, $v) = @_;
+  my $frame = "\xff" x 6 . "\x02\x00\x00\x00\xbe\xef\x88\xb5" . pack('n', $n) . "\0" x 44;
+  my $data = pack('CCnN', 8, 0, 0, $v << 8) . $frame;
+  return pack('nnnn', 40000, $port, 8 + length $data, 0) . $data;
+}
+
+my $n = 0;
+
+# Sends the next packet: its fragments in this order, each [<first byte>,
+# <byte after the last, 0: the end>, <VNI>].
+sub packet {
+  my ($text, @fragments) = @_;
+  $n++;
+  for (@fragments) {
+    my ($first, $end, $v) = @$_;
+    my $udp = vxlan($n, $v);
+    my $flags = ($end ? 0x2000 : 0) | $first / 8;
+    my $body = substr $udp, $first, ($end || length $udp) - $first;
+    # (The kernel fills in the length and the checksum.)
+    my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $body, 0x9400 + $n, $flags, 64, 17, 0)
+      . inet_aton($from) . inet_aton($to);
+    send($s, $ip . $body, 0, pack_sockaddr_in(0, inet_aton($to))) // die "send: $!\n";
+  }
+  print "$n $text\n";
+  select undef, undef, undef, 0.005;
+}
+
+packet('whole, the VNI', [0, 0, $vni]);
+packet('whole, the other VNI', [0, 0, $other]);
+packet('16 bytes first, the VNI in all', [0, 16, $vni], [16, 0, $vni]);
+packet('8 bytes first, the VNI in all', [0, 8, $vni], [8, 0, $vni]);
+# The kernel cuts a fragment that is not the last to a multiple of 8 bytes:
+# the next one begins there.
+for my $bytes (8 .. 40) {
+  my $next = $bytes & ~7;
+  my @parts = ([0, $bytes, $vni], [$next, 0, $other]);
+  packet("$bytes bytes first, then the other VNI", @parts);
+  packet("the other VNI, then the first $bytes bytes", reverse @parts);
+}
+for my $bytes (8, 15, 16, 23, 24) {
+  my $next = $bytes & ~7;
+  my @parts = ([0, $bytes, $vni], [$next, $next + 8, $other], [$next + 8, 0, $other]);
+  for my $order ([0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]) {
+    packet("three, $bytes bytes first, in the order @$order", @parts[@$order]);
+  }
+  # On top of what is there already.
+  packet("the other VNI on top, $bytes bytes first", $parts[0], [8, 16, $other], [16, 0, $vni]);
+  packet("the other VNI on top, before $bytes bytes", [8, 16, $other], $parts[0], [16, 0, $vni]);
+}

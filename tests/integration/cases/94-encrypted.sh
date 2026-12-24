@@ -285,6 +285,23 @@ check "site3: no base chain of its table at input and one at output, whatever it
   x site3 "nft list table ip wanderlan | grep -oE 'hook (input|output) ' | sort | tr -d '\n' | grep -qx 'hook output '"
 check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
   x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'iifname . ip daddr . ip saddr . @th,96,32 {.*\"wlgx2\" . .* notrack accept' && nft list chain ip wanderlan wl-input | grep 'wl others' | grep -q drop"
+# What only this rule is for: natc1, a member of the network, sends site3
+# packets for the tunnel to natc2, in fragments too. The rules see each
+# fragment before the kernel puts them together, and it cuts one that is not
+# the last to a multiple of 8 bytes first: of a first fragment of 15 bytes,
+# which ends right after the VNI, 8 stay, and the VNI comes with the second.
+vni94() { x site3 "ip -d -j link show \$(tun $1) | jq -r '.[0].linkinfo.info_data.id'"; }
+inner94() { x "$1" "ip -4 -br a show dev wlgx | awk '{print \$3}'" | cut -d/ -f1; }
+x site3 "for p in natc1 natc2; do (setsid wl-fragments hear 8 \$(tun \$p) >/tmp/fragments94.\$p 2>&1 </dev/null &); done; sleep 1"
+sent=$(x natc1 "wl-fragments send $(inner94 natc1) $(inner94 site3) 51824 $(vni94 natc1) $(vni94 natc2)")
+sleep 8
+own=$(x site3 "cat /tmp/fragments94.natc1") others=$(x site3 "cat /tmp/fragments94.natc2")
+check "site3 takes natc1's packets, whole and in fragments, for its tunnel to natc1" \
+  eval 'grep -qx 1 <<<"$own" && grep -qx 3 <<<"$own"'
+check "site3 looks at the fragments before it puts them together (no connection tracking there)" \
+  eval '! grep -qx 4 <<<"$own"'
+check "none of the $(wc -l <<<"$sent") packets of natc1 comes in as one of natc2, however it is cut" \
+  eval '[ -z "$others" ] || { for n in $others; do grep "^$n " <<<"$sent"; done; false; }'
 peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
 check "another user of site3 does not send to natc1's inner address (${peer3%/*})" \
   x site3 "! setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/${peer3%/*}/51824'"
