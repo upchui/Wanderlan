@@ -156,7 +156,10 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
     a.alui(LSH, R3, 16);
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, next);
-    a.jmpi(JEQ, R2, i32::from_ne_bytes(NOBODY.octets()), next);
+    // (On all 64 bits: as an immediate it is negative, and no address equals
+    // that.)
+    let nobody = u32::from_ne_bytes(NOBODY.octets());
+    a.jmp64(JEQ, R2, u64::from(nobody), R4, next);
     // As `::ffff:a.b.c.d`.
     a.alui(LSH, R2, 32);
     a.movi(R3, 0xffff);

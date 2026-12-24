@@ -109,14 +109,7 @@ fn solicitation(
     }
     let len = u16::try_from(icmp.len()).unwrap_or(0).to_be_bytes();
     let (sender, dest) = (sender.octets(), dest.octets());
-    let pseudo = [
-        &sender[..],
-        &dest,
-        &[0, 0],
-        &len,
-        &[0, 0, 0, PROTO_ICMPV6],
-    ]
-    .concat();
+    let pseudo = [&sender[..], &dest, &[0, 0], &len, &[0, 0, 0, PROTO_ICMPV6]].concat();
     let sum = checksum(&[&pseudo, &icmp]);
     icmp[2..4].copy_from_slice(&sum.to_be_bytes());
     f.extend_from_slice(&[0x60, 0, 0, 0]);
