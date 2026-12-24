@@ -1045,7 +1045,8 @@ arrives there, but on such a line one packet in ten above that size came
 behind the one sent after it, whatever the rate, and none below. After the
 path MTU the daemon therefore measures the order towards every peer that
 takes [bundles](#the-rest-in-the-next-packet): 24 times four probes of one
-size leave at once, and the answers tell in which order they arrived.
+size leave at once, without DF as the tunnel packets do, and the answers
+tell in which order they arrived.
 Where those of the path MTU come mixed, it looks for the largest size that
 keeps its order, down to 96 bytes less (at most five sizes, 140 to 280 kB
 every few seconds); where that size is mixed too, the size is not the cause

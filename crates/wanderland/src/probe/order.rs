@@ -25,6 +25,12 @@
 //! smaller size is taken: too small costs next to nothing, too large is
 //! worse than no size at all.
 //!
+//! These probes leave without DF, as the tunnel packets do. With it, one
+//! that met a path smaller for a moment would bring back a "packet too big",
+//! and the kernel would keep that size for the peer for ten minutes, however
+//! soon the path is as before. What the path takes is for the search with DF
+//! to say.
+//!
 //! Only the packets with pieces of larger ones follow the size
 //! ([`wanderlan_core::desired::split_size`]), so only a tunnel that has some
 //! is measured, and only where its setting asks for it.
@@ -589,7 +595,8 @@ impl Sizer<'_> {
         turn
     }
 
-    /// [`GROUP`] probes of `size` at once: the number of the answer each got.
+    /// [`GROUP`] probes of `size` at once, without DF: the number of the
+    /// answer each got.
     async fn group(self, size: u16) -> [Option<u64>; GROUP] {
         let mut answers = [None; GROUP];
         let mut open: Vec<_> = (0..GROUP)
@@ -604,7 +611,7 @@ impl Sizer<'_> {
                         self.timeout,
                         self.flags,
                         seq,
-                        false,
+                        true,
                         None,
                     )
                     .await;
