@@ -2,17 +2,19 @@
 //! frames for the tunnel to the server, and their answers; and those to a
 //! device behind a tunnel ([`question_to`]).
 //!
-//! The box has no address in the VLAN. So it asks for a gateway as one that
-//! has none yet does: an ARP probe (the sender's address 0.0.0.0, RFC 5227),
-//! a neighbour solicitation from `::` (RFC 4862). Every stack answers both
-//! for an address it has, the first to the MAC address that asks, the second
-//! to all nodes; neither leaves an entry of the box in the gateway's tables.
+//! The box has no address in the VLAN. By IPv6 it asks from the link-local
+//! address that goes with the MAC address it asks from: every stack answers
+//! that, and the answer goes there. By IPv4 it asks for a gateway as one that
+//! has no address yet does, with an ARP probe (the sender's address 0.0.0.0,
+//! RFC 5227): a gateway with strict reverse path filtering answers that, but
+//! maybe no address it has no way to.
 //!
-//! But both also say that the box is about to take that address. A device
-//! that is just checking whether its own is free gives it up then, and a DHCP
-//! client gets another one. A device behind a tunnel does check right when it
-//! is asked: it is a box that started again, say. So it is asked from an
-//! address, for which nobody can take the question for a claim.
+//! A probe also says that the box is about to take that address, and so does a
+//! solicitation from `::` (RFC 4862). A device that is just checking whether
+//! its own is free gives it up then: a DHCP client gets another one, and every
+//! system checks its IPv6 addresses when it starts. A device behind a tunnel
+//! does so right when it is asked: it is a box that started again, say. So
+//! that is asked by IPv4 from [`NOBODY`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -47,7 +49,7 @@ pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
             let [.., x, y, z] = v6.octets();
             let group = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, x, y, z];
             let to = ([0x33, 0x33, 0xff, x, y, z], group.into());
-            solicitation(to, (source, Ipv6Addr::UNSPECIFIED), v6, vid)
+            solicitation(to, (source, link_local(source)), v6, vid)
         }
     }
 }
@@ -101,12 +103,9 @@ fn solicitation(
     let mut f = ethernet(to, source, vid, ETH_IPV6);
     let mut icmp = vec![SOLICIT, 0, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(&address.octets());
-    // Where the answer goes (not allowed from `::`, which gets it at all
-    // nodes).
-    if !sender.is_unspecified() {
-        icmp.extend_from_slice(&[1, 1]);
-        icmp.extend_from_slice(&source);
-    }
+    // Where the answer goes.
+    icmp.extend_from_slice(&[1, 1]);
+    icmp.extend_from_slice(&source);
     let len = u16::try_from(icmp.len()).unwrap_or(0).to_be_bytes();
     let (sender, dest) = (sender.octets(), dest.octets());
     let pseudo = [&sender[..], &dest, &[0, 0], &len, &[0, 0, 0, PROTO_ICMPV6]].concat();
@@ -241,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn neighbour_discovery_asks_from_no_address() {
+    fn neighbour_discovery_asks_from_an_address() {
         let address: Ipv6Addr = "fe80::12:3456".parse().unwrap();
         let f = untagged(&question(address.into(), BOX, 44));
         assert_eq!(
@@ -250,14 +249,16 @@ mod tests {
                 0x33, 0x33, 0xff, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 9, 0x86, 0xdd
             ]
         );
-        assert_eq!(&f[18..22], &[0, 24, 58, 255]);
-        assert_eq!(&f[22..38], &[0; 16]);
+        assert_eq!(&f[18..22], &[0, 32, 58, 255]);
+        // (From `::` it would say that the box takes the address itself: a
+        // gateway that starts gives it up.)
+        assert_eq!(f[22..38], link_local(BOX).octets());
         let group: Ipv6Addr = "ff02::1:ff12:3456".parse().unwrap();
         assert_eq!(&f[38..54], &group.octets());
         assert_eq!(f[54], SOLICIT);
         assert_eq!(&f[62..78], &address.octets());
-        assert_eq!(f.len(), 78);
-        let pseudo = [&f[22..54], &[0, 0, 0, 24, 0, 0, 0, 58]].concat();
+        assert_eq!(f[78..], [&[1, 1][..], &BOX].concat());
+        let pseudo = [&f[22..54], &[0, 0, 0, 32, 0, 0, 0, 58]].concat();
         assert_eq!(checksum(&[&pseudo, &f[54..]]), 0);
         assert_eq!(answer(&f), None, "a question");
 
@@ -266,6 +267,7 @@ mod tests {
         advert[54] = ADVERT;
         assert_eq!(answer(&advert), Some((address.into(), GATEWAY)));
         // With the MAC address as an option: that one.
+        advert.truncate(78);
         advert.extend_from_slice(&[2, 1, 2, 0, 0, 0, 0, 7]);
         assert_eq!(answer(&advert), Some((address.into(), [2, 0, 0, 0, 0, 7])));
         // Routed: not from the segment.

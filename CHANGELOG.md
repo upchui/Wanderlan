@@ -74,6 +74,9 @@ UDP packets arrive in order on more lines.
   carries again. Both modes ask for the gateways of `check_gateway` as soon as
   the tunnel is there, not up to 2 s later: until one answers, strict mode
   refuses every new connection.
+- A gateway given in `check_gateway` by its IPv6 address keeps that address
+  when it starts while a box asks for it. The box asked as a device does that
+  is about to take the address itself, and the gateway gave it up.
 
 ### The send limit, large packets and the number of lanes
 
