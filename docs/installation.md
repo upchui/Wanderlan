@@ -242,6 +242,13 @@ confirmed: they get no tunnel until you run `wanderlan online <site>
 Update the servers first. Monitoring that probes the inner addresses has to
 run as root from then on.
 
+**Before upgrading to 1.5.3**, take the zero out of a network that begins
+with one, such as `010.1.0.0/16`, where you wrote it into a file by hand (the
+`except` list of a breakout, the sources of a port forward, the address,
+`routes` and `allow_from` of a box interface): the daemon does not take a
+configuration with it any more. Put nftables rules of your own into a table of
+your own: in those of wanderlan they are removed.
+
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and
 `split_size` for each tunnel that has one: `wanderlan settings split-size <site>
