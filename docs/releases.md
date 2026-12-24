@@ -40,6 +40,36 @@ tests, systemd test) is published by `publish.yml`:
   on Debian 13 and Ubuntu 24.04, also exactly this version and a
   downgrade, and runs two hosts with an invitation.
 
+## What CI tests on main
+
+A pull request is tested on its merge with `main`. Merged before anything
+else came to `main`, `main` has the same files, to the last byte (the same
+git tree). The integration tests, by far the longest part, are then left
+out on `main`. Everything else runs there again: fmt, clippy and the unit
+tests, the build of the packages for both architectures with the smoke test,
+and the systemd test.
+
+The job `plan` looks for the run that tested the files
+(`scripts/tree-tested.sh`). It must be one of this repository (a run for a
+fork does not count, whoever approved it), of the week before, on a commit
+with the same tree, and every one of its jobs must be green, with all parts
+of the integration tests; a run that left them out itself does not count.
+Without a clear yes, also when GitHub does not answer, everything runs. "Re-run
+all jobs" always runs everything, and so does a run by hand.
+
+`publish.yml` still waits for the green CI run on `main`, and its job
+`everything was tested` looks for itself, before anything is tagged or
+signed: every job of that run was green, or only the integration tests were
+left out and the full green run on the same tree is there. Otherwise nothing
+is published, and nobody is asked for the
+[approval](#approving-a-publication), which comes after it. The packages
+always come from the CI run on `main`, never from that of a pull request:
+built there from the commit that is published, with its version, and with
+the smoke test and the systemd test behind them. So version and content are
+the same whether the integration tests ran again or not.
+
+## Version numbers
+
 CI counts the version when its run starts. A push during the CI run of
 the one before cancels that run, so only the newer one is published. A
 push that comes while the one before is being published (its CI is

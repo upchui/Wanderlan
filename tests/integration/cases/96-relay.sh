@@ -68,9 +68,10 @@
 # 1.3.28 would). Started without CAP_SYS_ADMIN (no namespace), the relay is off and
 # says why, nothing of it is there, the tunnel has one lane, the box with
 # the relay does not relay to it, and TCP passes both ways unsplit, in
-# VXLAN, not compressed; no packet failed to decode. (After
-# 10; natc1 leaves site2 again at the end. Skipped below the relay's
+# VXLAN, not compressed; no packet failed to decode. (natc1
+# leaves site2 again at the end. Skipped below the relay's
 # kernel gates: x86_64 or aarch64, 6.12 or later, MPTCP on.)
+# Starts from: five sites
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"

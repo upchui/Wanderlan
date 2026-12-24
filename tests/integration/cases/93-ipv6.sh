@@ -6,6 +6,7 @@
 # Encrypted over IPv6, the tunnel compresses its VXLAN packets between the
 # WireGuard devices (all but TCP), with the table: pings, small and full, pass compressed
 # both ways.
+# Starts from: nothing
 
 v6_peer() { # v6_peer <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"

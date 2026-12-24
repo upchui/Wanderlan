@@ -2,6 +2,7 @@
 # Clients behind NAT: natc1 and natc2 sit behind one NAT (masquerading with
 # random ports) and share its address. They open every flow; site1 answers
 # where their packets come from.
+# Starts from: five sites
 
 nat_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 peer_of() { # peer_of <site> <peer> <jq expression on the peer>

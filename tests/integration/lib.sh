@@ -20,7 +20,10 @@ begin() {
   log "$CASE"
 }
 
-pass() { printf '    \033[32mok\033[0m %s\n' "$*"; }
+pass() {
+  printf '    \033[32mok\033[0m %s\n' "$*"
+  echo >>"$RUN_DIR/passed" # a line each: run.sh counts them per case
+}
 
 fail() {
   printf '    \033[31mFAIL\033[0m %s\n' "$*"
@@ -240,6 +243,25 @@ keyed() {
   for s in "$@"; do
     wait_eq 90 "$s confirmed the identities of all its peers" true \
       jqs "$s" '[.peers[] | .identity_state == "confirmed" and .port_state == "up"] | (length > 0 and all)'
+  done
+}
+
+# five_sites: the network of cases 10 and 20 without their checks, for a
+# chain of cases that starts from it (parts.sh): site1 to site5, each with a
+# tunnel to every other one, and a client in VLAN 20 behind each.
+five_sites() {
+  local s
+  begin "Five sites: the network the next cases start from"
+  identities site1 site2 site3 site4 site5
+  network_toml "10-50" site1 site2 site3 site4 site5 >"$RUN_DIR/network-5.toml"
+  for s in site1 site2 site3 site4 site5; do
+    configure "$s" "$RUN_DIR/network-5.toml"
+    x "$s" "wl-daemon start"
+    client_vlan "c-$s" 20 "10.20.0.${HOSTNUM[$s]}/24"
+  done
+  keyed site1 site2 site3 site4 site5
+  for s in site2 site3 site4 site5; do
+    expect_ping "c-$s" 10.20.0.1 "VLAN 20: $s's client reaches site1's"
   done
 }
 
