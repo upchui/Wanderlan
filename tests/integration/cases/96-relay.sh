@@ -1655,7 +1655,7 @@ fi
 check "natc1: one relay block in the program of its tunnel to site2" \
   test "$(x natc1 "wl-hooks \$(tun site2) egress | grep -o ' relay=' | wc -l")" = 1
 check "natc1: the relay's chains once each" \
-  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain relay-'")" = 3
+  test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain wl-relay-'")" = 3
 wait_for 60 "natc1 splits a connection of its client to site2's again" relay_once96
 wait_eq 60 "after natc1's restart: site2 compresses both ways again" "true true true 0 0" comp96 site2 natc1
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
@@ -2025,7 +2025,8 @@ wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "site2: no MPTCP endpoints" 0 eval "x site2 'ip mptcp endpoint show | grep -c . || true'"
 check "site2: the limits are back ($limits_site2)" test "$(x site2 'ip mptcp limits show')" = "$limits_site2"
 check "site2: no rules by TCP port" test "$(relay_rules96 site2)" = 0
-check "site2: no chains of the relay" x site2 "! nft list ruleset | grep -q 'relay-'"
+# (The chains stay with the rest of the table, empty, while a tunnel is encrypted.)
+check "site2: no rules in the chains of the relay" x site2 "! nft list ruleset | grep -q 'wl relay'"
 check "site2: no veths of the relay" x site2 "! ip -o link show | grep -q ' wlr[0-9]*@'"
 
 xq natc1 "wanderlan reset --yes"
