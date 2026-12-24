@@ -798,23 +798,29 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   before; else the limit goes down further.
 * Loss while the tunnel sends less than half of what the path is known to carry
   does not come of the rate: the ACKs of an upload the other way are little, and
-  a mobile cell loses some of them for a moment. It makes no limit, unless it
-  goes on for 5 s, or a queue of 80 ms stands beside it: then the path may carry
-  that much less by now. What counts is what was sent until the loss, as it is
-  known late: after a line that stood, a transfer is on its way up again by then.
-  For a tunnel that gets more than ten times what it sends the queue does not
-  count, as it may be that of the upload, and the same holds while no limit is
-  known. Where such a tunnel sends nothing but ACKs, less than 10 % of them are
-  lost and no queue of 80 ms stands on their way, no limit comes of it however
-  long it goes on: ACKs do not slow down, so where the path carried less than they
-  take, more of them would be missing. What they lost counts as the path's own as
-  soon as twice as much gets through, in the next transfer.
+  a mobile cell loses some of them for a moment. It makes no limit, unless the
+  path shows that it carries that much less by now. That shows at once where a
+  queue of 80 ms stands beside the loss, and by how packets are lost: a full
+  buffer lets the same through whatever is sent, so all that is too much is
+  missing, as much in every round of a steady stream and one more with every
+  packet more. By chance a share of what is sent is missing, and it scatters.
+  Where neither shows, the loss has to go on for 5 s. What counts is what was
+  sent where it was lost, not before or after it: a loss is known late, and a
+  download that just ended says nothing of the ACKs that follow it. For a tunnel
+  that gets more than ten times what it sends the queue does not count, as it may
+  be that of the upload, and the same holds while no limit is known. Where
+  such a tunnel sends nothing but ACKs, less than 10 % of them are lost and no
+  queue of 80 ms stands on their way, no limit comes of it however long it goes
+  on: ACKs do not slow down, so where the path carried less than they take, more
+  of them would be missing. What they lost counts as the path's own as soon as
+  twice as much gets through, in the next transfer.
 * A limit that was cut for so little traffic, or for a loss with no queue beside
   it, may be far too low: the loss may have ended by itself. So it goes back up
   to what it was at once, first to twice the rate, then to four times of it.
   Where one of these steps does not arrive, the path is still slow, and the
-  tries go on in small steps until a larger one arrives whole. The windows of
-  the relay's legs grow with each step.
+  tries go on in small steps until a larger one arrives whole. What came late by
+  the queue of the slow time holds up no step: each is judged by the delay it
+  makes itself. The windows of the relay's legs grow with each step.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the

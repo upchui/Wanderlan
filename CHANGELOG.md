@@ -84,7 +84,7 @@ UDP packets arrive in order on more lines.
   limit of the line, however long the line loses up to a tenth of them. The
   limit could fall from 100 to 2 Mbit/s that way on a line that loses 1 % at
   any rate, and the upload and the downloads after it were slower until it was
-  back.
+  back. The same holds where the upload begins right after a download.
 - `shape = "auto"` is back at the rate of the line sooner after that carried
   less for a moment: a pause in the traffic no longer throws away how far a try
   for more had come, and what is lost far below the known rate right after the
@@ -94,7 +94,9 @@ UDP packets arrive in order on more lines.
   that gives way loses then is no measure of the line. Where such a loss goes on
   for more than 5 s the limit is lowered as before, but goes back up within
   seconds once the loss is over, and the transfers through the lane relay go up
-  with it.
+  with it. Where the line does carry less from then on, a queue or the way the
+  packets are lost mostly shows it within a second, and the limit follows without
+  that wait.
 - A send limit gives UDP that comes in bursts its whole rate. A stream that
   sends what is due every 15 ms at once, as programs on Windows do, got 60 %
   of the limit, and the rest was dropped, also far below the limit and with
