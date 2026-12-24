@@ -412,12 +412,13 @@ What it does is constants in
   and `ip6 wanderlan`, `inet wanderlan-breakout`, `wanderlan-upnp`,
   `wanderlan-fwcheck` and `wanderlan-strict`, and those of the box
   interfaces, `wanderlan-box`): the kernel tells of every change of
-  nftables, and what another program takes out of them (`nft flush
-  ruleset`, a restart of `nftables.service`, a single rule) comes back at
-  once, not with the next look half a minute later. A program that does so
-  all the time is not raced: after six looks, 0.25 s apart at least, there
-  is one every 5 s, and the status names the program. One that does so
-  every 5 s or less often is answered at once each time;
+  nftables, and where another program empties or deletes one of them (`nft
+  flush ruleset`, `nft delete table`, a restart of `nftables.service`) or
+  empties one of their chains, the rules come back at once, not with the
+  next look half a minute later. A program that does so all the time is not
+  raced: after six looks, 0.25 s apart at least, there is one every 5 s,
+  and the status names the program. One that does so every 5 s or less
+  often is answered at once each time;
 * with `shape` on an encrypted tunnel (see [The send
   limit](performance.md#the-send-limit)): a block at the end of the program
   on the way out of the network's WireGuard device and of each of its lane

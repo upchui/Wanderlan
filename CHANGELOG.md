@@ -176,13 +176,15 @@ signing key.
   goes from the box interface at once. The status says which address was
   refused and why. A DHCP server that takes an address back (NAK) is heard
   only where the box asked it, and only the server that gave the address.
-- What another program takes out of wanderlan's nftables tables (`nft flush
-  ruleset`, a restart of `nftables.service`, a single rule) comes back at
-  once, for every table and also without box interfaces; before, the guard of
-  the inner tunnel ports was missing for up to 30 seconds, and a table that
-  lost only some of its rules never got them back. The log names the
-  program. One that does so all the time gets them back every 5 seconds, and
-  `wanderlan status` names it (`firewall_problem` in `--json`).
+- Where another program empties or deletes wanderlan's nftables tables (`nft
+  flush ruleset`, `nft delete table`, a restart of `nftables.service`) or
+  empties one of their chains, the rules come back at once, for every table
+  and also without box interfaces; before, the guard of the inner tunnel
+  ports was missing for up to 30 seconds, and the tables of the breakouts, of
+  their check and of the box interfaces never got the rules of an emptied
+  chain back. The log names the program. One that does so all the time gets
+  them back every 5 seconds, and `wanderlan status` names it
+  (`firewall_problem` in `--json`).
 - While another program keeps the table of the strict breakout check away, the
   daemon tries to write the closed breakouts once a second, no longer without
   a pause, which took most of a CPU core.
