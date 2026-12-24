@@ -688,10 +688,8 @@ impl FakeNet {
                 .map(|r| format!("ep-{}", r.client))
                 .collect(),
             learn_chain: true,
-            empty_chain: false,
-            frag_chain: false,
             ip: true,
-            ip6: false,
+            ..super::nft_ip::LearnState::default()
         });
     }
 

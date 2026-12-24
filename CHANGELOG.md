@@ -2,6 +2,18 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.3] - not released yet
+
+- **As fast as 1.5.1 again.** The new nftables rules of 1.5.2 cost every
+  packet of WireGuard several calls more. A packet now passes one base chain
+  of wanderlan at each hook, whatever rules there are, and only what a set of
+  rules is about gets to it. That takes away what 1.5.2 lost at full speed
+  with several connections.
+- The relay's nftables chains `relay-pre`, `relay-out` and `relay-in` are now
+  `wl-relay-pre`, `wl-relay-out` and `wl-relay-in`, behind the chains `pre`,
+  `out` and `wl-in`. Only scripts of your own that read them need a change;
+  the daemon removes the old ones at the update.
+
 ## [1.5.2] - not released yet
 
 Security fixes. Other users of a box no longer reach the tunnels, the

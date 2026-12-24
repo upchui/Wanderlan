@@ -281,6 +281,8 @@ check "site3: nothing is forwarded into a WireGuard device (wl forward)" \
   x site3 "nft list chain ip wanderlan wl-forward | grep -q 'oifname \"wlg\\*\" drop'"
 check "site3: nothing goes to the inner addresses with IP options (wl options), no rule asks for a user" \
   x site3 "nft list chain ip wanderlan wl-local | grep 'wl options' | grep -q 'ip hdrlength != 5 drop' && ! nft list table ip wanderlan | grep -q skuid"
+check "site3: one base chain of its table at input and at output, whatever its rules" \
+  x site3 "nft list table ip wanderlan | grep -oE 'hook (input|output) ' | sort | tr -d '\n' | grep -qx 'hook input hook output '"
 check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
   x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'ip daddr . ip saddr . @th,96,24 != {'"
 peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")

@@ -384,9 +384,16 @@ What it does is constants in
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
-  guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
-  `wl-forward`, `wl-local`, `wl-input` and `wl-pmtu`, only while it has
-  rules: a base chain hooks every packet, even an empty one). With plain tunnels, a rule
+  guard in `ip wanderlan`; each table, and each of its chains, only while it
+  has rules). A base chain costs every packet of the box a call, even an
+  empty one, so there is one at each hook: `pre` (prerouting), `out`
+  (output), `wl-in` (input) and `wl-forward`; only the fragments have one of
+  their own before connection tracking (`wl-fragments`). Its first rules
+  (comments `wl way …`) lead a packet to the chain for its kind: `wl-local`
+  (IP options, or to the box itself), `wl-input` (the inner port),
+  `wl-pmtu` (ICMP) and those of the lane relay, `wl-relay-pre`,
+  `wl-relay-out` and `wl-relay-in` (TCP). WireGuard's own packets match
+  none of them. With plain tunnels, a rule
   in the chain `wl-local` drops what the box sends to itself at their
   tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
   packet to that port. The rule `wl peers` in `wl-forward`
@@ -2111,7 +2118,7 @@ kernel joins those of the lane server: subflow `n` has the port of its
 number at one end. (The endpoints are as many as a leg of this box can
 have, and stay until the box is no longer a lane server and no
 leg has a join there. A client with no such joins has no endpoints. The kernel announces them one after the other, 51825 first, so
-a leg with fewer subflows has its own at once. The chain `relay-out`
+a leg with fewer subflows has its own at once. The chain `wl-relay-out`
 keeps from each peer what it has no
 use for: the announcements of endpoints above the subflows of its leg, all
 of them where this box is the lane client, and refuses joins above that
@@ -2152,7 +2159,7 @@ kept that MTU for ten minutes for everything to the peer's address in
 WireGuard. Each
 box takes the TCP timestamps out of the SYNs that come to its leg ports
 through WireGuard (`reset tcp option timestamp`, comment `wl relay ts` in
-the chain `relay-pre`) and answers without them, so the legs run without
+the chain `wl-relay-pre`) and answers without them, so the legs run without
 them, whichever version opened them: 12 bytes more payload in every
 segment. What they guard against, an old segment arriving after the
 sequence numbers wrapped, cannot get through WireGuard's replay window,
@@ -2822,7 +2829,7 @@ the kernel may take the connection for plain TCP, and two mappings for
 one byte make it reset the subflow. Where a box lost its table, it
 answers with an ACK without the mark, and the peer sends whole packets.
 nftables drops what comes out of WireGuard in this format where
-no program restored it (the chain `relay-pre`).
+no program restored it (the chain `wl-relay-pre`).
 
 The kernel refuses one of the programs: the box does without all of them
 and tells its peers so. The packets of the tunnels themselves (VXLAN) and

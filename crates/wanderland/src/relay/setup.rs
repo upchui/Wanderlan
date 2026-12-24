@@ -497,16 +497,22 @@ impl Setup {
     /// table is there).
     async fn guards(&mut self, own: Ipv4Addr, guards: &Guards) -> Result<(), String> {
         let clients = &guards.clients_of;
-        let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
-            // (The reconcile makes the table; the next check puts them.)
+        let there = nft_ip::relay_chains().await.map_err(|e| e.to_string())?;
+        let Some(chains) = there.filter(|t| t.led).map(|t| t.chains) else {
+            // (The reconcile makes the table with the chains and the rules
+            // that lead there; the next check puts them.)
             self.nft = None;
             return Err("the table ip wanderlan is not there yet".into());
         };
-        let complete = if clients.is_empty() {
-            chains.len() == 2 && !chains.contains(relay::NFT_CHAINS[2])
-        } else {
-            chains.len() == 3
-        };
+        // (The base chains of an older version go with the first write.)
+        let used = if clients.is_empty() { 2 } else { 3 };
+        let wanted: BTreeSet<&str> = relay::NFT_CHAINS[..used].iter().copied().collect();
+        let complete = chains.iter().map(String::as_str).eq(wanted);
+        let older: BTreeSet<String> = chains
+            .iter()
+            .filter(|c| relay::NFT_CHAINS_OLD.contains(&c.as_str()))
+            .cloned()
+            .collect();
         let reject = !self.drop_joins;
         // (Read anew at every comparison: a box that starts sending a
         // cookie for every SYN gets the timestamps back on its new legs.)
@@ -532,7 +538,8 @@ impl Setup {
         }
         let mut first: Option<String> = None;
         for (rejects, strips) in tries {
-            let script = relay::nft_script(own, guards, rejects, strips);
+            let script =
+                relay::nft_delete_script(&older) + &relay::nft_script(own, guards, rejects, strips);
             match nft_ip::apply_relay(what, &script).await {
                 Ok(()) => {
                     let why = first.unwrap_or_default();
@@ -760,11 +767,10 @@ async fn remove_routing(net: &Netlink) -> Result<(), String> {
     Ok(())
 }
 
-/// The relay's chains out of `ip wanderlan`.
+/// The relay's rules out of `ip wanderlan`.
 async fn remove_guards() -> Result<(), String> {
-    let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
-        return Ok(());
-    };
+    let there = nft_ip::relay_chains().await.map_err(|e| e.to_string())?;
+    let chains = there.unwrap_or_default().chains;
     if chains.is_empty() {
         return Ok(());
     }

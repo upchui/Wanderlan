@@ -1611,17 +1611,16 @@ async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
         "{text:#?}"
     );
     assert!(tables(run(&net, &all(1400)).await).is_empty());
-    // Switched off, the log says that they go.
+    // Switched off, what leads to them goes with them: the whole.
     let mut off = config_from(NETWORK, "heim");
     off.local.pmtu_guard = crate::config::PathGuard::Off;
     let changes = tables(run(&net, &derive(&off, &Runtime::default())).await);
-    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
-    assert_eq!(
-        text,
-        [
-            "No longer dropping ICMP that would lower the path MTU of its ports and to its peers (table ip wanderlan)"
-        ]
+    assert!(
+        matches!(&changes[..], [Change::SetLearn { table }] if table.shield.pmtu.is_none()),
+        "{changes:#?}"
     );
+    assert!(!changes[0].to_string().contains("path MTU"));
+    assert!(tables(run(&net, &derive(&off, &Runtime::default())).await).is_empty());
 }
 
 #[tokio::test]

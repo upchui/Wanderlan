@@ -399,9 +399,9 @@ done
 wait_for 90 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1468" \
   x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu lock 1468 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
-  x natc1 "nft list chain ip wanderlan relay-in | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
+  x natc1 "nft list chain ip wanderlan wl-relay-in | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
 check "site2: no join guard (it is no lane client)" \
-  x site2 "! nft list chain ip wanderlan relay-in"
+  x site2 "! nft list chain ip wanderlan wl-relay-in | grep -q 'wl relay join'"
 check "natc1: it announces no ports (it is the lane client of its only peer)" \
   test "$(x natc1 'ip mptcp endpoint show | grep -c . || true')" = 0
 
