@@ -209,11 +209,11 @@ told96() {
     index(\$0, p \" started again: \") { seen = 1 }
     END { exit !(seen && !gone) }'"
 }
-# settled96 <tag> <lines of natc1's log> <lines of site2's>: waits for that at
+# decodes96 <tag> <lines of natc1's log> <lines of site2's>: waits for that at
 # both. (A peer whose request came before its first answer was never said to
 # decode before: nothing to see in the log, and nothing to come once two
 # rounds of the probes, 5 s each, are over.)
-settled96() {
+decodes96() {
   local b peer n start
   for b in "natc1 site2 $2" "site2 natc1 $3"; do
     read -r b peer n <<<"$b"
@@ -1667,7 +1667,7 @@ wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 nat
 
 begin "Compression: the VXLAN packets between the WireGuard devices, all but TCP"
 
-settled96 "after natc1's restart" "$log_natc1" "$log_site2"
+decodes96 "after natc1's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "natc1: its tunnel to site2 compresses both ways, none undecodable" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2: its tunnel to natc1 too" "true true true 0 0" comp96 site2 natc1
 check "wanderlan status says it in the lines of the tunnel" \
@@ -1719,7 +1719,7 @@ log_natc1=$(log_lines96 natc1)
 log_site2=$(log_lines96 site2)
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
-settled96 "after site2's restart" "$log_natc1" "$log_site2"
+decodes96 "after site2's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2 too" "true true true 0 0" comp96 site2 natc1
 wait_for 60 "after site2's restart: VLAN 20: pings pass again" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
@@ -1878,7 +1878,7 @@ log_natc1=$(log_lines96 natc1)
 log_site2=$(log_lines96 site2)
 xp natc1 "WANDERLAN_COMPRESS_TABLE=0 $relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again, the table off" x natc1 "wanderlan status --json"
-settled96 "table off at natc1" "$log_natc1" "$log_site2"
+decodes96 "table off at natc1" "$log_natc1" "$log_site2"
 check "natc1: its log says the table is off" \
   x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
 wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off
