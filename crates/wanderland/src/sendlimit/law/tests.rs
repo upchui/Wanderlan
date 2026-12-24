@@ -304,6 +304,12 @@ impl Path {
             arrived: [0.0; limit::ROUNDS],
         });
         (s.wants, s.rate, s.lost) = (wants, rate, 0.0);
+        s.flows.clear();
+        s.wait = 0.0;
+        self.acks.retain(|_, a| a.0 != key);
+        if let Some(t) = self.law.tunnels.get_mut(&key) {
+            t.waits(0.0);
+        }
         if let Wants::Starts(secs) = wants {
             s.fresh = self.now + secs;
         }
@@ -540,7 +546,7 @@ impl Path {
             let waits: f64 = s.flows.iter().map(|f| f.waiting).sum();
             for (i, f) in s.flows.iter_mut().enumerate() {
                 let sent = offered * f.waiting / waits.max(1e-9);
-                f.waiting -= sent;
+                f.waiting = (f.waiting - sent).max(0.0);
                 // (What is lost is sent again, and no longer on the way.)
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let at = ((self.now + takes) * 1e9) as u64;
@@ -566,7 +572,8 @@ impl Path {
                 // (Lost as any other packet; read a moment early or late.)
                 let dead = self.chance() < over || is_dead || self.now < self.silent;
                 let t = self.law.tunnels.get_mut(k).unwrap();
-                if self.senders[k].now >= 30_000.0 || t.unanswered(self.now) {
+                let asks = self.senders[k].now >= 30_000.0 || t.unanswered(self.now);
+                if asks {
                     t.asked(self.senders[k].got + self.came, self.now);
                 }
                 let off = (self.chance() - 0.5) * 0.002;
@@ -576,7 +583,7 @@ impl Path {
                     (0.0, 0.0)
                 };
                 let s = &self.senders[k];
-                if dead || s.now < 30_000.0 {
+                if dead || !asks {
                     continue;
                 }
                 let takes = if self.delays.passes {
