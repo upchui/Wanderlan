@@ -37,6 +37,14 @@ which (`bpf_access`, `bpf_attach`).
 `scripts/integration.sh` loads the needed kernel modules into the host kernel
 through a privileged helper container and runs the scenarios in
 `tests/integration/cases` (see [`tests/integration/README.md`](../tests/integration/README.md)).
+CI runs them in three parts at the same time, each on a machine of its own;
+`tests/integration/parts.sh show` prints which part runs what, and
+`PART=1/3 tests/integration/run.sh` runs one of them here. A new case needs
+no entry anywhere: it runs after the case before it, in the same part. What
+a case may say about where it belongs is in
+[`tests/integration/README.md`](../tests/integration/README.md#chains-and-parts).
+On `main` CI leaves them out where the pull request was tested with the same
+files ([releases](releases.md#what-ci-tests-on-main)).
 `scripts/systemd-test.sh` boots two Debian 13 containers with systemd as
 PID 1 and goes through what users do (and what a box with a kernel too old
 for the new version sees: a refused update that leaves its tunnels alone): the manual (`man wanderlan`, without

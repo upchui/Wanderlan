@@ -25,6 +25,7 @@
 # gone is left. (After 10; natc1 leaves site2 again at the end. It takes some
 # 28 minutes. Select explicitly in the isolated lab after case 10.
 # PARTS91 names the parts to run: sent there auto restart without old.)
+# Runs only: when CASES names it
 grep -qw 91 <<<"${CASES:-}" || return 0
 
 part91() { [[ " ${PARTS91:-sent there auto restart without old} " == *" $1 "* ]]; }

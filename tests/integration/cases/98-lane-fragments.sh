@@ -16,8 +16,9 @@
 # it, on every lane too. With one lane the boxes cut where they bundle, and
 # else only where fragments are lost. (1.3.0 to 1.3.30: where the path carried
 # fragments, the full frames of natc1 on lanes 1 to 3 never arrived: site2
-# cannot tell the lane of a packet its kernel put together.) (After 10;
+# cannot tell the lane of a packet its kernel put together.) (At the end
 # natc1 leaves site2 again at the end.)
+# Starts from: five sites
 
 peer98() { # peer98 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
