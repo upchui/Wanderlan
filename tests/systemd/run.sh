@@ -1198,6 +1198,20 @@ else
   nothing_out
 fi
 strict_again
+# The same where the daemon was stopped before: the pause that the stop left
+# goes with this version, not up to a minute later.
+if prev_is lt 1.5.3~; then
+  wait_for 30 "beta: the breakout is there again" beta_open
+  x beta "systemctl stop wanderland"
+  check "beta stopped: the pause of its breakout stands" \
+    x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+  apt_get "beta: apt-get installs $prev_ver after the stop" \
+    beta install --allow-downgrades "$DEBS/prev.deb"
+  check "beta: that pause is gone too, with the unit that waited for its end" \
+    x beta "! nft list table inet wanderlan-pause 2>/dev/null && ! pgrep -af 'wanderland --end-pause'"
+  wait_for 30 "beta runs $prev_ver after it" runs beta "$prev_ver"
+  strict_again
+fi
 # A local setting that $prev_ver does not know yet: with it that version has
 # no network. (For a later version: a setting that came after it.)
 newer=""
