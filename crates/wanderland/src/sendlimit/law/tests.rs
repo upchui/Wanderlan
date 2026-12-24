@@ -1209,9 +1209,11 @@ fn a_little_that_acks_lose_for_long_is_no_limit() {
                 (p.size, p.gets) = (130.0, 60.0 * MBIT);
                 p.run(5.0);
                 p.random = share;
-                for _ in 0..30 {
+                for n in 0..30 {
                     p.run(1.0);
-                    let limit = p.limit(1);
+                    // (What it goes by, too, and not only what is known.)
+                    let limit = p.law.tunnels[&1].limit(p.now).map(|l| l / MBIT);
+                    let limit = limit.filter(|_| n > 2).or_else(|| p.limit(1));
                     let what = format!("{share} {seed} {learned:?}: {limit:?} {:?}", p.said);
                     assert!(limit.is_none_or(|l| l > 90.0), "{what}");
                     assert_eq!(limit.is_some(), learned.is_some(), "{what}");
@@ -1244,6 +1246,50 @@ fn a_path_that_carries_less_than_the_acks_is_found() {
             assert!(base < 0.002, "{rate} {buffer}: {base} {:?}", p.said);
         }
     }
+}
+
+/// The same where the upload begins right after a download: the loss is looked at
+/// with a lower limit, as what was lost may be of that. The ACKs lose as much
+/// there, so it is taken back while they are still sent.
+#[test]
+fn a_cut_right_after_a_download_is_taken_back_beside_acks() {
+    let mut cuts = 0;
+    for (share, buffer) in [(0.011, 300e3), (0.012, 1.2e6), (0.025, 1.2e6)] {
+        for seed in 1..=8_u32 {
+            let mut p = Path::new(100.0, buffer, 0.0).with(1, Wants::Steady(0.4), None);
+            p = p.delayed(Delays {
+                sway: 0.015,
+                lanes: 0.004,
+                passes: seed.is_multiple_of(2),
+            });
+            let learned = Learned {
+                rate: 95.0 * MBIT,
+                firm: 95.0 * MBIT,
+                loss: 0.0,
+                t: 0.0,
+            };
+            p.law.tunnels.insert(1, Tunnel::new(Some(learned), 0.0));
+            p.seed = u64::from(seed) * 77;
+            p.run(2.0 + f64::from(seed) * 0.21);
+            p.begin(1, Wants::Relay(4));
+            p.run(8.0);
+            p.begin(1, Wants::Steady(0.4));
+            p.run(1.0);
+            p.begin(1, Wants::Steady(2.4));
+            (p.size, p.gets, p.random) = (130.0, 60.0 * MBIT, share);
+            for n in 0..20 {
+                p.run(0.5);
+                let limit = p.law.tunnels[&1].limit(p.now).unwrap() / MBIT;
+                cuts += usize::from(limit < 80.0);
+                assert!(
+                    n < 10 || limit > 90.0,
+                    "{share} {seed}: {limit} {:?}",
+                    p.said
+                );
+            }
+        }
+    }
+    assert!(cuts > 0, "no cut that could be taken back");
 }
 
 /// What ACKs lose all the time the next transfer loses as well: it goes by that

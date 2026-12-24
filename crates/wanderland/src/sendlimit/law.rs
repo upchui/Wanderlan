@@ -1534,6 +1534,24 @@ impl Tunnel {
             && !self.over(now, QUEUE_STANDS.max(self.noise()))
     }
 
+    /// A cut that says little is checked, and the ACKs that are all it sends by now
+    /// still lose, far below the limit before it: it did not come of the rate, and
+    /// that limit holds again. (An upload that begins right after a download: the
+    /// cuts went on down to 2 Mbit/s, or nothing ended the check while the upload
+    /// lasted. The next transfer had 16 instead of 96 Mbit/s.)
+    fn lost_anyway(&mut self, others: f64, now: f64) -> bool {
+        let State::Check { from, share, .. } = self.state else {
+            return false;
+        };
+        let sent = self.busiest().0 + others;
+        let little = from.is_none_or(|from| sent < from * LITTLE);
+        if self.weak.is_none() || !little || !self.acks_find_room(sent, now) {
+            return false;
+        }
+        self.random(share, from, now);
+        true
+    }
+
     /// The share that ACKs lose while they find room is what the path loses at any
     /// rate, once far more than they were gets through: then it did not come of
     /// theirs. (Where the path carries less than they take, that never comes.)
@@ -2645,6 +2663,10 @@ impl<K: Ord + Clone> Law<K> {
             if t.check(now) {
                 // (Far below the known rate it is no reason for the next cut
                 // either.)
+                if t.lost_anyway(others, now) {
+                    self.give_back(key, now);
+                    return;
+                }
                 if t.not_of_rate(others, now) {
                     return;
                 }
