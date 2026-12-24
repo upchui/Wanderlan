@@ -1848,7 +1848,7 @@ short96() {
 # packets site2 dropped after its start)
 restart_loss96() {
   local n0 end seen
-  n0=$(x natc1 "grep -ac 'its WireGuard peer is set anew' /var/log/wanderland.log")
+  n0=$(x natc1 "grep -ac 'WireGuard peer \"site2\" is set anew' /var/log/wanderland.log")
   x c-natc1 "rm -f /tmp/rs96.txt; (ping -D -c 1500 -i 0.02 -W 1 10.20.0.2 > /tmp/rs96.txt 2>&1 &); sleep 3"
   if [ "$2" = unit ]; then
     xp site2 "wl-daemon stop && wanderland --cleanup >/dev/null 2>&1; $relay_env wl-daemon start"
@@ -1859,7 +1859,7 @@ restart_loss96() {
   wait_for 90 "$1: the pings are through" x c-natc1 "grep -q 'packets transmitted' /tmp/rs96.txt"
   lost96=$(x c-natc1 "awk '/packets transmitted/ { print \$1 - \$4 }' /tmp/rs96.txt")
   read -r out96 end <<<"$(x c-natc1 "awk -F'icmp_seq=' 'NF > 1 { t = substr(\$1, 2, 17) + 0; if (lt && t - lt > m) { m = t - lt; e = t }; lt = t } END { printf \"%d %.6f\", m * 1000, e }' /tmp/rs96.txt")"
-  seen=$(x natc1 "sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log | grep -a 'its WireGuard peer is set anew' | sed -n '$((${n0:-0} + 1))p' | cut -d' ' -f1")
+  seen=$(x natc1 "sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log | grep -a 'WireGuard peer \"site2\" is set anew' | sed -n '$((${n0:-0} + 1))p' | cut -d' ' -f1")
   back96=$(x natc1 "date -d '${seen:-none}' +%s.%N" 2>/dev/null | awk -v e="${end:-0}" '{ printf "%d", (e - $1) * 1000 }')
   dropped96=$(tabn96 site2 natc1 dropped)
   info "$1: ${out96:-?} ms without a reply, ${back96:-?} ms of them after natc1 saw the new run (${seen:-never}), ${lost96:-?} of 1500 pings lost, ${dropped96:-?} short packets dropped at site2 after its start"
