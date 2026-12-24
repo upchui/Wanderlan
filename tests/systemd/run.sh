@@ -785,8 +785,17 @@ done
 # (alpha's daemon has just been started again: beta splits only once the
 # relay of both is ready.)
 [ "$RELAY" = 0 ] || wait_for 120 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
-# (Nor does it split to a MAC address it has not learned: the restart made
-# it forget them, and the client still has alpha's in its ARP table.)
+# (Nor does it split to a MAC address it has not learned. The daemon makes
+# its bridges forget all of them when the topology changes, and again 10 and
+# 30 s later; the first connection after each time passes unsplit. The last
+# change was a moment ago: the checks begin once its last flush is over.)
+flushed_out() {
+  local last
+  last=$(x beta "journalctl -u wanderland -o short-unix --no-pager | grep 'Flushing learned MAC addresses' | tail -n 1 | cut -d. -f1")
+  [ -z "$last" ] || [ $(($(date +%s) - last)) -ge 32 ]
+}
+[ "$RELAY" = 0 ] || wait_for 60 "beta's bridge forgets nothing any more" flushed_out
+# (And the client still has alpha's in its ARP table.)
 wait_for 30 "beta learns where alpha is" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
 # (And the relay takes the addresses over from the bridge once a second: a
 # connection opened before that passes unsplit.)
