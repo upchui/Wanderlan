@@ -288,7 +288,11 @@ What it does is constants in
   a VLAN: a veth pair, `wlhp<vid>` a port of the bridge (only in that VLAN,
   untagged), `wlh<vid>` its other end, a network card of the box. No BPF
   program is on either, and those of the trunk and the tunnels do not
-  change: to them it is one more device. The main routing table does not
+  change: to them it is one more device. (Only where `br_netfilter` hands
+  bridged frames to iptables, `wlhp<vid>` has the program that gives the
+  frames of the box the tag of their VLAN, as the port of a router has it:
+  connection tracking would put the fragments of a large packet together, and
+  the bridge drops the whole as too large.) The main routing table does not
   change either. Each has a table of its own (from `0x57800000` on) with
   its subnet, its `routes`, a default via its gateway when known and
   `unreachable default` last. Routing rules of protocol 89 lead there.

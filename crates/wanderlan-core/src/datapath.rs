@@ -1571,7 +1571,9 @@ struct Port<'a> {
 /// * a router gets only the frames for it from a trunk port (and the SSDP
 ///   searches where it answers UPnP): on the way out of its port;
 /// * where the bridge hands its untagged frames to netfilter, those of a
-///   router get their tag on the way in of its port;
+///   router get their tag on the way in of its port, and so do those of the
+///   box itself on the way in of the port of a box interface
+///   ([`crate::boxif`]), with a breakout or without;
 /// * a VLAN with UPnP of its own: the SSDP of the gateway of the network
 ///   does not reach its devices, nor theirs it, and that of its router
 ///   passes, for the routable breakouts (as the table of 1.1.x had all of
@@ -1616,6 +1618,16 @@ pub fn breakout_of(
                 })
             }),
     );
+    // (Connection tracking would put the fragments of a large packet together
+    // there, and the bridge would send the whole, tagged by then, to a port
+    // it is too large for: lost.)
+    if actual.bridge_netfilter {
+        for spec in &desired.boxes.interfaces {
+            if index(&spec.port).is_some() {
+                part(&mut out, &spec.port, Direction::Ingress).tag = Some(spec.vid);
+            }
+        }
+    }
     if specs.is_empty() && ports.is_empty() {
         return out;
     }

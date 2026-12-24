@@ -65,13 +65,15 @@
   DHCP client or network manager of the box takes hold of `wlh*`; exclude
   it there (see [NetworkManager, systemd-networkd and
   dhcpcd](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
-* **On a box with Docker, large UDP packets of the box itself do not arrive**
-  (more than 1472 bytes, sent from its address in a VLAN): Docker loads
+* **On a box with Docker, large UDP packets do not arrive** (more than 1472
+  bytes) that a device sends to another site without a VLAN tag: Docker loads
   `br_netfilter`, and with `net.bridge.bridge-nf-call-iptables = 1` the kernel
   puts their fragments together on the bridge and drops the result as too
   large. Set the value to 0, if nothing on the box needs it:
   `sysctl -w net.bridge.bridge-nf-call-iptables=0` (and in `/etc/sysctl.d`, to
-  keep it).
+  keep it). Devices in tagged VLANs do not have this, nor does the box itself
+  with its [box interfaces](box-interfaces.md); up to 1.5.2 its large packets
+  were lost too.
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the

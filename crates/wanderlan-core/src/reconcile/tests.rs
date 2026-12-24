@@ -3665,6 +3665,49 @@ async fn the_tag_of_a_router_follows_the_bridge_netfilter() {
     }
 }
 
+/// The same for the frames of the box itself in a VLAN, without any
+/// breakout: at the port of its box interface, once that is there.
+#[tokio::test]
+async fn the_tag_of_a_box_interface_follows_the_bridge_netfilter() {
+    let net = fresh();
+    let local = "self = \"heim\"\ntrunk = \"ens19\"\n[interfaces.20]\n";
+    let Loaded::Configured(config) = load(NETWORK, local).unwrap().loaded else {
+        panic!("configured")
+    };
+    let d = derive(&config, &Runtime::default());
+    let port = d.boxes.interfaces[0].port.clone();
+    let tag = || {
+        net.hook(&port, Direction::Ingress)
+            .and_then(|h| h.breakout.tag)
+    };
+    net.set_bridge_netfilter(true);
+    logged(&net, &d).await;
+    assert_eq!(tag(), None, "the interface is not there yet");
+    let bridge = net.link(&d.boxes.interfaces[0].bridge).unwrap().index;
+    net.insert_link(LinkState {
+        name: port.clone(),
+        alias: Some(OWNER_ALIAS.into()),
+        master: Some(bridge),
+        ..net.link("ens19").unwrap()
+    });
+    for (on, want) in [(true, Some(20)), (false, None), (true, Some(20))] {
+        net.set_bridge_netfilter(on);
+        let log = logged(&net, &d).await;
+        assert_eq!(tag(), want);
+        assert!(
+            log.iter().all(|c| matches!(
+                c,
+                Change::AddClsact { dev }
+                    | Change::DelClsact { dev }
+                    | Change::SetHook { dev, .. }
+                    | Change::DelHook { dev, .. } if *dev == port
+            )),
+            "{log:?}"
+        );
+        assert!(logged(&net, &d).await.is_empty(), "nothing left to do");
+    }
+}
+
 /// The answers of a strict breakout come in with its mark: the source
 /// checks of the uplink and the router go by it, or the VLAN stays in the
 /// tunnel.

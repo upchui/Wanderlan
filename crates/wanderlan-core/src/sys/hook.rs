@@ -519,8 +519,9 @@ pub struct BreakoutHook {
     pub port_filter: Vec<(u32, bool)>,
     /// Egress of a breakout port: what may reach its router.
     pub to_port: Option<ToPort>,
-    /// Ingress of a breakout port: the frames of its router get the tag of
-    /// this VLAN (its PVID) here, before the bridge would give it to them.
+    /// Ingress of a breakout port or of the port of a box interface: the
+    /// frames of its router, or of the box, get the tag of this VLAN (its
+    /// PVID) here, before the bridge would give it to them.
     /// Only where the bridge hands its untagged frames to netfilter
     /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]).
     pub tag: Option<u16>,

@@ -2251,12 +2251,15 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 /// A warning if br_netfilter sends bridged frames through iptables (Docker
 /// loads it with `bridge-nf-call-iptables = 1`): the bridge option of
 /// wanderlan can only add to that, not switch it off, so untagged frames of
-/// the trunk then pass iptables and conntrack.
+/// the trunk then pass iptables and conntrack. That puts the fragments of a
+/// large packet together, and the bridge does not cut it again for a tunnel,
+/// where its frames are tagged (those of the box itself and of a router get
+/// their tag before: [`wanderlan_core::sys::hook::BreakoutHook::tag`]).
 fn bridge_netfilter_warning() -> Option<String> {
     let calls = wanderlan_core::sys::bridge_netfilter();
     (!calls.is_empty()).then(|| {
         format!(
-            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput. Set net.bridge.{} = 0 if nothing on this host needs it.",
+            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput, and UDP packets of more than 1472 bytes that devices send without a VLAN tag do not reach the other sites. Set net.bridge.{} = 0 if nothing on this host needs it.",
             calls.join(", "),
             calls[0]
         )
