@@ -739,8 +739,9 @@ pub struct LearnState {
     pub sets: BTreeSet<String>,
     /// The chain of older versions that learned where the clients are.
     pub learn_chain: bool,
-    /// A base chain without rules is there (older versions kept both `pre`
-    /// and `out` while the table was there).
+    /// A base chain or a chain of the shield without rules is there (older
+    /// versions kept both `pre` and `out` while the table was there; another
+    /// program may flush one).
     pub empty_chain: bool,
     /// The chain of the guards of the fragments is there.
     pub frag_chain: bool,
@@ -1657,6 +1658,14 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
         }
     }
     state.empty_chain |= !base.is_subset(&used);
+    // (Nor does one of the shield's behind them go without rules: its ways
+    // are there only where it has some. The relay looks after its own.)
+    let shield = [LOCAL_CHAIN, INPUT_CHAIN, PMTU_CHAIN];
+    let unfilled = state.behind.keys().any(|(v6, name)| {
+        let family = if *v6 { "ip6" } else { "ip" };
+        shield.contains(&name.as_str()) && !used.contains(&(family.to_string(), name.clone()))
+    });
+    state.empty_chain |= unfilled;
     // All rules with one floor, else written anew (never wanted: no
     // ports).
     for (v6, mut read) in pmtu {
@@ -2294,6 +2303,34 @@ mod tests {
                     < at("add chain ip wanderlan wl-pmtu\n")
                 && at("add chain ip wanderlan wl-pmtu\n") < at("goto wl-pmtu")
         );
+        // Another program emptied one of the shield's: written anew, also
+        // where its rules are told by those of another chain (`wl options`
+        // by `wl forward`). The relay looks after its own.
+        let emptied = |chain: &str| {
+            let mut value: serde_json::Value = serde_json::from_str(ip).unwrap();
+            let objects = value["nftables"].as_array_mut().unwrap();
+            objects.retain(|o| o["rule"]["chain"] != chain);
+            read(&value.to_string())
+        };
+        let encrypted = LearnTable {
+            shield: Shield {
+                plain: BTreeSet::new(),
+                ..table.shield.clone()
+            },
+            ..table.clone()
+        };
+        for chain in [LOCAL_CHAIN, INPUT_CHAIN, PMTU_CHAIN, FORWARD_CHAIN] {
+            let mut state = emptied(chain);
+            assert!(!state.holds(&table), "{chain}");
+            assert!(
+                !state.holds_but_pmtu(&table) || chain == PMTU_CHAIN,
+                "{chain}"
+            );
+            // (Without plain tunnels nothing else tells of it.)
+            state.ways.remove(&(false, "out lo".into()));
+            state.table.shield.plain.clear();
+            assert!(!state.holds(&encrypted), "{chain}");
+        }
         // Without encrypted tunnels nothing leads to the relay's.
         let plain = LearnTable {
             guards: BTreeSet::new(),
