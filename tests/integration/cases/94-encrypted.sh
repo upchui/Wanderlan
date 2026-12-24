@@ -284,7 +284,7 @@ check "site3: nothing goes to the inner addresses with IP options (wl options), 
 check "site3: no base chain of its table at input and one at output, whatever its rules" \
   x site3 "nft list table ip wanderlan | grep -oE 'hook (input|output) ' | sort | tr -d '\n' | grep -qx 'hook output '"
 check "site3: at the inner port only each peer's own tunnel comes in (wl senders 51824)" \
-  x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'iifname {.*wlgx2.*} ip daddr . ip saddr . @th,96,24 {.* notrack accept' && nft list chain ip wanderlan wl-input | grep 'wl others' | grep -q drop"
+  x site3 "nft list chain ip wanderlan wl-input | grep 'wl senders 51824' | grep -q 'iifname . ip daddr . ip saddr . @th,96,24 {.*\"wlgx2\" . .* notrack accept' && nft list chain ip wanderlan wl-input | grep 'wl others' | grep -q drop"
 peer3=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
 check "another user of site3 does not send to natc1's inner address (${peer3%/*})" \
   x site3 "! setpriv --reuid 65534 --regid 65534 --clear-groups bash -c 'echo x > /dev/udp/${peer3%/*}/51824'"

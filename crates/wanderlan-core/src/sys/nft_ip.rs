@@ -334,17 +334,20 @@ pub struct Senders {
 }
 
 impl Senders {
-    /// The rule (after `add rule <table> wl-input`). (Device and port are not
-    /// in the set: nft 1.0.6 to 1.1.3 take one of all five fields, but stop
-    /// with an assertion at every list of a table that has it.)
+    /// The rule (after `add rule <table> wl-input`): one lookup, of a set
+    /// with every peer behind every device. (The port is not in the set: nft
+    /// 1.0.6 to 1.1.3 take one of all five fields, but stop with an assertion
+    /// at every list of a table that has it.)
     fn rule(&self) -> String {
-        let devices: Vec<String> = self.devices.iter().map(|d| format!("\"{d}\"")).collect();
-        let elements: Vec<String> = (self.peers.iter())
-            .map(|(peer, vni)| format!("{} . {peer} . {vni}", self.address))
+        let elements: Vec<String> = (self.devices.iter())
+            .flat_map(|device| {
+                (self.peers.iter()).map(move |(peer, vni)| {
+                    format!("\"{device}\" . {} . {peer} . {vni}", self.address)
+                })
+            })
             .collect();
         format!(
-            "udp dport {port} iifname {} ip daddr . ip saddr . @th,96,24 {{ {} }} {}accept comment \"{SENDERS_PREFIX}{port}\"",
-            one_or_set(&devices),
+            "udp dport {port} iifname . ip daddr . ip saddr . @th,96,24 {{ {} }} {}accept comment \"{SENDERS_PREFIX}{port}\"",
             elements.join(", "),
             if self.notrack { "notrack " } else { "" },
             port = self.port,
@@ -352,51 +355,46 @@ impl Senders {
     }
 
     /// The senders of the inner port `port` (the comment of a rule) as
-    /// nftables lists that rule (JSON): its devices, and its set of address,
-    /// peer and VNI. Anything else (a rule of an older version) gives
-    /// senders that are never wanted (no peers), so that the rule is written
-    /// anew.
+    /// nftables lists that rule (JSON): its set of device, address, peer and
+    /// VNI. Anything else (a rule of an older version, a peer that is not
+    /// behind every device) gives senders that are never wanted (no peers),
+    /// so that the rule is written anew.
     fn from_rule(port: u16, rule: &serde_json::Value) -> Self {
         let read = || {
             let expr = rule.get("expr")?.as_array()?;
-            // What a match for these fields lets through.
-            let values = |field: &dyn Fn(&serde_json::Value) -> bool| {
-                let right = expr.iter().find_map(|e| {
-                    let m = e.get("match")?;
-                    (m.get("op")?.as_str()? != "!=" && field(m.get("left")?))
-                        .then(|| m.get("right"))?
-                })?;
-                Some(match right.get("set") {
-                    Some(set) => set.as_array()?.iter().collect::<Vec<_>>(),
-                    None => vec![right],
-                })
+            let right = expr.iter().find_map(|e| {
+                let m = e.get("match")?;
+                (m.get("op")?.as_str()? != "!=" && m.get("left")?.get("concat").is_some())
+                    .then(|| m.get("right"))?
+            })?;
+            let elements: Vec<&serde_json::Value> = match right.get("set") {
+                Some(set) => set.as_array()?.iter().collect(),
+                None => vec![right],
             };
-            let device = |l: &serde_json::Value| {
-                l.get("meta").and_then(|m| m.get("key")?.as_str()) == Some("iifname")
-            };
-            let devices: Option<BTreeSet<String>> = (values(&device)?.into_iter())
-                .map(|d| d.as_str().map(str::to_string))
-                .collect();
             let mut address = None;
+            let mut devices = BTreeSet::new();
             let mut peers = BTreeMap::new();
-            for element in values(&|l| l.get("concat").is_some())? {
-                let [to, from, vni] = element.get("concat")?.as_array()?.as_slice() else {
+            for element in &elements {
+                let [device, to, from, vni] = element.get("concat")?.as_array()?.as_slice() else {
                     return None;
                 };
                 let to: Ipv4Addr = to.as_str()?.parse().ok()?;
-                if *address.get_or_insert(to) != to {
-                    return None;
-                }
                 let vni = match vni.as_str() {
                     Some(hex) => u32::from_str_radix(hex.strip_prefix("0x")?, 16).ok()?,
                     None => u32::try_from(vni.as_u64()?).ok()?,
                 };
-                peers.insert(from.as_str()?.parse().ok()?, vni);
+                let from: Ipv4Addr = from.as_str()?.parse().ok()?;
+                if *address.get_or_insert(to) != to || *peers.entry(from).or_insert(vni) != vni {
+                    return None;
+                }
+                devices.insert(device.as_str()?.to_string());
             }
+            // (A set has no element twice.)
+            (elements.len() == devices.len() * peers.len()).then_some(())?;
             Some(Self {
                 port,
                 address: address?,
-                devices: devices?,
+                devices,
                 peers,
                 notrack: expr.iter().any(|e| e.get("notrack").is_some()),
             })
@@ -1123,16 +1121,14 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
     out
 }
 
-/// Ports as nftables writes them in a rule.
+/// Ports as nftables writes them in a rule: one, or an anonymous set.
 fn ports_of(ports: &[u16]) -> String {
-    one_or_set(&ports.iter().map(u16::to_string).collect::<Vec<_>>())
-}
-
-/// Values as nftables writes them in a rule: one, or an anonymous set.
-fn one_or_set(values: &[String]) -> String {
-    match values {
-        [one] => one.clone(),
-        _ => format!("{{ {} }}", values.join(", ")),
+    match ports {
+        [one] => one.to_string(),
+        _ => {
+            let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+            format!("{{ {} }}", ports.join(", "))
+        }
     }
 }
 
@@ -2719,7 +2715,7 @@ mod tests {
              add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
              add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } ip hdrlength != 5 drop comment \"wl peer options\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
-             add rule ip wanderlan wl-input udp dport 51824 iifname { \"wlgx\", \"wlgx1\" } ip daddr . ip saddr . @th,96,24 { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\n\
+             add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,24 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 16777215, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\n\
              add rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n\
              flush chain ip wanderlan wl-pmtu\n\
              add rule ip wanderlan wl-pmtu ip frag-off & 0x3fff != 0 icmp type destination-unreachable icmp code frag-needed counter drop comment \"wl pmtu 1420 fragments\"\n\
@@ -2819,7 +2815,7 @@ mod tests {
         // tunnel; anything else at the port drops.
         let script = shield_script(&table);
         assert!(
-            script.contains("add rule ip wanderlan wl-input udp dport 51824 iifname { \"wlgx\", \"wlgx1\" } ip daddr . ip saddr . @th,96,24 { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\nadd rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n"),
+            script.contains("add rule ip wanderlan wl-input udp dport 51824 iifname . ip daddr . ip saddr . @th,96,24 { \"wlgx\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx\" . 240.1.2.3 . 247.1.2.3 . 16777215, \"wlgx1\" . 240.1.2.3 . 240.0.0.2 . 100, \"wlgx1\" . 240.1.2.3 . 247.1.2.3 . 16777215 } notrack accept comment \"wl senders 51824\"\nadd rule ip wanderlan wl-input fib daddr type { local, broadcast, multicast } drop comment \"wl others\"\n"),
             "{script}"
         );
         assert!(
@@ -2865,27 +2861,54 @@ mod tests {
         let mut open = parse_state(&ip.replace(OTHERS, "wl other")).unwrap();
         open.absorb(parse_state(ip6).unwrap());
         assert!(open.empty_chain && !open.holds(&table));
-        let listed = r#"{"nftables": [
-            {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
-            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders 51824", "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wlgx"}}, {"match": {"op": "==", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}, {"accept": null}]}},
-            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 3, "comment": "wl senders 51834", "expr": [{"match": {"op": "!=", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}, {"drop": null}]}}
-        ]}"#;
-        let read = parse_state(listed).unwrap().table.shield.senders;
+        // One element is listed without a set; the forms of other versions,
+        // and a set that lacks a peer behind a device, are written anew.
+        let rule = |port: u16, op: &str, right: &str| {
+            format!(
+                r#"{{"rule": {{"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders {port}", "expr": [{{"match": {{"op": "{op}", "left": {{"concat": []}}, "right": {right}}}}}, {{"accept": null}}]}}}}"#
+            )
+        };
+        let listed = format!(
+            r#"{{"nftables": [{{"table": {{"family": "ip", "name": "wanderlan", "handle": 1}}}}, {}, {}, {}, {}]}}"#,
+            rule(
+                51824,
+                "==",
+                r#"{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x64"]}"#
+            ),
+            rule(
+                51834,
+                "!=",
+                r#"{"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}"#
+            ),
+            rule(
+                51844,
+                "==",
+                r#"{"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}"#
+            ),
+            rule(
+                51854,
+                "==",
+                r#"{"set": [{"concat": ["wlgx", "240.1.2.3", "240.0.0.2", "0x64"]}, {"concat": ["wlgx1", "240.1.2.3", "240.0.0.2", "0x64"]}, {"concat": ["wlgx", "240.1.2.3", "247.1.2.3", "0x65"]}]}"#,
+            ),
+        );
+        let read = parse_state(&listed).unwrap().table.shield.senders;
         let one = Senders {
             devices: ["wlgx".to_string()].into(),
             peers: [("240.0.0.2".parse().unwrap(), 100)].into(),
             notrack: false,
             ..senders()
         };
-        // (As 1.5.2 wrote it: written anew.)
-        let unknown = Senders {
-            port: 51834,
+        let unknown = |port| Senders {
+            port,
             address: Ipv4Addr::UNSPECIFIED,
             devices: BTreeSet::new(),
             peers: BTreeMap::new(),
             notrack: false,
         };
-        assert_eq!(read, [one, unknown].into());
+        assert_eq!(
+            read,
+            [one, unknown(51834), unknown(51844), unknown(51854)].into()
+        );
         // Where nftables refuses the rule, the rest of the shield goes in
         // all the same (and a rule written before goes).
         let scripts = shield_scripts(&table);
