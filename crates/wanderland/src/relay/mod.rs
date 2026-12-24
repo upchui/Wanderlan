@@ -803,6 +803,14 @@ impl Relay {
                 .settle(&self.inner.net, &self.inner.record, subflows::legs_left)
                 .await;
         drop(setup);
+        // (The lock let go between: who waits for it gets it first.)
+        while let Some(i) = self.inner.intercept.lock().await.as_mut() {
+            if self.inner.stopped.load(Ordering::SeqCst)
+                || !i.veths(&self.inner.net, input.as_ref()).await
+            {
+                break;
+            }
+        }
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;

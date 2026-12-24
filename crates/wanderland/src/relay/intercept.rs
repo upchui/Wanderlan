@@ -77,6 +77,8 @@ const SWEEP_AGE: Duration = Duration::from_secs(30);
 const AGE_MARGIN: u64 = 6;
 /// The ageing of a bridge that does not say its own (the kernel's default).
 const AGEING: u64 = 300;
+/// How long the veths are made at a stretch ([`Intercept::veths`]).
+const VETHS_FOR: Duration = Duration::from_millis(100);
 /// How long a network VLAN whose veth failed waits for the next try.
 const RETRY: Duration = Duration::from_secs(60);
 /// How long the blocks of a peer may take into the kernel before the log
@@ -565,7 +567,8 @@ impl Intercept {
         (self.ns, self.maps.clone())
     }
 
-    /// One tick (see the module): whether the peers with B1 changed.
+    /// One tick (see the module), once every veth is there
+    /// ([`Self::veths`]): whether the peers with B1 changed.
     /// `capable`: the peer relays (its tunnel gets B1 and B2); `ready`: it
     /// takes new splits now (where the splits serve it); `ipv6`: those of
     /// IPv6 too (its hello said so).
@@ -577,10 +580,6 @@ impl Intercept {
         ready: impl Fn(Ipv4Addr) -> bool,
         ipv6: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
-        if input.is_some() {
-            self.pin();
-        }
-        self.veths(net, input).await;
         let peers: BTreeSet<Ipv4Addr> = input
             .map(|i| i.peers.iter().map(|p| p.inner).collect())
             .unwrap_or_default();
@@ -681,8 +680,16 @@ impl Intercept {
         mirrored
     }
 
-    /// The veths as the segments of `input` want them.
-    async fn veths(&mut self, net: &Netlink, input: Option<&NetInput>) {
+    /// The veths as the segments of `input` want them, for [`VETHS_FOR`]:
+    /// true where some are still to be made. (Each takes the kernel tens of
+    /// milliseconds, all of a box with many VLANs seconds, and the daemon
+    /// waits for the relay's lock where it flushes a bridge: a tunnel that
+    /// comes up goes in between.)
+    pub async fn veths(&mut self, net: &Netlink, input: Option<&NetInput>) -> bool {
+        if input.is_some() {
+            self.pin();
+        }
+        let (began, mut made) = (Instant::now(), false);
         let want: BTreeMap<(u32, u16), u32> = input
             .map(|i| {
                 i.segments
@@ -721,6 +728,10 @@ impl Intercept {
             if self.veths.contains_key(&key) || self.told.contains_key(&key) {
                 continue;
             }
+            if made && began.elapsed() >= VETHS_FOR {
+                return true;
+            }
+            made = true;
             let taken: BTreeSet<u8> = self.veths.values().map(|p| p.veth.k).collect();
             let free = (0..VETHS_MAX).find(|k| !taken.contains(k) && !self.foreign.contains(k));
             let free = match free {
@@ -757,6 +768,7 @@ impl Intercept {
                 }
             }
         }
+        false
     }
 
     /// Makes the veth pair `k` of the network VLAN `key`: B3, B4, the
