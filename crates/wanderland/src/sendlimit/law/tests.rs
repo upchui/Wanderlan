@@ -2541,6 +2541,41 @@ fn heaps_of_loss_beside_a_queue_are_a_full_path() {
     assert!(!t.goes_by_rate(10, 100.0));
 }
 
+/// What is lost at far less than the limit is no reason for a second cut either: a
+/// transfer comes up again after the line carried next to nothing for a while.
+#[test]
+fn a_loss_far_below_the_limit_is_no_second_cut() {
+    let after = |times: f64| {
+        // (About a fifth, by chance.)
+        let rounds = [
+            (300.0, 75.0),
+            (260.0, 40.0),
+            (340.0, 62.0),
+            (280.0, 66.0),
+            (320.0, 50.0),
+            (300.0, 58.0),
+        ]
+        .map(|(packets, lost)| (packets * times, lost * times));
+        let from = 95.0 * MBIT;
+        let mut t = lost_of(&rounds);
+        (t.limit, t.shown, t.new) = (Some(from), from, false);
+        t.cut_at = 99.5;
+        t.state = State::Check {
+            from: Some(from),
+            share: 0.3,
+            cuts: 1,
+        };
+        let mut law = Law::default();
+        law.tunnels.insert(1_u8, t);
+        law.look(&1, 100.0);
+        law.tunnels[&1].limit.unwrap() / MBIT
+    };
+    let (little, much) = (after(1.0), after(4.0));
+    assert!((little - 95.0).abs() < 1e-6, "{little}");
+    // (At most of the limit it is one.)
+    assert!((40.0..80.0).contains(&much), "{much}");
+}
+
 /// All of a loss that goes on says that the path is full, also what came before the
 /// wait began. And then the cut goes to what came through, not to what the path has
 /// shown before.
