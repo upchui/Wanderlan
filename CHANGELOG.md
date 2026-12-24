@@ -20,6 +20,12 @@ UDP packets arrive in order on more lines.
 - **Send limits that `shape = "auto"` learned before are not used any more**,
   as they may be far too low. Each tunnel learns its limit anew once, in its
   next transfers.
+- **A network with a number that begins with a zero is refused**, such as
+  `010.1.0.0/16`: in the `except` list of a breakout, the sources of a port
+  forward, and the address, `routes` and `allow_from` of a box interface.
+  1.5.2 read it as `10.1.0.0/16`. Where you wrote one into a file by hand, take
+  the zero out before you upgrade: the daemon does not take a configuration
+  with it. What the commands and the terminal UI wrote has none.
 - **Before you go back to 1.5.2**, reset `breakout_keep` and `split_size` where
   you set them: that version refuses them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
