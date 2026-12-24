@@ -1219,8 +1219,10 @@ impl Strict {
             // The answers to some devices may still be lost on the way: it
             // is refused, but that says nothing about the target.
             Verdict::Unanswered
-                if !(sent.as_ref().zip(w.sent))
-                    .is_some_and(|(sent, at)| self.carries.counts(sent.way.server, at)) =>
+                if !(sent.as_ref().zip(w.sent)).is_some_and(|(sent, at)| {
+                    let started = crate::probe::peer_started(&self.probes, sent.way.server);
+                    self.carries.counts(sent.way.server, at, started)
+                }) =>
             {
                 Some("unsettled")
             }

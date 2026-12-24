@@ -1021,6 +1021,12 @@ pub(super) fn delete_marked(mark: u32) -> std::io::Result<(usize, Option<std::io
     ct::delete_marked(mark)
 }
 
+/// The running connections with the mark `mark` (see
+/// [`super::fwcheck::running`]).
+pub(super) fn running(mark: u32) -> std::io::Result<Vec<super::fwcheck::Conn>> {
+    ct::running(mark)
+}
+
 /// Deletes the connections of the breakouts, of the port forwards and of
 /// the mappings (see [`super::pause`]): how many went.
 pub(super) fn delete_held() -> std::io::Result<usize> {
@@ -1064,6 +1070,7 @@ mod ct {
     // Attributes of a connection,
     const CTA_TUPLE_ORIG: u16 = 1;
     const CTA_TUPLE_REPLY: u16 = 2;
+    const CTA_PROTOINFO: u16 = 4;
     const CTA_MARK: u16 = 8;
     const CTA_MARK_MASK: u16 = 21;
     // of a tuple,
@@ -1082,6 +1089,11 @@ mod ct {
     const CTA_PROTO_ICMPV6_ID: u16 = 7;
     const CTA_PROTO_ICMPV6_TYPE: u16 = 8;
     const CTA_PROTO_ICMPV6_CODE: u16 = 9;
+    // of the state of a TCP connection, and those of one that ended.
+    const CTA_PROTOINFO_TCP: u16 = 1;
+    const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+    const TCP_TIME_WAIT: u8 = 7;
+    const TCP_CLOSE: u8 = 8;
     /// How long an answer may take.
     const TIMEOUT_SECS: libc::time_t = 5;
 
@@ -1148,6 +1160,62 @@ mod ct {
             )?;
             receive(&fd, |_, _| {})
         }))
+    }
+
+    /// The connections with the mark `mark` that run (TCP: not those that
+    /// ended), of the protocols the breakout check tests.
+    pub(super) fn running(mark: u32) -> io::Result<Vec<super::super::fwcheck::Conn>> {
+        let mut out = Vec::new();
+        dump(mark, u32::MAX, |body| out.extend(runs(body, mark)))?;
+        Ok(out)
+    }
+
+    /// The connection in a message, where it runs and has the mark `mark`.
+    fn runs(body: &[u8], mark: u32) -> Option<super::super::fwcheck::Conn> {
+        let (family, orig) = original(body, mark, u32::MAX)?;
+        // (One in the flow table says no state: it runs.)
+        let a = attrs(body.get(4..)?);
+        let state = find(&a, CTA_PROTOINFO)
+            .and_then(|p| find(&attrs(p), CTA_PROTOINFO_TCP))
+            .and_then(|t| find(&attrs(t), CTA_PROTOINFO_TCP_STATE))
+            .and_then(|s| s.first().copied());
+        if matches!(state, Some(TCP_TIME_WAIT | TCP_CLOSE)) {
+            return None;
+        }
+        if let Some((src, dst, sport, dport, proto @ (6 | 17))) = tuple(&orig) {
+            return Some(super::super::fwcheck::Conn {
+                proto,
+                src,
+                dst,
+                sport,
+                dport,
+            });
+        }
+        // An echo: its identifier for the port of the device.
+        let t = attrs(&orig);
+        let ip = attrs(find(&t, CTA_TUPLE_IP)?);
+        let p = attrs(find(&t, CTA_TUPLE_PROTO)?);
+        let (proto, id, kind, echo) = if i32::from(family) == libc::AF_INET {
+            (1, CTA_PROTO_ICMP_ID, CTA_PROTO_ICMP_TYPE, 8)
+        } else {
+            (58, CTA_PROTO_ICMPV6_ID, CTA_PROTO_ICMPV6_TYPE, 128)
+        };
+        if find(&p, CTA_PROTO_NUM)? != [proto] || find(&p, kind)? != [echo] {
+            return None;
+        }
+        let address = |v4, v6| match find(&ip, v4) {
+            Some(a) => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(a).ok()?))),
+            None => Some(IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(find(&ip, v6)?).ok()?,
+            ))),
+        };
+        Some(super::super::fwcheck::Conn {
+            proto,
+            src: address(CTA_IP_V4_SRC, CTA_IP_V6_SRC)?,
+            dst: address(CTA_IP_V4_DST, CTA_IP_V6_DST)?,
+            sport: u16::from_be_bytes(find(&p, id)?.try_into().ok()?),
+            dport: 0,
+        })
     }
 
     /// The family and the original tuple of the connection in a message,
@@ -1546,6 +1614,69 @@ mod ct {
             error[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
             let e = messages(&error, &mut |_, _| {}).unwrap().unwrap_err();
             assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+        }
+
+        /// The connections that run: not a TCP connection that ended, and an
+        /// echo by its identifier.
+        #[test]
+        fn the_running_connections_of_a_mark_are_read() {
+            const MARK: u32 = 0x5742_0003;
+            let nested = |kind, parts: &[Vec<u8>]| attr(kind | NLA_F_NESTED, &parts.concat());
+            let port = |kind, n: u16| attr(kind, &n.to_be_bytes());
+            let read = |mark: u32, proto: &[Vec<u8>], state: Option<u8>| {
+                let ip = [
+                    attr(CTA_IP_V4_SRC, &[10, 30, 0, 5]),
+                    attr(CTA_IP_V4_DST, &[192, 0, 2, 1]),
+                ];
+                let orig = [nested(CTA_TUPLE_IP, &ip), nested(CTA_TUPLE_PROTO, proto)];
+                let state = state.map(|s| {
+                    let tcp = [attr(CTA_PROTOINFO_TCP_STATE, &[s])];
+                    nested(CTA_PROTOINFO, &[nested(CTA_PROTOINFO_TCP, &tcp)])
+                });
+                let attrs = [
+                    nested(CTA_TUPLE_ORIG, &orig),
+                    state.unwrap_or_default(),
+                    attr(CTA_MARK, &mark.to_be_bytes()),
+                ];
+                let mut found = Vec::new();
+                messages(&message(CT_NEW, 2, 2, &attrs.concat()), &mut |_, body| {
+                    found.extend(runs(body, MARK))
+                });
+                found
+            };
+            let with_ports = |proto: u8| {
+                [
+                    attr(CTA_PROTO_NUM, &[proto]),
+                    port(CTA_PROTO_SRC_PORT, 40000),
+                    port(CTA_PROTO_DST_PORT, 443),
+                ]
+            };
+            let conn = |proto, sport, dport| super::super::super::fwcheck::Conn {
+                proto,
+                src: "10.30.0.5".parse().unwrap(),
+                dst: "192.0.2.1".parse().unwrap(),
+                sport,
+                dport,
+            };
+            // (3: established. In the flow table: none.)
+            for state in [Some(3), None] {
+                assert_eq!(read(MARK, &with_ports(6), state), [conn(6, 40000, 443)]);
+            }
+            for state in [TCP_TIME_WAIT, TCP_CLOSE] {
+                assert_eq!(read(MARK, &with_ports(6), Some(state)), []);
+            }
+            assert_eq!(read(MARK, &with_ports(17), None), [conn(17, 40000, 443)]);
+            assert_eq!(read(MARK + 1, &with_ports(17), None), []);
+            let echo = |kind: u8| {
+                [
+                    attr(CTA_PROTO_NUM, &[1]),
+                    port(CTA_PROTO_ICMP_ID, 77),
+                    attr(CTA_PROTO_ICMP_TYPE, &[kind]),
+                    attr(CTA_PROTO_ICMP_CODE, &[0]),
+                ]
+            };
+            assert_eq!(read(MARK, &echo(8), None), [conn(1, 77, 0)]);
+            assert_eq!(read(MARK, &echo(13), None), []);
         }
 
         /// One connection that cannot be deleted does not keep the others;

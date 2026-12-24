@@ -24,9 +24,11 @@
 //! the tunnel from it yet: the server answers beside it, and after a start
 //! before it carries. That something came does not say that every answer of
 //! the firewall does: a server that did not start anew itself spreads them
-//! over the WireGuard lanes of the run before, which this box makes again
-//! up to 10 s after the first. So no answer counts only from [`SETTLE`]
-//! after the tunnel carried first ([`Carries`]). A test that passed before
+//! over the WireGuard lanes of the run before until it hears of the new one
+//! (a server of 1.5.2 or older for up to 10 s), and one that started anew
+//! answers at its control port before its tunnel carries. So no answer
+//! counts only from [`SETTLE`] after the tunnel carried first, or after the
+//! server was seen to start again ([`Carries`]). A test that passed before
 //! proves nothing for another device: its answers may take another lane.
 //! (Strict mode refuses the connection in that time, and remembers nothing.)
 //!
@@ -35,6 +37,9 @@
 //! ([`wanderlan_core::fwcheck`]). Nothing is remembered then, and only that
 //! connection is reset; a new one to the same destination that comes
 //! meanwhile gets a test of its own.
+//!
+//! What passed unchecked, and what ran when the daemon started, does not
+//! stay so: it is tested once a test says something again ([`open`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -63,6 +68,7 @@ use crate::rawframe;
 
 mod gateway;
 mod hold;
+mod open;
 mod share;
 mod strict;
 
@@ -109,9 +115,10 @@ fn is_silence(paused: Option<&str>) -> bool {
 }
 
 /// How long after a tunnel carried first (or again, after its server was
-/// away) no answer to a test says nothing. The server takes the new run
-/// of this box, and with it its lanes, up to 10 s after the start
-/// (`NONCE_SWITCH` of [`crate::probe`]); the first lane may carry at once.
+/// away or started again) no answer to a test says nothing. A server of a
+/// version before 1.5.3 takes the new run of this box, and with it its lanes,
+/// up to 10 s after the start (`NONCE_SWITCH` of [`crate::probe`]); the first
+/// lane may carry at once.
 const SETTLE: Duration = Duration::from_secs(15);
 
 /// Since when the tunnels to the servers carry, for tests without an answer
@@ -152,9 +159,12 @@ impl Carries {
     }
 
     /// Whether no answer to a test that began at `began` says something.
-    fn counts(&self, server: SiteId, began: Instant) -> bool {
+    /// `started`: when the daemon of `server` was seen to start last
+    /// ([`crate::probe::peer_started`]). Its tunnel comes back only after
+    /// its answers, so what it carried before says nothing any more.
+    fn counts(&self, server: SiteId, began: Instant, started: Option<Instant>) -> bool {
         let since = self.since.get(&server).copied().flatten();
-        since.is_some_and(|since| began >= since + SETTLE)
+        since.is_some_and(|since| began >= started.map_or(since, |at| at.max(since)) + SETTLE)
     }
 }
 
@@ -385,8 +395,18 @@ struct Pending {
     /// The connections that wait for this verdict (none for a destination
     /// that is blocked: is it still?).
     conns: HashSet<Conn>,
-    /// Of a blocked destination.
-    again: bool,
+    why: Why,
+}
+
+/// What a test is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// A new connection.
+    New,
+    /// A destination that is blocked: is it still?
+    Again,
+    /// Connections that run without a verdict ([`open`]).
+    Open,
 }
 
 impl Pending {
@@ -412,7 +432,7 @@ impl Pending {
     fn unchecked(&self, why: &str) {
         with_status(&self.router, |s| {
             s.paused = Some(why.to_string());
-            if !self.again {
+            if self.why == Why::New {
                 s.checked = s.checked.saturating_sub(1);
                 s.unchecked += 1;
             }
@@ -426,7 +446,7 @@ impl Pending {
         *verdict == Verdict::Unanswered
             && self.silent == CheckSilent::Block
             && self.flow.running
-            && !self.again
+            && self.why != Why::Again
     }
 }
 
@@ -556,6 +576,9 @@ type Found = (
 /// The NFLOG thread.
 struct Reader {
     stop: Arc<AtomicBool>,
+    /// Reports were lost: the connections in them pass unchecked, whichever
+    /// they were.
+    lost: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -564,6 +587,8 @@ impl Reader {
         let mut nflog = Nflog::bind(NFLOG_GROUP, NFLOG_SNAPLEN, NFLOG_WAIT)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let loses = lost.clone();
         let thread = std::thread::Builder::new()
             .name("breakout-check".into())
             .spawn(move || {
@@ -574,11 +599,13 @@ impl Reader {
                                 // Full: the task is behind; this one passes
                                 // unchecked.
                                 if tx.try_send(p).is_err() {
+                                    loses.store(true, Ordering::Relaxed);
                                     debug!("breakout check: a reported connection was dropped");
                                 }
                             }
                         }
                         Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                            loses.store(true, Ordering::Relaxed);
                             warn!("breakout check: the kernel dropped reports of new connections");
                         }
                         Err(e) => {
@@ -590,6 +617,7 @@ impl Reader {
             })?;
         Ok(Self {
             stop,
+            lost,
             thread: Some(thread),
         })
     }
@@ -779,6 +807,8 @@ struct Check {
     founds: Option<mpsc::UnboundedReceiver<Found>>,
     /// The verdicts told in the log, per router.
     told: HashMap<String, Told>,
+    /// The connections that run without a verdict, by router.
+    open: HashMap<String, open::Open>,
 }
 
 impl Check {
@@ -812,6 +842,7 @@ impl Check {
             routers: HashMap::new(),
             rate: HashMap::new(),
             told: HashMap::new(),
+            open: HashMap::new(),
         }
     }
 
@@ -840,6 +871,7 @@ impl Check {
             };
             let now = Instant::now();
             let ask = self.gateways.values().filter_map(|g| g.next(now)).min();
+            let open = self.open.values().map(|o| o.next).min();
             tokio::select! {
                 changed = targets.changed() => {
                     if changed.is_err() {
@@ -870,6 +902,7 @@ impl Check {
                     }
                 }
                 () = sleep_until(ask) => self.ask_gateways(),
+                () = sleep_until(open) => self.test_open().await,
                 () = sleep_until(next) => {
                     next = None;
                     self.poll().await;
@@ -891,6 +924,9 @@ impl Check {
     async fn look(&mut self) {
         if self.targets.is_empty() {
             return;
+        }
+        if (self.reader.as_ref()).is_some_and(|r| r.lost.swap(false, Ordering::Relaxed)) {
+            self.open_all();
         }
         for t in &self.targets {
             if t.way.as_ref().is_some_and(|w| self.reachable(w.server)) {
@@ -966,6 +1002,15 @@ impl Check {
                 s.silent = t.check.silent.as_str().to_string();
                 s.remember_secs = t.check.remember_secs;
                 s.wait_ms = t.check.wait_ms;
+            }
+        }
+        // The connections that run when a breakout with the check comes: those
+        // of before a restart of the daemon, and of before the check.
+        let now = Instant::now();
+        self.open.retain(|r, _| checked.iter().any(|(c, _)| c == r));
+        for (router, _) in &checked {
+            if !self.targets.iter().any(|t| t.router == *router) {
+                self.open.insert(router.clone(), open::Open::all(now));
             }
         }
         self.targets = list;
@@ -1050,6 +1095,8 @@ impl Check {
 
     /// No test runs, `why`: logged once, as it is tried again every [`LOOK`].
     fn breaks(&mut self, why: String) {
+        // (What comes until then is not even reported.)
+        self.open_all();
         if self.broken.as_ref() != Some(&why) {
             warn!("breakout check: {why}");
         }
@@ -1163,13 +1210,10 @@ impl Check {
             return;
         };
         let again = logged.again;
-        let unchecked = || {
+        let Ok(flow) = fwcheck::parse_flow(&logged.packet) else {
             if !again {
                 with_status(&router, |s| s.unchecked += 1);
             }
-        };
-        let Ok(flow) = fwcheck::parse_flow(&logged.packet) else {
-            unchecked();
             return;
         };
         let vk = flow.verdict_key();
@@ -1180,7 +1224,7 @@ impl Check {
         // the others wait for that).
         let own = !again && !flow.running;
         let before = (self.pending.get(&vk))
-            .filter(|p| own && p.flow.running && !p.again)
+            .filter(|p| own && (p.flow.running || p.why == Why::Open) && p.why != Why::Again)
             .map(|p| p.key);
         if before.is_none()
             && let Some(p) = self.pending.get_mut(&vk)
@@ -1199,27 +1243,168 @@ impl Check {
             }
             return;
         }
+        let why = if again { Why::Again } else { Why::New };
+        let begun = match logged.hwaddr {
+            Some(mac) => self.begin(&target, flow, mac, why, before, [conn]).await,
+            None => false,
+        };
+        if !begun && !again {
+            with_status(&router, |s| s.unchecked += 1);
+            self.passes(&router, [conn]);
+        }
+    }
+
+    /// `conns` of `router` run without a verdict: they are tested later.
+    fn passes(&mut self, router: &str, conns: impl IntoIterator<Item = Conn>) {
+        let now = Instant::now();
+        self.open
+            .entry(router.to_string())
+            .or_insert_with(|| open::Open::none(now))
+            .add(conns, now);
+    }
+
+    /// Any connection that runs may have passed without a verdict.
+    fn open_all(&mut self) {
+        let now = Instant::now();
+        for t in &self.targets {
+            self.open.insert(t.router.clone(), open::Open::all(now));
+        }
+    }
+
+    /// Tests the connections that run without a verdict ([`open`]), a few of
+    /// each breakout that is due.
+    async fn test_open(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .open
+            .iter()
+            .filter(|(_, o)| o.next <= now)
+            .map(|(r, _)| r.clone())
+            .collect();
+        for router in due {
+            let Some(target) = self.targets.iter().find(|t| t.router == router).cloned() else {
+                self.open.remove(&router);
+                continue;
+            };
+            let moved = self.test_open_of(&target).await;
+            let now = Instant::now();
+            match self.open.get_mut(&router) {
+                Some(o) if o.is_done() => {
+                    self.open.remove(&router);
+                }
+                Some(o) => match moved {
+                    Some(moved) => o.looked(moved, now),
+                    None => o.next = now + open::EVERY,
+                },
+                None => {}
+            }
+        }
+    }
+
+    /// Tests those of `target`: whether anything came of it (`None`: a test
+    /// says nothing yet).
+    async fn test_open_of(&mut self, target: &Target) -> Option<bool> {
+        let way = target.way.as_ref()?;
+        let now = Instant::now();
+        if self.broken.is_some() || !self.reachable(way.server) {
+            return None;
+        }
+        if !self.counts(way.server, now) {
+            if !self.carries.known(way.server) {
+                self.ask(way.server);
+            }
+            return None;
+        }
+        let mark = wanderlan_core::breakout::MARK_BASE | u32::from(target.id);
+        let read = tokio::task::spawn_blocking(move || wanderlan_core::sys::fwcheck::running(mark));
+        let running = match read.await {
+            Ok(Ok(running)) => running,
+            Ok(Err(e)) => {
+                debug!("breakout check: the running connections: {e}");
+                return Some(false);
+            }
+            Err(e) => {
+                debug!("breakout check: the running connections: {e}");
+                return Some(false);
+            }
+        };
+        let left = self.open.get_mut(&target.router)?.running(&running);
+        if left.is_empty() {
+            return Some(true);
+        }
+        let neighbours = match index_of(&target.router) {
+            Ok(index) => self.sys.net.neighbours(index).await.unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
+        let mut tests = 0;
+        let mut moved = false;
+        for (vk, conns) in left {
+            if self.pending.contains_key(&vk) {
+                continue;
+            }
+            // (One that came meanwhile was tested.)
+            if let Some(allow) = self.recent.get(&vk, now) {
+                if !allow {
+                    with_status(&target.router, |s| s.cut += conns.len() as u64);
+                    cut(conns).await;
+                }
+                if let Some(o) = self.open.get_mut(&target.router) {
+                    o.settled(&vk);
+                }
+                moved = true;
+                continue;
+            }
+            let may = (self.open.get(&target.router)).is_some_and(|o| o.may(&vk, now));
+            let Some(mac) = neighbours.get(&vk.device).filter(|_| may) else {
+                continue;
+            };
+            let random = crate::random::bytes::<2>().map_or(0, u16::from_ne_bytes);
+            let flow = open::test_flow(&vk, open::test_port(random, &conns));
+            if self.begin(target, flow, *mac, Why::Open, None, conns).await {
+                moved = true;
+                tests += 1;
+                if tests >= open::TESTS {
+                    break;
+                }
+            }
+        }
+        Some(moved)
+    }
+
+    /// Whether no answer to a test that went to `server` at `began` says
+    /// something ([`Carries::counts`]).
+    fn counts(&self, server: SiteId, began: Instant) -> bool {
+        let started = crate::probe::peer_started(&self.probes, server);
+        self.carries.counts(server, began, started)
+    }
+
+    /// Sends a test of `flow`, from the device with the MAC address
+    /// `device_mac`, for `conns` (and those that wait for the test
+    /// `before`, which it replaces): false where none can be made.
+    async fn begin(
+        &mut self,
+        target: &Target,
+        flow: Flow,
+        device_mac: [u8; 6],
+        why: Why,
+        before: Option<ProbeKey>,
+        conns: impl IntoIterator<Item = Conn>,
+    ) -> bool {
+        let router = target.router.clone();
+        let vk = flow.verdict_key();
         if self.broken.is_some() {
-            unchecked();
-            return;
+            return false;
         }
         let Some(way) = target.way.clone() else {
-            unchecked();
-            return;
+            return false;
         };
         // No test gets through, so none would say anything.
         if !self.reachable(way.server) {
             with_status(&router, |s| s.paused = Some(SERVER_SILENT.to_string()));
-            unchecked();
-            return;
+            return false;
         }
-        let Some(device_mac) = logged.hwaddr else {
-            unchecked();
-            return;
-        };
         if !self.take_rate(&router, device_mac) || !self.has_place(device_mac) {
-            unchecked();
-            return;
+            return false;
         }
         // The gateway of `check_gateway`, else the one the device uses.
         let set = self.gateways.get(&router);
@@ -1237,8 +1422,7 @@ impl Check {
             Ok(None) if set.is_some() => {
                 let why = set.and_then(gateway::Gateways::missing);
                 with_status(&router, |s| s.paused = why);
-                unchecked();
-                return;
+                return false;
             }
             Ok(None) => {
                 debug!(
@@ -1246,32 +1430,34 @@ impl Check {
                     wanderlan_core::breakout::mac_text(&device_mac),
                     target.vid
                 );
-                unchecked();
-                return;
+                return false;
             }
             Err(e) => {
                 debug!("breakout check: {e}");
-                unchecked();
-                return;
+                return false;
             }
         };
         let Some(ttl) = target.check.mode.ttl() else {
-            return;
+            return false;
         };
         let isn = crate::random::bytes::<4>().map_or(0x5748_0000, u32::from_ne_bytes);
         let frame = fwcheck::probe_frame(&flow, device_mac, gateway, target.vid, ttl, isn);
-        let mut conns: HashSet<Conn> = (!again).then_some(conn).into_iter().collect();
+        let mut conns: HashSet<Conn> = conns.into_iter().collect();
+        if why == Why::Again {
+            conns.clear();
+        }
         if let Some(key) = before {
             let _ = self.sys.check_probe_remove(&key);
             if let Some(p) = self.pending.remove(&vk) {
+                if p.why == Why::New {
+                    with_status(&router, |s| s.checked = s.checked.saturating_sub(1));
+                }
                 conns.extend(p.conns);
             }
-            with_status(&router, |s| s.checked = s.checked.saturating_sub(1));
         }
         if let Err(e) = self.sys.check_probe_add(&flow.key) {
             debug!("breakout check: {e}");
-            unchecked();
-            return;
+            return false;
         }
         let now = Instant::now();
         let wait = Duration::from_millis(u64::from(target.check.wait_ms));
@@ -1295,7 +1481,7 @@ impl Check {
                 resend: Some(now + hold::resend_after(1)),
                 stage: Stage::Waiting(now + wait),
                 conns,
-                again,
+                why,
             },
         );
         self.set_pending().await;
@@ -1304,21 +1490,26 @@ impl Check {
             .get(&vk)
             .map(|p| rawframe::send_marked(&p.way.tunnel, &p.frame, PROBE_MARK));
         match sent {
-            Some(Ok(())) => with_status(&router, |s| {
-                if !again {
-                    s.checked += 1;
-                }
-                // (Whether the server answers, its answers say.)
-                if !is_silence(s.paused.as_deref()) {
-                    s.paused = None;
-                }
-            }),
+            Some(Ok(())) => {
+                with_status(&router, |s| {
+                    if why == Why::New {
+                        s.checked += 1;
+                    }
+                    // (Whether the server answers, its answers say.)
+                    if !is_silence(s.paused.as_deref()) {
+                        s.paused = None;
+                    }
+                });
+                true
+            }
             Some(Err(e)) => {
-                // Down or not there: the connection passes untested.
+                // Down or not there: the connections pass untested.
                 let mut tunnel = String::new();
                 if let Some(p) = self.pending.remove(&vk) {
                     let _ = self.sys.check_probe_remove(&p.key);
                     tunnel = p.way.tunnel;
+                    // (Those that waited for another test before too.)
+                    self.passes(&router, p.conns);
                 }
                 self.set_pending().await;
                 let reason = if matches!(e.raw_os_error(), Some(libc::ENETDOWN | libc::ENODEV)) {
@@ -1327,9 +1518,9 @@ impl Check {
                     format!("cannot send into the tunnel: {e}")
                 };
                 with_status(&router, |s| s.paused = Some(reason));
-                unchecked();
+                false
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -1418,10 +1609,26 @@ impl Check {
             }
             if verdict == Verdict::Unanswered
                 && p.silent == CheckSilent::Block
-                && !self.carries.counts(p.way.server, p.began)
+                && !self.counts(p.way.server, p.began)
             {
                 p.unchecked(UNSETTLED);
+                self.passes(&p.router, p.conns);
                 continue;
+            }
+            // The connections ran so far: a few tests more.
+            if verdict == Verdict::Unanswered
+                && p.silent == CheckSilent::Block
+                && p.why == Why::Open
+                && let Some(o) = self.open.get_mut(&p.router)
+                && !o.unanswered(vk, now)
+            {
+                o.soon(now);
+                continue;
+            }
+            if p.why != Why::Again
+                && let Some(o) = self.open.get_mut(&p.router)
+            {
+                o.settled(&vk);
             }
             if p.mode == CheckMode::Destination && p.key.proto == fwcheck::PROTO_TCP {
                 let reset = fwcheck::reset_frame(&p.flow, p.device_mac, p.gateway, p.vid, p.isn);
@@ -1457,7 +1664,7 @@ impl Check {
                 });
             }
             let remember = Duration::from_secs(u64::from(p.remember));
-            if p.again {
+            if p.why == Why::Again {
                 // Still refused: the block in the table stands.
                 if allow {
                     if let Some(more) = self.told.entry(p.router.clone()).or_default().note(now) {
@@ -1475,6 +1682,9 @@ impl Check {
                 continue;
             }
             with_status(&p.router, |s| {
+                if p.why == Why::Open {
+                    s.checked += 1;
+                }
                 match verdict {
                     Verdict::Passed => s.passed += 1,
                     Verdict::Refused(_) => s.refused += 1,
@@ -1565,6 +1775,7 @@ impl Check {
             };
             let _ = self.sys.check_probe_remove(&p.key);
             p.unchecked(why);
+            self.passes(&p.router, p.conns);
         }
         if more {
             self.ask(server);
@@ -1851,6 +2062,7 @@ mod tests {
             let _ = ended.send(());
         });
         drop(Reader {
+            lost: Arc::new(AtomicBool::new(false)),
             stop,
             thread: Some(thread),
         });
@@ -1986,7 +2198,7 @@ mod tests {
             resend: None,
             stage: Stage::Waiting(Instant::now()),
             conns: HashSet::new(),
-            again: false,
+            why: Why::New,
         };
         let answer = ProbeAnswer {
             at: 1,
@@ -2028,10 +2240,10 @@ mod tests {
         let mut new = test;
         new.flow.running = false;
         assert!(!new.says_nothing(&Verdict::Unanswered));
-        (new.flow.running, new.again) = (true, true);
+        (new.flow.running, new.why) = (true, Why::Again);
         assert!(!new.says_nothing(&Verdict::Unanswered));
         // Where no answer lets it pass, it passes.
-        (new.again, new.silent) = (false, CheckSilent::Allow);
+        (new.why, new.silent) = (Why::New, CheckSilent::Allow);
         assert!(!new.says_nothing(&Verdict::Unanswered));
     }
 
@@ -2088,38 +2300,48 @@ mod tests {
         let (server, other) = (SiteId::from_bytes([1; 32]), SiteId::from_bytes([2; 32]));
         let mut carries = Carries::new(start);
         let rtt = Ok(Duration::from_millis(20));
-        assert!(!carries.counts(server, later(0)), "never heard of");
+        assert!(!carries.counts(server, later(0), None), "never heard of");
         carries.asked(server, Err(TUNNEL_SILENT), true, later(0));
-        assert!(!carries.counts(server, later(60_000)));
+        assert!(!carries.counts(server, later(60_000), None));
         // It carries: a while after that, however often it is asked.
         carries.asked(server, rtt, true, later(1000));
         carries.asked(server, rtt, true, later(9000));
-        assert!(!carries.counts(server, later(15_999)));
-        assert!(carries.counts(server, later(16_000)));
-        assert!(!carries.counts(other, later(16_000)));
+        assert!(!carries.counts(server, later(15_999), None));
+        assert!(carries.counts(server, later(16_000), None));
+        assert!(!carries.counts(other, later(16_000), None));
         // One question got lost, the server answers its probes: it counts on.
         carries.asked(server, Err(SERVER_SILENT), true, later(18_000));
-        assert!(carries.counts(server, later(18_000)) && carries.known(server));
+        assert!(carries.counts(server, later(18_000), None) && carries.known(server));
         // The server is silent (it starts anew): from the beginning.
         carries.asked(server, Err(SERVER_SILENT), false, later(20_000));
-        assert!(!carries.counts(server, later(25_000)));
+        assert!(!carries.counts(server, later(25_000), None));
         // (No question lost on the way makes it known.)
         carries.asked(server, Err(SERVER_SILENT), true, later(25_000));
         assert!(!carries.known(server));
         carries.asked(server, rtt, true, later(26_000));
-        assert!(!carries.counts(server, later(40_999)));
-        assert!(carries.counts(server, later(41_000)));
+        assert!(!carries.counts(server, later(40_999), None));
+        assert!(carries.counts(server, later(41_000), None));
         // Nothing comes out of its tunnel, whatever the probes say.
         carries.asked(server, Err(TUNNEL_SILENT), true, later(42_000));
         assert!(!carries.known(server));
         // It carries when it is looked at for the first time: since the
         // start at the earliest, however late the check was set.
         carries.asked(other, rtt, true, later(500));
-        assert!(!carries.counts(other, later(14_999)));
-        assert!(carries.counts(other, later(15_000)));
+        assert!(!carries.counts(other, later(14_999), None));
+        assert!(carries.counts(other, later(15_000), None));
         let third = SiteId::from_bytes([3; 32]);
         carries.asked(third, rtt, true, later(60_000));
-        assert!(carries.counts(third, later(60_000)));
+        assert!(carries.counts(third, later(60_000), None));
+        // The server was seen to start again, before anyone saw it silent and
+        // whether it was asked since or not.
+        let started = Some(later(63_000));
+        assert!(!carries.counts(third, later(77_999), started));
+        assert!(carries.counts(third, later(78_000), started));
+        // (Before it carried first here: that comes later.)
+        assert!(!carries.counts(server, later(41_000), started));
+        carries.asked(server, rtt, true, later(70_000));
+        assert!(!carries.counts(server, later(84_999), started));
+        assert!(carries.counts(server, later(85_000), started));
     }
 
     #[test]

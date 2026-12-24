@@ -336,10 +336,15 @@ What it does is constants in
   through the WireGuard device yet. And only tests count that began 15 s
   after something did or later (`SETTLE`), and again after the server was
   away (it did not answer, and three of the control probes in a row got lost:
-  one question lost on a full line is not enough): a server that did not
-  start anew itself spreads its packets over the
+  one question lost on a full line is not enough) or was seen to start again
+  (its answers name its run): it answers at its control port before its
+  tunnel carries, and a server of 1.5.2 or older spreads its packets over the
   [WireGuard lanes](#wireguard-lanes) of the run before for up to 10 s, until
-  the box that did has them again, and an answer on such a lane is lost. A
+  the box that started has them again, and an answer on such a lane is lost.
+  What passed unchecked, and what ran already when the daemon started, is
+  tested after that: up to 20 tests a second per breakout, from a port of its
+  own, each refused target's connections are cut, and no answer counts as a
+  refusal only after three tests 5 s apart. A
   TCP connection whose first packet here
   is no SYN began in the tunnel: where its test gets no answer, the firewall
   may know it, and only this connection goes into a set of its own (`reset`)

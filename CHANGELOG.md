@@ -36,6 +36,11 @@ through it.
 - After a crash of the daemon every lane of the lane relay is back at once.
   Closed connections of the crashed run held the ports of the lanes for up to
   a minute.
+- The breakout check in fast mode tests afterwards what it had to let pass
+  while no test said anything, and what ran before the start of the daemon:
+  no connection stays unchecked for good. And after a restart of the server
+  alone neither mode takes its missing answers for a refusal before the tunnel
+  carries again.
 
 ## [1.5.2] - 2026-12-24
 

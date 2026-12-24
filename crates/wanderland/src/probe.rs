@@ -537,6 +537,9 @@ pub struct PeerProbe {
     /// little).
     #[serde(skip)]
     pub starts: u32,
+    /// When the last of these was seen.
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
     /// The public key of the peer's WireGuard device (in its authenticated
     /// requests).
     #[serde(skip)]
@@ -913,6 +916,7 @@ impl Heard {
         {
             let entry = t.entry(peer).or_default();
             entry.starts = entry.starts.wrapping_add(1);
+            entry.started_at = Some(Instant::now());
         }
         let restarted = self
             .restarted
@@ -4095,6 +4099,12 @@ fn peer_starts(table: &ProbeTable, peer: SiteId) -> u32 {
         .unwrap_or(0)
 }
 
+/// When the daemon of `peer` was seen to start last
+/// ([`PeerProbe::started_at`]).
+pub(crate) fn peer_started(table: &ProbeTable, peer: SiteId) -> Option<Instant> {
+    table.read().ok()?.get(&peer)?.started_at
+}
+
 /// What makes a prober go on before its next probe is due: other ports of
 /// this site (the peer learns them with the next request), another
 /// interval of the path MTU measurement.
@@ -4846,10 +4856,12 @@ mod tests {
         };
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 0);
+        assert!(peer_started(&table, OTHER).is_none());
         let at = end(sb).await;
         let (sb, ..) = service_at(&b, Some(a.id()), &at).await.unwrap();
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 1);
+        assert!(peer_started(&table, OTHER).is_some());
         assert_eq!(sa.run(OTHER), Some(sb.nonce));
         let restarted = |e: &ProbeEvent| matches!(e, ProbeEvent::Restarted { .. });
         assert_eq!(
