@@ -23,6 +23,12 @@ use crate::rawframe::{self, Tap};
 pub const EVERY: Duration = Duration::from_secs(30);
 /// How soon again where one is missing, or a test got no answer.
 pub const SOON: Duration = Duration::from_secs(2);
+/// How soon again after the tunnel to the server came ([`Gateways::over`]),
+/// while none is known: without one no test says anything, and strict mode
+/// refuses every new connection.
+const QUICK: Duration = Duration::from_millis(300);
+/// So many times, then [`SOON`].
+const QUICK_TRIES: u32 = 10;
 /// How long an answer is waited for.
 const WAIT: Duration = Duration::from_millis(600);
 /// How long after the last address answered another answer is waited for.
@@ -49,6 +55,10 @@ pub struct Gateways {
     next: Option<Instant>,
     /// A question is under way.
     asking: bool,
+    /// The tunnel they are behind.
+    tunnel: Option<String>,
+    /// The questions left that are asked again after [`QUICK`].
+    quick: u32,
 }
 
 impl Gateways {
@@ -57,6 +67,17 @@ impl Gateways {
             setting,
             ..Self::default()
         }
+    }
+
+    /// They are behind `tunnel` now (`None`: there is none). Where it is
+    /// another one, it just came: what was asked before went nowhere, and
+    /// they are asked for at once.
+    pub fn over(&mut self, tunnel: Option<&str>) {
+        if tunnel.is_some() && self.tunnel.as_deref() != tunnel {
+            self.next = None;
+            self.quick = QUICK_TRIES;
+        }
+        self.tunnel = tunnel.map(str::to_string);
     }
 
     /// The setting they are from.
@@ -197,10 +218,19 @@ impl Gateways {
         // Soon again while one is about to be forgotten, or none is known.
         // (One of a pair that is down for long is asked for with the
         // others.)
+        let missing = self.missing().is_some();
         let open = heard.is_none()
-            || self.missing().is_some()
+            || missing
             || (self.found.values()).any(|f| matches!(f, Found::Mac(_, missed) if *missed > 0));
-        self.next = Some(now + if open { SOON } else { EVERY });
+        let wait = match open {
+            true if missing && self.quick > 0 => {
+                self.quick -= 1;
+                QUICK
+            }
+            true => SOON,
+            false => EVERY,
+        };
+        self.next = Some(now + wait);
         self.found != before
     }
 }
@@ -382,6 +412,38 @@ mod tests {
         g.ask();
         g.heard(Some(&said(&[("10.20.0.1", &[C])])), now);
         assert!(!g.spoke(A) && g.spoke(C));
+    }
+
+    /// After a start the first question goes out before the tunnel carries:
+    /// once it is there they are asked for at once, and again soon until one
+    /// answers.
+    #[test]
+    fn they_are_asked_for_as_soon_as_the_tunnel_is_there() {
+        let now = Instant::now();
+        let mut g = gateways("10.20.0.1");
+        g.over(None);
+        g.ask();
+        g.heard(None, now);
+        assert_eq!(g.next(now), Some(now + SOON));
+        g.over(Some("vx1"));
+        assert_eq!(g.next(now), Some(now));
+        for _ in 0..QUICK_TRIES {
+            g.ask();
+            g.heard(Some(&said(&[])), now);
+            assert_eq!(g.next(now), Some(now + QUICK));
+            // (The same tunnel is nothing new.)
+            g.over(Some("vx1"));
+        }
+        g.ask();
+        g.heard(Some(&said(&[])), now);
+        assert_eq!(g.next(now), Some(now + SOON));
+        // It went and came again; the answer ends it.
+        g.over(None);
+        assert_eq!(g.next(now), Some(now + SOON));
+        g.over(Some("vx1"));
+        g.ask();
+        g.heard(Some(&said(&[("10.20.0.1", &[A])])), now);
+        assert_eq!(g.next(now), Some(now + EVERY));
     }
 
     #[test]

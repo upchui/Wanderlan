@@ -55,7 +55,9 @@ the lane relay carries through the tunnels are still reset, as before.
   while no test said anything, and what ran before the start of the daemon:
   no connection stays unchecked for good. And after a restart of the server
   alone neither mode takes its missing answers for a refusal before the tunnel
-  carries again.
+  carries again. Both modes ask for the gateways of `check_gateway` as soon as
+  the tunnel is there, not up to 2 s later: until one answers, strict mode
+  refuses every new connection.
 
 ## [1.5.2] - 2026-12-24
 

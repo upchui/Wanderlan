@@ -1127,7 +1127,8 @@ impl Check {
             if t.check.gateway.is_set() {
                 self.gateways
                     .entry(t.router.clone())
-                    .or_insert_with(|| gateway::Gateways::new(t.check.gateway));
+                    .or_insert_with(|| gateway::Gateways::new(t.check.gateway))
+                    .over(t.way.as_ref().map(|w| w.tunnel.as_str()));
             }
             let known = self.gateways.get(&t.router).map(gateway::Gateways::status);
             with_status(&t.router, |s| s.gateways = known.unwrap_or_default());

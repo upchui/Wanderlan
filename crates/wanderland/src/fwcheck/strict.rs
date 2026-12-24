@@ -830,11 +830,12 @@ impl Strict {
             (targets.iter()).any(|t| t.router == *router && t.check.gateway == g.setting())
         });
         for t in targets {
-            let known = self
+            let gateways = self
                 .gateways
                 .entry(t.router.clone())
-                .or_insert_with(|| gateway::Gateways::new(t.check.gateway))
-                .status();
+                .or_insert_with(|| gateway::Gateways::new(t.check.gateway));
+            gateways.over(t.way.as_ref().map(|w| w.tunnel.as_str()));
+            let known = gateways.status();
             with_status(&t.router, |s| s.gateways = known);
         }
     }
