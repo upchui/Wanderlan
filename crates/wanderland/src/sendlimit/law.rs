@@ -2472,9 +2472,9 @@ impl<K: Ord + Clone> Law<K> {
         let alone = others < t.sending(now) * ALONE;
         if t.checking() {
             if t.check(now) {
-                // (A transfer that loses sends far less at once: what follows a
-                // cut soon is of the rate as that was.)
-                if now - t.cut_at >= LASTS && t.not_of_rate(others, now) {
+                // (Far below the known rate it is no reason for the next cut
+                // either.)
+                if t.not_of_rate(others, now) {
                     return;
                 }
                 // (Most of it went, the rest is a check of its own.)

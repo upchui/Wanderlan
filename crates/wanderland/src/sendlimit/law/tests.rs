@@ -1287,28 +1287,37 @@ fn a_path_that_carries_less_by_now_is_found_by_loss_in_waves_too() {
 /// Judged by what is sent since, the cut came late and deep.
 #[test]
 fn a_transfer_is_soon_back_after_a_line_that_stood() {
-    let mut rate = 0.0;
-    for seed in 1..=4 {
-        let mut p = Path::new(100.0, 600e3, 0.0)
-            .with(1, Wants::Tcp, Some(98.0))
-            .delayed(Delays {
-                sway: 0.02,
-                lanes: 0.004,
-                passes: true,
-            });
-        p.seed = seed * 77;
-        p.run(15.0);
-        p.reset();
-        for _ in 0..6 {
-            p.rate = 3.0 * MBIT;
-            p.run(2.0);
-            p.rate = 100.0 * MBIT;
-            p.run(13.0);
+    // (After 5 s the limit was cut already: what is lost far below it on the
+    // way up again is no reason for the next cut either.)
+    for (secs, least) in [(2.0, 26.0), (5.0, 50.0)] {
+        let mut rate = 0.0;
+        for seed in 1..=4 {
+            let mut p = Path::new(100.0, 600e3, 0.0)
+                .with(1, Wants::Tcp, Some(98.0))
+                .delayed(Delays {
+                    sway: 0.02,
+                    lanes: 0.004,
+                    passes: true,
+                });
+            p.seed = seed * 77;
+            p.run(15.0);
+            p.reset();
+            for _ in 0..6 {
+                p.rate = 3.0 * MBIT;
+                p.run(secs);
+                p.rate = 100.0 * MBIT;
+                p.run(15.0 - secs);
+            }
+            println!(
+                "{secs} {seed}: {} with {} lost, {:?}",
+                p.rate(),
+                p.loss(),
+                p.said
+            );
+            rate += p.rate() / 4.0;
         }
-        println!("{seed}: {} with {} lost, {:?}", p.rate(), p.loss(), p.said);
-        rate += p.rate() / 4.0;
+        assert!(rate > least, "{secs}: {rate}");
     }
-    assert!(rate > 26.0, "{rate}");
 }
 
 /// Where the path does carry far less by now, a loss far below the known rate
