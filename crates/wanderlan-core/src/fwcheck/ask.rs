@@ -26,10 +26,13 @@ const ETH_VLAN: u16 = 0x8100;
 /// Ethernet and IPv4 in ARP, how the first bytes behind the Ethernet type
 /// of a frame of it read.
 pub const ARP_START: [u8; 4] = [0, 1, 8, 0];
-/// Whom a question to one device comes from in ARP ([`question_to`]): the
-/// address of a node that has none (RFC 7600). No device has it, so what the
-/// device notes of it does no harm.
-pub const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
+/// Whom a question to one device comes from in ARP ([`question_to`]): an
+/// address that no node anywhere has (RFC 8880: only the name `ipv4only.arpa`
+/// has it), so what the device notes of it does no harm. Not that of the router of
+/// the breakouts ([`crate::breakout::ROUTER_ADDRESS`]): a box with a breakout
+/// has that itself and answers nobody who asks from it, and the devices there
+/// know it with the MAC address of their router.
+pub const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 170);
 /// Neighbour solicitation, and advertisement.
 const SOLICIT: u8 = 135;
 pub const ADVERT: u8 = 136;
@@ -193,6 +196,7 @@ mod tests {
         assert_eq!(one[..12], [GATEWAY, BOX].concat());
         assert_eq!((arp.mac, arp.from, arp.about), (BOX, NOBODY, address));
         assert_eq!(check.taken(&arp), None);
+        assert_ne!(arp.from, crate::breakout::ROUTER_ADDRESS);
         // (The question for a gateway is a probe.)
         let probe = untagged(&question(address.into(), BOX, 44));
         assert_eq!(check.taken(&Arp::parse(&probe).unwrap()), Some(BOX));

@@ -2100,20 +2100,22 @@ After it emptied the bridges the daemon asks for the devices the copy had: an
 ARP request to each one's own MAC (a neighbour solicitation where only an IPv6
 address is known), into the tunnel it was behind, at once, after 0.3 s and
 after 1 s, until the device is back in the copy. The box has no address in the
-VLAN, so the request comes from 192.0.0.8, the address of a node that has none
-(RFC 7600), and a solicitation from the link-local address of the tunnel's
-interface. An ARP probe, from 0.0.0.0, would not do: it says that the box is
-about to take the address itself, and a device that is just checking whether
-its address is free, as after a start, would give it up. So a device is unknown for
-about a round trip only, not until the next connection to it. The daemon takes
-the address from the ARP and ND of the last hour, else from the last split to
-the device; a device with neither, such as a router nobody asked for, stays
-unknown until it sends something, and at most 1024 are asked. What the daemon
-remembered decides nothing by itself: the bridge learns a MAC from the
-device's own answer only, so one that moved meanwhile, or is off, is not
-looked for in the wrong place. Those that did not answer are asked again when
-the daemon empties the bridges again within a minute. After a start the daemon
-knows no device yet: the first connection to each one is still unsplit.
+VLAN, so the request comes from 192.0.0.170, an address no device anywhere has
+(RFC 8880), and a solicitation from the link-local address of the tunnel's
+interface. Two others would not do. An ARP probe, from 0.0.0.0, says that the
+box is about to take the address itself: a device that is just checking
+whether its address is free, as after a start, would give it up. And 192.0.0.8
+is the address of the router of the local breakouts: a box that has one does
+not answer who asks from it. So a device is unknown for about a round trip
+only, not until the next connection to it. The daemon takes the address from
+the ARP and ND of the last hour, else from the last split to the device; a
+device with neither, such as a router nobody asked for, stays unknown until it
+sends something, and at most 1024 are asked. What the daemon remembered
+decides nothing by itself: the bridge learns a MAC from the device's own
+answer only, so one that moved meanwhile, or is off, is not looked for in the
+wrong place. Those that did not answer are asked again when the daemon empties
+the bridges again within a minute. After a start the daemon knows no device
+yet: the first connection to each one is still unsplit.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`

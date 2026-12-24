@@ -436,7 +436,7 @@ client_vlan c-natc1 20 10.20.0.31/24
 client_vlan c-site2 20 10.20.0.2/24
 # What site2's client is asked by ARP without an address of who asks, until
 # the end of this case: see there.
-x c-site2 "rm -f /tmp/asked96.txt; (timeout 7200 tcpdump -Q in -nli trunk0.20 'arp and (arp[14:4] = 0 or arp[14:4] = 0xc0000008)' > /tmp/asked96.txt 2>/dev/null &); sleep 1"
+x c-site2 "rm -f /tmp/asked96.txt; (timeout 7200 tcpdump -Q in -nli trunk0.20 'arp and (arp[14:4] = 0 or arp[14:4] = 0xc00000aa)' > /tmp/asked96.txt 2>/dev/null &); sleep 1"
 expect_ping c-natc1 10.20.0.2 "VLAN 20: natc1 reaches site2's client through the tunnel"
 client_vlan c-site1 20 10.20.0.1/24
 expect_ping c-site2 10.20.0.1 "VLAN 20: site2's other tunnel (to site1) carries on"
@@ -2037,13 +2037,13 @@ check "site2: no rules in the chains of the relay" x site2 "! nft list ruleset |
 check "site2: no veths of the relay" x site2 "! ip -o link show | grep -q ' wlr[0-9]*@'"
 
 # natc1 asked for site2's client each time its bridges forgot the devices, from
-# 192.0.0.8. Never with an ARP probe (from 0.0.0.0): that says that natc1 takes
+# 192.0.0.170. Never with an ARP probe (from 0.0.0.0): that says that natc1 takes
 # the address itself, and a device that just checks whether its own is free, as
 # a box with an address by DHCP does after a start, gives it up.
 asked=$(x c-site2 "pkill -x tcpdump; sleep 0.5; cat /tmp/asked96.txt; rm -f /tmp/asked96.txt")
-info "site2's client was asked $(grep -c 'tell 192\.0\.0\.8' <<<"$asked") times from 192.0.0.8"
-check "natc1 asked for site2's client after its bridges forgot it" grep -q 'tell 192\.0\.0\.8' <<<"$asked"
-check "never with an ARP probe" eval "! grep -v 'tell 192\.0\.0\.8' <<<\"\$asked\" | grep -q ."
+info "site2's client was asked $(grep -c 'tell 192\.0\.0\.170' <<<"$asked") times from 192.0.0.170"
+check "natc1 asked for site2's client after its bridges forgot it" grep -q 'tell 192\.0\.0\.170' <<<"$asked"
+check "never with an ARP probe" eval "! grep -v 'tell 192\.0\.0\.170' <<<\"\$asked\" | grep -q ."
 xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"
 wait_eq 60 "site2 has no tunnel to natc1 any more" "" eval "x site2 'tun natc1'"
