@@ -12,6 +12,22 @@ fn flow() -> Flow {
     }
 }
 
+/// No pin stays behind: neither that of [`PAST_MAP`], which came later than
+/// the others, nor one of a version that has other maps.
+#[test]
+fn every_pin_goes_with_its_directory() {
+    let dir = std::env::temp_dir().join(format!("wl-relay-pins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!remove_pins(&dir), "there is none");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [DIV_MAP, CNT_MAP, PAST_MAP, "wl_rl_of_later"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    assert!(remove_pins(&dir));
+    assert!(!dir.exists());
+    assert!(!remove_pins(&dir));
+}
+
 /// The entries are laid out as the blocks read and write them: the
 /// integers in the byte order of the box, the addresses and ports as in
 /// the frame; a key of the veths is the start of a key of the flows, and

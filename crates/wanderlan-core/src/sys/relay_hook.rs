@@ -2181,14 +2181,14 @@ pub fn clear_pinned(dir: &Path) -> usize {
     n
 }
 
-/// Removes the pins of the relay's maps (the cleanup, a stop): whether
-/// there were any.
+/// Removes the pins of the relay's maps (the cleanup, a stop) with their
+/// directory `dir`, whatever their names (a version with other maps may have
+/// left them): whether there were any.
 pub fn remove_pins(dir: &Path) -> bool {
+    let pins: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().collect();
     let mut any = false;
-    for name in [
-        DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP, FDB_MAP, DIV6_MAP, INJ6_MAP, READY6_MAP,
-    ] {
-        any |= std::fs::remove_file(dir.join(name)).is_ok();
+    for pin in pins.into_iter().flatten() {
+        any |= std::fs::remove_file(pin.path()).is_ok();
     }
     let _ = std::fs::remove_dir(dir);
     any
