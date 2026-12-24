@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.5.2] - not released yet
+## [1.5.2] - 2026-12-24
 
 Security fixes. Other users of a box no longer reach the tunnels, the
 members of a network and devices in its LANs have fewer ways to disturb
