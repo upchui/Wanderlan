@@ -89,12 +89,16 @@ once more before every start in case that could not run):
   still sent from the old one draws the endpoint back there. So it is set
   once more three seconds later, where it is the one it was before.) A
   peer whose probes say it restarted is set anew at once (no wait for the
-  next handshake), and again every second for 10 s, where no handshake
-  followed: the peer learns this site's key from the same probe whose
-  answer tells of its new run, so the first handshake may come before it
-  put this site into its device, and WireGuard itself would try again only
-  5 s later. (Where the round trip is more than half a second, twice that
-  apart: set anew, the peer drops the answer on its way.) A device of the
+  next handshake), in the device and in those of its
+  [lanes](#wireguard-lanes). Each of them that waits for its first handshake,
+  there or because it was just put in, is looked at every 0.1 s, for 10 s, and
+  set anew after 0.2 s, then after 0.4, 0.8 and every 0.9 s: the peer learns
+  this site's key from the same probe whose answer tells of its new run, so
+  the first handshake mostly comes before it put this site into its device,
+  and its lanes come a little later still. WireGuard itself would try again
+  only 5 s later. (Never sooner than two round trips of the path: set anew,
+  the peer drops the answer on its way.) A lane that shook hands is taken into
+  use at once, at both ends. A device of the
   run before is taken over as it is, its sessions kept. A rule in the
   chain `pre` of the nftables table `ip wanderlan` drops UDP to the tunnel
   port + 2 that did not come in at the device or, with

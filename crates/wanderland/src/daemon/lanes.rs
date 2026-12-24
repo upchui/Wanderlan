@@ -549,8 +549,7 @@ impl Controller {
             self.reconcile().await;
             // (The lanes get their ports with a look at them: now, not only
             // when that is due without lanes.)
-            self.wg_watch_next = super::status::WatchAt::Regular(Instant::now());
-            self.watch_wireguard(false).await;
+            self.look_at_lanes().await;
         }
     }
 
