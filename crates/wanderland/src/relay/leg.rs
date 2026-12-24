@@ -33,7 +33,7 @@
 //!   anew. A peer that answered with OK or busy, or whose own hello came
 //!   here, relays ([`Legs::capable`]: its tunnel gets the relay's blocks
 //!   here, so that this box can serve its splits); a busy one is asked
-//!   again at the next tick ([`NOT_YET`]). A peer that does not answer (an
+//!   again soon ([`NOT_YET`]). A peer that does not answer (an
 //!   older box, the relay off there) or refuses is tried again after a
 //!   backoff of [`BACKOFF_MIN`] up to [`BACKOFF_MAX`]: nothing is relayed
 //!   to it. Two signs of the peer end that wait: its own hello
@@ -134,7 +134,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 use wanderlan_core::lanes::Role;
@@ -142,6 +142,7 @@ use wanderlan_core::relay::{
     self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, Takes, network_id,
 };
 
+use super::pm_events::Stir;
 use super::split::{BEYOND_MIN, SHARE_MIN, Splitter};
 use super::{NetInput, Settings, sock};
 
@@ -157,9 +158,8 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(5);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// How long a peer stays ready after the tick saw a warm leg to it.
 pub const READY_HOLD: Duration = Duration::from_secs(3);
-/// How soon a peer that answered busy is asked again: at the next tick
-/// (less than a [`super::TICK`], as the answer comes after the tick that
-/// asked).
+/// How soon a peer that answered busy is asked again (while it is not ready
+/// the relay's task looks then, else at its next tick).
 pub const NOT_YET: Duration = Duration::from_millis(500);
 /// The daemon's probes of a peer went unanswered for a while where two
 /// answers are this far apart: two in a row were lost (one every
@@ -250,7 +250,9 @@ struct State {
     guarded: bool,
     /// Wakes the splits that wait for a leg ([`Legs::take`]): a dial
     /// ended, a tick judged the legs, the path manager told of an event.
-    changed: Arc<Notify>,
+    /// And the relay's task, where a peer that is not ready waits for its
+    /// tick ([`super::spawn`]).
+    changed: Arc<Stir>,
 }
 
 #[derive(Debug)]
@@ -476,6 +478,11 @@ impl Pool {
     /// A split may take a leg (one with its subflows, or a fallback).
     fn usable(&self) -> bool {
         !self.fallbacks.is_empty() || self.legs.iter().any(|l| l.settled)
+    }
+
+    /// The peer is not ready, and a leg to it may still get its joins.
+    fn joining(&self) -> bool {
+        !self.told_ready && self.legs.iter().any(|l| !l.settled)
     }
 
     /// Its legs: the warm ones, the fallbacks, the dials under way.
@@ -1167,6 +1174,11 @@ impl Legs {
         lock(&self.state)
     }
 
+    /// What wakes the relay's task before its next tick.
+    pub fn stir(&self) -> Arc<Stir> {
+        self.lock().changed.clone()
+    }
+
     /// The splits that take the split headers of the legs the peers open.
     pub fn set_splitter(&self, splitter: Weak<Splitter>) {
         self.lock().splitter = Some(splitter);
@@ -1319,7 +1331,8 @@ impl Legs {
             }
         }
         // (A leg judged complete, one gone.)
-        s.changed.notify_waiters();
+        s.changed.joins(s.pools.values().any(Pool::joining));
+        s.changed.looked();
     }
 
     /// Dials what the pool of `peer` lacks now ([`Pool::wants`]), each dial
@@ -1484,7 +1497,7 @@ impl Legs {
         let changed = self.lock().changed.clone();
         loop {
             // (Woken by what changes from now on, also while it looks.)
-            let changed = changed.notified();
+            let changed = changed.split();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let patient = start.elapsed() < TAKE_PATIENCE;
@@ -1694,7 +1707,7 @@ async fn dial(
     pool.dialing = pool.dialing.saturating_sub(1);
     // (They look once the pool took what came of it: the lock is held
     // until then.)
-    changed.notify_waiters();
+    changed.looked();
     let now = Instant::now();
     match result {
         Ok((stream, takes)) => {
@@ -1740,6 +1753,12 @@ async fn dial(
                 rests: false,
             });
             pool.answered(now);
+            // (Its joins come within a round trip: the relay's task sees the
+            // peer ready with them.)
+            if pool.joining() {
+                changed.joins(true);
+                changed.now();
+            }
         }
         Err(DialError { why, busy: true }) => {
             if pool.failed.as_ref() != Some(&why) {
@@ -1747,6 +1766,14 @@ async fn dial(
             }
             pool.failed = Some(why);
             pool.busy(now);
+            // (It takes legs a moment after its start.)
+            if !pool.told_ready {
+                let changed = changed.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(NOT_YET).await;
+                    changed.now();
+                });
+            }
         }
         Err(DialError { why, busy: false }) => {
             let Some(wait) = pool.refused(began, now) else {
@@ -1980,8 +2007,16 @@ async fn serve(
         split(stream, header, peer, state, held).await;
         return;
     }
-    if let Some(pool) = lock(state).pools.get_mut(&peer) {
-        pool.heard(Instant::now());
+    {
+        let mut s = lock(state);
+        let State { pools, changed, .. } = &mut *s;
+        if let Some(pool) = pools.get_mut(&peer) {
+            pool.heard(Instant::now());
+            // (It started: this box dials it now.)
+            if !pool.told_ready {
+                changed.now();
+            }
+        }
     }
     let status = hello(state, peer);
     let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade);

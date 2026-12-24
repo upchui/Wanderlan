@@ -547,9 +547,10 @@ impl Controller {
                 self.peer_label(peer)
             );
             self.reconcile().await;
-            // (The lanes get their ports with the next look at them: not
-            // only when that is due without lanes.)
+            // (The lanes get their ports with a look at them: now, not only
+            // when that is due without lanes.)
             self.wg_watch_next = super::status::WatchAt::Regular(Instant::now());
+            self.watch_wireguard(false).await;
         }
     }
 
@@ -881,8 +882,7 @@ impl Controller {
         }
         if let Some(relay) = self.relay.clone() {
             relay.feed(&self.network, self.relay_input(spec, links));
-            // The peers whose tunnels split into the relay changed: their
-            // programs (B1, B2) follow.
+            // (Where its loop did not hear of it: `follow_relay_hooks`.)
             let hooks = relay.hooks();
             if hooks != self.relay_hooks {
                 self.relay_hooks = hooks;
@@ -901,6 +901,20 @@ impl Controller {
         }
         if again {
             self.reconcile().await;
+        }
+    }
+
+    /// The peers whose tunnels split into the relay changed: their programs
+    /// (B1, B2) follow, and the relay goes on with them.
+    pub(super) async fn follow_relay_hooks(&mut self) {
+        let Some(relay) = self.relay.clone() else {
+            return;
+        };
+        let hooks = relay.hooks();
+        if hooks != self.relay_hooks {
+            self.relay_hooks = hooks;
+            self.reconcile().await;
+            relay.hooked();
         }
     }
 

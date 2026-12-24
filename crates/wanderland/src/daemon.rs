@@ -1657,6 +1657,7 @@ impl Controller {
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
         let mut firewall = crate::firewall::looks();
+        let mut hooks = self.relay.as_ref().map(crate::relay::Relay::watch_hooks);
         loop {
             let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
@@ -1675,6 +1676,9 @@ impl Controller {
                 Ok(()) = links.changed() => self.reconcile().await,
                 // Another program changed the firewall.
                 look = firewall.next() => self.firewall_changed(look).await,
+                // The relay wants its blocks in the programs of other
+                // tunnels: not only at the next look at the lanes.
+                () = changed(&mut hooks) => self.follow_relay_hooks().await,
                 _ = second.tick() => self.every_second().await,
                 () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
@@ -1702,6 +1706,17 @@ impl Controller {
             }
         }
     }
+}
+
+/// The next change of `watched` (never without one, or once its sender is
+/// gone).
+async fn changed(watched: &mut Option<watch::Receiver<u64>>) {
+    if let Some(w) = watched
+        && w.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Adds network `name` to the box and starts its controller.

@@ -2298,9 +2298,11 @@ within a second: the peer's own hello (both boxes restarted, and the one
 that was up first found no listener at the other), and an answer to the
 daemon's probes after at least two in a row went unanswered (the path is
 back). A peer that answers "busy" relays but does not have its tunnel's
-programs in place yet: it is asked again every second. A box puts them in
-place once the peer answered a hello or sent one. While the relay runs,
-the path manager sends an
+programs in place yet: it is asked again after half a second. A box puts them
+in place once the peer answered a hello or sent one. After a start no step
+waits for the next second of the relay's task: a tunnel that gets its lanes,
+an answer, a hello, the joins of the first leg and the programs in place each
+call the next one. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came

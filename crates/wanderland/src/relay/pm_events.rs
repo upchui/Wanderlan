@@ -4,11 +4,14 @@
 //! that a split looks at the legs' subflows as a join comes in, not at its
 //! next look. The events are not read further: any of them (of any MPTCP
 //! connection of the box: a connection or a subflow established or
-//! closed, an announcement) is a reason to look again.
+//! closed, an announcement) is a reason to look again. While a peer waits
+//! for the joins of its first leg, they wake the relay's task too
+//! ([`Stir`]).
 
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
 
@@ -56,11 +59,60 @@ pub fn subscribe(group: u32) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Who wakes where something happened to the legs.
+#[derive(Debug, Default)]
+pub struct Stir {
+    /// The splits that wait for a leg.
+    splits: Notify,
+    /// The relay's task, before its next tick ([`super::spawn`]).
+    task: Notify,
+    /// A peer that is not ready has a leg whose joins may still come: every
+    /// event may be the one that makes it ready.
+    joins: AtomicBool,
+}
+
+impl Stir {
+    /// What a split waits for: an event after this call.
+    pub fn split(&self) -> tokio::sync::futures::Notified<'_> {
+        self.splits.notified()
+    }
+
+    /// What the relay's task waits for.
+    pub fn task(&self) -> &Notify {
+        &self.task
+    }
+
+    /// Something happened: every split that waits looks again, and the
+    /// relay's task where a peer waits for joins.
+    pub fn happened(&self) {
+        self.looked();
+        if self.joins.load(Ordering::Relaxed) {
+            self.now();
+        }
+    }
+
+    /// The relay's task looked itself: the splits look again.
+    pub fn looked(&self) {
+        self.splits.notify_waiters();
+    }
+
+    /// The relay's task has something to do that a peer waits for.
+    pub fn now(&self) {
+        self.task.notify_one();
+    }
+
+    /// Whether a peer that is not ready has a leg whose joins may still
+    /// come.
+    pub fn joins(&self, wait: bool) {
+        self.joins.store(wait, Ordering::Relaxed);
+    }
+}
+
 /// Wakes every waiter of `changed` at each event on `fd` (and where the
 /// socket lost some, `ENOBUFS`), until `changed` is gone (the legs ended,
 /// looked at once a second); an error of the socket ends it.
 #[allow(unsafe_code)]
-pub fn run(fd: &OwnedFd, changed: &Weak<Notify>) -> io::Result<()> {
+pub fn run(fd: &OwnedFd, changed: &Weak<Stir>) -> io::Result<()> {
     let mut buf = vec![0u8; 16 << 10];
     loop {
         // SAFETY: an open socket; `buf` lives for the call, with its length.
@@ -69,14 +121,47 @@ pub fn run(fd: &OwnedFd, changed: &Weak<Notify>) -> io::Result<()> {
             return Ok(());
         };
         if n >= 0 {
-            changed.notify_waiters();
+            changed.happened();
             continue;
         }
         let e = io::Error::last_os_error();
         match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {}
-            _ if e.raw_os_error() == Some(libc::ENOBUFS) => changed.notify_waiters(),
+            _ if e.raw_os_error() == Some(libc::ENOBUFS) => changed.happened(),
             _ => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the relay's task has something to do now.
+    fn due(stir: &Stir) -> bool {
+        use std::future::Future as _;
+        let task = std::pin::pin!(stir.task().notified());
+        task.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+
+    #[test]
+    fn an_event_calls_the_task_only_while_a_peer_waits_for_joins() {
+        let stir = Stir::default();
+        stir.happened();
+        assert!(!due(&stir), "every peer is ready");
+        stir.joins(true);
+        assert!(!due(&stir), "nothing happened yet");
+        stir.happened();
+        stir.happened();
+        assert!(due(&stir), "kept until the task looks");
+        assert!(!due(&stir), "both at once");
+        stir.looked();
+        assert!(!due(&stir), "its own look");
+        stir.joins(false);
+        stir.happened();
+        assert!(!due(&stir));
+        stir.now();
+        assert!(due(&stir), "a hello, a new peer");
     }
 }
