@@ -36,6 +36,11 @@ through it.
 - After a crash of the daemon every lane of the lane relay is back at once.
   Closed connections of the crashed run held the ports of the lanes for up to
   a minute.
+- After a change of the topology (and 10 and 30 s after it, so also after a
+  start) the daemon makes its bridges forget the devices, and the next
+  connection to each one passed the lane relay by, on one lane to its end. Now
+  the box asks for the devices behind its tunnels right away, and that
+  connection uses all lanes too.
 - The breakout check in fast mode tests afterwards what it had to let pass
   while no test said anything, and what ran before the start of the daemon:
   no connection stays unchecked for good. And after a restart of the server

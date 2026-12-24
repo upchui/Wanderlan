@@ -1066,6 +1066,17 @@ impl Splitter {
         }
     }
 
+    /// A split goes to `address` behind the tunnel of `inj`, whose frames
+    /// have the source MAC there ([`super::again`]).
+    fn behind(&self, bridge: u32, inj: &InjValue, address: SocketAddr) {
+        let device = FdbKey {
+            net: bridge,
+            vlan: inj.vlan,
+            mac: inj.src,
+        };
+        self.shared.again.spoke(device, address.ip());
+    }
+
     /// A: the device's connection `conn` of the network VLAN `key`.
     async fn begin_a(self: Arc<Self>, conn: OwnedFd, (bridge, vlan): (u32, u16)) {
         let conn = std::net::TcpStream::from(conn);
@@ -1081,6 +1092,7 @@ impl Splitter {
             return;
         };
         self.shared.hold(keys.flow());
+        self.behind(bridge, &inj, server);
         let ctx = Ctx {
             side: Side::Device,
             shown: self.next_id(),
@@ -1320,6 +1332,7 @@ impl Splitter {
             return;
         }
         self.shared.hold(keys.flow());
+        self.behind(tunnel.bridge, &inj, device);
         let ctx = Ctx {
             side: Side::Server,
             shown: header.split_id,

@@ -27,7 +27,8 @@
 //!   A flood reaches the ports of this box too, where a device may be that
 //!   moved here: it would answer beside the relay. So the mirror has no MAC
 //!   the bridge has not: those of a bridge go before the daemon flushes its
-//!   FDB ([`Intercept::flushing`]), one goes before it ages out
+//!   FDB ([`Intercept::flushing`]; the devices are asked for right after
+//!   it: [`super::again`]), one goes before it ages out
 //!   ([`AGE_MARGIN`]), and at once where the bridge says it is elsewhere or
 //!   nowhere now ([`Left`]);
 //!   entries of flows no split holds go after [`SWEEP_AGE`]; the
@@ -58,6 +59,7 @@ use wanderlan_core::sys::relay_hook::{
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
 use super::NetInput;
+use super::again::Again;
 use crate::logging::log_change;
 
 /// How long a peer stays ready for new splits after a tick saw it so (the
@@ -117,6 +119,9 @@ pub struct Shared {
     held: Mutex<BTreeMap<AnyFlow, u32>>,
     /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
+    /// The devices they went to, asked for again after a flush of the
+    /// bridges.
+    pub again: Again,
 }
 
 impl Shared {
@@ -276,6 +281,14 @@ impl Mirror {
             told: None,
             full: false,
         }
+    }
+
+    /// What is mirrored of the `bridges`, but for what left meanwhile.
+    fn of(&self, bridges: impl Fn(u32) -> bool) -> BTreeMap<FdbKey, u32> {
+        let left = self.left.now();
+        let of = |k: &FdbKey| bridges(k.net) && !left.macs.contains(k);
+        let of = self.fdb.iter().filter(|(k, _)| of(k));
+        of.map(|(k, vx)| (*k, *vx)).collect()
     }
 
     /// Nothing of the `bridges` is mirrored any more (new connections pass
@@ -659,9 +672,13 @@ impl Intercept {
 
     /// Before the FDBs of `bridges` are flushed: nothing of them is
     /// mirrored, so B1 splits no SYN they then flood. (No reading runs until
-    /// the flush is done: [`super::Relay::flushing`].)
-    pub fn flushing(&mut self, bridges: &[u32]) {
-        self.mirror.clear(|b| bridges.contains(&b), &*self.maps);
+    /// the flush is done: [`super::Relay::flushing`].) What was mirrored of
+    /// them until now, with the tunnels.
+    pub fn flushing(&mut self, bridges: &[u32]) -> BTreeMap<FdbKey, u32> {
+        let these = |b| bridges.contains(&b);
+        let mirrored = self.mirror.of(these);
+        self.mirror.clear(these, &*self.maps);
+        mirrored
     }
 
     /// The veths as the segments of `input` want them.
@@ -1171,8 +1188,11 @@ mod tests {
         assert_eq!(bench.read(Ok(&fdb)).await, there);
         // Before the daemon flushes the bridge: a SYN to it is a flood from
         // here on, wherever the device is. (Not of another bridge.)
+        assert!(bench.mirror.of(|b| b == 20).is_empty());
         bench.mirror.clear(|b| b == 20, &bench.map);
         assert_eq!(bench.macs(), there);
+        // (What it had is known before it, to ask for it.)
+        assert_eq!(bench.mirror.of(|b| b == 10), there);
         bench.mirror.clear(|b| b == 10, &bench.map);
         assert!(bench.macs().is_empty());
         assert!(bench.read(Ok(&[])).await.is_empty());

@@ -109,6 +109,7 @@
 //! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
 //! switch it off there); a setting per tunnel.
 
+mod again;
 mod cap;
 mod headers;
 mod intercept;
@@ -449,11 +450,12 @@ struct Inner {
     setup: tokio::sync::Mutex<setup::Setup>,
     /// The stop came: the task changes nothing any more.
     stopped: AtomicBool,
-    /// The interception, where it runs ([`intercept`]), with its maps and
-    /// the MACs that left their tunnels.
+    /// The interception, where it runs ([`intercept`]), with its maps, the
+    /// MACs that left their tunnels, and what it shares with the splits.
     intercept: tokio::sync::Mutex<Option<intercept::Intercept>>,
     maps: Arc<relay_hook::RelayMaps>,
     left: Arc<intercept::Left>,
+    shared: Arc<intercept::Shared>,
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
     hooks: AtomicU64,
@@ -713,13 +715,22 @@ impl Relay {
     /// Runs `flush`, which makes `bridges` forget what they learned, with
     /// nothing of them in the mirror from before it until after it: they
     /// flood a SYN then, also to a device that moved to a port of this box,
-    /// and only that one is to answer. What is split already goes on.
+    /// and only that one is to answer. What is split already goes on. The
+    /// devices it had there are asked for right after the flush ([`again`]),
+    /// in a task of its own.
     pub async fn flushing(&self, bridges: &[u32], flush: impl Future<Output = ()>) {
         let mut intercept = self.inner.intercept.lock().await;
-        if let Some(i) = intercept.as_mut() {
-            i.flushing(bridges);
-        }
+        let mirrored = intercept.as_mut().map(|i| i.flushing(bridges));
         flush.await;
+        drop(intercept);
+        let Some(mirrored) = mirrored else {
+            return;
+        };
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let back = |key| inner.maps.fdb_of(key).is_ok_and(|vx| vx.is_some());
+            inner.shared.again.ask(&inner.net, mirrored, back).await;
+        });
     }
 
     /// The mirror of the FDBs read again between two ticks, all else as the
@@ -1373,6 +1384,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         },
     );
     let ((_, maps), left) = (intercept.kernel(), intercept.left());
+    let shared = intercept.shared();
     Some(Relay {
         inner: Arc::new(Inner {
             net: net.clone(),
@@ -1386,6 +1398,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             intercept: tokio::sync::Mutex::new(Some(intercept)),
             maps,
             left,
+            shared,
             hooks: AtomicU64::new(0),
             follow: Mutex::default(),
             view: Mutex::default(),

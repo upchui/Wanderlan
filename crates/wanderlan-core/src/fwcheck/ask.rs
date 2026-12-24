@@ -31,6 +31,14 @@ pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
     }
 }
 
+/// [`question`] to the device with the MAC address `mac` alone, which had
+/// `address` lately: only its own answer says where it is now.
+pub fn question_to(address: IpAddr, mac: [u8; 6], source: [u8; 6], vid: u16) -> Vec<u8> {
+    let mut f = question(address, source, vid);
+    f[..6].copy_from_slice(&mac);
+    f
+}
+
 /// The start of a frame: addresses, tag, type.
 fn ethernet(to: [u8; 6], from: [u8; 6], vid: u16, kind: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(90);
@@ -135,6 +143,19 @@ mod tests {
     fn untagged(frame: &[u8]) -> Vec<u8> {
         assert_eq!(&frame[12..16], &[0x81, 0, 0, 44]);
         [&frame[..12], &frame[16..]].concat()
+    }
+
+    #[test]
+    fn a_question_to_one_device_differs_in_its_destination_only() {
+        for address in ["10.44.0.1", "2001:db8::1"] {
+            let address = address.parse().unwrap();
+            let (all, one) = (
+                question(address, BOX, 44),
+                question_to(address, GATEWAY, BOX, 44),
+            );
+            assert_eq!(one[..6], GATEWAY);
+            assert_eq!(one[6..], all[6..]);
+        }
     }
 
     #[test]

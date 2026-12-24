@@ -480,15 +480,14 @@ relay_once96() {
 }
 # settled96: from here on every connection between the two clients is split.
 # A box makes its bridges forget what they learned at a change of the
-# topology (a start of its daemon too), and again 10 and 30 s later. The
-# first connection to a device after that passes unsplit to its end, by
-# design: only its answer tells the bridge where the device is
-# (docs/how-it-works.md, "The copy never has a MAC the bridge has
+# topology (a start of its daemon too), and again 10 and 30 s later. It asks
+# for the devices behind its tunnels right after that; the first connection
+# to one it did not know, or that does not answer in time, passes unsplit to
+# its end (docs/how-it-works.md, "The copy never has a MAC the bridge has
 # forgotten"). And while a transfer is split no frame of the far client
-# crosses the tunnel: with a flush during one transfer the next went
-# unsplit (the first run of 1.5.1 in the CI). So the last flush is waited
-# for, then a ping tells both bridges where the other client is.
-settled96() {
+# crosses the tunnel. So the last flush is waited for (flushed96), then a
+# ping tells both bridges where the other client is.
+flushed96() {
   local s
   for s in natc1 site2; do
     wait_for 45 "$s: it flushes its bridges no more (32 s since the last change of the topology)" x "$s" \
@@ -496,6 +495,9 @@ settled96() {
           grep 'Flushing learned MAC addresses of .* because the topology changed' | tail -n 1 | cut -d' ' -f1)
         [ -z \"\$at\" ] || [ \$((\$(date +%s) - \$(date -d \"\$at\" +%s))) -ge 32 ]"
   done
+}
+settled96() {
+  flushed96
   wait_for 10 "VLAN 20: the clients reach each other (each bridge knows the other's)" \
     x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
 }
@@ -512,6 +514,9 @@ x c-site2 "head -c 64M /dev/urandom > /tmp/down96.bin"
 up_sum=$(x c-natc1 "sha256sum < /tmp/up96.bin | cut -c1-64")
 hc_sum=$(x c-natc1 "sha256sum < /tmp/hc96.bin | cut -c1-64")
 down_sum=$(x c-site2 "sha256sum < /tmp/down96.bin | cut -c1-64")
+# Known by the split above, and since the last flush by its own answer only.
+flushed96
+check "natc1 splits the first connection after its last flush too (it asked for the device)" relay_once96
 settled96
 # The daemons under strace (all threads) while the bytes go: what they read
 # and write, and what they splice.
