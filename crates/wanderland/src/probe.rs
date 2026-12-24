@@ -616,6 +616,32 @@ pub struct DirectTest {
 /// Shared measurement table.
 pub type ProbeTable = Arc<RwLock<BTreeMap<SiteId, PeerProbe>>>;
 
+/// What a peer takes from this box through the encrypted tunnel to it, by the
+/// flags of its answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Takes {
+    /// Compressed VXLAN packets ([`wire::FLAG_DECODES`]).
+    pub compressed: bool,
+    /// The packets of the table of the compression ([`wire::FLAG_TABLE`]).
+    pub table: bool,
+    /// Tunnel packets split between the boxes ([`wire::MORE_REASSEMBLES`]).
+    pub split: bool,
+    /// The bundles of this box ([`wire::MORE_UNBUNDLES`]).
+    pub bundles: bool,
+}
+
+impl Takes {
+    fn of(flags: u8, more: u8) -> Self {
+        Self {
+            compressed: flags & wire::FLAG_DECODES != 0,
+            table: flags & wire::FLAG_TABLE != 0,
+            split: more & wire::MORE_REASSEMBLES != 0,
+            bundles: more & wire::MORE_UNBUNDLES != 0,
+        }
+    }
+}
+
 /// Events for the controller.
 #[derive(Debug)]
 pub enum ProbeEvent {
@@ -654,10 +680,6 @@ pub enum ProbeEvent {
         /// for something it heard of this site came later.
         asked: Instant,
     },
-    /// Whether a peer decodes the packets of the table of the compression
-    /// from this box, as its last valid answer said
-    /// ([`wire::FLAG_TABLE`]).
-    Tables { peer: SiteId, tables: bool },
     /// A message of the table of the compression from a peer, opened
     /// ([`wanderlan_core::sys::ctable::Message`]).
     Table { peer: SiteId, plain: Vec<u8> },
@@ -688,19 +710,11 @@ pub enum ProbeEvent {
         peer: SiteId,
         key: [u8; wanderlan_core::identity::KEY_LEN],
     },
-    /// Whether a peer decodes the compressed VXLAN packets of the
-    /// encrypted tunnel to it ([`wire::FLAG_DECODES`] in its answers; told
-    /// when it changes, `false` also when its daemon started again, until
-    /// an answer of the new run says it).
-    Decodes { peer: SiteId, decodes: bool },
-    /// Whether a peer reassembles the tunnel packets split between the
-    /// boxes ([`wire::MORE_REASSEMBLES`] in its answers; told like
-    /// [`ProbeEvent::Decodes`]).
-    Reassembles { peer: SiteId, reassembles: bool },
-    /// Whether a peer puts the bundles of this box together
-    /// ([`wire::MORE_UNBUNDLES`] in its answers; told like
-    /// [`ProbeEvent::Decodes`]).
-    Unbundles { peer: SiteId, unbundles: bool },
+    /// What a peer takes from this box through the tunnel to it, as its last
+    /// valid answer said: told when some of it changes, all of it at once
+    /// (one reconcile follows), and as nothing when its daemon started again,
+    /// until an answer of the new run says it.
+    Takes { peer: SiteId, takes: Takes },
     /// Whether a peer reads the note of this box on its lanes
     /// ([`wire::MORE_LANES`] in its answers): told when it changes and with
     /// the first answer of each run of its daemon, which knows no note yet.
@@ -1048,6 +1062,8 @@ struct Shared {
     opened: Mutex<SourceLimits>,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
+    /// One of them is new ([`Shared::endpoints`]): its probes begin.
+    placed: tokio::sync::Notify,
     /// Where a passive peer was that does not answer any more, and since
     /// when (see [`LEFT`]).
     left: Mutex<HashMap<SiteId, (SocketAddr, Instant)>>,
@@ -1507,6 +1523,7 @@ async fn run(
             answers: answers.clone(),
             opened: Mutex::new(answers_at(OPENED_PER_NETWORK)),
             endpoints: Mutex::new(HashMap::new()),
+            placed: tokio::sync::Notify::new(),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             challenges: Mutex::new(ChallengeLimits::default()),
@@ -2476,6 +2493,7 @@ async fn admit(
         let before = shared.endpoints.lock().map(|mut e| e.insert(peer, at));
         if before.ok().flatten() != Some(at) {
             info!("Client \"{}\" is at {at}", label(shared, peer));
+            shared.placed.notify_waiters();
         }
         tell(events, tasks, ProbeEvent::Endpoint { peer, addr: at });
     }
@@ -3233,18 +3251,11 @@ async fn probe_peer(
     let mut recheck: Option<Duration> = None;
     // The starts of the peer's daemon seen (see `PeerProbe::starts`).
     let mut starts = peer_starts(&table, name);
-    // Whether the peer decodes the compressed packets of the tunnel to it,
-    // as its last valid answer said (and told as `ProbeEvent::Decodes`);
-    // `None` before the first one, which is told either way (a loop that
-    // starts again does not know what the one before told).
-    let mut decodes: Option<bool> = None;
-    // The same of the table of the compression.
-    let mut tables: Option<bool> = None;
-    // Whether it reassembles the tunnel packets split between the boxes,
-    // the same (`ProbeEvent::Reassembles`).
-    let mut reassembles: Option<bool> = None;
-    // Whether it puts bundles together, the same.
-    let mut unbundles: Option<bool> = None;
+    // What the peer takes through the tunnel to it, as its last valid answer
+    // said (and told as `ProbeEvent::Takes`); `None` before the first one,
+    // which is told either way (a loop that starts again does not know what
+    // the one before told).
+    let mut takes: Option<Takes> = None;
     // Whether it reads notes on the lanes (`ProbeEvent::LaneNotes`).
     let mut lane_notes: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
@@ -3273,40 +3284,11 @@ async fn probe_peer(
             starts = now_starts;
             next_mtu = Some(Instant::now());
             recheck = None;
-            // Nothing compressed to it until its new run says it decodes
-            // (it may run an older version now).
-            if decodes.take() == Some(true) {
-                let _ = events
-                    .send(ProbeEvent::Decodes {
-                        peer: name,
-                        decodes: false,
-                    })
-                    .await;
-            }
-            if tables.take() == Some(true) {
-                let _ = events
-                    .send(ProbeEvent::Tables {
-                        peer: name,
-                        tables: false,
-                    })
-                    .await;
-            }
-            // Nor anything split between the boxes.
-            if reassembles.take() == Some(true) {
-                let _ = events
-                    .send(ProbeEvent::Reassembles {
-                        peer: name,
-                        reassembles: false,
-                    })
-                    .await;
-            }
-            if unbundles.take() == Some(true) {
-                let _ = events
-                    .send(ProbeEvent::Unbundles {
-                        peer: name,
-                        unbundles: false,
-                    })
-                    .await;
+            // Nothing compressed to it, nor split between the boxes, until its
+            // new run says it takes that (it may run an older version now).
+            if takes.take().is_some_and(|t| t != Takes::default()) {
+                let takes = Takes::default();
+                let _ = events.send(ProbeEvent::Takes { peer: name, takes }).await;
             }
             // (Told anew with the first answer of the new run.)
             lane_notes = None;
@@ -3322,6 +3304,8 @@ async fn probe_peer(
         }
         // Where it answered a challenge last (see `challenge`): measured
         // again there.
+        // (Before it is read: a place that comes right after wakes it.)
+        let placed = shared.placed.notified();
         if passive {
             let at = shared
                 .endpoints
@@ -3335,7 +3319,10 @@ async fn probe_peer(
         }
         let Some(target) = place else {
             // Not contacted yet: nothing is sent to it.
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                () = placed => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
             continue;
         };
         let uplink = shared
@@ -3441,58 +3428,23 @@ async fn probe_peer(
             }
         }
         // An answer of a new run of the peer's daemon (see `Fresh`):
-        // measured again, and what it decodes is what this answer says.
+        // measured again, and what it takes is what this answer says.
         let now_starts = peer_starts(&table, name);
         if matches!(outcome, Outcome::Answered(..)) && now_starts != starts {
             starts = now_starts;
             next_mtu = Some(Instant::now());
             recheck = None;
-            decodes = None;
-            tables = None;
+            takes = None;
             lane_notes = None;
         }
-        // Every valid answer says whether the peer decodes (a lost one
-        // changes nothing).
+        // Every valid answer says what the peer takes (a lost one changes
+        // nothing).
         if let Outcome::Answered(_, reply_flags, reply_more) = outcome {
-            let now = reply_flags & wire::FLAG_DECODES != 0;
-            if decodes != Some(now) {
-                decodes = Some(now);
-                let _ = events
-                    .send(ProbeEvent::Decodes {
-                        peer: name,
-                        decodes: now,
-                    })
-                    .await;
-            }
-            let now = reply_flags & wire::FLAG_TABLE != 0;
-            if tables != Some(now) {
-                tables = Some(now);
-                let _ = events
-                    .send(ProbeEvent::Tables {
-                        peer: name,
-                        tables: now,
-                    })
-                    .await;
-            }
-            let now = reply_more & wire::MORE_REASSEMBLES != 0;
-            if reassembles != Some(now) {
-                reassembles = Some(now);
-                let _ = events
-                    .send(ProbeEvent::Reassembles {
-                        peer: name,
-                        reassembles: now,
-                    })
-                    .await;
-            }
-            let now = reply_more & wire::MORE_UNBUNDLES != 0;
-            if unbundles != Some(now) {
-                unbundles = Some(now);
-                let _ = events
-                    .send(ProbeEvent::Unbundles {
-                        peer: name,
-                        unbundles: now,
-                    })
-                    .await;
+            let now = Takes::of(reply_flags, reply_more);
+            if takes != Some(now) {
+                takes = Some(now);
+                let takes = now;
+                let _ = events.send(ProbeEvent::Takes { peer: name, takes }).await;
             }
             let now = reply_more & wire::MORE_LANES != 0;
             if lane_notes != Some(now) {
@@ -4464,6 +4416,7 @@ mod tests {
             answers: answer_limits(),
             opened: Mutex::new(answers_at(OPENED_PER_NETWORK)),
             endpoints: Mutex::new(HashMap::new()),
+            placed: tokio::sync::Notify::new(),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             challenges: Mutex::new(ChallengeLimits::default()),
@@ -4948,6 +4901,50 @@ mod tests {
         assert_eq!(sa.place(OTHER, true), Some(at));
         // A peer that is no client has its address.
         assert_eq!(sb.place(OTHER, false), sb.place(OTHER, true));
+    }
+
+    /// A client whose request comes right after this daemon started is probed
+    /// as soon as it answered the challenge there, and what it takes is told
+    /// at once, before its identity, which lets its tunnel up. (Before: up to
+    /// 1 s later, and in four parts, each with a reconcile of its own.)
+    #[tokio::test]
+    async fn a_client_is_probed_as_soon_as_its_place_is_known() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            cfg.passive.insert(OTHER);
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let (events, mut heard) = mpsc::channel(16);
+        let none = SocketAddr::from(([127, 0, 0, 1], 0));
+        let prober = tokio::spawn(probe_peer(sa.clone(), OTHER, none, table, events));
+        // (It waits for the place, just begun to.)
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asked = Instant::now();
+        let wait = Duration::from_millis(500);
+        probe_once(&sb, OTHER, port(&sa), RTT_SIZE, wait).await;
+        let mut told = Vec::new();
+        while !matches!(told.last(), Some(ProbeEvent::Identity { .. })) {
+            told.push(heard.recv().await.unwrap());
+        }
+        assert!(asked.elapsed() < Duration::from_millis(700), "{told:?}");
+        assert!(
+            matches!(
+                told[..],
+                [
+                    ProbeEvent::Takes { peer: OTHER, .. },
+                    ProbeEvent::LaneNotes { .. },
+                    ProbeEvent::Identity {
+                        state: PeerIdentity::Confirmed,
+                        ..
+                    }
+                ]
+            ),
+            "{told:?}"
+        );
+        prober.abort();
     }
 
     /// Claims of other identities from the address of a peer whose

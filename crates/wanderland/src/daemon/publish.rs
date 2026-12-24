@@ -858,11 +858,15 @@ mod tests {
         let mut ctl = this.start(&cfg);
         let measured = |ctl: &Controller| ctl.probe_config.borrow().order.contains_key(&this.b);
         assert!(!measured(&ctl));
-        for unbundles in [true, false, true] {
+        for bundles in [true, false, true] {
             let peer = this.b;
-            ctl.handle(Input::Probe(ProbeEvent::Unbundles { peer, unbundles }))
+            let takes = crate::probe::Takes {
+                bundles,
+                ..crate::probe::Takes::default()
+            };
+            ctl.handle(Input::Probe(ProbeEvent::Takes { peer, takes }))
                 .await;
-            assert_eq!(measured(&ctl), unbundles);
+            assert_eq!(measured(&ctl), bundles);
         }
     }
 

@@ -3973,95 +3973,8 @@ impl Controller {
             Input::Probe(ProbeEvent::Lanes { peer, offer }) => {
                 self.peer_lanes(peer, offer).await;
             }
-            Input::Probe(ProbeEvent::Decodes { peer, decodes }) => {
-                let changed = if decodes {
-                    self.runtime.decoders.insert(peer)
-                } else {
-                    self.runtime.decoders.remove(&peer)
-                };
-                if changed {
-                    let what = if decodes {
-                        "decodes"
-                    } else {
-                        "no longer decodes"
-                    };
-                    info!(
-                        "\"{}\" {what} compressed packets{}",
-                        self.peer_label(peer),
-                        if self.runtime.compress_off && decodes {
-                            " (this box compresses nothing: off here)"
-                        } else {
-                            ""
-                        }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Tables { peer, tables }) => {
-                let changed = if tables {
-                    self.runtime.table_peers.insert(peer)
-                } else {
-                    self.runtime.table_peers.remove(&peer)
-                };
-                if changed {
-                    debug!(
-                        "\"{}\" {} the table of the compression",
-                        self.peer_label(peer),
-                        if tables { "decodes" } else { "does not decode" }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Reassembles { peer, reassembles }) => {
-                // (Off here: nothing is sent split between the boxes.)
-                let changed = if reassembles && !crate::reasm::off() {
-                    self.runtime.reassemblers.insert(peer)
-                } else {
-                    self.runtime.reassemblers.remove(&peer)
-                };
-                if changed {
-                    info!(
-                        "\"{}\" {} the tunnel packets split between the boxes: frames larger than the path go to it {}",
-                        self.peer_label(peer),
-                        if reassembles {
-                            "reassembles"
-                        } else {
-                            "no longer reassembles"
-                        },
-                        if reassembles {
-                            "whole"
-                        } else {
-                            "in IP fragments"
-                        }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Unbundles { peer, unbundles }) => {
-                // (Off here: this box sends none.)
-                let changed = if unbundles && !self.runtime.bundle_off {
-                    self.runtime.unbundlers.insert(peer)
-                } else {
-                    self.runtime.unbundlers.remove(&peer)
-                };
-                if changed {
-                    info!(
-                        "\"{}\" {} bundles: the rest of a tunnel packet too large for the path goes to it {}",
-                        self.peer_label(peer),
-                        if unbundles {
-                            "takes"
-                        } else {
-                            "no longer takes"
-                        },
-                        if unbundles {
-                            "in the packet of the next one, where one follows"
-                        } else {
-                            "in a packet of its own"
-                        }
-                    );
-                    // (The prober measures the order of the packets to those
-                    // that take them.)
-                    self.publish();
+            Input::Probe(ProbeEvent::Takes { peer, takes }) => {
+                if self.peer_takes(peer, takes) {
                     self.reconcile().await;
                 }
             }
@@ -4240,6 +4153,77 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// What `peer` takes through the tunnel to it, as its answer said; true
+    /// where that changes what this box sends.
+    fn peer_takes(&mut self, peer: SiteId, takes: crate::probe::Takes) -> bool {
+        fn put(set: &mut BTreeSet<SiteId>, peer: SiteId, takes: bool) -> bool {
+            if takes {
+                set.insert(peer)
+            } else {
+                set.remove(&peer)
+            }
+        }
+        let label = self.peer_label(peer);
+        let mut any = false;
+        if put(&mut self.runtime.decoders, peer, takes.compressed) {
+            any = true;
+            info!(
+                "\"{label}\" {} compressed packets{}",
+                if takes.compressed {
+                    "decodes"
+                } else {
+                    "no longer decodes"
+                },
+                if self.runtime.compress_off && takes.compressed {
+                    " (this box compresses nothing: off here)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if put(&mut self.runtime.table_peers, peer, takes.table) {
+            any = true;
+            debug!(
+                "\"{label}\" {} the table of the compression",
+                if takes.table {
+                    "decodes"
+                } else {
+                    "does not decode"
+                }
+            );
+        }
+        // (Off here: nothing is sent split between the boxes.)
+        let split = takes.split && !crate::reasm::off();
+        if put(&mut self.runtime.reassemblers, peer, split) {
+            any = true;
+            info!(
+                "\"{label}\" {}",
+                if takes.split {
+                    "reassembles the tunnel packets split between the boxes: frames larger than the path go to it whole"
+                } else {
+                    "no longer reassembles the tunnel packets split between the boxes: frames larger than the path go to it in IP fragments"
+                }
+            );
+        }
+        // (Off here: this box sends none.)
+        let bundles = takes.bundles && !self.runtime.bundle_off;
+        if put(&mut self.runtime.unbundlers, peer, bundles) {
+            any = true;
+            info!(
+                "\"{label}\" {}",
+                if takes.bundles {
+                    "takes bundles: the rest of a tunnel packet too large for the path goes to it in the packet of the next one, where one follows"
+                } else {
+                    "no longer takes bundles: the rest of a tunnel packet too large for the path goes to it in a packet of its own"
+                }
+            );
+            // (The prober measures the order of the packets to those that
+            // take them.)
+            self.publish();
+        }
+        any
     }
 
     /// What the probes found about the identity of a peer with a key. A

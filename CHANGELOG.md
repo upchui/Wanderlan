@@ -4,8 +4,9 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.5.3] - not released yet
 
-A restart, an update or a crash of wanderlan no longer interrupts what runs
-through it.
+A restart, an update or a crash of wanderlan no longer ends the connections of
+the local breakouts, and the tunnels are back sooner. The TCP connections that
+the lane relay carries through the tunnels are still reset, as before.
 
 ### Before you upgrade from 1.5.2
 
@@ -33,13 +34,13 @@ through it.
   takes its requests after one round trip. Before, a server sent on the lanes
   of the run before for up to 10 s, and what went there was lost. Both ends
   need 1.5.3 for this.
-- After a restart of a server alone its tunnels carry sooner. The first
-  WireGuard handshake of the other end came before the server knew it, and was
-  tried again only 1 to 2 s later. Now it is after 0.2 s, for each lane on its
-  own.
-- After a start the lanes, and with them the lane relay, are in use as soon as
-  their first handshake is there. Before, a box could look at new lanes only 5 s
-  after it made them.
+- After a restart of a server alone its tunnels carry sooner, and with all
+  their lanes. The first WireGuard handshake of the other end came before the
+  server knew it, and was tried again only 1 to 2 s later; now it is after
+  0.2 s, for each lane on its own. The server probes a client as soon as it
+  knows where it is, takes what the client says of its tunnel in one step
+  instead of four, and uses new lanes, and with them the lane relay, from their
+  first handshake on, not up to 5 s later.
 - After a crash of the daemon every lane of the lane relay is back at once.
   Closed connections of the crashed run held the ports of the lanes for up to
   a minute.
