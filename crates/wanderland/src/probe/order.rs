@@ -306,7 +306,7 @@ impl Search {
         let sizes = top.saturating_sub(BELOW)..top;
         Self {
             top,
-            guess: used.filter(|size| sizes.contains(size) && (top - size) % STEP == 0),
+            guess: used.filter(|size| sizes.contains(size) && (top - size).is_multiple_of(STEP)),
             keeps: None,
             mixes: None,
             test: Test::default(),
@@ -977,7 +977,7 @@ mod tests {
     /// end, after how long the first size was, and for how long one was that
     /// the path cuts.
     fn run(line: Line, used: Option<u16>, seed: u64, secs: u64) -> (Option<Kept>, u64, u64) {
-        let mut chance = Chance(seed * 0x9E37_79B9_7F4A_7C15 + 1);
+        let mut chance = Chance(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut o = Order::default();
         let start = Instant::now();
         let (mut first, mut wrong, mut probes) = (secs, 0, 0);
