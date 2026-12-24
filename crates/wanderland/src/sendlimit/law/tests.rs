@@ -181,6 +181,11 @@ struct Path {
     rate: f64,
     buffer: f64,
     random: f64,
+    /// Whole packets are lost by chance, not about as many: that says something where
+    /// few are sent. And what is left of the packet that leaves now, and whether it
+    /// is one of those.
+    whole: bool,
+    packet: (f64, bool),
     /// How long a box is held up at times between its counters and the
     /// question (s): it says so, or not.
     held: (f64, f64),
@@ -241,6 +246,8 @@ impl Path {
             rate: rate * MBIT,
             buffer,
             random,
+            whole: false,
+            packet: (0.0, false),
             held: (0.0, 0.0),
             first: None,
             own: None,
@@ -382,6 +389,24 @@ impl Path {
         v
     }
 
+    /// What is lost by chance of so many packets, each of them all or not at all (one
+    /// may take some steps to leave).
+    fn lost_whole(&mut self, packets: f64) -> f64 {
+        let (mut left, mut lost) = (packets, 0.0);
+        while left > 1e-12 {
+            if self.packet.0 <= 1e-12 {
+                self.packet = (1.0, self.chance() < self.random);
+            }
+            let now = left.min(self.packet.0);
+            if self.packet.1 {
+                lost += now;
+            }
+            left -= now;
+            self.packet.0 -= now;
+        }
+        lost
+    }
+
     fn reset(&mut self) {
         self.through = 0.0;
         self.dropped = 0.0;
@@ -516,7 +541,9 @@ impl Path {
             let packets = offered / self.size;
             // (The packets lost by chance, about as they come.)
             let mean = packets * self.random;
-            let by_chance = if self.random > 0.0 {
+            let by_chance = if self.whole && self.random > 0.0 {
+                self.lost_whole(packets) / packets.max(1e-9)
+            } else if self.random > 0.0 {
                 (mean + (self.chance() - 0.5) * (12.0 * mean).sqrt()).max(0.0) / packets.max(1e-9)
             } else {
                 0.0
@@ -1248,48 +1275,99 @@ fn a_path_that_carries_less_than_the_acks_is_found() {
     }
 }
 
-/// The same where the upload begins right after a download: the loss is looked at
-/// with a lower limit, as what was lost may be of that. The ACKs lose as much
-/// there, so it is taken back while they are still sent.
+/// The limit is known, and a download runs until now.
+fn after_a_download(buffer: f64, seed: u32) -> Path {
+    let mut p = Path::new(100.0, buffer, 0.0).with(1, Wants::Steady(0.4), None);
+    p = p.delayed(Delays {
+        sway: 0.015,
+        lanes: 0.004,
+        passes: seed.is_multiple_of(2),
+    });
+    let learned = Learned {
+        rate: 95.0 * MBIT,
+        firm: 95.0 * MBIT,
+        loss: 0.0,
+        t: 0.0,
+    };
+    p.law.tunnels.insert(1, Tunnel::new(Some(learned), 0.0));
+    p.seed = u64::from(seed) * 77;
+    p.whole = true;
+    p.run(2.0 + f64::from(seed) * 0.21);
+    p.begin(1, Wants::Relay(4));
+    p.run(4.0 + f64::from(seed) * 0.13);
+    p
+}
+
+/// The same where the upload begins right after a download, or a moment later: what
+/// its ACKs lose is no loss at the rate of the download, nor at that of a try that
+/// lost in it. (It was, for 2.5 s: in 745 of 2,400 of these the limit fell below 20
+/// Mbit/s, down to 2.)
 #[test]
-fn a_cut_right_after_a_download_is_taken_back_beside_acks() {
-    let mut cuts = 0;
-    for (share, buffer) in [(0.011, 300e3), (0.012, 1.2e6), (0.025, 1.2e6)] {
-        for seed in 1..=8_u32 {
-            let mut p = Path::new(100.0, buffer, 0.0).with(1, Wants::Steady(0.4), None);
-            p = p.delayed(Delays {
-                sway: 0.015,
-                lanes: 0.004,
-                passes: seed.is_multiple_of(2),
-            });
-            let learned = Learned {
-                rate: 95.0 * MBIT,
-                firm: 95.0 * MBIT,
-                loss: 0.0,
-                t: 0.0,
-            };
-            p.law.tunnels.insert(1, Tunnel::new(Some(learned), 0.0));
-            p.seed = u64::from(seed) * 77;
-            p.run(2.0 + f64::from(seed) * 0.21);
-            p.begin(1, Wants::Relay(4));
-            p.run(8.0);
-            p.begin(1, Wants::Steady(0.4));
-            p.run(1.0);
-            p.begin(1, Wants::Steady(2.4));
-            (p.size, p.gets, p.random) = (130.0, 60.0 * MBIT, share);
-            for n in 0..20 {
-                p.run(0.5);
-                let limit = p.law.tunnels[&1].limit(p.now).unwrap() / MBIT;
-                cuts += usize::from(limit < 80.0);
-                assert!(
-                    n < 10 || limit > 90.0,
-                    "{share} {seed}: {limit} {:?}",
-                    p.said
-                );
+fn what_acks_lose_right_after_a_download_is_no_limit() {
+    let mut bad = Vec::new();
+    let mut of = 0;
+    for share in [0.011, 0.02, 0.035, 0.06] {
+        for pause in [0.0, 0.2, 0.5, 1.0] {
+            for buffer in [300e3, 1.2e6] {
+                for seed in 1..=8 {
+                    let mut p = after_a_download(buffer, seed);
+                    if pause > 0.0 {
+                        p.begin(1, Wants::Steady(0.4));
+                        p.run(pause);
+                    }
+                    p.begin(1, Wants::Steady(3.0));
+                    (p.size, p.gets, p.random) = (130.0, 80.0 * MBIT, share);
+                    let (until, mut least) = (p.now + 20.0, f64::INFINITY);
+                    while p.now < until {
+                        p.step();
+                        least = least.min(p.law.tunnels[&1].limit(p.now).unwrap() / MBIT);
+                    }
+                    of += 1;
+                    if least < 75.0 {
+                        bad.push((share, pause, buffer, seed, least));
+                    }
+                }
             }
         }
     }
-    assert!(cuts > 0, "no cut that could be taken back");
+    println!("{} of {of}: {bad:?}", bad.len());
+    assert!(bad.is_empty(), "{} of {of}: {bad:?}", bad.len());
+}
+
+/// Where the limit was cut for so little all the same, and the ACKs that are all it
+/// sends still lose, it is taken back beside them.
+#[test]
+fn a_cut_right_after_a_download_is_taken_back_beside_acks() {
+    for (share, buffer) in [(0.025, 1.2e6), (0.035, 300e3)] {
+        for seed in 1..=8 {
+            let mut p = after_a_download(buffer, seed);
+            p.begin(1, Wants::Steady(2.4));
+            (p.size, p.gets, p.random) = (130.0, 60.0 * MBIT, share);
+            p.run(1.0);
+            let now = p.now;
+            let t = p.law.tunnels.get_mut(&1).unwrap();
+            t.cut(3.0 * MBIT, share, now);
+            p.run(5.0);
+            let limit = p.law.tunnels[&1].limit(p.now).unwrap() / MBIT;
+            assert!(limit > 90.0, "{share} {seed}: {limit} {:?}", p.said);
+        }
+    }
+}
+
+/// On the way back up after a cut that said little another one comes: the way goes on
+/// to where it went, and not to the limit in between.
+#[test]
+fn a_further_cut_leaves_the_way_back_its_aim() {
+    let mut t = lost_of(&[(100.0, 0.0), (100.0, 40.0), (100.0, 40.0), (100.0, 40.0)]);
+    t.limit = Some(20.0 * MBIT);
+    t.back = Some(Back {
+        to: 95.0 * MBIT,
+        early: false,
+    });
+    t.cut(4.0 * MBIT, 0.4, 100.0);
+    assert_eq!(t.weak, Some(95.0 * MBIT));
+    t.goes_back(101.0);
+    assert!(t.back.is_some_and(|back| back.to == 95.0 * MBIT));
 }
 
 /// What ACKs lose all the time the next transfer loses as well: it goes by that

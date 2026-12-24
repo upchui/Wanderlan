@@ -171,6 +171,9 @@ const GOES_ON: usize = 3;
 /// then on, and the upload got 44 instead of 60 Mbit/s.)
 const LITTLE: f64 = 0.5;
 const LASTS: f64 = 5.0;
+/// Rounds with a loss belong together with no more than this from one to the next
+/// ([`Tunnel::sent_where_lost`]).
+const RUN_GAP: u64 = 3;
 /// A cut that says little is taken back in large steps where it left less than
 /// this share. The first step goes to twice the limit at most (where the path
 /// does carry so much less by now, that one fills its buffer), the next ones to
@@ -1136,13 +1139,7 @@ impl Tunnel {
     /// The most that was sent and that arrived per second over half a
     /// second of the last ones.
     fn busiest(&self) -> (f64, f64) {
-        self.busiest_until(u64::MAX)
-    }
-
-    /// The same of the rounds until number `last`.
-    fn busiest_until(&self, last: u64) -> (f64, f64) {
-        let until = self.rounds.iter().filter(|r| r.n <= last);
-        let rounds: Vec<Round> = until.copied().collect();
+        let rounds: Vec<Round> = self.rounds.iter().copied().collect();
         let newest = rounds.last().map_or(0, |r| r.n);
         let mut most = (0.0_f64, 0.0_f64);
         for w in rounds
@@ -1153,6 +1150,31 @@ impl Tunnel {
             most.1 = most.1.max(arrives(w));
         }
         most
+    }
+
+    /// The most that was sent per second over half a second of the rounds that lost,
+    /// of those that follow each other up to number `last`: what was sent before
+    /// them and arrived whole, or lost while data was sent and not the ACKs of now,
+    /// is no rate that this loss could come of. (The ACKs of an upload that began
+    /// right after a download lost 1 to 4 % for a moment. That counted as a loss at
+    /// the rate of the download, or at that of a try which had lost two seconds
+    /// before, and the limit went from 115 to 3.4 Mbit/s.)
+    fn sent_where_lost(&self, last: u64) -> f64 {
+        let bare = |r: &Round| r.bytes < r.packets * BARE;
+        let mut run: Vec<Round> = Vec::new();
+        for r in self.known().into_iter().rev() {
+            if r.n > last || last - r.n >= 19 || !self.lossy(&r) {
+                continue;
+            }
+            let after = run.last();
+            if after.is_some_and(|next| next.n - r.n > RUN_GAP || bare(next) != bare(&r)) {
+                break;
+            }
+            run.push(r);
+        }
+        run.windows(run.len().clamp(1, 4))
+            .map(|w| w.iter().map(|r| r.bytes).sum::<f64>() / w.len() as f64 / ROUND)
+            .fold(0.0, f64::max)
     }
 
     /// When the limit was last seen to hold.
@@ -1497,9 +1519,9 @@ impl Tunnel {
         let Some(last) = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n) else {
             return false;
         };
-        // (What was sent until then: a loss is known late, and after a line that
+        // (What was sent where it was lost: that is known late, and after a line that
         // stood the transfer is on its way up again by then.)
-        let sent = self.busiest_until(last).0 + others;
+        let sent = self.sent_where_lost(last) + others;
         let little = match self.limit {
             Some(limit) => sent < limit * LITTLE,
             None => sent < self.shown * LITTLE || self.only_acks(sent),
@@ -2105,7 +2127,7 @@ impl Tunnel {
     /// Cuts the limit to `limit` for the loss `share`.
     fn cut(&mut self, limit: f64, share: f64, now: f64) {
         let last = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n);
-        let sent = last.map_or(f64::INFINITY, |n| self.busiest_until(n).0);
+        let sent = last.map_or(f64::INFINITY, |n| self.sent_where_lost(n));
         let checks = matches!(self.state, State::Check { .. });
         let again = matches!(self.state, State::Check { cuts: 1.., .. });
         // (Of several cuts in a row the first one says it: the next ones go by
@@ -2113,7 +2135,10 @@ impl Tunnel {
         let little = self.limit.is_some_and(|l| sent < l * LITTLE)
             || !again && !self.over(now, self.noise());
         let weak = self.weak.filter(|_| checks);
-        self.weak = weak.or_else(|| self.learned().filter(|_| little));
+        // (On the way back up after such a cut the limit is low because of it: the
+        // way goes on to where it went.)
+        let to = self.back.map(|back| back.to).or_else(|| self.learned());
+        self.weak = weak.or_else(|| to.filter(|_| little));
         self.back = None;
         if !again {
             self.cut_at = now;
