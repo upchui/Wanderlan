@@ -761,7 +761,8 @@ impl Core {
                         info!(
                             "The tunnel to \"{}\": send limit {} as learned before (shape = auto)",
                             fed.name,
-                            rate_text(l.rate)
+                            // (What it begins with: [`Tunnel::new`].)
+                            rate_text(l.rate.max(l.firm))
                         );
                     }
                     self.law.tunnels.insert(key.clone(), Tunnel::new(kept, now));
