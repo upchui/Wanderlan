@@ -795,11 +795,14 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   does not come of the rate: the ACKs of an upload the other way are little, and
   a mobile cell loses some of them for a moment. It makes no limit, unless it
   goes on for 5 s, or a queue of 80 ms stands beside it: then the path may carry
-  that much less by now. What counts is what was sent until the loss, as it is
-  known late: after a line that stood, a transfer is on its way up again by then.
-  For a tunnel that gets more than ten times what it sends the queue does not
-  count, as it may be that of the upload, and the same holds while no limit is
-  known.
+  that much less by now. Where the limit was cut to less than half for so little
+  traffic and the loss is gone after that, it goes back up to what it was at
+  once, in steps up to four times the rate, until one does not arrive whole: the
+  loss may have ended by itself. What counts is what was sent until the loss, as
+  it is known late: after a line that stood, a transfer is on its way up again by
+  then. For a tunnel that gets more than ten times what it sends the queue does
+  not count, as it may be that of the upload, and the same holds while no limit
+  is known.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the

@@ -1320,6 +1320,143 @@ fn a_transfer_is_soon_back_after_a_line_that_stood() {
     }
 }
 
+/// The limit is known, the line stands for `secs`, and then loses `share`
+/// of what is sent for `tail` seconds more, whatever that is (a lane that is
+/// not back yet). The transfer goes on or, `after` seconds later, a new one
+/// begins: the least limit since then and the rate of the next 40 s.
+fn stood(wants: Wants, secs: f64, (tail, share): (f64, f64), after: f64, seed: u64) -> (f64, f64) {
+    let mut p = Path::new(100.0, 300e3, 0.0)
+        .with(1, wants, Some(90.0))
+        .delayed(Delays {
+            sway: 0.015,
+            lanes: 0.004,
+            passes: true,
+        });
+    p.seed = seed * 77;
+    p.run(12.0 + seed as f64 * 0.37);
+    p.dead = p.now + secs;
+    p.run(secs);
+    let back = p.now;
+    let mut least = f64::INFINITY;
+    let mut on = |p: &mut Path, secs: f64| {
+        let until = p.now + secs;
+        while p.now < until {
+            p.random = if p.now < back + tail { share } else { 0.0 };
+            p.step();
+            least = least.min(p.law.tunnels[&1].limit.unwrap_or_default() / MBIT);
+        }
+    };
+    if after > 0.0 {
+        p.begin(1, Wants::Steady(0.4));
+        on(&mut p, after);
+        p.begin(1, wants);
+    }
+    p.reset();
+    on(&mut p, 40.0);
+    println!(
+        "{wants:?} {secs} {tail} {share} {after} {seed}: least {least}, {}, {:?}",
+        p.rate(),
+        p.said
+    );
+    (least, p.rate())
+}
+
+/// A line that stood loses for some moments more, and a transfer sends little
+/// then: that is no measure of the path. (The limit went from 90 to 1 Mbit/s
+/// after 3 s without a line, and it took 40 s to come back.)
+#[test]
+fn what_is_lost_after_an_outage_is_no_limit() {
+    for wants in [Wants::Relay(1), Wants::Relay(4), Wants::Tcp] {
+        for secs in [1.0, 3.0, 10.0] {
+            for (tail, share, after) in [(1.0, 0.3, 0.0), (3.0, 0.3, 0.0), (5.0, 0.3, 3.0)] {
+                let (least, rate) = stood(wants, secs, (tail, share), after, 1);
+                let what = format!("{wants:?} {secs} {tail} {after}: {least} {rate}");
+                // (A new transfer of the relay sends as much as before all the
+                // while: what arrives of that may be all there is.)
+                let sends_on = after > 0.0 && !matches!(wants, Wants::Tcp);
+                assert!((least > 85.0 || sends_on) && rate > 70.0, "{what}");
+            }
+        }
+    }
+}
+
+/// Where that goes on for longer, the limit is cut all the same, as the path may
+/// carry so much less by now. It is back as soon as the loss is over.
+#[test]
+fn a_deep_cut_for_little_traffic_is_soon_taken_back() {
+    for wants in [Wants::Relay(1), Wants::Relay(4), Wants::Tcp] {
+        for seed in 1..=3 {
+            let (least, rate) = stood(wants, 3.0, (8.0, 0.3), 0.0, seed);
+            assert!(least < 45.0, "{wants:?} {seed}: no cut, {least}");
+            assert!(rate > 63.0, "{wants:?} {seed}: {rate}");
+        }
+    }
+}
+
+/// The same with a stream, which wants less than the steps on the way back up
+/// offer: it is not held below what it wants.
+#[test]
+fn a_stream_is_not_held_down_after_a_deep_cut() {
+    for rate in [4.0, 15.0, 40.0] {
+        for seed in 1..=3_u64 {
+            let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Steady(rate), Some(98.0));
+            p.seed = seed * 77;
+            p.run(10.0 + seed as f64 * 0.37);
+            let (until, mut low) = (p.now + 7.0, f64::INFINITY);
+            while p.now < until + 1.0 {
+                p.random = if p.now < until { 0.3 } else { 0.0 };
+                p.step();
+                low = low.min(p.limit(1).unwrap());
+            }
+            assert!(low < rate, "{rate} {seed}: no cut, {low}");
+            p.run(12.0);
+            p.reset();
+            p.run(5.0);
+            let what = format!(
+                "{rate} {seed}: {} at {:?}, {:?}",
+                p.rate(),
+                p.limit(1),
+                p.said
+            );
+            assert!(p.rate() > rate * 0.98 && p.limit(1) > Some(90.0), "{what}");
+        }
+    }
+}
+
+/// Up to a third is lost in the first seconds of a transfer that gives way to
+/// that, and then nothing any more (the relay changes the size of its packets):
+/// the limit stays where it was confirmed.
+#[test]
+fn what_a_transfer_loses_at_its_start_is_no_limit() {
+    for wants in [Wants::Tcp, Wants::Weak, Wants::Steady(15.0)] {
+        for share in [0.2, 0.28, 0.35] {
+            for (from, secs) in [(0.0, 2.0), (0.5, 2.0), (1.1, 1.0)] {
+                for seed in 1..=3_u64 {
+                    let mut p = Path::new(107.0, 300e3, 0.0)
+                        .with(1, Wants::Steady(0.4), Some(105.3))
+                        .delayed(Delays {
+                            sway: 0.015,
+                            lanes: 0.004,
+                            passes: seed % 2 == 0,
+                        });
+                    p.seed = seed * 77;
+                    p.run(3.0 + seed as f64 * 0.21);
+                    p.begin(1, wants);
+                    let (began, mut least) = (p.now, f64::INFINITY);
+                    while p.now < began + 20.0 {
+                        let on = began + from..began + from + secs;
+                        p.random = if on.contains(&p.now) { share } else { 0.0 };
+                        p.step();
+                        least = least.min(p.law.tunnels[&1].limit.unwrap_or_default() / MBIT);
+                    }
+                    let what = format!("{wants:?} {share} {from} {secs} {seed}: {least}");
+                    assert!(least > 100.0, "{what}: {:?}", p.said);
+                }
+            }
+        }
+    }
+}
+
 /// Where the path does carry far less by now, a loss far below the known rate
 /// goes on, and says so after some seconds.
 #[test]
