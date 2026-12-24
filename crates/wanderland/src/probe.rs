@@ -153,6 +153,14 @@ const MTU_ATTEMPTS: usize = 3;
 const FIRST_SIZES: [u16; 5] = [1500, 1492, 1480, 1420, 1280];
 /// Consecutive lost probes after which a peer counts as unreachable.
 const LOST_LIMIT: u32 = 3;
+/// In the pause after a lost probe the peer is asked on this often, until
+/// it answers: it may just start again, and a server knows where a client
+/// behind NAT is only from its requests. Without that the next one came 6 s
+/// after the lost one.
+const ASK_ON: Duration = Duration::from_millis(500);
+/// Up to this many lost probes in a row (a minute), then only the probes
+/// themselves: a peer that is off may stay so for long.
+const ASK_ON_LOST: u32 = 10;
 /// How long the round trips to a client that stopped answering
 /// ([`RoundTrips`]) are still asked for where it was. Its own next request
 /// says where it is now, but comes up to [`RTT_INTERVAL`] after the path is
@@ -3753,7 +3761,13 @@ async fn probe_peer(
         } else if used.is_none() {
             note_order(&table, name, None);
         }
-        pause(&shared, wake).await;
+        // (Without a place there is nothing to pause for: the next pass
+        // waits for one.)
+        if place.is_some() {
+            let on = (1..=ASK_ON_LOST).contains(&lost_in_row);
+            let on = on.then_some((name, target, flags));
+            pause(&shared, wake, on).await;
+        }
     }
 }
 
@@ -4065,17 +4079,44 @@ fn wake_key(cfg: &ProbeConfig) -> (Option<wire::Ports>, Option<Duration>) {
 }
 
 /// Waits until the next probe is due, or until [`wake_key`] differs from
-/// `sent` (what the last probe was made with).
-async fn pause(shared: &Shared, sent: (Option<wire::Ports>, Option<Duration>)) {
+/// `sent` (what the last probe was made with). After a lost one (`on`: the
+/// peer, where it is, the flags of the requests) the peer is asked on every
+/// [`ASK_ON`]: its first answer ends the pause. These requests count
+/// nowhere, neither as lost nor as answered: the probe after them does.
+async fn pause(
+    shared: &Arc<Shared>,
+    sent: (Option<wire::Ports>, Option<Duration>),
+    on: Option<(SiteId, SocketAddr, u8)>,
+) {
     let mut config = shared.config.clone();
     let sleep = tokio::time::sleep(RTT_INTERVAL);
     tokio::pin!(sleep);
+    let mut again = tokio::time::interval(ASK_ON);
+    again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut asked: JoinSet<bool> = JoinSet::new();
     if wake_key(&config.borrow_and_update()) != sent {
         return;
     }
     loop {
         tokio::select! {
             () = &mut sleep => return,
+            _ = again.tick(), if on.is_some() => {
+                if let Some((peer, at, flags)) = on {
+                    let shared = shared.clone();
+                    asked.spawn(async move {
+                        let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
+                        probe_seq(&shared, peer, at, RTT_SIZE, RTT_TIMEOUT, flags, seq, false)
+                            .await
+                            .rtt()
+                            .is_some()
+                    });
+                }
+            }
+            Some(answered) = asked.join_next() => {
+                if answered.unwrap_or(false) {
+                    return;
+                }
+            }
             r = config.changed() => {
                 if r.is_err() {
                     (&mut sleep).await;
@@ -4944,6 +4985,44 @@ mod tests {
             ),
             "{told:?}"
         );
+        prober.abort();
+    }
+
+    /// A peer that did not answer (its daemon starts again) is asked on in
+    /// the pause to the next probe: its first answer is there soon after it
+    /// listens, not up to 6 s later. Only the probes themselves count.
+    #[tokio::test]
+    async fn a_peer_that_starts_again_is_found_within_a_second() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        // (Its port, closed again.)
+        let at = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = at.local_addr().unwrap();
+        drop(at);
+        let (events, mut heard) = mpsc::channel(16);
+        let prober = tokio::spawn(probe_peer(sa.clone(), OTHER, to, table.clone(), events));
+        let lost = |t: &ProbeTable| t.read().unwrap().get(&OTHER).map_or(0, |e| e.lost);
+        while lost(&table) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let (_sb, _) = service_at(&b, Some(a.id()), &to.to_string()).await.unwrap();
+        let runs = Instant::now();
+        while !matches!(
+            heard.recv().await.unwrap(),
+            ProbeEvent::Identity {
+                state: PeerIdentity::Confirmed,
+                ..
+            }
+        ) {}
+        let took = runs.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let entry = table.read().unwrap().get(&OTHER).cloned().unwrap();
+        assert_eq!(entry.recent.len(), 2, "{:?}", entry.recent);
+        assert!(entry.recent[0].is_none() && entry.recent[1].is_some());
         prober.abort();
     }
 

@@ -565,7 +565,10 @@ sender's configuration (the sync starts from there), carry the test of a
 client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)),
 the ports their sender uses now (its peers follow a change at once) and
 the version of wanderlan it runs (the status shows it per neighbour and
-warns where one runs another version). An
+warns where one runs another version). A neighbour that did not answer is
+asked on every 0.5 s until it does, for a minute at most, so that one that
+starts again is found at once: a server knows only from its requests where a
+client behind NAT is. (Only the probes every 5 s count as lost.) An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
 is asked there and answers its server from there. A copy of a request may

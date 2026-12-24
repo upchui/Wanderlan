@@ -37,8 +37,10 @@ the lane relay carries through the tunnels are still reset, as before.
 - After a restart of a server alone its tunnels carry sooner, and with all
   their lanes. The first WireGuard handshake of the other end came before the
   server knew it, and was tried again only 1 to 2 s later; now it is after
-  0.2 s, for each lane on its own. The server probes a client as soon as it
-  knows where it is, takes what the client says of its tunnel in one step
+  0.2 s, for each lane on its own. A box whose control probe got no answer
+  asks on every 0.5 s; before, the next probe came 6 s later, and only then
+  the server knew where a client behind NAT is. The server probes a client as
+  soon as it knows that, takes what the client says of its tunnel in one step
   instead of four, and uses new lanes, and with them the lane relay, from their
   first handshake on, not up to 5 s later.
 - After a crash of the daemon every lane of the lane relay is back at once.
