@@ -1518,6 +1518,59 @@ fn the_way_back_outlasts_the_steps_that_came_too_early() {
     assert!(rate > 55.0, "{rate}");
 }
 
+/// The path carries little for some seconds, and a small step finds the limit of
+/// that time once more. It is no firm one yet while the limit before the cut is
+/// the aim: steps of 4 % took it from 10 to 12 Mbit/s in 12 s.
+#[test]
+fn a_small_rate_found_twice_does_not_hold_the_way_back() {
+    let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Tcp, Some(10.5));
+    p.run(1.0);
+    let mut t = p.law.tunnels[&1].clone();
+    (t.limit, t.edge, t.blind) = (Some(10.5 * MBIT), 10.8 * MBIT, true);
+    for (aim, edges, firm) in [
+        (false, FIRM, true),
+        (true, FIRM, false),
+        (true, FIRM_BACK, true),
+    ] {
+        t.edges = edges;
+        t.back = aim.then_some(Back {
+            to: 105.0 * MBIT,
+            early: true,
+        });
+        let small = t.larger(STEP * 2.0, true) < STEP_FIRM * 1.01;
+        assert_eq!(small, firm, "{aim} {edges}");
+    }
+
+    for (low, wants, seed) in [(10.0, Wants::Tcp, 5_u32), (20.0, Wants::Relay(4), 1)] {
+        let mut p = Path::new(107.0, 100e3, 0.0)
+            .with(1, Wants::Steady(0.0), Some(105.0))
+            .delayed(Delays {
+                sway: 0.015,
+                lanes: 0.004,
+                passes: true,
+            });
+        let learned = Learned {
+            rate: 105.0 * MBIT,
+            firm: 105.0 * MBIT,
+            loss: 0.0,
+            t: 0.0,
+        };
+        p.law.tunnels.insert(1, Tunnel::new(Some(learned), 0.0));
+        p.seed = u64::from(seed) * 77;
+        p.run(2.0 + f64::from(seed) * 0.21);
+        p.begin(1, Wants::Steady(1.0));
+        p.run(3.0);
+        p.rate = low * MBIT;
+        p.begin(1, wants);
+        p.run(12.0);
+        p.rate = 107.0 * MBIT;
+        p.reset();
+        p.run(20.0);
+        // (53.8 and 65.2; 43.3 and 44.1 where twice was enough.)
+        assert!(p.rate() > 49.0, "{low}: {:.1}, {:?}", p.rate(), p.said);
+    }
+}
+
 /// Up to a third is lost in the first seconds of a transfer that gives way to
 /// that, and then nothing any more (the relay changes the size of its packets):
 /// the limit stays where it was confirmed.

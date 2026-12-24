@@ -208,6 +208,10 @@ const STEP_LARGE: f64 = 0.24;
 /// long (s), until it is this much above. (A deep buffer takes a large step
 /// for a second, and then far more is lost than by a small one it is full of.)
 const FIRM: u32 = 2;
+/// ... and as long as the limit before a weak cut is the aim ([`Back`]), so many
+/// times: the cut and one small step that came too early find the same rate, and
+/// from there it took 12 s from 10 to 12 Mbit/s on a line that carried 100 again.
+const FIRM_BACK: u32 = 4;
 const FIRM_NEAR: f64 = 0.06;
 const FIRM_OVER: f64 = 1.1;
 const STEP_FIRM: f64 = 0.04;
@@ -999,7 +1003,8 @@ impl Tunnel {
     /// delay did not show it: elsewhere a queue ends a small step at once.
     fn at_firm(&self) -> bool {
         let near = self.edge * (1.0 - FIRM_NEAR)..self.edge * FIRM_OVER;
-        self.blind && self.edges >= FIRM && self.limit.is_some_and(|l| near.contains(&l))
+        let times = if self.back.is_some() { FIRM_BACK } else { FIRM };
+        self.blind && self.edges >= times && self.limit.is_some_and(|l| near.contains(&l))
     }
 
     /// It tries more, or checks whether a loss went.
