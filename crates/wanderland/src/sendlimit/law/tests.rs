@@ -208,6 +208,8 @@ struct Path {
     /// what it got of that.
     gets: f64,
     came: f64,
+    /// How large its packets are (bytes).
+    size: f64,
     /// A round trip of the senders (s), and a limit that is not learned.
     trip: f64,
     fixed: Option<f64>,
@@ -252,6 +254,7 @@ impl Path {
             longer: 0.0,
             gets: 0.0,
             came: 0.0,
+            size: PACKET,
             trip: 0.05,
             fixed: None,
             queue: 0.0,
@@ -510,7 +513,7 @@ impl Path {
             if is_dead {
                 over = 1.0;
             }
-            let packets = offered / PACKET;
+            let packets = offered / self.size;
             // (The packets lost by chance, about as they come.)
             let mean = packets * self.random;
             let by_chance = if self.random > 0.0 {
@@ -538,7 +541,7 @@ impl Path {
                     u64::from(self.n) * 64 + u64::from(*k) * 8 + lane as u64,
                 );
                 #[allow(clippy::cast_precision_loss)]
-                let packets = (offered - lost) / PACKET / LANES as f64;
+                let packets = (offered - lost) / self.size / LANES as f64;
                 self.coming.insert(at, (*k, number, packets));
             }
             let takes = self.queue / self.rate + 0.02 + sway + self.delay[0].at(self.now);
@@ -1190,6 +1193,53 @@ fn the_acks_of_an_upload_make_no_first_limit() {
                 "{rate} {share} {secs}: {} {limit:?}",
                 p.rate()
             );
+        }
+    }
+}
+
+/// The ACKs of a long upload lose a little all the time: that is no limit however
+/// long it lasts, and the next transfer has its rate at once.
+#[test]
+fn a_little_that_acks_lose_for_long_is_no_limit() {
+    for share in [0.01, 0.012, 0.015, 0.025, 0.035] {
+        for seed in 1..=4 {
+            for learned in [Some(95.0), None] {
+                let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Steady(2.4), learned);
+                p.seed = seed * 77;
+                (p.size, p.gets) = (130.0, 60.0 * MBIT);
+                p.run(5.0);
+                p.random = share;
+                for _ in 0..30 {
+                    p.run(1.0);
+                    let limit = p.limit(1);
+                    let what = format!("{share} {seed} {learned:?}: {limit:?} {:?}", p.said);
+                    assert!(limit.is_none_or(|l| l > 90.0), "{what}");
+                    assert_eq!(limit.is_some(), learned.is_some(), "{what}");
+                }
+                (p.random, p.size, p.gets) = (0.0, PACKET, 0.0);
+                p.begin(1, Wants::Relay(1));
+                p.run(if learned.is_some() { 2.0 } else { 10.0 });
+                p.reset();
+                p.run(5.0);
+                assert!(p.rate() > 85.0, "{share} {seed}: {} {:?}", p.rate(), p.said);
+            }
+        }
+    }
+}
+
+/// A path that carries less than the ACKs of an upload take loses much of them:
+/// that still says so.
+#[test]
+fn a_path_that_carries_less_than_the_acks_is_found() {
+    for rate in [1.2, 1.8] {
+        for buffer in [15e3, 100e3] {
+            let mut p = Path::new(100.0, buffer, 0.0).with(1, Wants::Steady(2.4), Some(95.0));
+            (p.size, p.gets) = (130.0, 60.0 * MBIT);
+            p.run(10.0);
+            p.rate = rate * MBIT;
+            p.run(LASTS + 6.0);
+            let limit = p.limit(1).unwrap();
+            assert!(limit < rate * 1.15, "{rate} {buffer}: {limit} {:?}", p.said);
         }
     }
 }

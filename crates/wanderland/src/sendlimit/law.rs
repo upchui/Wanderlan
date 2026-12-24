@@ -34,7 +34,8 @@
 //!   of an upload the other way), nothing is cut for it. Where no limit is known
 //!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
 //!   where the loss goes on for [`LASTS`] the path may carry so much less by now
-//!   ([`Tunnel::not_of_rate`]).
+//!   ([`Tunnel::not_of_rate`]). The ACKs of an upload that lose little say nothing
+//!   however long it lasts ([`Tunnel::acks_find_room`]).
 //! * **The way back.** A cut for so little traffic, or for a loss with no queue
 //!   beside it, says little: the loss may have ended by itself (a line that
 //!   stood, a lane that was not back yet). So the tries go up to the limit
@@ -178,6 +179,9 @@ const STEP_BACK: f64 = 3.0;
 /// A tunnel that gets more than so many times what it sends sends little but the
 /// ACKs of that (one of some 100 bytes for two full packets, or for more).
 const ACKS: f64 = 10.0;
+/// Packets of less than this carry no data (bytes on the path): an ACK takes 106
+/// to 172, and some 40 more with SACK blocks.
+const BARE: f64 = 300.0;
 /// So many cuts that seemed to help, with the loss back within this time
 /// (s), say that the loss is the path's own. Where the path then showed at
 /// once that it is not ([`REFUTED`], s), twice as many the next time, at
@@ -1493,8 +1497,27 @@ impl Tunnel {
             self.little = None;
             return false;
         }
+        if self.acks_find_room(sent, now) {
+            self.little = None;
+            return true;
+        }
         let first = *self.little.get_or_insert(last);
         (last.saturating_sub(first) as f64) * ROUND < LASTS
+    }
+
+    /// It sends (`sent` per second) the ACKs of an upload and nothing else, and
+    /// they find room: little of them is lost, and no queue stands. They do not
+    /// slow down for a loss, so where the path carried less than they take, all
+    /// that is too much would be missing. A little of it says nothing of the
+    /// rate, however long it lasts. (The ACKs of an upload of 30 s lost 1.2 to
+    /// 2.3 %. The limit went from 95 to 2.4 Mbit/s, and the next transfer had
+    /// that.)
+    fn acks_find_room(&self, sent: f64, now: f64) -> bool {
+        let rounds = self.lost();
+        let last = self.span(&rounds, 1.0).or_else(|| Span::of(&rounds));
+        self.only_acks(sent)
+            && last.is_some_and(|s| s.lost < HEAVY && s.bytes < s.packets * BARE)
+            && !self.over(now, QUEUE_STANDS.max(self.noise()))
     }
 
     /// The loss far below what the path is known to carry only pauses: a

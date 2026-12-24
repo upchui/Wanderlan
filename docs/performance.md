@@ -804,7 +804,10 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   known late: after a line that stood, a transfer is on its way up again by then.
   For a tunnel that gets more than ten times what it sends the queue does not
   count, as it may be that of the upload, and the same holds while no limit is
-  known.
+  known. Where such a tunnel sends nothing but ACKs, less than 5 % of them are
+  lost and no queue of 80 ms stands on their way, no limit comes of it however
+  long it goes on: ACKs do not slow down, so where the path carried less than they
+  take, more of them would be missing.
 * A limit that was cut for so little traffic, or for a loss with no queue beside
   it, may be far too low: the loss may have ended by itself. So it goes back up
   to what it was at once, first to twice the rate, then to four times of it.
