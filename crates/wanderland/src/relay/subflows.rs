@@ -856,7 +856,8 @@ mod tests {
     /// kernel lets this process destroy it (`CAP_NET_ADMIN`), a socket
     /// without `SO_REUSEADDR` that could not bind there before binds there
     /// after. One that only stopped sending, and that this process still
-    /// holds, stays. (Skipped where the port is taken.)
+    /// holds, stays. (Skipped where the port is taken, or the kernel tells
+    /// no sockets.)
     #[test]
     fn a_closed_socket_at_a_lane_port_is_found_and_cleared() {
         use std::io::Read as _;
@@ -869,6 +870,13 @@ mod tests {
                 return;
             }
         };
+        // (A kernel without `inet_diag` has the socket, but no answer.)
+        if let Err(e) = closed_dump(&mut diag, own)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            eprintln!("no sock_diag of TCP ({e}): skipped");
+            return;
+        }
         // (Those of the other tests at lane 2's port may show too.)
         let mut at_lane_3 = || {
             closed_dump(&mut diag, own)
