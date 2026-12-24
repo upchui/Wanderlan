@@ -34,10 +34,14 @@
 //!   of an upload the other way), nothing is cut for it. Where no limit is known
 //!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
 //!   where the loss goes on for [`LASTS`] the path may carry so much less by now
-//!   ([`Tunnel::not_of_rate`]). A cut far down for that is not the last word:
-//!   the loss may have ended by itself (a line that stood, a lane that was not
-//!   back yet). So the tries go up to the limit before it at once, in steps up
-//!   to [`STEP_BACK`], until one does not arrive whole ([`Tunnel::back`]).
+//!   ([`Tunnel::not_of_rate`]).
+//! * **The way back.** A cut for so little traffic, or for a loss with no queue
+//!   beside it, says little: the loss may have ended by itself (a line that
+//!   stood, a lane that was not back yet). So the tries go up to the limit
+//!   before it at once, in steps up to [`STEP_BACK`]. Where the first one does
+//!   not arrive the line is still slow: that proves no edge, the tries go on in
+//!   small steps, and as soon as a large one arrives whole it is there at once
+//!   ([`Back`]).
 //! * **Loss that comes and goes** ends by itself, and a cut made for it seems
 //!   to have helped. So nothing is cut for a loss that ended while the
 //!   tunnel sent as much as before ([`Tunnel::goes_on`]), and where it comes
@@ -164,9 +168,12 @@ const GOES_ON: usize = 3;
 /// then on, and the upload got 44 instead of 60 Mbit/s.)
 const LITTLE: f64 = 0.5;
 const LASTS: f64 = 5.0;
-/// The largest step back up after a cut far down that so little traffic was
-/// the reason for: to four times the limit. (Where the path does carry so much
-/// less the first one shows it.)
+/// A cut that says little is taken back in large steps where it left less than
+/// this share. The first step goes to twice the limit at most (where the path
+/// does carry so much less by now, that one fills its buffer), the next ones to
+/// four times of it.
+const FAR_CUT: f64 = 0.85;
+const FIRST_BACK: f64 = 1.0;
 const STEP_BACK: f64 = 3.0;
 /// A tunnel that gets more than so many times what it sends sends little but the
 /// ACKs of that (one of some 100 bytes for two full packets, or for more).
@@ -459,6 +466,24 @@ fn even(rounds: &[Round]) -> bool {
     off / n < EVEN
 }
 
+/// The way back up after a cut that says little.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Back {
+    /// The limit before it.
+    to: f64,
+    /// The first step came too early: it did not arrive.
+    early: bool,
+}
+
+impl Back {
+    /// Whether it goes up there at once behind a step of `step` that arrived
+    /// whole (0: that is the first one). Where the first one came too early, one
+    /// has to show that the path carries more by now, and not its buffer.
+    fn at_once(self, step: f64) -> bool {
+        !self.early || step >= STEP_LARGE
+    }
+}
+
 /// Why a limit was cut: the limit before, and the rounds that lost, with
 /// the share of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -685,11 +710,11 @@ pub struct Tunnel {
     /// The round in which a loss far below the known rate first showed
     /// ([`Tunnel::not_of_rate`]).
     little: Option<u64>,
-    /// The cut that is checked goes by a loss that far below; and the limit
-    /// before such a cut, until a step on the way back up to it does not
-    /// arrive whole.
-    weak: bool,
-    back: Option<f64>,
+    /// The cut that is checked says little: it goes by a loss that far below,
+    /// or by one with no queue beside it. The limit before it.
+    weak: Option<f64>,
+    /// The way back up after such a cut.
+    back: Option<Back>,
     /// When the limit was last seen to hold.
     seen: f64,
     said: Vec<Said>,
@@ -765,7 +790,7 @@ impl Tunnel {
             outage: None,
             fell: None,
             little: None,
-            weak: false,
+            weak: None,
             back: None,
             seen: now,
             said: Vec::new(),
@@ -1820,10 +1845,12 @@ impl Tunnel {
     }
 
     /// The step from `rate` on the way back up to the limit before a cut that
-    /// says little (`None`: it is there, or there is none).
-    fn step_back(&self, rate: f64) -> Option<f64> {
-        let back = self.back.filter(|back| *back > rate * (1.0 + STEP))?;
-        Some((back / rate - 1.0).min(STEP_BACK))
+    /// says little, behind one of `step` that arrived whole (`None`: it is
+    /// there, or that says too little yet).
+    fn step_back(&self, rate: f64, step: f64) -> Option<f64> {
+        let back = self.back.filter(|back| back.at_once(step))?;
+        let most = if step > 0.0 { STEP_BACK } else { FIRST_BACK };
+        (back.to > rate * (1.0 + STEP)).then(|| (back.to / rate - 1.0).min(most))
     }
 
     /// How large the step after one of `step` is.
@@ -1971,8 +1998,14 @@ impl Tunnel {
     fn cut(&mut self, limit: f64, share: f64, now: f64) {
         let last = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n);
         let sent = last.map_or(f64::INFINITY, |n| self.busiest_until(n).0);
+        let checks = matches!(self.state, State::Check { .. });
         let again = matches!(self.state, State::Check { cuts: 1.., .. });
-        self.weak = self.limit.is_some_and(|l| sent < l * LITTLE) || self.weak && again;
+        // (Of several cuts in a row the first one says it: the next ones go by
+        // what is sent and stands after that.)
+        let little = self.limit.is_some_and(|l| sent < l * LITTLE)
+            || !again && !self.over(now, self.noise());
+        let weak = self.weak.filter(|_| checks);
+        self.weak = weak.or_else(|| self.learned().filter(|_| little));
         self.back = None;
         if !again {
             self.cut_at = now;
@@ -2206,15 +2239,8 @@ impl Tunnel {
                 limit,
             });
             self.hold(PROBE_MIN, now);
-            // (Little was sent, and a loss that ends by itself looks the same:
-            // back up at once, as far as that arrives.)
-            self.back = from.filter(|from| self.weak && !self.new && limit < from * LITTLE);
-            self.next = now
-                + if self.new || self.back.is_some() {
-                    PROBE_NEW
-                } else {
-                    PROBE_FIRST
-                };
+            self.next = now + if self.new { PROBE_NEW } else { PROBE_FIRST };
+            self.goes_back(now);
             return false;
         }
         let enough = if far_less {
@@ -2251,6 +2277,19 @@ impl Tunnel {
         if self.new {
             // (Nothing says yet that the path carries no more than this.)
             self.guess = true;
+            self.next = now + PROBE_NEW;
+        }
+        self.goes_back(now);
+    }
+
+    /// Where the cut that was checked said little, a loss that ends by itself
+    /// looks the same as one that it ended: back up at once, as far as that
+    /// arrives.
+    fn goes_back(&mut self, now: f64) {
+        let limit = self.limit.unwrap_or(f64::INFINITY);
+        let to = self.weak.take().filter(|to| limit < to * FAR_CUT);
+        if let Some(to) = to.filter(|_| !self.new) {
+            self.back = Some(Back { to, early: false });
             self.next = now + PROBE_NEW;
         }
     }
@@ -2337,7 +2376,7 @@ impl Tunnel {
         // (On the way back up to a limit that was there before, it is enough that
         // nothing is lost: a stream that wants less than the step would stay
         // below what it wants for good.)
-        let least = if self.back.is_some() {
+        let least = if self.back.is_some_and(|back| back.at_once(step)) {
             (Step::Whole, rate)
         } else {
             (Step::NotTaken, 0.0)
@@ -2916,8 +2955,8 @@ impl<K: Ord + Clone> Law<K> {
                         (t.peak * PEAK_SURE / limit - 1.0).clamp(STEP_NEW, STEP_LOW_MAX)
                     }
                     (true, false) => STEP_NEW,
-                    (false, true) if t.rose => t.step_back(limit).unwrap_or(STEP_NEW),
-                    (false, true) => t.step_back(limit).unwrap_or(STEP),
+                    (false, true) if t.rose => t.step_back(limit, 0.0).unwrap_or(STEP_NEW),
+                    (false, true) => t.step_back(limit, 0.0).unwrap_or(STEP),
                     (false, false) => STEP,
                 };
                 best = Some((key.clone(), limit, step.max(least)));
@@ -2969,10 +3008,8 @@ impl<K: Ord + Clone> Law<K> {
         let gave = had - others > (had * 0.05).max((rate - from) * 0.1);
         if step_was == Step::Whole && !gave {
             t.limit = Some(rate);
-            let back = t.step_back(rate);
-            if back.is_none() {
-                t.back = None;
-            }
+            let back = t.step_back(rate, step);
+            t.back = t.back.filter(|back| back.to > rate * (1.0 + STEP));
             t.state = State::Probe {
                 from,
                 step: back.unwrap_or_else(|| t.larger(step, had.max(others) < rate * ALONE)),
@@ -2983,10 +3020,13 @@ impl<K: Ord + Clone> Law<K> {
             t.seen = now;
             return;
         }
-        if step_was != Step::NotTaken {
-            t.back = None;
-        }
         let before = t.limit.unwrap_or_default();
+        // (The first step back up came early, for a cut that said little: where
+        // it does not arrive that says no more than the cut did.)
+        let early = t.back.is_some_and(|back| !back.early) && before <= from;
+        if step_was != Step::NotTaken {
+            t.back = t.back.filter(|_| early).map(|back| Back { early, ..back });
+        }
         if gave {
             // (How much of it is theirs shows only later. The step before
             // took nothing of them.)
@@ -3020,7 +3060,10 @@ impl<K: Ord + Clone> Law<K> {
         // (However it ended: from here on the next steps are small again.)
         t.guess = false;
         t.rose = limit > from * 1.1 && rate > 0.0;
-        if step_was == Step::Queues && t.low() && !t.calm() {
+        if early && step_was != Step::NotTaken {
+            t.hold(PROBE_MIN, now);
+            t.next = now + PROBE_FIRST;
+        } else if step_was == Step::Queues && t.low() && !t.calm() {
             // (No proof of an edge that far below what the path showed.)
             t.hold(PROBE_MIN, now);
         } else if rate > 0.0 {

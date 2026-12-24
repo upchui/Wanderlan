@@ -1288,8 +1288,9 @@ fn a_path_that_carries_less_by_now_is_found_by_loss_in_waves_too() {
 #[test]
 fn a_transfer_is_soon_back_after_a_line_that_stood() {
     // (After 5 s the limit was cut already: what is lost far below it on the
-    // way up again is no reason for the next cut either.)
-    for (secs, least) in [(2.0, 26.0), (5.0, 50.0)] {
+    // way up again is no reason for the next cut either. And after 2 s no queue
+    // stands beside the loss: what it was cut for is over.)
+    for (secs, least) in [(2.0, 60.0), (5.0, 50.0)] {
         let mut rate = 0.0;
         for seed in 1..=4 {
             let mut p = Path::new(100.0, 600e3, 0.0)
@@ -1402,11 +1403,11 @@ fn a_stream_is_not_held_down_after_a_deep_cut() {
             let mut p = Path::new(100.0, 300e3, 0.0).with(1, Wants::Steady(rate), Some(98.0));
             p.seed = seed * 77;
             p.run(10.0 + seed as f64 * 0.37);
-            let (until, mut low) = (p.now + 7.0, f64::INFINITY);
+            let (until, mut low) = (p.now + 8.0, f64::INFINITY);
             while p.now < until + 1.0 {
                 p.random = if p.now < until { 0.3 } else { 0.0 };
                 p.step();
-                low = low.min(p.limit(1).unwrap());
+                low = low.min(p.law.tunnels[&1].limit.unwrap() / MBIT);
             }
             assert!(low < rate, "{rate} {seed}: no cut, {low}");
             p.run(12.0);
@@ -1421,6 +1422,36 @@ fn a_stream_is_not_held_down_after_a_deep_cut() {
             assert!(p.rate() > rate * 0.98 && p.limit(1) > Some(90.0), "{what}");
         }
     }
+}
+
+/// The line carries a fifth for 5 s, again and again: the first step back up
+/// comes while it does. It does not arrive, and that is no proof that the line
+/// carries no more: the next tries are as large as without it. (With it the
+/// limit stayed at 20 for all of the other 10 s, and the transfer got 28.)
+#[test]
+fn a_first_step_back_that_came_too_early_proves_nothing() {
+    let mut rate = 0.0;
+    for seed in 1..=4 {
+        let mut p = Path::new(100.0, 100e3, 0.0)
+            .with(1, Wants::Tcp, Some(98.0))
+            .delayed(Delays {
+                sway: 0.02,
+                lanes: 0.004,
+                passes: true,
+            });
+        p.seed = seed * 77;
+        p.run(15.0);
+        p.reset();
+        for _ in 0..6 {
+            p.rate = 20.0 * MBIT;
+            p.run(5.0);
+            p.rate = 100.0 * MBIT;
+            p.run(10.0);
+        }
+        println!("{seed}: {}, {:?}", p.rate(), p.said);
+        rate += p.rate() / 4.0;
+    }
+    assert!(rate > 44.0, "{rate}");
 }
 
 /// Up to a third is lost in the first seconds of a transfer that gives way to
