@@ -680,10 +680,12 @@ signing key.
   setting too): a number holds for both directions and switches `auto` off at
   the other end. With a box of 1.5.0 or older there are four lanes at most and
   no test, as before.
-- **A firewall of your own on the box** has to let in UDP 61004 to 61015 (the
-  lanes from the fifth on, for the default network) and, inside the tunnel,
-  TCP 51804 to 51815 (the lane relay), if it names the ports of wanderlan.
-  Nothing more is forwarded at the router.
+- **A firewall of your own on the box** has to let in, inside the tunnel, TCP
+  51804 to 51815 (the lane relay on the lanes from the fifth on), if it names
+  the ports of wanderlan. The UDP ports of these lanes on the box (61004 to
+  61015 for the default network) need no rule: at the server the lanes arrive
+  at the WireGuard port, at the client only answers come in there. Nothing
+  more is forwarded at the router.
 - **Rules of your own for bridged packets** (iptables `PREROUTING` on the
   bridge, with `br_netfilter`) no longer see the downloads of a local
   breakout. The uploads from a tagged trunk they never saw. Rules for what the
