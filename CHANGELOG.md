@@ -135,16 +135,24 @@ UDP packets arrive in order on more lines.
 
 ### Changes made at a client
 
-- A change made at a client stays where it follows within a few seconds on one
-  that was taken back, such as a setting that is switched on, off and on again.
-  The client took an older message of its server for the current one and gave
-  the change a number that was too low. The server refused it, and 10 to 18 s
-  later the client had the settings of its server again, though the command had
-  said that the change was made. That came with 1.5.2.
-- A change that takes the one before back while that is still being sent is
-  sent too. The client took it for sent with the first, and had the first
-  change back once its server had confirmed it, without a word. That came with
-  1.5.2 as well.
+- Three ways in which a change made at a client could be lost are gone. After
+  each of them the client had its earlier settings again, though the command
+  had said that the change was made:
+  - A change that follows within a few seconds on one that was taken back, such
+    as a setting that is switched on, off and on again. The client took an
+    older message of its server for the current one and gave the change a number
+    that was too low, and the server refused it.
+  - A change that takes the one before back while that is still being sent. The
+    client took it for sent with the first.
+  - The same, where the server made two changes of its own before it had the
+    last one of the client.
+
+  The first two came with 1.5.2, the third is older. Two rare cases are left.
+  Where the daemon of the client starts again within seconds of such a change,
+  the change can still be lost. And where something is changed at the server and
+  a setting of the client is switched twice within about 10 s, both sides can
+  have different settings until the next change at the server; then those of the
+  server hold.
 
 ### The firewall rules
 
