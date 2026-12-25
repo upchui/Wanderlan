@@ -109,6 +109,7 @@ impl Daemon {
             lineage,
             fingerprint: config::fingerprint(&cfg.network),
             announced: None,
+            sent: None,
             graced: Vec::new(),
             records,
             user: None,
@@ -163,10 +164,14 @@ impl Daemon {
     pub(super) fn takes(&mut self, client: &TestBox, text: &str) {
         let own = self.network();
         let pushed = config::parse_network(text).unwrap().network.unwrap();
-        let known = &self.ctl.sync.known;
-        let pushed = merge3::rebase_view(known, &own, client.id, &pushed, &ancestry_of(text))
+        let sent = pushed.clone();
+        let (known, view) = (&self.ctl.sync.known, &self.ctl.sync.client_views);
+        let (view, ancestry) = (view.get(&client.id), ancestry_of(text));
+        let pushed = merge3::rebase_view(known, view, &own, client.id, &pushed, &ancestry)
             .map_or(pushed, |m| m.network);
-        let network = view::merge(&own, &pushed, client.id).unwrap().network;
+        let mut merged = view::merge(&own, &pushed, client.id).unwrap();
+        merged.count_past(client.id, &config::fingerprint(&sent), sent.revision);
+        let network = merged.network;
         let fingerprint = config::fingerprint(&pushed);
         let received = Records::parse(text);
         let incoming = self
@@ -176,6 +181,8 @@ impl Daemon {
             peer: client.name.into(),
         };
         self.pending(network, source, Some((incoming.unwrap(), None)));
+        let pending = self.ctl.pending.as_mut().unwrap();
+        (pending.peer, pending.sent) = (Some(client.id), Some(sent));
         if self.ctl.has_uplink() {
             self.ctl.sync.relayed.insert(client.id, fingerprint);
         }
@@ -847,6 +854,46 @@ async fn a_change_made_while_the_client_counts_on_arrives() {
         client.takes_over(&s, view).await;
         assert_eq!(client.network().vlans, server.network().vlans);
         assert_eq!(client.network().revision, server.network().revision);
+    }
+}
+
+/// A client changes something, and takes it back or changes it again before it
+/// hears that its server put the first change together with one of its own:
+/// the server takes the second for what it is, a change of the first, also
+/// where that makes what it had before.
+#[tokio::test]
+async fn a_change_after_one_put_together_with_the_servers_is_taken() {
+    for changes in 1..=2 {
+        for back in [true, false] {
+            let (s, c, network) = boxes("again-off");
+            let (mut server, mut client) = settled(&s, &c, &network);
+            for i in 0..changes {
+                server.changes(network_vlans(20 + i));
+            }
+            client.changes(offline(c.id));
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            assert!(!server.network().site(c.id).unwrap().online);
+            client.changes(|n| {
+                let site = n.site_mut(c.id).unwrap();
+                site.online = back;
+                site.own_vlans = Some("30".parse().unwrap());
+            });
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            let both = server.network();
+            assert_eq!(both.site(c.id).unwrap().online, back);
+            assert!(both.site(c.id).unwrap().own_vlans.is_some());
+            assert!(both.vlans.contains(20));
+            assert!(both.revision > client.network().revision);
+            let view = server.view_of(c.id);
+            hears(&client, s.id, &view);
+            looks(&mut client);
+            assert!(fetches_network(&client), "{}", client.said());
+            client.takes_over(&s, view).await;
+            assert_eq!(client.network().site(c.id).unwrap().online, back);
+            assert_eq!(client.network().vlans, both.vlans);
+        }
     }
 }
 

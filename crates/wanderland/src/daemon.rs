@@ -597,6 +597,8 @@ struct Pending {
     /// For changes of a client merged here: the fingerprint the client
     /// announced, rejected too on a rollback (else fetched again at once).
     announced: Option<String>,
+    /// For the same: the view it sent (see [`sync::SyncState::took_view`]).
+    sent: Option<Network>,
     /// The peers this change removed (in grace): their grace starts again
     /// when it is confirmed.
     graced: Vec<SiteId>,

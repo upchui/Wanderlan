@@ -877,6 +877,7 @@ impl Controller {
             fingerprint,
             lineage,
             announced: None,
+            sent: None,
             graced: std::mem::take(&mut self.sync.grace_added),
             records,
             user,
@@ -1419,6 +1420,9 @@ impl Controller {
             self.events.error(format!("{e:#}"));
         }
         self.follow_lineage(&cfg.network, pending.lineage.clone());
+        if let (Some(from), Some(sent)) = (pending.peer, pending.sent.clone()) {
+            self.sync.took_view(from, sent, &cfg.network);
+        }
         // Peers it removed get the new network only from now on (until now
         // the confirmed one was offered): their grace starts here.
         let until = Instant::now() + GRACE;
@@ -1824,6 +1828,7 @@ mod tests {
                 files: None,
                 lineage: None,
                 announced: None,
+                sent: None,
                 graced: Vec::new(),
                 records: None,
                 user: None,

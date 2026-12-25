@@ -215,6 +215,10 @@ pub(super) struct SyncState {
     pub(super) push_ok_at: Option<std::time::Instant>,
     /// The networks confirmed here last: the bases of a three-way merge.
     pub(super) known: merge3::Known,
+    /// The view each client of this site sent last that was taken over here
+    /// for good: what its next change is made from, until it fetches what
+    /// became of it here.
+    client_views: BTreeMap<SiteId, Network>,
     /// What the confirmed network was made from.
     pub(super) ancestry: Ancestry,
     /// The text of it (a [`Kept`]) last kept in the state directory.
@@ -328,6 +332,13 @@ impl SyncState {
     }
 
     /// Nothing known yet (the start, a reset): a push may go at once (`now`).
+    /// The view `sent` of the client `from` is taken over in `now`, the
+    /// network confirmed here.
+    pub(super) fn took_view(&mut self, from: SiteId, sent: Network, now: &Network) {
+        self.client_views.retain(|id, _| now.site(*id).is_some());
+        self.client_views.insert(from, sent);
+    }
+
     pub(super) fn new(now: Instant) -> Self {
         Self {
             rejected: Rejected::default(),
@@ -351,6 +362,7 @@ impl SyncState {
             push_taken: None,
             push_ok_at: None,
             known: merge3::Known::default(),
+            client_views: BTreeMap::new(),
             ancestry: Ancestry::default(),
             ancestry_kept: None,
             own_change: None,
@@ -1706,6 +1718,7 @@ impl Controller {
         let mut lost = false;
         // The client gets another view back than the one it sent.
         let mut other_view = false;
+        let sent = (mode == FetchMode::Merge).then(|| network.clone());
         let network = match mode {
             FetchMode::Merge => {
                 let Some(own) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
@@ -1715,6 +1728,7 @@ impl Controller {
                 // changes onto the current one.
                 let network = match merge3::rebase_view(
                     &self.sync.known,
+                    self.sync.client_views.get(&id),
                     &own,
                     id,
                     &network,
@@ -1916,6 +1930,9 @@ impl Controller {
             if other_view && ours.is_some_and(|ours| ours < revision) {
                 self.adopt_revision(id, revision);
             }
+            if let Some(sent) = sent {
+                self.sync.took_view(id, sent, &network);
+            }
             return TakeOver::Applied;
         }
         // Every change signed by a site that may make it (stage 2: else
@@ -1998,6 +2015,7 @@ impl Controller {
                     && let Some(p) = &mut self.pending
                 {
                     p.announced = Some(fingerprint.clone());
+                    p.sent = sent;
                 }
                 // A client's change this site passes on to its own uplink.
                 let has_uplink = self

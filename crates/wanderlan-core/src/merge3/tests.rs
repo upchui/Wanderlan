@@ -422,14 +422,14 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     pushed.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
     pushed.revision = 8;
     let anc = Ancestry::default().child(&fp(&old_view), 7);
-    let m = rebase_view(&history, &now, real(3), &pushed, &anc).unwrap();
+    let m = rebase_view(&history, None, &now, real(3), &pushed, &anc).unwrap();
     assert_eq!(m.network.mss, Some(1300), "the change of hq stays");
     assert_eq!(m.network.site(real(3)).unwrap().vlans, Some(vlans("10")));
     assert_eq!(m.network.revision, 8, "that of the client");
     // Made from the current view, or an unknown one: as it is.
     let current = Ancestry::default().child(&fp(&crate::view::view_for(&now, real(3))), 8);
-    assert!(rebase_view(&history, &now, real(3), &pushed, &current).is_none());
-    assert!(rebase_view(&Known::default(), &now, real(3), &pushed, &anc).is_none());
+    assert!(rebase_view(&history, None, &now, real(3), &pushed, &current).is_none());
+    assert!(rebase_view(&Known::default(), None, &now, real(3), &pushed, &anc).is_none());
     // A, B, A: hq took b's change of its VLANs back (b kept its ancestry:
     // it got the same content), b changed more from that change. The view
     // has the content again that b had before: the step back stays.
@@ -445,7 +445,7 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     second.rename_site(real(3), "b2");
     second.revision = 10;
     let anc = current.child(&fp(&first), 10);
-    let m = rebase_view(&history, &back, real(3), &second, &anc).expect("as if made from it");
+    let m = rebase_view(&history, None, &back, real(3), &second, &anc).expect("as if made from it");
     assert_eq!(
         m.network.site(real(3)).unwrap().vlans,
         None,
@@ -479,11 +479,11 @@ fn a_view_the_client_went_back_to_is_not_the_older_one() {
     renamed.revision = 10;
     let anc = anc_undo.child(&fp(&a), 10);
     assert!(
-        rebase_view(&history, &with_vlans, real(3), &renamed, &anc).is_none(),
+        rebase_view(&history, None, &with_vlans, real(3), &renamed, &anc).is_none(),
         "made from B, the view hq has: as it is"
     );
     // Where hq does not have B yet, A is the newest both had.
-    assert!(rebase_view(&history, &full, real(3), &renamed, &anc).is_none());
+    assert!(rebase_view(&history, None, &full, real(3), &renamed, &anc).is_none());
 }
 
 /// b counted its revision on with what it has while hq changed something: b
@@ -502,7 +502,7 @@ fn a_view_as_it_was_here_is_no_change() {
     let mut pushed = crate::view::view_for(&full, real(3));
     pushed.revision = 8;
     let first = Ancestry::new(full.revision);
-    let m = rebase_view(&history, &now, real(3), &pushed, &first).unwrap();
+    let m = rebase_view(&history, None, &now, real(3), &pushed, &first).unwrap();
     assert_eq!(m.network, {
         let mut view = crate::view::view_for(&now, real(3));
         view.revision = 8;
@@ -512,7 +512,7 @@ fn a_view_as_it_was_here_is_no_change() {
     // A, B, A: b went back to that content itself, after B, which hq never
     // got: made from something not known here, as it is.
     let undone = Ancestry::new(8).child("b", 9);
-    assert!(rebase_view(&history, &now, real(3), &pushed, &undone).is_none());
+    assert!(rebase_view(&history, None, &now, real(3), &pushed, &undone).is_none());
 }
 /// `wanderlan revert`: one change taken back, a later one kept; a unit a
 /// later change changed again refuses it (`--to` takes the whole network

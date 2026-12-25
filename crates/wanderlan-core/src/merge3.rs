@@ -464,10 +464,13 @@ fn same(
 /// changed the same, the current view's). `None` if it was made from the
 /// current view (the network it was made from has its content: not one
 /// before that, A, B, A, where the current view went back to an older
-/// content meanwhile), or from one not in `history` (the networks
-/// confirmed here), or where the newest view both had is the current one.
+/// content meanwhile), or from one not known here (the networks confirmed
+/// here, `history`, and the view this site took over from the client last,
+/// `sent`: where it had changed something meanwhile, no network here has
+/// that view), or where the newest view both had is the current one.
 pub fn rebase_view(
     history: &Known,
+    sent: Option<&Network>,
     full: &Network,
     client: crate::identity::SiteId,
     pushed: &Network,
@@ -480,8 +483,9 @@ pub fn rebase_view(
     if ancestry.is_empty() || made_from_current || fingerprint(pushed) == current_fp {
         return None;
     }
-    let views: Vec<(String, u64, Network)> = history
-        .iter()
+    let views: Vec<(String, u64, Network)> = sent
+        .into_iter()
+        .chain(history.iter())
         .map(|n| {
             let v = crate::view::view_for(n, client);
             (fingerprint(&v), n.revision, v)
