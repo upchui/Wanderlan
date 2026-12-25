@@ -143,11 +143,6 @@ nothing. It lets in
   of a connection, of UDP what comes back from the address and port the box
   sent to within the last 60 s, of ICMP echo replies and errors.
 
-Linux 6.6.47 and older 6.6 let no answer in to a UDP request over IPv4 of
-less than 6 bytes: the kernel takes so short a packet for a broken one when
-it goes out, so the filter does not learn of it. DNS, DHCP and NTP send
-more. (6.6.51 and later have no such limit.)
-
 The ports of wanderlan itself (51821 and the ones after it) stay closed
 there, also where `allow` names them.
 

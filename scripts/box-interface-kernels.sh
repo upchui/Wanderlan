@@ -5,11 +5,11 @@
 # for arm64 in the initramfs (unpacked, never run on this computer).
 # With `host`: on the running kernel, in a container.
 # Usage: scripts/box-interface-kernels.sh [host|<series>:<variant>...]
-#   default: 6.6:v8 6.12:v8 6.18:v8
+#   default: 6.12:v8 6.18:v8
 set -euo pipefail
 cd "$(dirname "$0")/.."
 kernels=("$@")
-[ $# -gt 0 ] || kernels=(6.6:v8 6.12:v8 6.18:v8)
+[ $# -gt 0 ] || kernels=(6.12:v8 6.18:v8)
 if [ "${kernels[0]}" = host ]; then
   docker build -q -f docker/Dockerfile --target boxifcheck -t wanderlan-boxifcheck . >/dev/null
   # (A network namespace of its own: nothing touches the host's.)
