@@ -1430,7 +1430,7 @@ mod ct {
         let orig = find(&a, CTA_TUPLE_ORIG)?;
         let mark = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
         let (from, at, _, port, proto) = tuple(orig)?;
-        let (to, _, to_port, _, _) = tuple(find(&a, CTA_TUPLE_REPLY)?)?;
+        let (to, answered, to_port, _, _) = tuple(find(&a, CTA_TUPLE_REPLY)?)?;
         Some(Found {
             conn: Opened {
                 mark,
@@ -1438,6 +1438,7 @@ mod ct {
                 from,
                 port,
                 to: SocketAddr::new(to, to_port),
+                masked: answered != from,
                 uplink: None,
             },
             at,
@@ -1551,8 +1552,9 @@ mod ct {
     mod tests {
         use super::*;
 
-        /// A connection as ctnetlink sends it: its tuples, its mark.
-        fn connection(mark: u32) -> Vec<u8> {
+        /// A connection as ctnetlink sends it: its tuples, its mark; its
+        /// device answers `answered`.
+        fn connection(mark: u32, answered: [u8; 4]) -> Vec<u8> {
             let tuple = |src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16| {
                 let ip = [attr(CTA_IP_V4_SRC, &src), attr(CTA_IP_V4_DST, &dst)].concat();
                 let proto = [
@@ -1568,7 +1570,7 @@ mod ct {
                 .concat()
             };
             let orig = tuple([198, 51, 100, 7], [192, 0, 2, 1], 40000, 443);
-            let reply = tuple([10, 30, 0, 5], [198, 51, 100, 7], 8443, 40000);
+            let reply = tuple([10, 30, 0, 5], answered, 8443, 40000);
             let attrs = [
                 attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &orig),
                 attr(CTA_TUPLE_REPLY | NLA_F_NESTED, &reply),
@@ -1580,7 +1582,7 @@ mod ct {
 
         #[test]
         fn a_connection_is_read_from_its_message() {
-            let msg = connection(0x5745_000a);
+            let msg = connection(0x5745_000a, [198, 51, 100, 7]);
             let mut found = Vec::new();
             let done = messages(&msg, &mut |kind, body| {
                 assert_eq!(kind, CT_NEW);
@@ -1595,9 +1597,14 @@ mod ct {
                     from: "198.51.100.7".parse().unwrap(),
                     port: 443,
                     to: "10.30.0.5:8443".parse().unwrap(),
+                    masked: false,
                     uplink: None,
                 }
             );
+            // One whose device answers the box.
+            let masked = connection(0x5745_000a, [192, 0, 0, 8]);
+            let done = messages(&masked, &mut |_, body| found.extend(parse(body)));
+            assert!(done.is_none() && found[1].conn.masked);
             // The address of the box it came to (its uplink's).
             assert_eq!(found[0].at, "192.0.2.1".parse::<IpAddr>().unwrap());
             assert_eq!(found[0].family, 2);

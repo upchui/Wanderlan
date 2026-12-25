@@ -74,6 +74,10 @@ UDP packets arrive in order on more lines.
   carries again. Both modes ask for the gateways of `check_gateway` as soon as
   the tunnel is there, not up to 2 s later: until one answers, strict mode
   refuses every new connection.
+- A connection through a port forward is cut where the answers of its device
+  no longer come to the box: its breakout was switched off, or got an exception
+  that has the sender, and the forward stayed. The connection hung; now the
+  sender connects again.
 - A gateway given in `check_gateway` by its IPv6 address keeps that address
   when it starts while a box asks for it. The box asked as a device does that
   is about to take the address itself, and the gateway gave it up.
