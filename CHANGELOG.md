@@ -78,6 +78,10 @@ UDP packets arrive in order on more lines.
   no longer come to the box: its breakout was switched off, or got an exception
   that has the sender, and the forward stayed. The connection hung; now the
   sender connects again.
+- Known limitation: where the very first download begins 17 to 18 s after a
+  start of the daemon, its first half second is slower than with 1.5.1 (47
+  instead of 54 Mbit/s in the lab), as the lane relay has been ready for longer
+  by then. A little later there is no difference any more.
 - A gateway given in `check_gateway` by its IPv6 address keeps that address
   when it starts while a box asks for it. The box asked as a device does that
   is about to take the address itself, and the gateway gave it up.
@@ -110,11 +114,13 @@ UDP packets arrive in order on more lines.
   way, out of sight. Each box measures up to which size its packets keep
   their order, and sends the parts of what does not fit the path whole no
   larger than that; where a busy line leaves it in doubt, it takes the smaller
-  size. Where nothing comes out of order, nothing changes, and TCP goes as
-  before. The size stays over a restart, and `wanderlan status`
-  and the log say how its measurement stands. The new setting `split_size` of
-  a tunnel turns this off or sets a size (`wanderlan settings split-size`,
-  "Split size" in the tunnel settings of the terminal UI).
+  size. In the lab almost no packets of a download of 80 Mbit/s came out of
+  order, with 1.5.1 about 1,600 of 27,000. Where nothing comes out of order,
+  nothing changes, and TCP goes as before. The size stays over a restart, and
+  `wanderlan status` and the log say how its measurement stands. The new
+  setting `split_size` of a tunnel turns this off or sets a size (`wanderlan
+  settings split-size`, "Split size" in the tunnel settings of the terminal
+  UI).
 - `lanes = "auto"` tests again 30 minutes after its first clear result, also
   where tests before it were open; that could take 8 hours.
 - `lanes = "auto"` notices a line that got faster also where it found no send
@@ -131,7 +137,8 @@ UDP packets arrive in order on more lines.
 - With a send limit, a program that opens a second connection to steer its
   transfer by, as iperf3 does, has the full rate after 0.1 s. For up to a second
   the lane relay kept half of its window for that connection, though it had
-  nothing to send.
+  nothing to send. In the lab, the second and the third download of 4 s after a
+  start ran at 94.7 and 94.8 Mbit/s, with 1.5.1 at 93.9 and 93.6.
 
 ### Changes made at a client
 
