@@ -3806,33 +3806,53 @@ mod tests {
         }
     }
 
+    /// How long this thread has computed so far: a clock that stands while a
+    /// busy computer does something else.
+    #[allow(unsafe_code)]
+    fn computed() -> Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` lives for the call.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) },
+            0
+        );
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
     /// A burst of connections: a look at their shares costs their number, not
-    /// its square (it holds the lock every new connection needs). Measured by
-    /// what their starts took.
+    /// its square (it holds the lock every new connection needs). So with 64
+    /// times as many each costs the same, and not up to 64 times as much: two
+    /// pointers compared for each pair already make it ten times as much.
     #[test]
     fn a_look_at_many_new_legs_is_cheap() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let now = Instant::now();
-        // (So high that what it leaves each of them is no bound here.)
-        caps.set_limits([(PEER, 1_000_000_000_000)].into());
-        caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
-        let legs: Vec<Leg> = (0..4000).map(leg).collect();
-        let began = Instant::now();
-        for l in &legs {
-            caps.start(PEER, &l.2);
-        }
-        let starts = began.elapsed();
-        backlog(&legs[0], 60, 200_000);
-        let began = Instant::now();
-        for _ in 0..50 {
-            assert!(caps.share_again(PEER, began + S));
-        }
-        for _ in 0..5 {
-            caps.put(&legs, None);
-        }
-        let looks = began.elapsed();
-        assert!(cap(&legs[0]) > cap(&legs[1]));
-        assert!(looks < starts, "{looks:?} for the looks, {starts:?} before");
+        let each = [500, 32_000].map(|n| {
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            let now = Instant::now();
+            // (So high that what it leaves each of them is no bound here.)
+            caps.set_limits([(PEER, 1_000_000_000_000)].into());
+            caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+            let legs: Vec<Leg> = (0..n).map(leg).collect();
+            for l in &legs[..2] {
+                caps.start(PEER, &l.2);
+            }
+            // (Starts do cost the square: each gives all before it a share.)
+            let rest = legs[2..].iter().map(|l| l.2.clone());
+            caps.peers.get_mut(&PEER).unwrap().fresh.extend(rest);
+            backlog(&legs[0], 60, 200_000);
+            let look = |_| {
+                let began = computed();
+                assert!(caps.share_again(PEER, now + 2 * S));
+                caps.put(&legs, None);
+                computed() - began
+            };
+            let least = (0..5).map(look).min().unwrap();
+            assert!(cap(&legs[0]) > cap(&legs[1]));
+            least / n as u32
+        });
+        assert!(each[1] < each[0] * 4, "{each:?} for each leg");
     }
 
     /// A limit without a rate yet: the legs together hold what one may; on
