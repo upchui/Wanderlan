@@ -786,6 +786,31 @@ async fn a_change_made_while_the_last_one_is_sent_is_sent_too() {
     }
 }
 
+/// The same, and the client starts again before it sent the last change: it
+/// remembers that the server does not have that yet.
+#[tokio::test]
+async fn a_change_not_sent_yet_outlasts_a_start() {
+    let (s, c, network) = boxes("starts");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    client.changes(offline(c.id));
+    let text = client.starts_to_send();
+    server.takes(&c, &text);
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    let revision = client.network().revision;
+    drop(client);
+    let mut client = c.start();
+    client.ctl.signing.enforced = true;
+    client.ctl.signing.bump_wanted = false;
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert_eq!(client.network().revision, revision, "{}", client.said());
+    assert!(client.ctl.pushing, "{}", client.said());
+    server.ctl.confirm(false).unwrap();
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    assert!(server.network().site(c.id).unwrap().online);
+}
+
 /// The same, and the server makes two changes of its own before it gets the
 /// last one of its client: its network is the newer one then. The client
 /// sends its change first all the same, and both are kept.

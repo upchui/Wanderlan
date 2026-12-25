@@ -2566,6 +2566,11 @@ impl Controller {
                 self.sync.ancestry = kept.ancestry;
                 self.sync.set_own(&fp, kept.own);
                 self.sync.own_change_up = kept.unsent;
+                // Nor its signatures: what the uplink announces may be from
+                // before that change, also where it has the same content.
+                if kept.unsent && !kept.taken_up {
+                    self.signing.unsent = true;
+                }
                 self.sync.pushed = kept.taken_up.then_some(fp);
             }
             if !cut_off {
