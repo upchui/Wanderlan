@@ -841,10 +841,36 @@ check "alpha opens a UDP port too" \
   x alpha "wanderlan interface set 20 --allow ssh,ping,udp/5296 --confirm"
 wait_for 90 "alpha bundles to beta" eval '[[ "$(bundled_of alpha beta)" = *" true" ]]'
 cut_of() { x alpha "wanderlan status --json" | jq '.peers[0].wireguard.bundle.frames // 0'; }
+# How WireGuard hands on at a box what it decrypted: "1" in a kernel thread
+# per peer (threaded NAPI, the default from Linux 6.16 on), "0" in softirq.
+napi_of() { x "$1" "cat /sys/class/net/wlgx*/threaded 2>&1 | sort -u | paste -sd ' '"; }
+# How many bundles came to a box behind a later one, by its own count.
+late_at() { x "$1" "wanderlan status --json" | jq '.peers[0].wireguard.bundle.behind'; }
+# in_order <what> <box that received> <arrived> <behind a later one> <its count
+# of late bundles before>: in softirq two CPUs empty their queues each in its
+# own time, bundled or not (docs/how-it-works.md): there at most 2 % may come
+# behind a later one, and the box's own count has to stay (as in case 96 of
+# the integration test).
+in_order() {
+  local napi late
+  napi=$(napi_of "$2")
+  case $napi in
+    1) check "$1: in order" test "${4:-x}" = 0 ;;
+    0)
+      late=$(late_at "$2")
+      check "$1: at most 2 % behind a later one ($2's WireGuard receives in softirq)" \
+        test "${3:-0}" -gt 0 -a $((${4:-${3:-0}} * 100)) -le $((${3:-0} * 2))
+      check "$1: no bundle came to $2 behind a later one (its count: ${5:-none} before, ${late:-none} after)" \
+        test "${late:-none}" -eq "${5:-none}"
+      ;;
+    *) fail "$1: in order: cannot tell how $2's WireGuard receives (/sys/class/net/wlgx*/threaded there: '$napi', not 0 or 1)" ;;
+  esac
+}
 # udp_ok <what> <from> <its address> <to> <its address> <order|any> <sizes>:
 # 3 s of datagrams of these sizes in turn arrive with their content, once.
 udp_ok() {
-  local sent got wrong behind twice gap from
+  local sent got wrong behind twice gap from late
+  late=$(late_at "${4#c-}")
   x "$4" "rm -f /tmp/udp.txt; (timeout 60 udp-check recv 5296 >/tmp/udp.txt 2>&1 &)
     for i in \$(seq 50); do ss -Hlun | grep -q ':5296 ' && break; sleep 0.1; done"
   sent=$(x "$2" "udp-check send $5 5296 3 4 1000 $7")
@@ -854,7 +880,7 @@ udp_ok() {
   check "$1: at most 1 % lost" test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
   check "$1: each with its content, once, from its sender" \
     test "${wrong:-x} ${twice:-x} ${from:-x}" = "0 0 ::ffff:$3"
-  [ "$6" = any ] || check "$1: in order" test "${behind:-x}" = 0
+  [ "$6" = any ] || in_order "$1" "${4#c-}" "$got" "$behind" "$late"
 }
 cut_before=$(cut_of)
 udp_ok "alpha to the client behind beta" alpha 10.20.0.200 c-beta 10.20.0.2 order "1472 60 1472 1400 700 1472"
@@ -1208,7 +1234,7 @@ if prev_is lt 1.5.3~; then
   apt_get "beta: apt-get installs $prev_ver after the stop" \
     beta install --allow-downgrades "$DEBS/prev.deb"
   check "beta: that pause is gone too, with the unit that waited for its end" \
-    x beta "! nft list table inet wanderlan-pause 2>/dev/null && ! pgrep -af 'wanderland --end-pause'"
+    x beta "! nft list table inet wanderlan-pause 2>/dev/null && ! pgrep -af '[w]anderland --end-pause'"
   wait_for 30 "beta runs $prev_ver after it" runs beta "$prev_ver"
   strict_again
 fi
