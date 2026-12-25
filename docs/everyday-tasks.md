@@ -49,10 +49,10 @@ clients: `wanderlan site remove <server> --with-clients` (see
 `v`, or Sites (`2`), `m`. CLI: `wanderlan site vlans lab 10,20` (`default`:
 those of the network), `wanderlan vlans native,10-50` (`all`: every VLAN).
 
-**Give a site VLANs of its own.** VLANs (`3`), `o`: VLANs on this site's
-trunk and towards its own clients, never to its server; possible even when
-only its server changes its tunnel. CLI: `wanderlan own-vlans <site> 50,60`
-(`none` removes them).
+**Give a site VLANs of its own.** Sites (`2`), `e` on the site, field "Own
+VLANs": VLANs on that site's trunk and towards its own clients, never to its
+server; the site itself may set them even when only its server changes its
+tunnel. CLI: `wanderlan own-vlans <site> 50,60` (`none` removes them).
 
 **Put untagged traffic into a VLAN, translate a VLAN.** VLANs (`3`), `n`:
 site, source VLAN (e.g. `30`), mapped VLAN `native` (or the VLAN ID on that
