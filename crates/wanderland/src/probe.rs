@@ -4608,7 +4608,19 @@ mod tests {
         edit: impl FnOnce(&mut ProbeConfig),
     ) -> Option<(Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>)> {
         let socket = UdpSocket::bind(at).await.ok()?;
-        crate::sockopt::set_pmtudisc_probe(&socket).ok()?;
+        Some(service_on(Arc::new(socket), nonce, me, expect, edit))
+    }
+
+    /// [`service_of_run`] with a socket that is bound: its port was never
+    /// free for another test meanwhile (see [`end`]).
+    fn service_on(
+        socket: Arc<UdpSocket>,
+        nonce: wire::Nonce,
+        me: &Arc<Identity>,
+        expect: Option<SiteId>,
+        edit: impl FnOnce(&mut ProbeConfig),
+    ) -> (Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>) {
+        crate::sockopt::set_pmtudisc_probe(&*socket).unwrap();
         let bind = socket.local_addr().unwrap();
         let mut keys = BTreeMap::new();
         if let Some(id) = expect {
@@ -4625,7 +4637,6 @@ mod tests {
         let (_tx, rx) = watch::channel(config);
         // The sender stays alive with the service (leaked for the test).
         std::mem::forget(_tx);
-        let socket = Arc::new(socket);
         let shared = Arc::new(Shared {
             socket: socket.clone(),
             second: Mutex::new(None),
@@ -4659,21 +4670,22 @@ mod tests {
         let task = tokio::spawn(receive(shared.clone(), socket, table.clone(), events));
         let mut receivers = RECEIVERS.lock().unwrap();
         receivers.insert(bind, task.abort_handle());
-        Some((shared, table, received))
+        (shared, table, received)
     }
 
     /// The receivers of the test services, by where they listen ([`end`]).
     static RECEIVERS: Mutex<BTreeMap<SocketAddr, AbortHandle>> = Mutex::new(BTreeMap::new());
 
-    /// Ends the service `shared`: where it listened, once another one can
-    /// listen there.
-    async fn end(shared: Arc<Shared>) -> String {
-        let at = port(&shared);
+    /// Ends the service `shared`: its socket, once nothing reads from it any
+    /// more. It stays bound for the next run ([`service_on`]): closed for a
+    /// moment, its port may go to another test.
+    async fn end(shared: Arc<Shared>) -> Arc<UdpSocket> {
+        let (at, socket) = (port(&shared), shared.socket.clone());
         drop(shared);
         let task = RECEIVERS.lock().unwrap().remove(&at);
         task.unwrap().abort();
-        assert!(soon(|| std::net::UdpSocket::bind(at).is_ok()).await);
-        at.to_string()
+        assert!(soon(|| Arc::strong_count(&socket) == 1).await);
+        socket
     }
 
     /// What `peer` announced last as `table` has it.
@@ -4926,19 +4938,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut at = "127.0.0.1:0".to_string();
+        let mut socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         for run in 1..=3u16 {
             // (A start comes more than a second after the last challenge.)
             *ss.challenges.lock().unwrap() = ChallengeLimits::default();
             // (Every run of the client at the same port.)
-            let (sc, ..) = service_with(&client, Some(server.id()), &at, |c| {
+            let (sc, ..) = service_on(socket, new_nonce(), &client, Some(server.id()), |c| {
                 c.ports = Some(wire::Ports {
                     control: 51821,
                     tunnel: run,
                 });
-            })
-            .await
-            .unwrap();
+            });
             let config = sc.config.borrow().clone();
             let before = Instant::now();
             send_request(&sc, &config, OTHER, port(&ss), wire::FLAG_TEST_ME).await;
@@ -4958,7 +4968,7 @@ mod tests {
                 .count();
             assert_eq!(restarts, usize::from(run > 1), "run {run}");
             assert_eq!(peer_starts(&table, OTHER), u32::from(run) - 1);
-            at = end(sc).await;
+            socket = end(sc).await;
         }
     }
 
@@ -5047,8 +5057,8 @@ mod tests {
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 0);
         assert!(peer_started(&table, OTHER).is_none());
-        let at = end(sb).await;
-        let (sb, ..) = service_at(&b, Some(a.id()), &at).await.unwrap();
+        let socket = end(sb).await;
+        let (sb, ..) = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 1);
         assert!(peer_started(&table, OTHER).is_some());
@@ -5256,10 +5266,11 @@ mod tests {
         let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
             .await
             .unwrap();
-        // (Its port, closed again.)
-        let at = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let to = at.local_addr().unwrap();
-        drop(at);
+        // Its port: nothing answers there yet. (Bound all the while: closed,
+        // it may go to another test before the peer starts.)
+        let quiet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        quiet.set_nonblocking(true).unwrap();
+        let to = quiet.local_addr().unwrap();
         let (events, mut heard) = mpsc::channel(16);
         let prober = tokio::spawn(probe_peer(sa.clone(), OTHER, to, table.clone(), events));
         let lost = |t: &ProbeTable| t.read().unwrap().get(&OTHER).map_or(0, |e| e.lost);
@@ -5267,7 +5278,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        let (_sb, _) = service_at(&b, Some(a.id()), &to.to_string()).await.unwrap();
+        // (What came before it listens is gone.)
+        while quiet.recv(&mut [0; 2048]).is_ok() {}
+        let socket = Arc::new(UdpSocket::from_std(quiet).unwrap());
+        let _sb = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
         let runs = Instant::now();
         while !matches!(
             heard.recv().await.unwrap(),
