@@ -180,6 +180,21 @@ comp_ping96() {
   out=$(x c-natc1 "ping -c $1 -i 0.02 -W 2 -s $2 -M ${3:-do} 10.20.0.2 2>&1" || true)
   echo "$(awk '/packets transmitted/ { print $1 - $4; f = 1 } END { if (!f) print "x" }' <<<"$out") $(grep -c 'wrong data' <<<"$out") $(comp_seen96)"
 }
+# asked96 <box> <its address>: how many of the short packets from it in the
+# last capture are questions of the box itself: after a flush of its bridges
+# it asks each device it knew behind the tunnel for its address, from the
+# tunnel's MAC address, by ARP from 192.0.0.170 or by a neighbour
+# solicitation from the link-local address of that MAC address. (Byte by byte
+# behind the IPv4 header, the kind and the index; only a checksum and the
+# address asked for are left open.)
+asked96() {
+  local mac from
+  mac=$(x "$1" "cat /sys/class/net/\$(tun $([ "$1" = natc1 ] && echo site2 || echo natc1))/address" | tr -d ':\r\n')
+  from=$(printf 'fe80000000000000%02x%sfffe%s' $((0x${mac:0:2} ^ 2)) "${mac:2:4}" "${mac:6:6}")
+  x natc1 "tcpdump -nxr /tmp/comp96.pcap 'ip proto 254 and ip[20] & 0x10 == 0 and src host $2' 2>/dev/null" |
+    awk '/^[0-9]/ { if (p != "") print p; p = ""; next } { for (i = 2; i <= NF; i++) p = p $i } END { if (p != "") print p }' |
+    grep -cE "^.{40}(0[3b]..0001080006040001${mac}c00000aa0{12}.{8}0{36}|0[2a]..6000000000203aff$from.{32}8700.{4}0{8}.{32}0101$mac)\$" || true
+}
 # comp_udp96 <bytes>: 3 s of iperf3 -u at 5 Mbit/s in datagrams of <bytes>
 # from natc1's client to site2's while natc1 captures: "<less than 1 % lost>
 # <compressed to site2> <from site2> <short to site2> <from site2>"
@@ -1783,7 +1798,9 @@ check "wanderlan status says it in the lines of the tunnel" \
 # The confirmations lost (the NAT drops every message of the table, both
 # ways): a new conversation (natc1's client with another MAC address)
 # goes as definitions, which decode by themselves; nothing short, nothing
-# lost. Once they pass again, it goes short.
+# lost. Once they pass again, it goes short. (site2 started again less than
+# a minute ago and still asks for the client at the MAC address it had: that
+# conversation has its entry from before, so these questions may go short.)
 mac96=$(x c-natc1 "cat /sys/class/net/trunk0.20/address")
 newmac96() { # newmac96 <mac>: natc1's client on VLAN 20 with it, ARP anew
   x c-natc1 "ip link set dev trunk0.20 address $1 && ip neigh flush all"
@@ -1796,9 +1813,10 @@ newmac96 02:96:00:00:00:01
 wait_for 30 "confirmations lost: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
 read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
 dropped=$(x nat "nft list table ip tab96 | grep -o 'packets [0-9]*' | awk '{ n += \$2 } END { print n + 0 }'")
-info "confirmations lost: 50 pings: $lost lost, $wrong with wrong data; compressed: $out to site2, $in from it, short: $sout, $sin; messages of the table dropped at the NAT: $dropped"
-check "confirmations lost: 50 pings pass, none lost, no wrong data, none short" \
-  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 0 0"
+asked_out=$(asked96 natc1 "$n1") asked_in=$(asked96 site2 "$s2")
+info "confirmations lost: 50 pings: $lost lost, $wrong with wrong data; compressed: $out to site2, $in from it, short: $sout, $sin (questions of the boxes: $asked_out, $asked_in); messages of the table dropped at the NAT: $dropped"
+check "confirmations lost: 50 pings pass, none lost, no wrong data, none short but the boxes' own questions" \
+  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 ${asked_out:-y} ${asked_in:-y}"
 check "confirmations lost: the NAT dropped messages of the table" test "${dropped:-0}" -gt 0
 wait_for 5 "confirmations lost: natc1 defines an entry towards site2" \
   eval '[ "$(tabn96 natc1 site2 defining)" -ge 1 ]'
