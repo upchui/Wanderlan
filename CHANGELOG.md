@@ -2,6 +2,42 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.4] - not released yet
+
+### Before you upgrade from 1.5.3
+
+- **wanderlan needs Linux 6.12 or later**; what counts is the kernel that runs
+  (`uname -r`). On an older one the update is refused before anything is
+  stopped: the version there, its daemon and its tunnels go on. Install the
+  newer kernel, reboot, then update:
+  - Ubuntu 24.04 with its own 6.8: `sudo apt install linux-generic-hwe-24.04`.
+    On a Raspberry Pi Ubuntu 24.04 has no newer kernel: upgrade it to Ubuntu
+    26.04, or stay on 1.5.3.
+  - Raspberry Pi OS with 6.6: `sudo apt full-upgrade`.
+  - Proxmox VE 8 with its own 6.8 (never tested, but it ran until now):
+    `sudo apt install proxmox-kernel-6.14`, or an upgrade to Proxmox VE 9.
+  - Debian 13, Proxmox VE 9 and Raspberry Pi OS with 6.12 or 6.18 need nothing.
+- **1.5.3 is the last version for Linux 6.6 to 6.11**, as 1.3.31 is for those
+  before 6.6. Both stay in the APT repository for good. To stay on such a
+  kernel: `sudo apt install wanderlan=1.5.3`, then `sudo apt-mark hold
+  wanderlan`, so that updates leave it alone (see [Older
+  kernels](docs/installation.md#older-kernels)). Sites with 1.5.3 and 1.5.4
+  work together, so the boxes of a network need not change at the same time.
+
+### Kernels
+
+- The refusal of an update, and of a daemon that starts on a kernel too old
+  (exit status 78), name the last version for the kernel that runs: 1.5.3 or
+  1.3.31.
+- The APT repository keeps 1.5.3 for good. It would have dropped it after 20
+  more versions.
+- The [lane relay](docs/how-it-works.md#the-lane-relay) has no version check of
+  its own any more: it runs on every kernel wanderlan runs on, with MPTCP on.
+  Without MPTCP, or switched off, the tunnels run without it as before.
+- What existed only for Linux 6.6 to 6.11 is gone from the tests and the
+  documentation. Nothing changes on 6.12 and later: the BPF programs loaded
+  there are byte for byte those of 1.5.3.
+
 ## [1.5.3] - 2026-12-25
 
 A restart, an update or a crash of wanderlan no longer ends the connections of

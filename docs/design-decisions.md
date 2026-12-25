@@ -17,8 +17,8 @@
   kernel) would have needed a key exchange of its own (IKE, or one of
   wanderlan's) and was 2–4 times slower on a Raspberry Pi 4, which has no
   AES instructions (ChaCha20 is fast without them); MACsec is missing in the
-  kernels of Raspberry Pi OS; crypto in BPF needs the kfuncs of kernel 6.10
-  and BTF (the programs of wanderlan run from 6.6 on without), and a
+  kernels of Raspberry Pi OS; crypto in BPF needs BTF
+  (the programs of wanderlan run without), and a
   kernel module of wanderlan's own would have to be built for every kernel
   and would never be as well reviewed. The VXLAN tunnel stays, inside
   WireGuard: the bridge, the split horizon, the BPF programs and the shaper
@@ -216,7 +216,7 @@
   runs in one tc program per interface and direction, assembled by
   wanderlan itself (no compiler, no BTF), its settings as constants: a
   frame nothing concerns costs a few instructions, and it works the same on
-  every kernel from 6.6 on, without kernel modules of nftables for bridges
+  every kernel from 6.12 on, without kernel modules of nftables for bridges
   and without vendor options. The programs hang on TCX links where the
   box lets them, else on `clsact` with `cls_bpf` (see [below](#tcx-or-cls-bpf)): they stay
   in place while the daemon is restarted or killed (a filter by itself, a
@@ -265,12 +265,12 @@
   should an override of the unit grant it): what the verifier loads with
   it, it leaves without its hardening against Spectre (variants 1 and 4:
   no masking of pointer arithmetic, no barrier after stores to the stack).
-  Linux takes direct access without it from 6.6 on; the daemon checks it at
-  its start with a small program, and on a kernel that does not (one of a
-  vendor, say) every program takes the helper variant. A program the kernel refuses in its
-  direct variant gets the helper one, with the reason in the log and the
-  status. `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
-  (`systemctl edit wanderland`:
+  The kernels wanderlan runs on take direct access without it; the daemon
+  checks it at its start with a small program, and on a kernel that does not
+  (one of a vendor, say) every program takes the helper variant. A program
+  the kernel refuses in its direct variant gets the helper one, with the
+  reason in the log and the status. `WANDERLAN_BPF_ACCESS=helper` in the
+  environment of the service (`systemctl edit wanderland`:
   `Environment=WANDERLAN_BPF_ACCESS=helper`) keeps every program on the
   helpers. On x86 the direct variant takes 4–12 ns less per frame and
   program (`scripts/bpf-cost.sh`: the program of a tunnel with every block
@@ -423,20 +423,23 @@
   daemon only reads counters and writes one control per tunnel every
   100 ms, with a lease of 3 s: a daemon that hangs or ends leaves the
   tunnels as they would be without it.
-* <a id="kernel-6-6"></a>**Linux 6.6 is the oldest kernel.** Until 1.3.31
-  wanderlan ran from 5.15 on. What that cost: a second way to give a frame
-  its departure time, a hold of ACKs that had to ask for the version, tests
-  that skipped what old kernels cannot do, and four old kernels in every
-  check of the programs. From 6.6 on every kernel has TCX links,
-  `bpf_skb_set_tstamp`, direct access to the frames without `CAP_PERFMON`
-  and ifb devices that take what a BPF program redirects. The fallbacks that
-  a newer kernel needs too stayed (no BPF file system, a program the
-  verifier finds too complex, a kernel built without an option). The limit
-  is the kernel, not the distribution, and the package refuses the update
-  before it stops anything: a box that cannot run the new version keeps its
-  tunnels ([Installation](installation.md#older-kernels)). A kernel from 6.6
-  on that is built without something a site needs is not refused: no
-  version ran there (`wanderlan kernel` says what is missing).
+* <a id="kernel-6-12"></a>**Linux 6.12 is the oldest kernel.** Until 1.3.31
+  wanderlan ran from 5.15 on, until 1.5.3 from 6.6 on. 6.6 cost a version
+  check of its own for the lane relay (which needs 6.12), tests that left out
+  what the verifier of 6.6 gives up on, and checks of the programs on more
+  kernels, while the systems wanderlan is made for have 6.12 or later or can
+  have it. The fallbacks that a newer kernel needs too stayed: no BPF file
+  system, a program the verifier finds too complex, a kernel built without an
+  option (MPTCP, say: the tunnels run without the lane relay then). So did two
+  precautions that the first releases of 6.12 need: the box interfaces lose
+  their filter before they are deleted (Linux 6.12.0 to 6.12.5 panic
+  otherwise), and the programs never write in parts into a slot of the stack
+  they wrote whole (6.12.0 to 6.12.4 refuse such a program). The limit is the
+  kernel, not the distribution, and the package refuses the update before it
+  stops anything: a box that cannot run the new version keeps its tunnels
+  ([Installation](installation.md#older-kernels)). A kernel from 6.12 on that
+  is built without something a site needs is not refused: no version ran there
+  (`wanderlan kernel` says what is missing).
 * <a id="rps-tunnel-on-top"></a>**Manual RPS calibration tests the tunnel interfaces on top of the
   transport's**, in a second round with what the transport kept, not over
   every combination of both (twice as long again): the tunnel interface

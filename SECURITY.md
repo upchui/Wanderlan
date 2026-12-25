@@ -22,6 +22,6 @@ names and addresses of your network: read it before you attach it.
 ## Versions
 
 Fixes go into the newest version in the [APT
-repository](README.md#installation) only. 1.3.31, the last version
-for [kernels before 6.6](docs/installation.md#older-kernels), gets no changes
-any more.
+repository](README.md#installation) only. 1.5.3 and 1.3.31, the last
+versions for [older kernels](docs/installation.md#older-kernels), get no
+changes any more.

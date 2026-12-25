@@ -1164,7 +1164,7 @@ before, and is not replaced only for that. A frame that fits passes as
 before; a count costs a lookup and an update of a BPF map.
 
 The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
-2/CM4 and Pi 5; 6.6, 6.12, 6.18), Debian 13 and Ubuntu 24.04 (arm64), each
+2/CM4 and Pi 5; 6.12, 6.18), Debian 13 and Ubuntu 24.04 (arm64), each
 booted in QEMU with its own verifier and JIT, loaded with only the
 capabilities of the service, in both variants (through helpers and
 directly):
@@ -1247,15 +1247,14 @@ core to core. The queues behind it (the GRO cells of the VXLAN interface, the
 backlogs of the veths) are one per core, and two cores empty theirs each in
 its own time. The bundles are still in order where the program puts them
 together: `behind` in the status stays 0. In VMs of three cores it was some
-10 of 10,000 datagrams at 50 Mbit/s (6.6 and 6.12) and 70 at 1.4 Gbit/s
-(6.12), four of five by one place, half of them by less than 10 µs. TCP, QUIC
-and the jitter buffer of a call take that nearly always without a loss;
+10 of 10,000 datagrams at 50 Mbit/s and 70 at 1.4 Gbit/s (6.12), four of
+five by one place, half of them by less than 10 µs. TCP, QUIC and the
+jitter buffer of a call take that nearly always without a loss;
 `iperf3 -u` counts it as out of order. From 6.16 on WireGuard receives in a
 kernel thread per peer (threaded NAPI, `threaded` says 1): with it none of
-1.9 million datagrams came late (6.18, and 6.6 and 6.12 with it switched on
-by hand). The daemon leaves the setting as the kernel has it: 6.6 and 6.12
-had the thread by default for some releases and took it back, since under
-heavy load the packets of a peer could stop for good (CVE-2026-52945).
+1.9 million datagrams came late (6.18, and 6.12 with it switched on by
+hand). The daemon leaves the setting as the kernel has it: 6.12 had the
+thread by default for some releases and took it back, since under heavy load the packets of a peer could stop for good (CVE-2026-52945).
 
 **Loss.** A lost packet costs the frames that had a piece in it, two at most;
 the next packet stands for itself. Of packets lost at random that is as many
@@ -2346,7 +2345,7 @@ default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
 two minutes late. And while it runs, the kernel's detection of MPTCP
 blackholes is off (`net.mptcp.blackhole_timeout` at 0, 3600 s by
-default; Linux 6.12 on): where the SYNs of an MPTCP connection with
+default): where the SYNs of an MPTCP connection with
 `MP_CAPABLE` go unanswered three times and the next one, without it, is
 answered (about 3 s later, as a SYN goes again every second at first),
 the kernel takes the path for one that drops MPTCP and opens every MPTCP
@@ -2771,8 +2770,7 @@ there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.
 
-**Where it runs.** x86_64 or aarch64 with Linux 6.12 or later, `net.mptcp.enabled
-= 1`, the kernel's MPTCP path manager (not the userspace one of
+**Where it runs.** x86_64 or aarch64 with `net.mptcp.enabled = 1`, the kernel's MPTCP path manager (not the userspace one of
 `mptcpd`), no MPTCP endpoints of the box's own that do more than open
 subflows (NetworkManager's `subflow` ones are fine: the guard refuses
 them on a leg; `signal` or `fullmesh` ones keep the relay off), a
@@ -2787,8 +2785,7 @@ or without `inet_diag` and `tcp_diag` it runs, but the closed sockets of
 the run before at the lane ports (in TIME_WAIT, after a crash in FIN_WAIT2)
 stay after a restart of the daemon, and a lane takes up to a minute for its
 subflows. Where it does not run
-(another architecture, a vendor kernel without MPTCP, an older kernel,
-the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
+(another architecture, a vendor kernel without MPTCP, the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
 in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 

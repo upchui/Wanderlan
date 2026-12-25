@@ -275,7 +275,7 @@ and 30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
 the VLAN ID up in a decision tree (a few comparisons also for many
 mappings), rewrites it with its priority bits kept, or drops the frame; a
 trunk without mappings gets none. It runs on standard, Raspberry Pi
-(checked on Pi OS 6.6 to 6.18, `scripts/pi-kernels.sh`) and vendor
+(checked on Pi OS 6.12 and 6.18, `scripts/pi-kernels.sh`) and vendor
 kernels alike. Without BPF there are no mappings (the status and
 `wanderlan kernel` say why). Earlier versions translated in tc (flower and
 the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
@@ -510,7 +510,7 @@ The *lane relay* gives one TCP connection all of them: the box on the
 device's side answers its SYN at once and carries the connection to the
 other box as one MPTCP connection over all lanes, and that box connects
 on to the server with the device's address. It runs by default on every
-box that can (x86_64 or aarch64, Linux 6.12 or later, MPTCP on;
+box that can (x86_64 or aarch64, MPTCP on;
 `WANDERLAN_LANE_RELAY=0` turns it off), for the TCP of the devices over
 IPv4 and IPv6 (IPv6 where both boxes have 1.3.29 or later; the legs
 between the boxes are IPv4 inside WireGuard either way).

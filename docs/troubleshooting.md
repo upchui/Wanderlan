@@ -585,10 +585,10 @@ devices' TCP connections through it:
   subflow on every lane, so the splits ride the one with the most lanes
   while the pool looks for a whole one.
 * **`off (this box: …)`**: the relay does not run on this box, with why:
-  `WANDERLAN_LANE_RELAY=0`, the architecture (x86_64 and aarch64 only), the kernel
-  (6.12 or later), MPTCP off (`sysctl net.mptcp.enabled`), the userspace
-  path manager of `mptcpd`, MPTCP endpoints of the box's own that do more
-  than open subflows (`ip mptcp endpoint show`), `the relay's network
+  `WANDERLAN_LANE_RELAY=0`, the architecture (x86_64 and aarch64 only),
+  MPTCP missing or off (`sysctl net.mptcp.enabled`), the userspace path
+  manager of `mptcpd`, MPTCP endpoints of the box's own that do more than
+  open subflows (`ip mptcp endpoint show`), `the relay's network
   namespace was not made` (the unit's `CAP_SYS_ADMIN` or
   `RestrictNamespaces=net mnt` missing, a drop-in that tightens the unit,
   a container). The log says it once at the start (`journalctl -u
