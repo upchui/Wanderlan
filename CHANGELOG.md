@@ -24,6 +24,19 @@ All notable changes to wanderlan are documented in this file.
   kernels](docs/installation.md#older-kernels)). Sites with 1.5.3 and 1.5.4
   work together, so the boxes of a network need not change at the same time.
 
+### Joining
+
+- A join counts at the inviting site only once the new site says that it is
+  set up. Until now it counted 2 s after the answer to the new site, as soon
+  as that one answered a probe. Where the setup of the new box failed later,
+  its site stayed in the network and its invitation was used up. Now the site
+  is taken out again and the code still works. This holds for new sites with
+  an older version too. The log of the inviting site tells a box that is not
+  reached from one whose setup failed.
+- A join has at least 30 s for this, also where the commit timeout is shorter.
+- The inviting site takes no other change until the new site is set up:
+  1 to 3 s, up to 7 s where the new site runs 1.5.3 or older.
+
 ### Kernels
 
 - The refusal of an update, and of a daemon that starts on a kernel too old

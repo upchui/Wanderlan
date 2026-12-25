@@ -75,6 +75,13 @@ impl Config {
             .unwrap_or(self.network.commit_timeout)
     }
 
+    /// Time a join has at the inviting and at the joining site, until the
+    /// other one confirms it: like a change, but never less than
+    /// [`JOIN_TIMEOUT_MIN`].
+    pub fn join_timeout(&self) -> std::time::Duration {
+        self.commit_timeout().max(JOIN_TIMEOUT_MIN)
+    }
+
     /// How often this site measures the path MTU.
     pub fn mtu_probe_interval(&self) -> std::time::Duration {
         self.local

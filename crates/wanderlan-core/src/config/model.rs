@@ -28,6 +28,10 @@ pub const DEFAULT_CONTROL_PORT: u16 = 51821;
 pub const DEFAULT_MTU_PROBE_INTERVAL: Duration = Duration::from_secs(300);
 /// Default time to confirm a configuration change before it is rolled back.
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Least time a join has ([`crate::config::Config::join_timeout`]): nobody
+/// waits at a keyboard for it, the new site sets itself up, and on a line
+/// that loses packets its word that it is done may take several probes.
+pub const JOIN_TIMEOUT_MIN: Duration = Duration::from_secs(30);
 /// Largest network revision (network.toml holds an i64).
 pub const MAX_REVISION: u64 = i64::MAX as u64;
 

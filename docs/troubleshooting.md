@@ -177,8 +177,13 @@
   wanderlan that does not join encrypted (join protocol 5); update it
   first": both boxes need 1.2 or later. "create a new invitation": the
   code dates from before the update and starts like another open one. A
-  site the inviting site took in but that does not answer its probes
-  within the commit timeout is removed again, and the join is rolled back.
+  site the inviting site took in is removed again, and the join is rolled
+  back, unless it says within the commit timeout (at least 30 s) that it is
+  set up. Its code works again. The log of the inviting site tells what
+  it was: no probe of the new site arrived; "it answered this site's probes
+  at first, then no more" (the setup of the new box failed: see its log); or
+  "it answers this site's probes, but did not say that it is set up" (its
+  setup takes longer than that).
   10 s after the join the joining box says so: ""hq" does not answer at
   203.0.113.20: TCP 51821 took the join there, but this box's probes to
   UDP 51821 get no answer. A router in front of "hq" must forward UDP
@@ -188,8 +193,7 @@
   tunnel) between the two boxes, in both firewalls and in the port forward
   of a router in front of the inviting site. Its log says whether any
   probe of the new site arrived ("no probe of it reached this site at UDP
-  51821"). Its code works again; the setup goes back to its summary with
-  the same fields.
+  51821"). The setup goes back to its summary with the same fields.
   "took the request but no answer arrived": the connection stood, but the
   answer (the network, several full packets) was lost on the way. The join
   and the sync send in the least packets every path carries (576 bytes

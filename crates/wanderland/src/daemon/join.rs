@@ -21,14 +21,6 @@ use crate::rate::{Buckets, Rate, SourceLimits};
 /// (the joining site waits 30 s for the answer).
 const JOIN_UPLINK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A new site counts as up with an answer to a probe this long after it was
-/// let in ([`Controller::join_begins`]). It answers the first ones while it
-/// still sets itself up, and is gone again where that fails: its entry here
-/// would stay, and its code be used up. (Before 1.5.3 the first probe came
-/// only a second later. A setup that takes longer and fails then is still
-/// taken for one that went well.)
-pub(super) const JOIN_SETTLES: Duration = Duration::from_secs(2);
-
 /// How long a joining site asks again while the site it takes over still
 /// answered a moment ago (it was just reset): longer than [`ALIVE_WINDOW`].
 const JOIN_TAKEOVER_RETRY: Duration = Duration::from_secs(30);
@@ -128,8 +120,9 @@ impl Controller {
 
     /// A site asks to join with an invitation of this site: check the code,
     /// add the site (its address is the source of the connection) and answer
-    /// with the new network. The change is confirmed once the new site is up
-    /// ([`Self::confirm_join`]), or rolled back after `commit_timeout`.
+    /// with the new network. The change is confirmed once the new site says
+    /// that it is set up ([`Self::confirm_join`]), or rolled back in time
+    /// ([`Config::join_timeout`]).
     ///
     /// The connection proved that the joining box holds the code and the
     /// key of `request.id` (see [`crate::sync_net`]): its attempt does not
@@ -376,10 +369,11 @@ impl Controller {
             network: admission.network,
             local: confirmed.local.clone(),
         };
+        let within = cfg.join_timeout();
         let source = ChangeSource::Join { site: site.clone() };
         self.signing.incoming = Some(Incoming::own(signed));
         match self
-            .apply(cfg, source, Some(joined), None, None, None)
+            .apply(cfg, source, Some(joined), Some(within), None, None)
             .await
         {
             Ok(_) => {
@@ -399,16 +393,14 @@ impl Controller {
                 }
                 self.join_begins();
                 // (Its probes come to the control port of this site.)
-                let (control, within) = self
-                    .config
-                    .as_ref()
-                    .map_or((0, 0), |c| (c.control_port(), c.commit_timeout().as_secs()));
+                let control = self.config.as_ref().map_or(0, Config::control_port);
                 self.events.emit(
                     Level::Info,
                     Some(&site),
                     format!(
-                        "Site \"{site}\" at {from} is joining with invitation {}; waiting for it to come up (its probes to UDP {control} here, within {within} s)",
-                        api::code_start(&invite.code)
+                        "Site \"{site}\" at {from} is joining with invitation {}; waiting until it is set up (its probes to UDP {control} here say so, within {} s)",
+                        api::code_start(&invite.code),
+                        within.as_secs()
                     ),
                 );
                 JoinReply::Ok {
@@ -423,11 +415,12 @@ impl Controller {
     }
 
     /// The new site gets its answer now, and sets itself up: the time it has
-    /// for that, and [`JOIN_SETTLES`], count from here. The server of this
-    /// site may have taken seconds to take it ([`Self::uplink_takes_join`]).
-    /// From here on it is probed often, until it is confirmed.
+    /// for that counts from here, and what it says of itself from here on.
+    /// The server of this site may have taken seconds to take it
+    /// ([`Self::uplink_takes_join`]). From here on it is probed often, until
+    /// it is confirmed.
     pub(super) fn join_begins(&mut self) {
-        let within = self.config.as_ref().map(Config::commit_timeout);
+        let within = self.config.as_ref().map(Config::join_timeout);
         if let (Some(p), Some(within)) = (&mut self.pending, within) {
             p.applied_at = std::time::Instant::now();
             p.deadline = Instant::now() + within;
@@ -435,8 +428,14 @@ impl Controller {
         self.publish();
     }
 
-    /// Confirms the join that waits here once the new site is up
-    /// ([`JOIN_SETTLES`]). (Without that it is rolled back in time.)
+    /// Confirms the join that waits here once the new site says that it is
+    /// set up: its probes and its answers carry the revision of its confirmed
+    /// network, and 0 until it has one, in every version. It confirms the
+    /// join itself once this site answered it and its files are written; from
+    /// then on it comes back after a crash too. That it answers says nothing:
+    /// it does so while it still sets itself up, and is gone again where that
+    /// fails, however late; its entry here would stay, and its code be used
+    /// up. (Without its word the join is rolled back in time.)
     pub(super) fn confirm_join(&mut self) {
         let Some((site, joined, since)) = self.pending.as_ref().and_then(|p| match &p.source {
             ChangeSource::Join { site } => Some((site.clone(), p.peer?, p.applied_at)),
@@ -444,12 +443,15 @@ impl Controller {
         }) else {
             return;
         };
-        let last = self
-            .probes
-            .read()
-            .ok()
-            .and_then(|t| t.get(&joined).and_then(|p| p.last_reply_at));
-        if last.is_none_or(|at| at < since + JOIN_SETTLES) {
+        // (A box that joins again may have said something before, of the
+        // network it was in then.)
+        let set_up = self.probes.read().is_ok_and(|t| {
+            t.get(&joined).is_some_and(|p| {
+                p.announce.is_some_and(|a| a.revision > 0)
+                    && p.announced_at.is_some_and(|at| at >= since)
+            })
+        });
+        if !set_up {
             return;
         }
         match self.confirm(false) {
@@ -810,7 +812,12 @@ impl Controller {
             own: false,
         });
         self.signing.incoming = Some(Incoming::own(records));
-        self.apply(cfg, source, uplink, None, None, None).await?;
+        // Asked often from its first probe on, its path not measured first:
+        // the inviting site waits for the end of this join too.
+        self.joins_via = Some(inviter);
+        let within = cfg.join_timeout();
+        self.apply(cfg, source, uplink, Some(within), None, None)
+            .await?;
         // Whom it waits for, to say so if it does not answer.
         if let Some(p) = &mut self.pending {
             p.join = Some(JoinWait {

@@ -180,6 +180,18 @@ impl Controller {
         }
     }
 
+    /// The other site of a join that waits to be confirmed here: the new
+    /// site, or for a box that joins the inviting one.
+    fn join_waits_for(&self) -> Option<SiteId> {
+        let admitted = self
+            .pending
+            .as_ref()
+            .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
+            .and_then(|p| p.peer);
+        // (A box that joins has no confirmed network until the join is.)
+        admitted.or_else(|| self.joins_via.filter(|_| self.confirmed.is_none()))
+    }
+
     /// Updates the probe service and the sync server.
     pub(super) fn publish(&mut self) {
         self.note_server_ports();
@@ -394,11 +406,7 @@ impl Controller {
             mtu_interval,
             announce,
             announce_to,
-            joining: self
-                .pending
-                .as_ref()
-                .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
-                .and_then(|p| p.peer),
+            joining: self.join_waits_for(),
             me: self.identity.clone().map(Me),
             // Former peers (in grace) are told apart by their key too.
             keys: self

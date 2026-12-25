@@ -609,9 +609,8 @@ struct JoinWait {
 }
 
 /// How long a joining box waits for the inviting site to answer its
-/// probes before it says what that tells (at most half the commit
-/// timeout): its first probe goes out at once, the next every 5 s with a
-/// timeout of 1 s, so two are lost by then.
+/// probes before it says what that tells: well below the least time a join
+/// has ([`config::JOIN_TIMEOUT_MIN`]), and many probes are lost by then.
 const JOIN_QUIET: Duration = Duration::from_secs(10);
 
 /// Learned MAC addresses per bridge port index.
@@ -852,6 +851,10 @@ struct Controller {
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
     joining: bool,
+    /// The inviting site of the last join of this box, from before the
+    /// network it sent is applied: probed often until that is confirmed (see
+    /// [`Self::join_waits_for`]).
+    joins_via: Option<SiteId>,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
     /// The edit by hand told of last ([`Controller::keep_edits`]): the
@@ -1651,6 +1654,7 @@ impl Controller {
             join_exchanges: join::exchanges(),
             join_refused: (None, 0),
             joining: false,
+            joins_via: None,
             last_repeated: None,
             edit_told: None,
             last_trunk_warning: None,
@@ -3626,12 +3630,11 @@ impl Controller {
     }
 
     /// A join of this box whose inviting site did not answer within
-    /// [`JOIN_QUIET`] of `since` (at most half the commit timeout): says
-    /// once what that tells (where the join went, which ports must lead
-    /// there as well). It may still answer: the join waits on.
+    /// [`JOIN_QUIET`] of `since`: says once what that tells (where the join
+    /// went, which ports must lead there as well). It may still answer: the
+    /// join waits on.
     fn join_silent(&mut self, since: std::time::Instant) {
         let Some(cfg) = &self.config else { return };
-        let quiet = JOIN_QUIET.min(cfg.commit_timeout() / 2);
         let Some(wait) = self
             .pending
             .as_ref()
@@ -3643,7 +3646,7 @@ impl Controller {
         let Some(inviter) = cfg.network.site(wait.inviter) else {
             return;
         };
-        if since.elapsed() < quiet {
+        if since.elapsed() < JOIN_QUIET {
             return;
         }
         let me = cfg.self_id();

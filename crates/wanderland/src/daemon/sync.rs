@@ -2197,6 +2197,8 @@ fn trusted(
 mod announce_tests;
 
 #[cfg(test)]
+mod join_tests;
+#[cfg(test)]
 mod lost_tests;
 
 #[cfg(test)]

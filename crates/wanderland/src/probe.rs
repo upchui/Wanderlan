@@ -161,10 +161,11 @@ const ASK_ON: Duration = Duration::from_millis(500);
 /// Up to this many lost probes in a row (a minute), then only the probes
 /// themselves: a peer that is off may stay so for long.
 const ASK_ON_LOST: u32 = 10;
-/// How often a new site whose join waits here is probed
-/// ([`ProbeConfig::joining`]): it counts as up with an answer some time
-/// after it was let in, and the one after the first would come 5 s later.
-/// Until then its path is not measured: that may take many seconds.
+/// How often the other site of a join that waits here is probed
+/// ([`ProbeConfig::joining`]). The new site confirms the join with an answer
+/// after its setup, the inviting site once the new one says that it did, and
+/// the probe after the first would come 5 s later. Until then the path is
+/// not measured: that may take many seconds.
 const JOIN_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the round trips to a client that stopped answering
 /// ([`RoundTrips`]) are still asked for where it was. Its own next request
@@ -314,8 +315,9 @@ pub struct ProbeConfig {
     /// The keys towards the peers whose identity is known: only those are
     /// probed; the others get hellos (see [`hello_peer`]).
     pub keys: BTreeMap<SiteId, PeerKeys>,
-    /// The new site whose join waits to be confirmed here: probed every
-    /// [`JOIN_INTERVAL`], its path measured once that is over.
+    /// The other site of a join that waits to be confirmed here (the new
+    /// site, or the inviting one): probed every [`JOIN_INTERVAL`], its path
+    /// measured once that is over.
     pub joining: Option<SiteId>,
     /// Peers this site never sends anything to first (its clients with a
     /// key, maybe behind NAT): probed only where their authenticated probes
@@ -5058,10 +5060,10 @@ mod tests {
         prober.abort();
     }
 
-    /// A new site whose join waits here is probed on every 0.5 s: with the
-    /// first answer it does not count as up yet, and the next one would come
-    /// 5 s later, or after the measurement of its path, which waits. The
-    /// start and the end of the join end a pause.
+    /// The other site of a join that waits here is probed on every 0.5 s:
+    /// with the first answer the join is not confirmed yet, and the next one
+    /// would come 5 s later, or after the measurement of its path, which
+    /// waits. The start and the end of the join end a pause.
     #[tokio::test]
     async fn a_site_whose_join_waits_is_probed_often() {
         let a = Arc::new(Identity::from_secret([1; 32]));

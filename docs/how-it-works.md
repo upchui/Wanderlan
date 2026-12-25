@@ -758,6 +758,22 @@ inviting site refuses a joining box of an older version (it asks in the
 clear) and an identity of the joining box that is no key (the
 placeholder of a site named by hand, a point of small order).
 
+A join counts at the inviting site once the new site says that it is set
+up. The inviting site applies the network with the new site before it
+answers, and keeps the invitation reserved. The new site applies what it
+got, confirms it as soon as the inviting site answers its probes, and
+announces the revision of its confirmed network from then on (0 before, in
+every version since 1.2). The first such announcement after the answer
+confirms the join at the inviting site and uses the invitation up; that the
+new site answers probes does not suffice, as it does so while its setup
+still runs or fails. Both probe each other every 0.5 s until then, so this
+takes one to three seconds; a new site with 1.5.3 or older confirms after 5 s
+and takes up to 7 s. The inviting site takes no other change meanwhile.
+Without the announcement it takes the new site out again after the commit
+timeout, at least 30 s, and the code works again. The same where it starts
+again in between: it comes back with the network without the new site, which
+has to join again (`wanderlan reset` first).
+
 Every network text carries the signatures of its parts as header lines
 (`# wanderlan: sig <number> <signer> <signature> <part>`), which older
 versions skip like the other `# wanderlan:` lines; they are no part of the

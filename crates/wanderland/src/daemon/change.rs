@@ -15,6 +15,10 @@ use super::*;
 /// Shortest accepted confirmation timeout.
 const MIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A new site that answered a probe this long ago still answers: it is asked
+/// on every 0.5 s while its join waits.
+const STILL_ANSWERS: Duration = Duration::from_secs(5);
+
 /// Why a change is refused while another one waits.
 const WAITING: &str = "another change is waiting for confirmation; confirm or roll it back first";
 
@@ -928,13 +932,16 @@ impl Controller {
             .site(joined)
             .map_or_else(String::new, |s| format!(" ({})", s.address));
         let since = pending.applied_at;
-        let (probed, answered) = self.probes.read().ok().map_or((false, false), |t| {
-            let after = |at: Option<std::time::Instant>| at.is_some_and(|at| at > since);
-            t.get(&joined).map_or((false, false), |p| {
-                (after(p.requested_at), after(p.last_reply_at))
+        let (probed, answered) = self.probes.read().ok().map_or((false, None), |t| {
+            let after = |at: Option<std::time::Instant>| at.filter(|at| *at > since);
+            t.get(&joined).map_or((false, None), |p| {
+                (after(p.requested_at).is_some(), after(p.last_reply_at))
             })
         });
-        let why = if answered {
+        let why = if answered.is_some_and(|at| at.elapsed() < STILL_ANSWERS) {
+            "it answers this site's probes, but did not say that it is set up: its log says why"
+                .to_string()
+        } else if answered.is_some() {
             "it answered this site's probes at first, then no more: it could not be set up there, or the line between them went down"
                 .to_string()
         } else if probed {
@@ -965,7 +972,7 @@ impl Controller {
                 });
             format!(
                 "no probe of it reached this site at UDP {control} within {} s. UDP {control} and {tunnel} must get here as well as TCP {control}: through the firewalls on the way and, where a router in front of this site forwards its ports, through that forward too{older}",
-                cfg.commit_timeout().as_secs()
+                cfg.join_timeout().as_secs()
             )
         };
         format!(
