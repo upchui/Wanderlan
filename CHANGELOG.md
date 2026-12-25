@@ -48,6 +48,8 @@ All notable changes to wanderlan are documented in this file.
   (`info,wanderland::relay=debug`). It took filters for spans and fields too,
   which needed the crates for regular expressions; those are gone. Fewer
   parts of `ratatui` are built in as well (no calendar).
+- The other crates are at their newest compatible versions, among them `mio`
+  and `socket2` (the sockets of the daemon). Nothing changes for a network.
 
 ## [1.5.3] - 2026-12-25
 
