@@ -206,6 +206,9 @@ pub(super) struct SyncState {
     /// and when: until it confirms the change it still announces that one,
     /// which would undo the change here (for a while).
     pub(super) push_taken: Option<(String, Instant)>,
+    /// When the uplink took over a push of this site last: what it announced
+    /// before may be from before changes made here and taken back since.
+    pub(super) push_ok_at: Option<std::time::Instant>,
     /// The networks confirmed here last: the bases of a three-way merge.
     pub(super) known: merge3::Known,
     /// What the confirmed network was made from.
@@ -338,6 +341,7 @@ impl SyncState {
             own_change_up: false,
             push_first_since: None,
             push_taken: None,
+            push_ok_at: None,
             known: merge3::Known::default(),
             ancestry: Ancestry::default(),
             ancestry_kept: None,
@@ -569,9 +573,18 @@ impl Controller {
                     // revision than this site counted on (it counts on by
                     // one with the same content, see `view::merge`): its
                     // revision, once the signatures made here went there.
+                    // Only as announced since the last push: before that, it
+                    // may be the revision from before a change made here that
+                    // was taken back since, below the numbers this site signed
+                    // with. The next change would get one the uplink refuses.
+                    let since = self.sync.push_ok_at.is_none_or(|at| {
+                        let late = at + crate::probe::RTT_TIMEOUT;
+                        probe.announced_at.is_some_and(|t| t > late)
+                    });
                     let taken = *kind == TunnelKind::Uplink
                         && !self.signing.unsent
-                        && !self.signing.bump_wanted;
+                        && !self.signing.bump_wanted
+                        && since;
                     let lower = taken && theirs.revision < ours.revision;
                     let higher = theirs.revision > ours.revision && !signs;
                     if keyed && (lower || higher) && adopt.is_none() {
@@ -1304,6 +1317,7 @@ impl Controller {
                     Some(fingerprint_hex(&a.fingerprint))
                 });
                 self.sync.push_taken = announced.map(|fp| (fp, Instant::now()));
+                self.sync.push_ok_at = Some(std::time::Instant::now());
                 self.sync.push_busy = BusyPush::default();
                 // Not sent unasked after a start: the uplink may have taken
                 // it back by then.

@@ -7,6 +7,7 @@
 use wanderlan_core::config::Site;
 use wanderlan_core::signed::Unit;
 
+use super::announce_tests::announces;
 use super::*;
 use crate::daemon::signing::Incoming;
 
@@ -132,6 +133,13 @@ impl Daemon {
         self.ctl.push_answered(server, ok);
         let text = with_base(render_network(&network), &self.ctl.sync.ancestry);
         with_records(text, &self.ctl.signing.records)
+    }
+
+    /// The push its server took is a few seconds ago: what the server
+    /// announces from now on, it announces since.
+    pub(super) fn pushed_long_ago(&mut self) {
+        let at = &mut self.ctl.sync.push_ok_at;
+        *at = at.and_then(|at| at.checked_sub(Duration::from_secs(3)));
     }
 
     /// What the site `site` (a client, another server) fetches.
@@ -630,4 +638,150 @@ async fn a_change_made_during_a_fetch_is_sent_first() {
     server.ctl.confirm(false).unwrap();
     assert!(!server.network().site(c.id).unwrap().online);
     assert_eq!(server.network().mss, Some(1301));
+}
+
+/// The server s and its client c in a network that takes only signed
+/// changes, some time after they started: the signatures went up, the names
+/// are known. The server announced the network they have.
+fn settled(s: &TestBox, c: &TestBox, network: &str) -> (Daemon, Daemon) {
+    let mut server = s.first(network);
+    let mut client = c.first(&server.view_of(c.id));
+    for daemon in [&mut server, &mut client] {
+        daemon.ctl.signing.enforced = true;
+        daemon.ctl.signing.bump_wanted = false;
+        daemon.ctl.signing.unsent = false;
+    }
+    hears(&client, s.id, &server.view_of(c.id));
+    (server, client)
+}
+
+/// `client` hears from its server that it has the network `view`.
+fn hears(client: &Daemon, server: SiteId, view: &str) {
+    let network = config::parse_network(view).unwrap().network.unwrap();
+    let fingerprint = config::fingerprint(&network);
+    announces(client, server, network.revision, &fingerprint, true);
+}
+
+/// `client` looks at what its server announced (and waits for no answer to
+/// something it asked before).
+fn looks(client: &mut Daemon) {
+    client.ctl.fetching = false;
+    client.ctl.maybe_sync();
+}
+
+/// c takes itself offline and online again, and its server takes both,
+/// before it announces anything anew.
+fn there_and_back(server: &mut Daemon, c: &TestBox, client: &mut Daemon, s: SiteId) {
+    for online in [false, true] {
+        client.changes(|n| n.site_mut(c.id).unwrap().online = online);
+        let text = client.sends(s);
+        server.takes(c, &text);
+        server.ctl.confirm(false).unwrap();
+        looks(client);
+    }
+}
+
+/// What the server says to the change `client` has now.
+async fn answer(server: &mut Daemon, c: &TestBox, client: &mut Daemon, s: SiteId) -> String {
+    let text = client.sends(s);
+    let answer = server.ctl.pushed_to_us(c.id, text).await;
+    match answer {
+        // (Nothing is applied in a test.)
+        sync_net::PushAnswer::Busy | sync_net::PushAnswer::Ok => String::new(),
+        sync_net::PushAnswer::Refused(why) => why,
+    }
+}
+
+/// A client takes a change back and makes another one before its server's
+/// next probe. What the server announced last is from before all of them:
+/// the content the client has again, at a lower revision. The client does
+/// not go back to that: its next change would get a number below those it
+/// signed with, and the server would refuse it as an older state.
+#[tokio::test]
+async fn a_change_after_one_taken_back_is_not_refused() {
+    let (s, c, network) = boxes("undone");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    there_and_back(&mut server, &c, &mut client, s.id);
+    assert_eq!(client.network().revision, server.network().revision);
+    client.changes(offline(c.id));
+    let refused = answer(&mut server, &c, &mut client, s.id).await;
+    assert_eq!(refused, "", "{}", server.said());
+}
+
+/// A server put back from a backup has the content of its client at a lower
+/// revision, where the client changed something and took it back since. With
+/// the server's next probe the client goes back to it, and both go on from
+/// there: the next change of the server reaches the client, and the server
+/// takes the next one of the client.
+#[tokio::test]
+async fn a_client_goes_back_with_a_server_put_back_from_a_backup() {
+    for own in [false, true] {
+        let (s, c, network) = boxes("put-back");
+        let (mut server, mut client) = settled(&s, &c, &network);
+        let backup = s.paths.backup().unwrap();
+        there_and_back(&mut server, &c, &mut client, s.id);
+        drop(server);
+        s.paths.reset().unwrap();
+        s.paths.restore(&backup).unwrap();
+        let mut server = s.start();
+        server.ctl.signing.enforced = true;
+        let before = server.network().revision;
+        assert!(before < client.network().revision, "{before}");
+        client.pushed_long_ago();
+        hears(&client, s.id, &server.view_of(c.id));
+        looks(&mut client);
+        assert_eq!(client.network().revision, before, "{}", client.said());
+        if own {
+            client.changes(offline(c.id));
+            let refused = answer(&mut server, &c, &mut client, s.id).await;
+            assert_eq!(refused, "", "{}", server.said());
+        } else {
+            server.changes(|n| n.vlans = "10,20".parse().unwrap());
+            let view = server.view_of(c.id);
+            hears(&client, s.id, &view);
+            looks(&mut client);
+            assert!(client.ctl.fetching, "{}", client.said());
+            client.takes_over(&s, view).await;
+            assert_eq!(client.network(), {
+                let view = server.view_of(c.id);
+                config::parse_network(&view).unwrap().network.unwrap()
+            });
+        }
+    }
+}
+
+/// A server put back from a backup lacks a change its client made since: it
+/// gets it again, onto the network it has, and keeps its own parts of that.
+#[tokio::test]
+async fn a_server_put_back_from_a_backup_gets_the_change_of_its_client_again() {
+    let (s, c, network) = boxes("lacks");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    let backup = s.paths.backup().unwrap();
+    client.changes(offline(c.id));
+    let text = client.sends(s.id);
+    server.takes(&c, &text);
+    server.ctl.confirm(false).unwrap();
+    server.changes(mss(1300));
+    drop(server);
+    s.paths.reset().unwrap();
+    s.paths.restore(&backup).unwrap();
+    let mut server = s.start();
+    server.ctl.signing.enforced = true;
+    let view = server.view_of(c.id);
+    client.pushed_long_ago();
+    hears(&client, s.id, &view);
+    looks(&mut client);
+    // It asks after a while whether the server refused the change.
+    client.ctl.sync.diverged_since = Instant::now().checked_sub(RESYNC_AFTER);
+    looks(&mut client);
+    assert!(client.ctl.fetching, "{}", client.said());
+    client.ctl.fetched(s.id, FetchMode::Resync, Ok(view)).await;
+    assert!(!client.network().site(c.id).unwrap().online);
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    let text = client.sends(s.id);
+    server.takes(&c, &text);
+    server.ctl.confirm(false).unwrap();
+    assert!(!server.network().site(c.id).unwrap().online);
+    assert_eq!(server.network().mss, None);
 }

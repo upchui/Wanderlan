@@ -133,6 +133,15 @@ UDP packets arrive in order on more lines.
   the lane relay kept half of its window for that connection, though it had
   nothing to send.
 
+### Changes made at a client
+
+- A change made at a client stays where it follows within a few seconds on one
+  that was taken back, such as a setting that is switched on, off and on again.
+  The client took an older message of its server for the current one and gave
+  the change a number that was too low. The server refused it, and 10 to 18 s
+  later the client had the settings of its server again, though the command had
+  said that the change was made. That came with 1.5.2.
+
 ### The firewall rules
 
 - Whatever another program changes in wanderlan's nftables rules is undone

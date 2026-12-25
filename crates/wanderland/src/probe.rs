@@ -133,7 +133,7 @@ use crate::rate::{Buckets, Rate, SourceLimits};
 /// Interval between reachability/RTT probes.
 pub const RTT_INTERVAL: Duration = Duration::from_secs(5);
 /// Timeout of a reachability probe.
-const RTT_TIMEOUT: Duration = Duration::from_secs(1);
+pub const RTT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Timeout of a single MTU probe.
 const MTU_TIMEOUT: Duration = Duration::from_millis(400);
 /// Longest wait for one MTU probe (a slow, full uplink).
