@@ -518,6 +518,10 @@ up_sum=$(x c-natc1 "sha256sum < /tmp/up96.bin | cut -c1-64")
 hc_sum=$(x c-natc1 "sha256sum < /tmp/hc96.bin | cut -c1-64")
 down_sum=$(x c-site2 "sha256sum < /tmp/down96.bin | cut -c1-64")
 # Known by the split above, and since the last flush by its own answer only.
+# (It answers a request from 192.0.0.170 only where it has a way back there, as
+# a device with a default route in its VLAN has: this one has no default route,
+# and where rp_filter is 2, as on Ubuntu, or 1, its kernel says nothing then.)
+x c-site2 "ip route replace 192.0.0.170/32 dev trunk0.20"
 flushed96
 check "natc1 splits the first connection after its last flush too (it asked for the device)" relay_once96
 settled96
