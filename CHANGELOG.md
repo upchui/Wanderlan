@@ -160,6 +160,21 @@ UDP packets arrive in order on more lines.
   a setting of the client is switched twice within about 10 s, both sides can
   have different settings until the next change at the server; then those of the
   server hold.
+- Known limitation, as in 1.5.2: a change at a server that is made within
+  seconds after a change at one of its clients can reach that client late. Both
+  can count on to the same revision then, and the client keeps the earlier
+  settings of the server until the next change there. Nothing is lost at the
+  server.
+- Known limitation, as in 1.5.2: sites can stay apart after a change of a role.
+  It takes a site that is made a client or a server, a line that breaks or a
+  daemon that ends before this is confirmed, and then a change to the VLANs of
+  that site while it still has the earlier role. From then on they refuse each
+  other's network, and the log says `changed without a signature` or `goes back
+  to an older signed state`.
+  In the lab two such servers came together again once one of them was reset
+  (`sudo wanderlan reset`) and joined anew with an invitation of the other one
+  that names it (`wanderlan invite --name <site>`). The settings of the other
+  one hold then. Its clients need the same after it, with an invitation of it.
 
 ### The firewall rules
 
