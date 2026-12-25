@@ -2318,7 +2318,11 @@ hello the peer answered with OK, so a split waits for no handshake; a
 split takes one that has all its subflows, each once (where none has,
 the one with the most, degraded, while the pool dials on), and the
 pool refills at once: every leg it lacks in parallel, one more for each
-split that waits. Where no warm leg is left, the split of the lane client
+split that waits. A leg that waited for 9 s or longer begins its
+congestion control anew at both ends as its split comes: BBR takes the
+round trip it measured for too old after 10 s, and would send only four
+packets at a time on the lane of the hello until it has a new one, for
+200 ms at least. Where no warm leg is left, the split of the lane client
 dials its own and uses it once the peer answered its hello (it is that
 leg's active end and joins the announcements as they come; data sent
 before that answer could reach the peer's kernel ahead of what tells it

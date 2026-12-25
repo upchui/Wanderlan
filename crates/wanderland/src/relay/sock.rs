@@ -49,6 +49,10 @@ pub const KEEPALIVE: Keepalive = (Duration::from_secs(30), Duration::from_secs(1
 /// probes). Every subflow of every warm leg sends it, from both ends: the
 /// largest part of what a tunnel with lanes sends without a transfer.
 pub const KEEPALIVE_REST: Keepalive = (Duration::from_secs(120), Duration::from_secs(10), 3);
+/// After how long a rest the congestion control of a leg begins anew
+/// ([`begin_rested`]): just before BBR takes the round trip it measured for
+/// too old (10 s, `bbr_min_rtt_win_sec`).
+pub const RESTED: Duration = Duration::from_secs(9);
 
 /// A new MPTCP socket of IPv4 (non-blocking, close on exec).
 #[allow(unsafe_code)]
@@ -82,12 +86,7 @@ pub fn probe_cc(cc: &str) -> io::Result<()> {
     }
     // SAFETY: `fd` was just opened and is owned by nobody else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    set_bytes(
-        fd.as_raw_fd(),
-        libc::IPPROTO_TCP,
-        libc::TCP_CONGESTION,
-        cc.as_bytes(),
-    )
+    set_cc(&fd, cc)
 }
 
 /// The options of a leg's socket, set before it connects or listens (an
@@ -99,8 +98,7 @@ pub fn probe_cc(cc: &str) -> io::Result<()> {
 pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     let cc = wanderlan_core::relay::leg_cc();
-    // (`TCP_CONGESTION` takes the name without its NUL.)
-    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
+    set_cc(&fd, cc)
         .map_err(|e| io::Error::new(e.kind(), format!("congestion control {cc}: {e}")))?;
     let (send, receive) = wanderlan_core::relay::leg_buffers();
     set_send_buffer(&fd, send)?;
@@ -115,10 +113,57 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
 /// connection (its windows stay; `reno` is in every kernel, for next to no
 /// time).
 pub fn begin_cc(fd: &impl AsRawFd) -> io::Result<()> {
-    let fd = fd.as_raw_fd();
-    let cc = wanderlan_core::relay::leg_cc();
-    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, b"reno")?;
-    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
+    set_cc(fd, "reno")?;
+    set_cc(fd, wanderlan_core::relay::leg_cc())
+}
+
+/// The congestion control of a socket (of a leg: of its first subflow).
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub fn cc(fd: &impl AsRawFd) -> io::Result<String> {
+    // (`TCP_CA_NAME_MAX`.)
+    let mut name = [0u8; 16];
+    let mut len = name.len() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes into `name`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    Ok(String::from_utf8_lossy(&name[..end]).into_owned())
+}
+
+/// The congestion control `cc` for a socket (a leg: for all its subflows).
+/// The one it has already goes on as it is. (The kernel takes the name
+/// without its NUL.)
+pub fn set_cc(fd: &impl AsRawFd, cc: &str) -> io::Result<()> {
+    set_bytes(
+        fd.as_raw_fd(),
+        libc::IPPROTO_TCP,
+        libc::TCP_CONGESTION,
+        cc.as_bytes(),
+    )
+}
+
+/// A leg that waited in a pool for `rest` is about to send: from [`RESTED`]
+/// on its congestion control begins anew ([`begin_cc`]); whether it did.
+/// (With a round trip older than 10 s BBR sends four packets at a time until
+/// it has another one, for 200 ms at least. The kernel spares a TCP
+/// connection that comes from a pause, but not a subflow of MPTCP that ever
+/// sent something: the one of the hello began every split with that.)
+pub fn begin_rested(fd: &impl AsRawFd, rest: Duration) -> io::Result<bool> {
+    if rest < RESTED {
+        return Ok(false);
+    }
+    begin_cc(fd).map(|()| true)
 }
 
 /// A buffer of a socket (`size` bytes as set; the kernel doubles it),
@@ -667,6 +712,80 @@ mod tests {
             keepalive(&client, ka).unwrap();
             assert_eq!(idle_time(&client), ka.0.as_secs());
         }
+    }
+
+    /// The gain BBR has for the window of the first subflow of `leg`, in
+    /// 256ths (`struct tcp_bbr_info`): one while it sends four packets at a
+    /// time for a new round trip, else two and more.
+    #[allow(unsafe_code)]
+    fn window_gain(leg: &TcpStream) -> u32 {
+        let mut info = [0u32; 5];
+        let mut len = size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into `info`.
+        let rc = unsafe {
+            libc::getsockopt(
+                leg.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CC_INFO,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        assert_eq!(len as usize, size_of_val(&info), "no BBR");
+        info[4]
+    }
+
+    /// A leg that rested for longer than BBR trusts a round trip sends as
+    /// much as it may from its first packet on, at either end. (Skipped where
+    /// the kernel has no MPTCP or no BBR.)
+    #[tokio::test]
+    async fn a_leg_that_rested_sends_at_once() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const BLOCK: usize = 64 << 10;
+        let (Ok(fd), Ok(())) = (mptcp_socket(), probe_cc("bbr")) else {
+            eprintln!("no MPTCP socket or no BBR: skipped");
+            return;
+        };
+        // (For the legs of the other tests here, too: the kernel has it.)
+        wanderlan_core::relay::set_leg_cc("bbr".into());
+        leg_options(&fd, false).unwrap();
+        let listener = tokio_socket(fd);
+        listener
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let listener = listener.listen(4).unwrap();
+        let SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut dialed = connect(at, false).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        // (The hello and its answer: the kernel spares an end that never
+        // sent anything.)
+        let mut hello = [0; 2];
+        dialed.write_all(b"hi").await.unwrap();
+        accepted.read_exact(&mut hello).await.unwrap();
+        accepted.write_all(b"ok").await.unwrap();
+        dialed.read_exact(&mut hello).await.unwrap();
+        let rest = Duration::from_millis(10_500);
+        tokio::time::sleep(rest).await;
+        let (mut gains, mut ends) = (Vec::new(), [accepted, dialed]);
+        for _ in 0..2 {
+            let [sends, reads] = &mut ends;
+            assert!(begin_rested(sends, rest).unwrap());
+            let (block, mut b) = (vec![0; BLOCK], vec![0; BLOCK]);
+            let mut lowest = u32::MAX;
+            let began = tokio::time::Instant::now();
+            while began.elapsed() < Duration::from_millis(100) {
+                let (sent, read) = tokio::join!(sends.write_all(&block), reads.read_exact(&mut b));
+                sent.and(read.map(drop)).unwrap();
+                lowest = lowest.min(window_gain(sends));
+            }
+            gains.push(lowest);
+            ends.reverse();
+        }
+        assert!(gains.iter().all(|gain| *gain >= 512), "{gains:?}");
     }
 
     /// What a leg holds is what the other end did not take yet: all that
