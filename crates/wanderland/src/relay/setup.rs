@@ -660,7 +660,7 @@ impl Setup {
 
 /// The signal endpoints for `n` subflows, in the order they are added: the
 /// last port first. The kernel puts one with a port before those it has
-/// (`mptcp_pm_nl_append_new_local_addr`, 6.6 to 7.3), and a leg announces them
+/// (`mptcp_pm_nl_append_new_local_addr`, 6.12 to 7.3), and a leg announces them
 /// one after the other from there, the next once the peer answered or after
 /// three resends. The guards drop the announcements a leg to a peer has no use
 /// for, so those have to come last: 12 of them before the ones of a leg with

@@ -127,15 +127,14 @@
 //!
 //! The programs are loaded with only the capabilities of the service
 //! (`CAP_BPF`, never `CAP_PERFMON`): no variable offsets on the stack or
-//! added to packet pointers, and on 6.6 before its later stable releases no
-//! narrow store and no write of a helper into an 8-byte slot of the stack
-//! that holds a spilled register: after a store of 8 bytes of a constant or
-//! bounded value, or a narrow one at its start, also across the blocks (see
-//! `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
-//! verifier also follows a jump the other way than a constant decides it
-//! (a speculative execution, without `CAP_PERFMON`): on every way through
-//! the program, nothing is read (a register, a byte of the stack) that the
-//! way did not write. No loops (unrolled), no tail calls; immediates are
+//! added to packet pointers, and on Linux 6.12.0 to 6.12.4 no narrow store
+//! and no write of a helper into an 8-byte slot of the stack that holds a
+//! spilled register: after a store of 8 bytes of a constant or bounded value,
+//! or a narrow one at its start, also across the blocks (see `st8` in
+//! [`super::frag`]). On every 6.12 (not on 6.18) the verifier also follows a
+//! jump the other way than a constant decides it (a speculative execution,
+//! without `CAP_PERFMON`): on every way through the program, nothing is read
+//! (a register, a byte of the stack) that the way did not write. No loops (unrolled), no tail calls; immediates are
 //! sign-extended to 64 bits, so none is negative where it stands for a
 //! value of 32 bits (those above 2^31 are compared by jumps of 32 bits,
 //! constants of 64 bits loaded with two instructions).
@@ -1599,9 +1598,9 @@ mod tests {
         });
         // The measuring of the pacer: alone, after the MSS (every tunnel,
         // both ways), after every other block of a tunnel (incoming: the
-        // routers of a breakout, learning the devices). Only on a tunnel:
-        // with the blocks of every interface at once (above) the verifier
-        // of 6.6 gives up on the program (more than 10^6 instructions).
+        // routers of a breakout, learning the devices). Only on a tunnel, as
+        // the daemon has it: not with the blocks of every interface at once
+        // (above).
         for direction in [Direction::Ingress, Direction::Egress] {
             out.push(HookSpec {
                 pacer: true,
@@ -2945,9 +2944,9 @@ mod tests {
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
-    /// without `CAP_PERFMON` on 6.6 before its later stable releases
-    /// (6.6.62): a narrow store, or a write of a helper (byte by byte, `bpf_skb_load_bytes`),
-    /// into an 8-byte slot that may hold a spilled register. A slot holds
+    /// without `CAP_PERFMON` on Linux 6.12.0 to 6.12.4: a narrow store, or a
+    /// write of a helper (byte by byte, `bpf_skb_load_bytes`), into an
+    /// 8-byte slot that may hold a spilled register. A slot holds
     /// one after a store of 8 bytes (a bounded value is spilled; counted
     /// for every store of 8 bytes here) or a narrow one at its start, until
     /// a helper writes it. On every run through the program, all its
@@ -3256,13 +3255,13 @@ mod tests {
 
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
-        // See `st8` in `frag`. The lane relay's block spills scalars only
-        // (its keys and values) into its own slots, and the relay loads on
-        // 6.12 and later only (its gates), whose verifier refuses a narrow
-        // write into a spilled pointer only: the blocks after it may write
-        // into those slots there (only there). The same holds for the
-        // legs' packets without the MPTCP option ([`headers`]), which
-        // spill scalars only and end where they wrote any.
+        // See `st8` in `frag`. Left out is the lane relay's block: it spills
+        // scalars only (its keys and values) into its own slots, and from
+        // 6.12.5 on the verifier refuses a narrow write into a spilled
+        // pointer only, so the blocks after it may write into those slots.
+        // The same holds for the legs' packets without the MPTCP option
+        // ([`headers`]), which spill scalars only and end where they wrote
+        // any. (6.12.0 to 6.12.4 may refuse these two.)
         let own = relay_hook::SPILLED;
         for (what, insns) in programs()
             .into_iter()

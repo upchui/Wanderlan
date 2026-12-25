@@ -41,7 +41,7 @@ impl Insn {
     }
 
     /// The most instructions the kernel makes of this one while it loads the
-    /// program (Linux 6.6 to 7.3): a field of the skb read or written as it
+    /// program (Linux 6.12 to 7.3): a field of the skb read or written as it
     /// lies in there (`convert_ctx_accesses`), a lookup of a map inlined, a
     /// division guarded, a sum that may be a pointer masked
     /// (`do_misc_fixups`), a barrier behind a store to the stack
@@ -724,8 +724,8 @@ pub enum Access {
     /// through the helper, as above); every write through the helpers, as
     /// above (a program that wrote the frame directly would get a prologue
     /// from the verifier that copies every cloned frame, a flood of the
-    /// bridge, a tap, before it runs). Linux 6.6 and later take it without
-    /// `CAP_PERFMON`, which the daemon never uses ([`super::caps`]).
+    /// bridge, a tap, before it runs). Every Linux from 6.12 on takes it
+    /// without `CAP_PERFMON`, which the daemon never uses ([`super::caps`]).
     Direct,
 }
 
@@ -1032,8 +1032,7 @@ pub(super) const SKB_SET_TSTAMP: i32 = 192;
 /// what counts seconds, once per frame.
 pub(super) const KTIME_GET_COARSE_NS: i32 = 160;
 /// The clock of [`SKB_SET_TSTAMP`] that the departure times of TCP and
-/// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`;
-/// `BPF_SKB_TSTAMP_DELIVERY_MONO` in the headers up to 6.10).
+/// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`).
 pub(super) const BPF_SKB_CLOCK_MONOTONIC: i32 = 1;
 // Return values.
 /// The frame passes, and no filter after this one sees it (the programs of

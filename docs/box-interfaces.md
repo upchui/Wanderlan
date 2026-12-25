@@ -317,10 +317,10 @@ the box interface for some seconds; the address and the MAC address stay the
 same.
 
 An interface goes down first, then its filter goes, then the interface
-itself. Leave that to wanderlan where the box runs Linux 6.6.62 (Raspberry
-Pi OS had it): this kernel panics where an interface is deleted that still
-has a filter, as `ip link del wlh<VLAN>` does. A newer kernel of the box has
-the fault no more (6.6.74, 6.12 and 6.18 were checked).
+itself. Leave that to wanderlan where the box runs one of the first releases
+of Linux 6.12 (6.12.0 to 6.12.5): they panic where an interface is deleted
+that still has a filter, as `ip link del wlh<VLAN>` does. Debian 13,
+Raspberry Pi OS and Proxmox VE 9 have newer ones.
 
 Names that begin with `wlh` and a number belong to wanderlan; an interface
 of that name made by somebody else is left alone, and the box interface says

@@ -55,7 +55,7 @@ pub const LANES_OLD: u8 = 4;
 ///
 /// The same program carries what else the tunnels do on their way out (the
 /// compression, the short headers, the bundling, the send limits). With all
-/// of it Linux 6.6 and 6.12 take 67 tunnels with 16 lanes, 102 with 8, 118
+/// of it Linux 6.12 takes 67 tunnels with 16 lanes, 102 with 8, 118
 /// with 4 and 126 with 2, Linux 6.18 and 7.3 more than the numbers here. With
 /// more than four lanes there is room for all of it; with four and less the
 /// daemon leaves out the rest, one after the other, until the kernel takes the

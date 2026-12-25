@@ -1,10 +1,10 @@
 //! The lane relay's interception at layer 2 ([`crate::relay`]; IPv4 and
-//! IPv6, x86_64 and aarch64 kernels from 6.12 on): a device's TCP
-//! connection through a tunnel with lanes ends in the relay's network
-//! namespace on its box, and the relay's replies go back to the device as
-//! if they came out of the tunnel. Four blocks, each with a way for IPv4
-//! and one for IPv6 (its own maps, [`DIV6_MAP`], [`INJ6_MAP`],
-//! [`READY6_MAP`]: those of IPv4 stay as they were):
+//! IPv6, on x86_64 and aarch64): a device's TCP connection through a
+//! tunnel with lanes ends in the relay's network namespace on its box, and
+//! the relay's replies go back to the device as if they came out of the
+//! tunnel. Four blocks, each with a way for IPv4 and one for IPv6 (its own
+//! maps, [`DIV6_MAP`], [`INJ6_MAP`], [`READY6_MAP`]: those of IPv4 stay as
+//! they were):
 //!
 //! * **B1** ([`emit_divert`]), the first of a tunnel's outgoing program
 //!   ([`super::hookgen::assemble`]): a frame of a flow the relay has

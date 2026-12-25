@@ -78,8 +78,8 @@
 //! way out shrinks the packet first, so that a helper that fails there
 //! leaves it as it was (it then leaves uncompressed); one that fails after
 //! it drops the packet and counts it ([`Count::CompressFailed`]). The stack
-//! is written in an order that the verifier of every 6.6 takes (see
-//! [`super::hookgen`]): no narrow store at the start of an 8-byte slot
+//! is written in an order that the verifier of every 6.12 takes, that of
+//! 6.12.0 to 6.12.4 too (see [`super::hookgen`]): no narrow store at the start of an 8-byte slot
 //! before another one into that slot.
 
 use super::bpf::*;
