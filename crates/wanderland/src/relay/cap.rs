@@ -1095,7 +1095,7 @@ struct Peer {
     /// ([`Caps::share_again`]; none: nobody looks).
     look: Option<Instant>,
     /// Those of them that had nothing to send have the least
-    /// ([`Self::idles`]).
+    /// ([`Self::idle`]).
     apart: bool,
     /// The round trips of the probes since the last tick (µs), and when one
     /// was answered last.
@@ -1402,26 +1402,15 @@ fn waited(counts: &Counts) -> bool {
 }
 
 impl Peer {
-    /// Of the legs that began since the last tick those that share the
-    /// window.
+    /// How many of the legs that began since the last tick share the window.
     fn sharing(&self) -> usize {
-        self.fresh.iter().filter(|c| !self.idles(c)).count()
+        self.fresh.len() - self.idle().count()
     }
 
-    /// Whether the leg of `counts` is one that began since the last tick
-    /// and leaves the window to those of them that have something to send.
-    fn idles(&self, counts: &Arc<Counts>) -> bool {
-        self.apart && !waited(counts) && self.fresh.iter().any(|c| Arc::ptr_eq(c, counts))
-    }
-
-    /// The cap of the leg of `counts` where `legs` share the window.
-    fn cap_of(&self, counts: &Arc<Counts>, legs: usize, queue_ms: u32, max: u32) -> Option<u32> {
-        let cap = self.cap(legs, queue_ms, max)?;
-        Some(if self.idles(counts) {
-            cap.min(relay::LEG_CAP_MIN)
-        } else {
-            cap
-        })
+    /// Those of them that had nothing to send and leave it to the others
+    /// ([`Caps::share_again`]).
+    fn idle(&self) -> impl Iterator<Item = &Arc<Counts>> {
+        self.fresh.iter().filter(|c| self.apart && !waited(c))
     }
 
     /// What `legs` legs have on the way per byte of send buffer set.
@@ -3264,13 +3253,22 @@ impl Caps {
     /// The caps of `legs` into their counts (`busy`: those that are, at a
     /// tick).
     fn put(&self, legs: &[Leg], busy: Option<&BTreeSet<u64>>) {
+        // (Once for all: a burst of connections must not cost its square.)
+        let idle = |p: &Peer| p.idle().map(Arc::as_ptr).collect::<BTreeSet<_>>();
+        let idle: BTreeMap<_, _> = self.peers.iter().map(|(to, p)| (to, idle(p))).collect();
         for (id, peer, counts) in legs {
             let busy = busy.is_none_or(|b| b.contains(id));
             let queue_ms = self.queue(*peer).0;
             let cap = self.peers.get(peer).filter(|_| queue_ms > 0).and_then(|p| {
-                let n = p.busy.max(p.sharing());
+                let idle = &idle[peer];
+                let n = p.busy.max(p.fresh.len() - idle.len());
                 let n = if busy { n.max(1) } else { n + 1 };
-                p.cap_of(counts, n, queue_ms, self.max)
+                let cap = p.cap(n, queue_ms, self.max)?;
+                Some(if idle.contains(&Arc::as_ptr(counts)) {
+                    cap.min(relay::LEG_CAP_MIN)
+                } else {
+                    cap
+                })
             });
             if let Some(p) = self.peers.get(peer) {
                 counts.anew.store(p.anew, Ordering::Relaxed);
@@ -3609,13 +3607,11 @@ impl Caps {
         };
         p.apart = now >= from && p.fresh.iter().any(|c| waited(c));
         if p.apart {
-            let n = p.busy + p.sharing();
+            let cap = p.cap(p.busy + p.sharing(), queue_ms, self.max);
+            let (each, grown) = (least(cap, bound), p.grown());
+            let little = least(cap.map(|c| c.min(relay::LEG_CAP_MIN)), bound);
             for c in &p.fresh {
-                give(
-                    c,
-                    least(p.cap_of(c, n, queue_ms, self.max), bound),
-                    p.grown(),
-                );
+                give(c, if waited(c) { each } else { little }, grown);
             }
         }
         true
@@ -3764,6 +3760,33 @@ mod tests {
         assert!(!caps.share_again(PEER, now + S));
         assert!(!caps.start(PEER, &legs[0].2));
         assert!(caps.start(PEER, &legs[1].2), "looked at again");
+    }
+
+    /// A burst of connections: a look at their shares costs their number, not
+    /// its square (it holds the lock every new connection needs). Measured by
+    /// what their starts took.
+    #[test]
+    fn a_look_at_many_new_legs_is_cheap() {
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        let now = Instant::now();
+        caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+        let legs: Vec<Leg> = (0..4000).map(leg).collect();
+        let began = Instant::now();
+        for l in &legs {
+            caps.start(PEER, &l.2);
+        }
+        let starts = began.elapsed();
+        backlog(&legs[0], 60, 200_000);
+        let began = Instant::now();
+        for _ in 0..50 {
+            assert!(caps.share_again(PEER, began + S));
+        }
+        for _ in 0..5 {
+            caps.put(&legs, None);
+        }
+        let looks = began.elapsed();
+        assert!(cap(&legs[0]) > cap(&legs[1]));
+        assert!(looks < starts, "{looks:?} for the looks, {starts:?} before");
     }
 
     /// A limit without a rate yet: the legs together hold what one may; on
