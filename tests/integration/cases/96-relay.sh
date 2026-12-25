@@ -1099,13 +1099,19 @@ dev96() { # dev96 <box> <address>: the interface it reaches the address by
 # (The subflows' own path MTU, as ss shows it, changes only when they next
 # send: their packets on the path tell it.)
 relay_fit96() {
-  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus before after dev sizes up down me
+  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus late before after dev sizes up down me
   for s in natc1:site2 site2:natc1; do
     wait_eq 60 "path $pmtu: ${s%%:*}: the legs' packets go without the MPTCP option" true \
       relay_st96 "${s%%:*}" "${s#*:}" '.short'
   done
   for s in natc1 site2; do
-    read -r n none ts mtus <<<"$(relay_subflows96 "$s")"
+    # (A leg may be younger than a second here: the one that filled the pool
+    # again. Where its kernel dropped the announcement of an address, that
+    # lane joins a second late.)
+    late=$((SECONDS + 5))
+    while read -r n none ts mtus <<<"$(relay_subflows96 "$s")"; [ "${n:-0}" -lt 8 ] && [ "$SECONDS" -lt "$late" ]; do
+      sleep 0.25
+    done
     info "path $pmtu: $s: its legs' subflows: $n, $none without timestamps (MSS = path MTU - 40), $ts with them (- 52), path MTU $mtus"
     check "path $pmtu: $s: its legs' $n subflows run without TCP timestamps" \
       test "${n:-0}" -ge 8 -a "${none:-0}" = "${n:-0}" -a "${ts:-1}" = 0
