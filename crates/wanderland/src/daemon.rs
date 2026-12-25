@@ -472,6 +472,15 @@ impl Shake {
             tries: 1,
         }
     }
+
+    /// One that waits since `at` for the first handshake of all: a session
+    /// its peer already has in the device counts, and stays.
+    fn first(at: Instant) -> Self {
+        Self {
+            after: std::time::SystemTime::UNIX_EPOCH,
+            ..Self::since(at)
+        }
+    }
 }
 
 /// A lane to a peer (0: the device of the network), the name of its device
@@ -511,6 +520,21 @@ fn peers_added(changes: &[Change], device: &str) -> Vec<(SiteId, u8)> {
         })
         .flatten()
         .filter_map(|(name, p)| Some((p.peer, lane(name)?)))
+        .collect()
+}
+
+/// The peers the changes of a reconcile set in the device `device` of the
+/// network: those that changed there, and as long as the network has no
+/// lanes (after a start they come after the tunnels) also the new ones.
+fn peers_set(changes: &[Change], device: &str) -> Vec<SiteId> {
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::SetWgPeers { name, upsert, .. } if name == device => Some(upsert),
+            _ => None,
+        })
+        .flatten()
+        .map(|p| p.peer)
         .collect()
 }
 
@@ -5446,6 +5470,11 @@ impl Controller {
         for key in peers_added(&changes, &device) {
             self.shakes.insert(key, Shake::since(put_at));
         }
+        for peer in peers_set(&changes, &device) {
+            self.shakes
+                .entry((peer, 0))
+                .or_insert_with(|| Shake::first(put_at));
+        }
         for change in &changes {
             if let Change::SetWgPeers { name, upsert, .. } = change {
                 for ((peer, lane), s) in &mut self.shakes {
@@ -7600,6 +7629,47 @@ mod tests {
         assert_eq!(shake_next(Some(None), set, SHAKE_FOR), ShakeNext::Done);
         assert_eq!(
             shake_next(Some(Some(after)), set, SHAKE_FOR),
+            ShakeNext::Shook
+        );
+    }
+
+    /// A network without lanes so far (after a start they come after the
+    /// tunnels) sets a new peer with those that changed: it waits for its
+    /// first handshake all the same, so that it is set anew where the peer
+    /// started at the same moment and did not know this site yet. A session
+    /// that is there already stays.
+    #[test]
+    fn a_new_peer_of_a_network_without_lanes_waits_for_its_handshake() {
+        use std::time::SystemTime;
+        use wanderlan_core::desired::WgPeerSpec;
+        let peer = SiteId::from_bytes([7; 32]);
+        let spec = WgPeerSpec {
+            tunnel: "vxx".into(),
+            peer,
+            peer_name: "hq".into(),
+            set: wanderlan_core::sys::WgPeerSet {
+                public_key: [3; 32],
+                psk: WgSecret::from_bytes([4; 32]),
+                endpoint: Some(SocketAddr::from(([192, 0, 2, 1], 51823))),
+                keepalive: 25,
+                inner: std::net::Ipv4Addr::new(198, 51, 100, 1),
+                range: None,
+            },
+        };
+        let set = |name: &str| Change::SetWgPeers {
+            name: name.into(),
+            upsert: vec![spec.clone()],
+            remove: Vec::new(),
+        };
+        assert_eq!(peers_set(&[set("wlgx1"), set("wlgx")], "wlgx"), [peer]);
+        assert!(peers_set(&[set("wlgx1")], "wlgx").is_empty());
+
+        let wait = Shake::first(Instant::now());
+        let soon = Duration::from_millis(300);
+        assert_eq!(shake_next(Some(None), wait.after, soon), ShakeNext::Waits);
+        let before = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(
+            shake_next(Some(Some(before)), wait.after, soon),
             ShakeNext::Shook
         );
     }
