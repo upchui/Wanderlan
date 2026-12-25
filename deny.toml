@@ -15,10 +15,8 @@ targets = [
 [advisories]
 # A yanked version is a reason to look, like an advisory.
 yanked = "deny"
-# Every advisory ignored says why.
-ignore = [
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, with no known vulnerability and no version to update to; it parses and formats the durations of the configuration" },
-]
+# An advisory ignored gets its entry here with the reason: { id, reason }.
+ignore = []
 
 [licenses]
 # The licenses of the crates (cargo deny list), all permissive.

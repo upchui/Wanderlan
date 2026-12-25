@@ -19,6 +19,7 @@ use super::{
     address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
+use crate::times;
 use crate::topology::{self, TunnelKind};
 
 /// A setting of this site.
@@ -253,7 +254,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         if default {
             return Ok(None);
         }
-        humantime::parse_duration(text)
+        times::parse_duration(text)
             .map(Some)
             .map_err(|_| format!("\"{text}\" is not a duration like 60s or 5m"))
     };
@@ -376,8 +377,7 @@ pub fn apply(
     value: Value,
 ) -> Result<String, String> {
     let shown = |text: Option<String>| text.unwrap_or_else(|| "the network's default".into());
-    let duration =
-        |d: Option<Duration>| shown(d.map(|d| humantime::format_duration(d).to_string()));
+    let duration = |d: Option<Duration>| shown(d.map(|d| times::format_duration(d).to_string()));
     let number = |n: Option<u16>| shown(n.map(|n| n.to_string()));
     Ok(match value {
         Value::CommitTimeout(d) => {
@@ -1372,7 +1372,7 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
     let marked = |label: &str, is_default: bool| {
         format!("{label}{}", if is_default { "  (default)" } else { "" })
     };
-    let duration = |d: Duration| humantime::format_duration(d).to_string();
+    let duration = |d: Duration| times::format_duration(d).to_string();
     match setting {
         Setting::CommitTimeout => format!(
             "{}{}",

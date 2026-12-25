@@ -32,6 +32,7 @@ pub mod signed;
 pub mod sync;
 pub mod sys;
 pub mod text;
+pub mod times;
 pub mod topology;
 pub mod upnp;
 pub mod view;

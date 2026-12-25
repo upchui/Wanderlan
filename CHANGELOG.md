@@ -38,6 +38,13 @@ All notable changes to wanderlan are documented in this file.
   documentation. Nothing changes on 6.12 and later: the BPF programs loaded
   there are byte for byte those of 1.5.3.
 
+### Crates
+
+- `humantime`, which is no longer maintained (RUSTSEC-2026-0542), is gone:
+  wanderlan reads and writes durations (`90s`, `1h 30m`) and points in time
+  itself. What was read before is read the same and written the same; only the
+  reason why something is no duration has other words.
+
 ## [1.5.3] - 2026-12-25
 
 A restart, an update or a crash of wanderlan no longer ends the connections of

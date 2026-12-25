@@ -21,6 +21,7 @@ use super::model::{
 };
 use super::strict::{BreakoutKeep, OwnPace};
 use crate::identity::SiteId;
+use crate::times;
 
 const NETWORK_HEADER: &str = "\
 # wanderlan network configuration, shared by all sites.
@@ -54,7 +55,7 @@ fn quote(s: &str) -> String {
 }
 
 fn duration(d: Duration) -> String {
-    quote(&humantime::format_duration(d).to_string())
+    quote(&times::format_duration(d).to_string())
 }
 
 /// The site that holds what is said of the tunnel between the two sites

@@ -8,6 +8,7 @@ use wanderlan_core::api::{
     self, MacEntry, PortState, Request, Status, VlanPortTraffic, VlanTraffic, VlanTrafficParams,
 };
 use wanderlan_core::config;
+use wanderlan_core::times;
 
 use super::breakout::print_breakouts;
 use crate::cli::{connect, role_text, wl};
@@ -672,7 +673,7 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             Level::Critical,
             format!(
                 "the daemon did not answer within {}",
-                humantime::format_duration(timeout)
+                times::format_duration(timeout)
             ),
             Vec::new(),
         ),

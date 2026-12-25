@@ -4,6 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::times;
 
 #[cfg(test)]
 thread_local! {
@@ -94,7 +95,7 @@ pub fn bytes(n: u64) -> String {
 
 /// A duration as written in the configuration (`5m`, `90s`).
 pub fn duration(d: Duration) -> String {
-    humantime::format_duration(d).to_string()
+    times::format_duration(d).to_string()
 }
 
 /// First 12 characters of a fingerprint.
@@ -105,8 +106,7 @@ pub fn short_fingerprint(fingerprint: &str) -> &str {
 /// Date (`2026-11-24`) and time of day (`10:00:01`) of a Unix time in
 /// milliseconds, in UTC.
 pub fn clock(time_ms: u64) -> (String, String) {
-    let stamp =
-        humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(time_ms)).to_string();
+    let stamp = times::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(time_ms));
     let date = stamp.get(..10).unwrap_or_default().to_string();
     let time = stamp.get(11..19).unwrap_or_default().to_string();
     (date, time)

@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 use wanderlan_core::api::{self, Done, Invitation, InviteParams, Request};
 use wanderlan_core::config;
+use wanderlan_core::times;
 
 use crate::cli::args::{InviteAction, RuleArgs};
 use crate::cli::{connect, wl};
@@ -57,7 +58,7 @@ pub(crate) async fn invite(
                 println!("No open invitations.");
             }
             for inv in &list {
-                let created = humantime::format_rfc3339_seconds(
+                let created = times::format_rfc3339_seconds(
                     std::time::UNIX_EPOCH + Duration::from_secs(inv.created_secs),
                 );
                 let state = if inv.in_use {

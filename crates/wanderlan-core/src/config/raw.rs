@@ -44,6 +44,7 @@ use super::model::{
 use super::strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
+use crate::times;
 
 mod box_interfaces;
 mod nesting;
@@ -519,7 +520,7 @@ impl Lowering {
     }
 
     fn duration(&mut self, path: &FieldPath, text: &str) -> Option<Duration> {
-        match humantime::parse_duration(text) {
+        match times::parse_duration(text) {
             Ok(d) => Some(d),
             Err(e) => {
                 self.error(

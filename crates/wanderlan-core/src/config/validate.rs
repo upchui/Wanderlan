@@ -8,6 +8,7 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath};
 use super::model::{Local, LocalVid, MAX_SITE_NAME_LEN, Network, Site};
 use super::vlan::NATIVE_VID;
 use crate::identity::SiteId;
+use crate::times;
 use crate::topology::{TUNNEL_PREFIX, Uplinks};
 
 mod box_interfaces;
@@ -199,8 +200,8 @@ impl Validator {
                 FieldPath::network("mtu_probe_interval"),
                 format!(
                     "network.mtu_probe_interval must be between {} and {}",
-                    humantime::format_duration(PROBE_INTERVAL_MIN),
-                    humantime::format_duration(PROBE_INTERVAL_MAX)
+                    times::format_duration(PROBE_INTERVAL_MIN),
+                    times::format_duration(PROBE_INTERVAL_MAX)
                 ),
             );
         }
@@ -210,8 +211,8 @@ impl Validator {
                 FieldPath::network("commit_timeout"),
                 format!(
                     "network.commit_timeout must be between {} and {}",
-                    humantime::format_duration(min),
-                    humantime::format_duration(max)
+                    times::format_duration(min),
+                    times::format_duration(max)
                 ),
             );
         }
@@ -1055,8 +1056,8 @@ impl Validator {
                 "mtu_probe_interval",
                 format!(
                     "mtu_probe_interval must be between {} and {}",
-                    humantime::format_duration(PROBE_INTERVAL_MIN),
-                    humantime::format_duration(PROBE_INTERVAL_MAX)
+                    times::format_duration(PROBE_INTERVAL_MIN),
+                    times::format_duration(PROBE_INTERVAL_MAX)
                 ),
             );
         }
@@ -1068,8 +1069,8 @@ impl Validator {
                 "commit_timeout",
                 format!(
                     "commit_timeout must be between {} and {}",
-                    humantime::format_duration(min),
-                    humantime::format_duration(max)
+                    times::format_duration(min),
+                    times::format_duration(max)
                 ),
             );
         }

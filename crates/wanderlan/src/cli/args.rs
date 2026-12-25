@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
 use wanderlan_core::config::{BreakoutCheck, CheckGateway, VlanSet};
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::times;
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -66,7 +67,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// How long to wait for the daemon's answer.
-        #[arg(long, default_value = "10s", value_parser = humantime::parse_duration)]
+        #[arg(long, default_value = "10s", value_parser = times::parse_duration)]
         timeout: Duration,
     },
     /// Check a network.toml (and optionally a local.toml) for errors.
@@ -700,7 +701,7 @@ pub struct ChangeArgs {
     #[arg(long, conflicts_with = "timeout")]
     pub dry_run: bool,
     /// Time to confirm, e.g. 60s (default: the commit timeout).
-    #[arg(long, value_parser = humantime::parse_duration, conflicts_with = "confirm")]
+    #[arg(long, value_parser = times::parse_duration, conflicts_with = "confirm")]
     pub timeout: Option<Duration>,
     /// The identity a user confirms for a site with the change (`wanderlan
     /// online <site> --identity <key>`): no flag of its own.
@@ -1155,7 +1156,7 @@ pub fn parse_validity(text: &str) -> Result<u64, String> {
     if text.trim() == "never" {
         return Ok(0);
     }
-    let d = humantime::parse_duration(text.trim())
+    let d = times::parse_duration(text.trim())
         .map_err(|e| format!("\"{text}\" is not a duration like 2h or 7d, nor \"never\": {e}"))?;
     if d < Duration::from_secs(60) {
         return Err(format!("\"{text}\" is shorter than a minute"));

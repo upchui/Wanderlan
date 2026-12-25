@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::model::STORM_MAX;
 use crate::loopguard::STORM_RATE;
+use crate::times;
 
 /// From how many broadcast and multicast frames a second that come in
 /// through a port of a loop the loop guard shuts it down (`loop_guard`).
@@ -109,7 +110,7 @@ impl LoopReturn {
         match self {
             Self::Auto => "auto (1m, then twice as long each time, up to 1h)".into(),
             Self::Never => "never (only by hand)".into(),
-            Self::After(d) => format!("after {}", humantime::format_duration(d)),
+            Self::After(d) => format!("after {}", times::format_duration(d)),
         }
     }
 }
@@ -122,7 +123,7 @@ impl fmt::Display for LoopReturn {
             Self::Never => f.write_str("never"),
             // (In one word, as every other value.)
             Self::After(d) => {
-                let text = humantime::format_duration(*d).to_string();
+                let text = times::format_duration(*d).to_string();
                 f.write_str(&text.replace(' ', ""))
             }
         }
@@ -140,7 +141,7 @@ impl FromStr for LoopReturn {
             "never" => return Ok(Self::Never),
             _ => {}
         }
-        let time = humantime::parse_duration(text)
+        let time = times::parse_duration(text)
             .ok()
             .filter(|d| (RETURN_MIN..=RETURN_MAX).contains(d) && d.subsec_nanos() == 0);
         time.map(Self::After).ok_or_else(|| {

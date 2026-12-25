@@ -17,6 +17,7 @@ use std::time::Duration;
 use super::Local;
 use crate::identity::SiteId;
 use crate::lanes::{LANES_LOW, LANES_MAX};
+use crate::times;
 
 /// A setting of `lanes = auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -173,7 +174,7 @@ impl fmt::Display for LaneRetest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Auto => f.write_str("auto"),
-            Self::Every(every) => write!(f, "{}", humantime::format_duration(*every)),
+            Self::Every(every) => write!(f, "{}", times::format_duration(*every)),
             Self::Never => f.write_str("never"),
         }
     }
@@ -189,12 +190,12 @@ impl FromStr for LaneRetest {
             "never" => return Ok(Self::Never),
             _ => {}
         }
-        match humantime::parse_duration(text) {
+        match times::parse_duration(text) {
             Ok(every) if (Self::MIN..=Self::MAX).contains(&every) => Ok(Self::Every(every)),
             Ok(_) => Err(format!(
                 "\"{text}\": a test comes again after {} to {} (or \"auto\", or \"never\")",
-                humantime::format_duration(Self::MIN),
-                humantime::format_duration(Self::MAX)
+                times::format_duration(Self::MIN),
+                times::format_duration(Self::MAX)
             )),
             Err(_) => Err(format!(
                 "\"{text}\" is no time between two tests: a duration like \"30m\", \"auto\" (30 minutes to 8 hours) or \"never\" (the first result stays)"
@@ -470,10 +471,9 @@ impl LaneAuto {
                     "auto tests again after 30 minutes, then twice as long each time, up to 8 hours"
                         .into()
                 }
-                LaneRetest::Every(every) => format!(
-                    "auto tests again every {}",
-                    humantime::format_duration(every)
-                ),
+                LaneRetest::Every(every) => {
+                    format!("auto tests again every {}", times::format_duration(every))
+                }
                 LaneRetest::Never => {
                     "auto tests once, and the result stays until the line is another one".into()
                 }
