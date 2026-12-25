@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use serde::Deserialize;
-use serde_spanned::Spanned;
+use toml::Spanned;
 
 use super::{FieldPath, Lowering, Ordered};
 use crate::config::box_interface::{self, BoxInterface, BoxInterfaces};

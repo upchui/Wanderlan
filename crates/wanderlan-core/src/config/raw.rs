@@ -27,7 +27,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_spanned::Spanned;
+use toml::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};

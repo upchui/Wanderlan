@@ -23,7 +23,6 @@ netlink-packet-generic.workspace = true
 netlink-packet-wireguard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_spanned.workspace = true
 rtnetlink.workspace = true
 sha2.workspace = true
 similar.workspace = true
