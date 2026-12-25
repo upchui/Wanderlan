@@ -69,8 +69,8 @@
 # says why, nothing of it is there, the tunnel has one lane, the box with
 # the relay does not relay to it, and TCP passes both ways unsplit, in
 # VXLAN, not compressed; no packet failed to decode. (natc1
-# leaves site2 again at the end. Skipped below the relay's
-# kernel gates: x86_64 or aarch64, 6.12 or later, MPTCP on.)
+# leaves site2 again at the end. Skipped below the relay's gates: x86_64 or
+# aarch64, MPTCP on.)
 # Starts from: five sites
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
@@ -327,10 +327,9 @@ comp_pass96() {
 begin "Lane relay: one MPTCP connection per leg, one subflow per lane"
 
 # (The containers share the host's kernel.)
-if ! x site2 'v=$(uname -r); maj=${v%%.*}; min=${v#*.}; min=${min%%[!0-9]*}
-  case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac && { [ "$maj" -gt 6 ] || { [ "$maj" = 6 ] && [ "${min:-0}" -ge 12 ]; }; } &&
+if ! x site2 'case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac &&
   [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ]'; then
-  info "this kernel ($(x site2 'uname -rm')) is below the lane relay's gates (x86_64 or aarch64, 6.12, MPTCP on): it is not checked"
+  info "this kernel ($(x site2 'uname -rm')) is below the lane relay's gates (x86_64 or aarch64, MPTCP on): it is not checked"
   return 0
 fi
 limits_natc1=$(x natc1 "ip mptcp limits show")

@@ -117,8 +117,7 @@ ProtectSystem=strict
 # CAP_NET_ADMIN). The lane relay's MPTCP resend time of announcements
 # (add_addr_timeout) and the time MPTCP stays off after a blackhole
 # (blackhole_timeout, 0 while it runs), the values before back on stop;
-# "-": a kernel without MPTCP has neither, one before 6.12 no
-# blackhole_timeout. The limits of the IPv4 reassembly (ipfrag_time,
+# "-": a kernel without MPTCP has neither. The limits of the IPv4 reassembly (ipfrag_time,
 # ipfrag_high_thresh, ipfrag_max_dist) for the tunnel packets the encrypted
 # peers split between the boxes, only widened, the values before back on stop.
 # The ports of wanderlan in ip_local_reserved_ports, so that no other

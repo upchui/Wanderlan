@@ -384,9 +384,6 @@ pub const BBR: &str = "BBR for the TCP of the box";
 /// log and at every encrypted tunnel, so it does not warn of it.
 pub const LANE_RELAY: &str = "Lane relay";
 
-/// The kernel from which on the daemon runs the lane relay (major, minor).
-pub const LANE_RELAY_KERNEL: (u32, u32) = (6, 12);
-
 /// Kernel options without a module of their own that wanderlan needs (the
 /// last three for the lane relay).
 const OPTIONS: &[&str] = &[
@@ -637,12 +634,11 @@ const RELAY_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
 
 /// The lane relay on the kernel under `root` for a daemon built for `arch`
 /// ([`LANE_RELAY`]). Its gates: x86_64 or aarch64 (the architectures
-/// wanderlan is built for and its programs were checked on),
-/// [`LANE_RELAY_KERNEL`] or later,
-/// MPTCP on (`net.mptcp.enabled`) with the kernel's path manager (not the
-/// userspace one of `mptcpd`), network namespaces, veth and nftables (and,
-/// at the start of the daemon, `CAP_SYS_ADMIN` for its namespace, which
-/// the unit grants and no file shows). Where it runs, it does without:
+/// wanderlan is built for and its programs were checked on), MPTCP on
+/// (`net.mptcp.enabled`) with the kernel's path manager (not the userspace
+/// one of `mptcpd`), network namespaces, veth and nftables (and, at the
+/// start of the daemon, `CAP_SYS_ADMIN` for its namespace, which the unit
+/// grants and no file shows). Where it runs, it does without:
 /// `inet_diag` and `tcp_diag` (the subflows per lane in the status, the
 /// closed sockets at the lane ports cleared after a restart, which
 /// needs `CONFIG_INET_DIAG_DESTROY` too), `mptcp_diag` (`ss -M`),
@@ -659,14 +655,6 @@ fn lane_relay(report: &Report, root: &Path, arch: &str) -> Function {
     let mut without: Vec<String> = Vec::new();
     if !RELAY_ARCHES.contains(&arch) {
         lacks.push(format!("{arch}: it runs on x86_64 and aarch64 only"));
-    }
-    let (major, minor) = LANE_RELAY_KERNEL;
-    match version_of(&report.release) {
-        Some(v) if v >= LANE_RELAY_KERNEL => {}
-        Some((a, b)) => lacks.push(format!(
-            "the kernel is {a}.{b}, it needs {major}.{minor} or later"
-        )),
-        None => unknown.push(format!("a kernel of {major}.{minor} or later")),
     }
     if option_off(report, "MPTCP") {
         lacks.push("MPTCP (CONFIG_MPTCP)".into());
@@ -1418,8 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lane_relay_needs_x86_64_or_aarch64_a_kernel_of_6_12_and_mptcp_with_the_kernels_path_manager()
-     {
+    fn the_lane_relay_needs_x86_64_or_aarch64_and_mptcp_with_the_kernels_path_manager() {
         let release = "6.12.57+deb13-amd64";
         let t = Tree::new("relay", release);
         t.write("proc/sys/net/mptcp/enabled", "1\n");
@@ -1463,20 +1450,20 @@ mod tests {
         let f = relay(&t, "x86_64");
         assert_eq!(f.verdict, Verdict::Fallback, "{}", f.text);
         assert!(f.text.contains("drops a join"), "{}", f.text);
-        // A kernel before 6.12, and one whose configuration has no MPTCP.
-        let old = Tree::new("relay-old", "6.6.51");
-        old.write("proc/sys/net/mptcp/enabled", "1\n");
-        old.write("boot/config-6.6.51", "CONFIG_MPTCP=y\n");
-        let f = relay(&old, "x86_64");
+        // A kernel without MPTCP, and one whose configuration says so.
+        let without = Tree::new("relay-without", "6.12.0-custom");
+        let f = relay(&without, "x86_64");
         assert_eq!(f.verdict, Verdict::Missing);
         assert!(
             f.text
-                .starts_with("the kernel is 6.6, it needs 6.12 or later"),
+                .starts_with("MPTCP (CONFIG_MPTCP; no net.mptcp.enabled)"),
             "{}",
             f.text
         );
-        old.write("boot/config-6.6.51", "# CONFIG_MPTCP is not set\n");
-        assert!(relay(&old, "x86_64").text.contains("MPTCP (CONFIG_MPTCP)"));
+        without.write("boot/config-6.12.0-custom", "# CONFIG_MPTCP is not set\n");
+        let f = relay(&without, "x86_64");
+        assert_eq!(f.verdict, Verdict::Missing);
+        assert!(f.text.starts_with("MPTCP (CONFIG_MPTCP):"), "{}", f.text);
     }
 
     #[test]
