@@ -1009,8 +1009,24 @@ gone() {
   done <<<"$2"
 }
 # listed <host> <wl-state --bpf>: the kernel lists all those programs as
-# wanderlan's (wl_…), so the checks of the kernel see them.
+# wanderlan's (wl_…), so the checks of the kernel see them. Something may be
+# made anew between the two looks (a tunnel in its other mode), with other
+# ids: where one is not listed, what the host uses is read once more and
+# compared again. It must be as many programs as before then: one that is
+# gone for good is in no second look.
 listed() {
+  local before now
+  listed_now "$1" "$2" && return 0
+  before=$(grep -c '^prog' <<<"$2")
+  now=$(settled "$1" --bpf)
+  if [ "$(grep -c '^prog' <<<"$now")" -lt "$before" ]; then
+    echo "$before programs before, $(grep -c '^prog' <<<"$now") now"
+    return 1
+  fi
+  listed_now "$1" "$now"
+}
+# listed_now <host> <wl-state --bpf>: one look for listed.
+listed_now() {
   local kernel kind id
   kernel=$(x "$1" "wl-state --kernel")
   while read -r kind id; do
