@@ -17,7 +17,9 @@
 //! what is on the way.
 //!
 //! So the relay keeps per peer a **window**: the send buffers of its busy
-//! legs together (as set; the kernel doubles it), in equal shares. It is
+//! legs together (as set; the kernel doubles it), in equal shares (of those
+//! that began since the last tick the ones that have something to send:
+//! [`Caps::share_again`]). It is
 //! steered by a round trip, not computed from a rate: bytes on the way are
 //! rate × round trip, so on a path whose queue never runs empty the round
 //! trip follows the window, whatever the path's rate is now, and the window
@@ -1085,6 +1087,9 @@ struct Peer {
     open: [usize; 3],
     /// The counts of its splits that began since the last tick.
     fresh: Vec<Arc<Counts>>,
+    /// Somebody looks at their shares until the next tick
+    /// ([`Caps::share_again`]).
+    looked: bool,
     /// The round trips of the probes since the last tick (µs), and when one
     /// was answered last.
     rtts: Vec<f64>,
@@ -1384,7 +1389,21 @@ impl Floor {
     }
 }
 
+/// Whether a leg had something to send that waited for room.
+fn waited(counts: &Counts) -> bool {
+    counts.backlog_ns.load(Ordering::Relaxed) > 0
+}
+
 impl Peer {
+    /// Of the legs that began since the last tick those that share the
+    /// window: the ones that had a backlog, as soon as one had, else all.
+    fn begun(&self) -> usize {
+        match self.fresh.iter().filter(|c| waited(c)).count() {
+            0 => self.fresh.len(),
+            n => n,
+        }
+    }
+
     /// What `legs` legs have on the way per byte of send buffer set.
     fn share(&self, legs: usize) -> f64 {
         self.shares
@@ -3033,7 +3052,7 @@ impl Caps {
         }
         let rtt = rtt.as_secs_f64() * 1e6;
         p.rtts.push(rtt);
-        let n = p.busy.max(p.fresh.len()).max(1);
+        let n = p.busy.max(p.begun()).max(1);
         let (Some(aim), Some(load)) = (p.aim(n, queue_ms), per.get(&peer)) else {
             return;
         };
@@ -3229,7 +3248,7 @@ impl Caps {
             let busy = busy.is_none_or(|b| b.contains(id));
             let queue_ms = self.queue(*peer).0;
             let cap = self.peers.get(peer).filter(|_| queue_ms > 0).and_then(|p| {
-                let n = p.busy.max(p.fresh.len());
+                let n = p.busy.max(p.begun());
                 let n = if busy { n.max(1) } else { n + 1 };
                 p.cap(n, queue_ms, self.max)
             });
@@ -3503,7 +3522,9 @@ impl Caps {
 
     /// A new split to `peer` (its `counts`): its cap, and that of the
     /// others that began since the last tick, as shares of one more each.
-    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) {
+    /// True where these are to be looked at again soon
+    /// ([`Self::share_again`]) and nobody does yet.
+    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) -> bool {
         let (queue_ms, max) = (self.queue(peer).0, self.max);
         let limited = self.limits.contains_key(&peer);
         if limited {
@@ -3511,12 +3532,12 @@ impl Caps {
         }
         let Some(p) = self.peers.get_mut(&peer) else {
             counts.cap.store(0, Ordering::Relaxed);
-            return;
+            return false;
         };
         let capped = queue_ms > 0 && p.aim(1, queue_ms).is_some();
         if !capped && !limited {
             counts.cap.store(0, Ordering::Relaxed);
-            return;
+            return false;
         }
         let first = p.busy == 0 && p.fresh.is_empty();
         if capped && first && p.met(Instant::now()) {
@@ -3530,6 +3551,7 @@ impl Caps {
         }
         counts.anew.store(p.anew, Ordering::Relaxed);
         p.fresh.push(counts.clone());
+        let look = capped && p.fresh.len() > 1 && !std::mem::replace(&mut p.looked, true);
         let cap = capped
             .then(|| p.cap(p.busy + p.fresh.len(), queue_ms, max))
             .flatten();
@@ -3539,6 +3561,38 @@ impl Caps {
                 give(c, cap, p.grown());
             }
         }
+        look
+    }
+
+    /// The caps of the legs to `peer` that began since the last tick, by
+    /// which of them have something to send ([`Peer::begun`]): one that only
+    /// says a word now and then takes no share from the transfer it belongs to,
+    /// and has what one more would get, as at a tick. False where no two are
+    /// left to look at (the tick came). (iperf3 steers by a connection of its
+    /// own, begun just before that of its data: the data had half the window for
+    /// up to a second, and a download of 4 s got 93.5 instead of 94.7 Mbit/s.
+    /// At its start none of them has sent anything: which one will shows only
+    /// then.)
+    pub fn share_again(&mut self, peer: Ipv4Addr) -> bool {
+        let queue_ms = self.queue(peer).0;
+        let bound = self.bound(peer, true);
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return false;
+        };
+        if queue_ms == 0 || p.fresh.len() < 2 {
+            p.looked = false;
+            return false;
+        }
+        let (n, some) = (p.busy + p.begun(), p.fresh.iter().any(|c| waited(c)));
+        for c in &p.fresh {
+            let more = usize::from(some && !waited(c));
+            give(
+                c,
+                least(p.cap(n + more, queue_ms, self.max), bound),
+                p.grown(),
+            );
+        }
+        true
     }
 
     /// What the status shows of the caps of `peer`: where they hold.
@@ -3633,6 +3687,48 @@ mod tests {
             caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
             assert!(legs.iter().all(|l| cap(l) == 0), "{queue_ms}");
         }
+    }
+
+    /// A program opens a connection to steer by and one for its data: soon
+    /// after its first bytes the data has the whole window, not only from the
+    /// next tick on. While none of them waits for room, and where both do,
+    /// each has its share.
+    #[test]
+    fn a_leg_with_nothing_to_send_leaves_the_window_to_the_one_that_has() {
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        let now = Instant::now();
+        caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+        let legs: Vec<Leg> = (0..3).map(leg).collect();
+        let caps_of = |n: usize| legs[..n].iter().map(cap).collect::<Vec<_>>();
+        assert!(!caps.start(PEER, &legs[0].2), "one has it all");
+        let whole = cap(&legs[0]);
+        assert!(!caps.share_again(PEER));
+        assert_eq!(cap(&legs[0]), whole);
+        assert!(caps.start(PEER, &legs[1].2), "two: looked at again");
+        let half = cap(&legs[1]);
+        assert!(half < whole / 10 * 7, "{half} of {whole}");
+        assert!(caps.share_again(PEER));
+        assert_eq!(caps_of(2), [half, half], "none sends yet");
+        backlog(&legs[1], 60, 200_000);
+        assert!(caps.share_again(PEER));
+        assert_eq!(caps_of(2), [half, whole]);
+        // What the probes between the ticks make of the window goes by the
+        // same legs.
+        caps.put(&legs[..2], None);
+        assert_eq!(cap(&legs[1]), whole);
+        backlog(&legs[0], 1, 2_000);
+        assert!(caps.share_again(PEER));
+        assert_eq!(caps_of(2), [half, half], "both send");
+        // One more that begins has its share at once, and nobody else looks.
+        assert!(!caps.start(PEER, &legs[2].2));
+        assert!(cap(&legs[2]) < half);
+        assert!(caps.share_again(PEER));
+        assert_eq!(caps_of(2), [half, half], "the third sends nothing");
+        // From the tick on it goes by who was busy.
+        caps.tick(now + S, &floors(40_000), &Rtts::new(), &legs);
+        assert!(!caps.share_again(PEER));
+        assert!(!caps.start(PEER, &legs[0].2));
+        assert!(caps.start(PEER, &legs[1].2), "looked at again");
     }
 
     /// A limit without a rate yet: the legs together hold what one may; on
