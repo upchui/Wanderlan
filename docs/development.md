@@ -76,12 +76,14 @@ anew with `WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual`.
 
 The workflows run each action at the commit of a release: its hash, with
 the tag as a comment. Dependabot (`.github/dependabot.yml`) proposes new
-versions once a week: the actions in one pull request, the crates with
-every compatible update in one pull request and each incompatible one in
-a pull request of its own. It leaves `spake2` alone, a pre-release pinned
-in `Cargo.toml`: both ends of a join must derive the same key from the
-code, so a new version comes by hand, with a join between the versions
-before and after it.
+versions once a week: the actions in one pull request, the crates for
+netlink in one, every other compatible update of a crate in one, and each
+other incompatible one in a pull request of its own. The crates for
+netlink (`rtnetlink`, `genetlink`, `netlink-*`) hand each other their
+types: an incompatible version builds only once all of them have it. It
+leaves `spake2` alone, a pre-release pinned in `Cargo.toml`: both ends of a
+join must derive the same key from the code, so a new version comes by
+hand, with a join between the versions before and after it.
 
 ## Audit of the crates
 
