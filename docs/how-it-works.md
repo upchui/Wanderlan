@@ -2123,6 +2123,14 @@ wrong place. Those that did not answer are asked again when the daemon empties
 the bridges again within a minute. After a start the daemon knows no device
 yet: the first connection to each one is still unsplit.
 
+A Linux device answers a request from 192.0.0.170 only where its reverse path
+filtering lets that address in. With `rp_filter` 2 (as on Ubuntu) it does not
+where the device has no default route at all, with `rp_filter` 1 also where its
+default route leaves through another interface than the one in this VLAN. Then
+only the first connection to it after the bridges were emptied passes unsplit;
+everything else is as before. A route for that address through the VLAN lets
+the device answer: `ip route add 192.0.0.170/32 dev <its interface there>`.
+
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
 on the box, `rv<k>` in the namespace, at most 64), where the relay's
