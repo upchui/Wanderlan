@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.5.3] - not released yet
+## [1.5.3] - 2026-12-25
 
 A restart, an update or a crash of wanderlan no longer ends the connections of
 the local breakouts, and the tunnels are back sooner. The TCP connections that
