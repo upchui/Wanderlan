@@ -175,7 +175,7 @@ pub enum Command {
         json: bool,
     },
     /// Check what this kernel has for wanderlan: whether it is new enough
-    /// (6.6 or later), the modules (loaded, built in, loadable or missing)
+    /// (6.12 or later), the modules (loaded, built in, loadable or missing)
     /// and which function works here, and what it lacks where it does not.
     /// Runs without the daemon, also before setting up; exit code 1 if
     /// wanderlan cannot run on this kernel.

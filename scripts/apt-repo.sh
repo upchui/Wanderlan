@@ -275,7 +275,7 @@ cat > index.html <<HTML
 <meta charset="utf-8">
 <title>wanderlan APT repository</title>
 <h1>wanderlan APT repository</h1>
-<p>Debian 13, Ubuntu 24.04, Proxmox VE 9, Raspberry Pi OS (amd64, arm64), with Linux 6.6 or later (<code>uname -r</code>):</p>
+<p>Debian 13, Ubuntu 24.04, Proxmox VE 9, Raspberry Pi OS (amd64, arm64), with Linux 6.12 or later (<code>uname -r</code>):</p>
 <pre>
 sudo sh -c 'set -e; dir=\$(mktemp -d); trap "rm -rf \$dir" EXIT
   curl -fsSL https://upchui.github.io/Wanderlan/key.gpg -o \$dir/key.asc
@@ -287,7 +287,12 @@ sudo sh -c 'set -e; dir=\$(mktemp -d); trap "rm -rf \$dir" EXIT
 echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] https://upchui.github.io/Wanderlan/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list
 sudo apt update &amp;&amp; sudo apt install wanderlan
 </pre>
-<p>With an older kernel (Debian 12 with its own 6.1, Raspberry Pi OS with 6.1 or 5.15) wanderlan ${LAST_FOR_OLDER%% *} is the last version; newer ones refuse to install there and leave the box as it is. Install a newer kernel, or stay on that version:</p>
+<p>Newer versions refuse to install on an older kernel and leave the box as it is. Install a newer one (Ubuntu 24.04 with its 6.8: <code>sudo apt install linux-generic-hwe-24.04</code>; Raspberry Pi OS with 6.6: <code>sudo apt full-upgrade</code>; then reboot), or stay on the last version for that kernel: ${LAST_FOR_OLDER#* } with Linux 6.6 to 6.11</p>
+<pre>
+sudo apt install wanderlan=${LAST_FOR_OLDER#* }
+sudo apt-mark hold wanderlan
+</pre>
+<p>and ${LAST_FOR_OLDER%% *} with one before 6.6 (Debian 12 with its own 6.1, Raspberry Pi OS with 6.1 or 5.15)</p>
 <pre>
 sudo apt install wanderlan=${LAST_FOR_OLDER%% *}
 sudo apt-mark hold wanderlan

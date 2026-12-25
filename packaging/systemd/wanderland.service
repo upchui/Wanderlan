@@ -58,7 +58,7 @@ ExecStopPost=-+/bin/sh -c 'if nft list table inet wanderlan-pause >/dev/null 2>&
 # Also after a crash or a kill; `systemctl stop` stops it for good.
 Restart=always
 RestartSec=2s
-# The kernel is too old for wanderlan (before 6.6; the daemon says so and
+# The kernel is too old for wanderlan (before 6.12; the daemon says so and
 # what to do): the service fails at once, a start again would end the same.
 RestartPreventExitStatus=78
 # Many peers and clients at once: more than the default 1024 descriptors.

@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 
 /// The first kernel wanderlan runs on (major, minor): the kernel counts,
 /// not the distribution. The package refuses an update on a box that runs
-/// an older one (`packaging/debian/preinst`, which has both of these too).
-pub const KERNEL_MIN: (u32, u32) = (6, 6);
+/// an older one (`packaging/debian/preinst`, which has these three too).
+pub const KERNEL_MIN: (u32, u32) = (6, 12);
 
-/// The last version of wanderlan for older kernels; it stays in the APT
-/// repository (`scripts/apt-repo.sh`).
+/// The last version of wanderlan for Linux 6.6 to 6.11, and the one for
+/// kernels before; both stay in the APT repository (`scripts/apt-repo.sh`).
+pub const LAST_FOR_6_6: &str = "1.5.3";
 pub const LAST_FOR_OLDER: &str = "1.3.31";
 
 /// The name of the function [`version`] tells about.
@@ -36,7 +37,12 @@ fn version(root: &Path) -> Function {
         Some(v) if v >= KERNEL_MIN => {
             (Verdict::Ok, format!("{release} ({major}.{minor} or later)"))
         }
-        Some(_) => {
+        Some(v) => {
+            let last = if v >= (6, 6) {
+                LAST_FOR_6_6
+            } else {
+                LAST_FOR_OLDER
+            };
             let newer = newer_installed(root).map_or_else(
                 || "install a newer kernel and reboot".to_string(),
                 |k| format!("reboot into {k}, which is installed"),
@@ -44,7 +50,7 @@ fn version(root: &Path) -> Function {
             (
                 Verdict::Missing,
                 format!(
-                    "wanderlan needs Linux {major}.{minor} or later, this box runs {release}: {newer}, or go back to wanderlan {LAST_FOR_OLDER}, the last version for older kernels (`sudo apt install wanderlan={LAST_FOR_OLDER}`, then `sudo apt-mark hold wanderlan`)"
+                    "wanderlan needs Linux {major}.{minor} or later, this box runs {release}: {newer}, or go back to wanderlan {last}, the last version for this kernel (`sudo apt install wanderlan={last}`, then `sudo apt-mark hold wanderlan`)"
                 ),
             )
         }
@@ -1261,21 +1267,21 @@ mod tests {
 
     #[test]
     fn a_vendor_kernel_runs_the_bpf_programs() {
-        let t = Tree::new("vendor", "6.6.99-rockchip");
+        let t = Tree::new("vendor", "6.12.99-rockchip");
         t.write(
             "proc/modules",
             "bridge 311296 0 - Live 0x0\nnf_tables 270336 0 - Live 0x0\n",
         );
         t.write(
-            "lib/modules/6.6.99-rockchip/modules.builtin",
+            "lib/modules/6.12.99-rockchip/modules.builtin",
             "kernel/net/sched/sch_ingress.ko\nkernel/net/sched/cls_bpf.ko\nkernel/drivers/net/veth.ko\n",
         );
         t.write(
-            "lib/modules/6.6.99-rockchip/modules.dep",
+            "lib/modules/6.12.99-rockchip/modules.dep",
             "kernel/drivers/net/vxlan/vxlan.ko.xz: kernel/net/ipv6/ip6_udp_tunnel.ko.xz\nkernel/net/netfilter/nft_ct.ko.xz:\n",
         );
         let r = check(&t.0);
-        assert_eq!(r.release, "6.6.99-rockchip");
+        assert_eq!(r.release, "6.12.99-rockchip");
         assert_eq!(r.have("bridge"), Have::Loaded);
         assert_eq!(r.have("veth"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Loadable);
@@ -1300,18 +1306,26 @@ mod tests {
     /// a newer kernel that is installed already, else the last version for
     /// the old one.
     #[test]
-    fn a_kernel_before_6_6_is_too_old() {
+    fn a_kernel_before_6_12_is_too_old() {
         for release in [
-            "6.6.0",
-            "6.6.20+rpt-rpi-v8",
-            "6.8.12-4-pve",
+            "6.12.0",
+            "6.12.19+rpt-rpi-v8",
+            "6.17.2-1-pve",
             "7.0.0-44-generic",
         ] {
             let t = Tree::new("new-enough", release);
             let f = version(&t.0);
             assert_eq!(f.verdict, Verdict::Ok, "{release}: {}", f.text);
         }
-        for release in ["6.5.13-5-pve", "6.1.0-28-amd64", "5.15.84-v8+", "4.19.0"] {
+        for (release, last) in [
+            ("6.11.11-2-pve", "1.5.3"),
+            ("6.8.0-163-generic", "1.5.3"),
+            ("6.6.74+rpt-rpi-v8", "1.5.3"),
+            ("6.6.0", "1.5.3"),
+            ("6.5.13-5-pve", "1.3.31"),
+            ("6.1.0-28-amd64", "1.3.31"),
+            ("5.15.84-v8+", "1.3.31"),
+        ] {
             let t = Tree::new("too-old", release);
             let r = check(&t.0);
             assert!(!r.runs(), "{release}");
@@ -1319,20 +1333,20 @@ mod tests {
             let text = &r.missing()[0].text;
             assert!(
                 text.starts_with(&format!(
-                    "wanderlan needs Linux 6.6 or later, this box runs {release}: install a newer kernel and reboot, or go back to wanderlan 1.3.31"
+                    "wanderlan needs Linux 6.12 or later, this box runs {release}: install a newer kernel and reboot, or go back to wanderlan {last}, the last version for this kernel (`sudo apt install wanderlan={last}`"
                 )),
                 "{text}"
             );
             // Kernels that are installed: the newest that would do. (Not a
             // directory that a removed kernel left.)
-            t.write("lib/modules/6.1.0-28-amd64/modules.builtin", "");
+            t.write("lib/modules/6.8.0-163-generic/modules.builtin", "");
             t.write("lib/modules/6.18.1-left/modules.dep", "");
             assert_eq!(newer_installed(&t.0), None);
-            t.write("lib/modules/6.6.74+rpt-rpi-v8/modules.builtin", "");
             t.write("lib/modules/6.12.9+bpo-amd64/modules.builtin", "");
+            t.write("lib/modules/6.12.47+rpt-rpi-v8/modules.builtin", "");
             let text = version(&t.0).text;
             assert!(
-                text.contains(": reboot into 6.12.9+bpo-amd64, which is installed, or"),
+                text.contains(": reboot into 6.12.47+rpt-rpi-v8, which is installed, or"),
                 "{text}"
             );
         }
@@ -1342,14 +1356,15 @@ mod tests {
         assert!(check(&t.0).runs());
     }
 
-    /// The package refuses the same kernels and names the same last version
-    /// (that it stays in the APT repository: scripts/test-apt-repo.sh).
+    /// The package refuses the same kernels and names the same last versions
+    /// (that they stay in the APT repository: scripts/test-apt-repo.sh).
     #[test]
     fn the_package_has_the_same_limit() {
         let (major, minor) = KERNEL_MIN;
         let preinst = include_str!("../../../packaging/debian/preinst");
         for line in [
             format!("KERNEL_MIN={major}.{minor}"),
+            format!("LAST_FOR_6_6={LAST_FOR_6_6}"),
             format!("LAST_FOR_OLDER={LAST_FOR_OLDER}"),
         ] {
             assert!(preinst.lines().any(|l| l == line), "preinst: {line}");
@@ -1358,13 +1373,13 @@ mod tests {
 
     #[test]
     fn the_configuration_tells_what_no_list_does() {
-        let t = Tree::new("config", "6.8.0-custom");
+        let t = Tree::new("config", "6.12.0-custom");
         t.write(
-            "boot/config-6.8.0-custom",
+            "boot/config-6.12.0-custom",
             "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_NET_CLS_BPF=y\n# CONFIG_NF_TABLES is not set\nCONFIG_DEFAULT_TCP_CONG=\"cubic\"\n",
         );
         let r = check(&t.0);
-        assert_eq!(r.config.as_deref(), Some("/boot/config-6.8.0-custom"));
+        assert_eq!(r.config.as_deref(), Some("/boot/config-6.12.0-custom"));
         assert_eq!(default_congestion(&t.0).as_deref(), Some("cubic"));
         assert_eq!(r.have("bridge"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Unknown, "m, but no list of modules");
@@ -1388,9 +1403,9 @@ mod tests {
     #[test]
     fn one_list_of_modules_tells_nothing_of_what_it_lacks() {
         // Only modules.dep: what is not in it may be built in.
-        let t = Tree::new("halflist", "6.8.0-custom");
+        let t = Tree::new("halflist", "6.12.0-custom");
         t.write(
-            "lib/modules/6.8.0-custom/modules.dep",
+            "lib/modules/6.12.0-custom/modules.dep",
             "kernel/drivers/net/vxlan/vxlan.ko:\n",
         );
         let r = check(&t.0);

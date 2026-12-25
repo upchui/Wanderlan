@@ -1086,13 +1086,16 @@ show_state() {
       && grep -q "^nft " <<<"$shown"'
 }
 
-# old_kernel <host>: the host says it runs Linux 6.1 (/proc is the kernel's
-# own: a file mounted over the one that tells the release). real_kernel
-# <host> takes that back.
-OLD_RELEASE=6.1.0-28-amd64
+# old_kernel <host> [<release>]: the host says it runs that kernel, Ubuntu
+# 24.04's own 6.8 or the one given (/proc is the kernel's own: a file
+# mounted over the one that tells the release). real_kernel <host> takes
+# that back.
+OLD_RELEASE=6.8.0-163-generic
+OLDER_RELEASE=6.1.0-28-amd64
 old_kernel() {
-  x "$1" "echo $OLD_RELEASE > /run/old-osrelease && mount --bind /run/old-osrelease /proc/sys/kernel/osrelease \
-    && [ \"\$(cat /proc/sys/kernel/osrelease)\" = $OLD_RELEASE ]"
+  local release="${2:-$OLD_RELEASE}"
+  x "$1" "echo $release > /run/old-osrelease && mount --bind /run/old-osrelease /proc/sys/kernel/osrelease \
+    && [ \"\$(cat /proc/sys/kernel/osrelease)\" = $release ]"
 }
 real_kernel() { x "$1" "umount /proc/sys/kernel/osrelease && rm /run/old-osrelease"; }
 # service_of <host>: which daemon runs there and since when, the restarts of
@@ -1309,27 +1312,32 @@ before=$(settled beta --bpf)
 check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the kernel lists them as wanderlan's" \
   eval 'grep -q "^prog" <<<"$before" && listed beta "$before"'
 
-# On a kernel before 6.6 the update stops before it touches anything. (The
-# postinst of $prev_ver restarts the daemon after an update that stopped, so
-# this also checks that the preinst keeps it from that.) A ping goes through
-# the tunnel all the while.
-check "beta says it runs Linux 6.1" old_kernel beta
+# On a kernel before 6.12 the update stops before it touches anything. (The
+# postinst of a version up to 1.3.31 restarts the daemon after an update that
+# stopped, and the preinst keeps it from that.) A ping goes through the
+# tunnel all the while. First a kernel before 6.6, whose last version is
+# another one, then one from 6.6 on.
 service=$(service_of beta)
 x c-alpha "rm -f /tmp/refused.txt; timeout -s INT 300 ping -i 0.05 10.20.0.2 > /tmp/refused.txt" &
 pinging=$!
-says="wanderlan $new_ver needs Linux 6.6 or later, and this box runs $OLD_RELEASE.
+for old in "$OLDER_RELEASE 1.3.31" "$OLD_RELEASE 1.5.3"; do
+  read -r release last <<<"$old"
+  check "beta says it runs Linux $release" old_kernel beta "$release"
+  says="wanderlan $new_ver needs Linux 6.12 or later, and this box runs $release.
 It was not updated: wanderlan $prev_ver stays, its daemon and its tunnels go on.
 sudo apt --fix-broken install
 For new versions: install a newer kernel, reboot the box and run
-wanderlan 1.3.31 is the last version for it.
+wanderlan $last is the last version for it.
 sudo apt-mark hold wanderlan"
-# (Not where that is the version on the box.)
-[ "$prev_ver" = 1.3.31 ] || says+=$'\nsudo apt install wanderlan=1.3.31'
-for try in 1 2; do
-  refused "beta, kernel 6.1, try $try" beta "$says"
+  # (Not where that is the version on the box.)
+  [ "$prev_ver" = "$last" ] || says+=$'\n'"sudo apt install wanderlan=$last"
+  for try in 1 2; do
+    refused "beta, kernel $release, try $try" beta "$says"
+  done
+  [ "$release" = "$OLD_RELEASE" ] || check "beta says its own kernel again" real_kernel beta
 done
 x beta "mkdir -p /lib/modules/6.12.9+bpo-amd64 && touch /lib/modules/6.12.9+bpo-amd64/modules.builtin"
-refused "beta, kernel 6.1, a newer one installed but not booted" beta \
+refused "beta, kernel $OLD_RELEASE, a newer one installed but not booted" beta \
   "Linux 6.12.9+bpo-amd64 is on the box already, but not running: then reboot the box"
 x beta "rm -r /lib/modules/6.12.9+bpo-amd64"
 # APT stops after the error: another package of the same run stays unpacked
@@ -1337,7 +1345,7 @@ x beta "rm -r /lib/modules/6.12.9+bpo-amd64"
 # and leaves wanderlan alone.
 x beta "mkdir -p /tmp/other/DEBIAN && printf 'Package: wl-other\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.org>\nDescription: another package of the same update\n' \
   > /tmp/other/DEBIAN/control && dpkg-deb -b /tmp/other /tmp/wl-other.deb"
-refused "beta, kernel 6.1, with another package in the same run" beta "sudo apt --fix-broken install" /tmp/wl-other.deb
+refused "beta, kernel $OLD_RELEASE, with another package in the same run" beta "sudo apt --fix-broken install" /tmp/wl-other.deb
 other() { x beta "dpkg-query -W -f '\${db:Status-Status}' wl-other"; }
 check "the other package is unpacked, not set up" test "$(other)" = unpacked
 apt_get "beta: apt-get --fix-broken install" beta --fix-broken install
@@ -1483,7 +1491,7 @@ wait_for 30 "VLAN 20 works after the start" ping_ok
 healthy
 
 begin "A kernel too old under this version (an old one booted again): the daemon does not start and says why"
-check "alpha says it runs Linux 6.1" old_kernel alpha
+check "alpha says it runs Linux $OLD_RELEASE" old_kernel alpha
 cursor=$(journal_cursor alpha)
 # (A simple service: systemctl does not wait for the daemon's end.)
 x alpha "systemctl restart wanderland"
@@ -1492,7 +1500,7 @@ ended() {
     grep -qx "ActiveState=failed ExecMainStatus=78 NRestarts=0 "
 }
 wait_for 20 "the service failed with the exit code of a kernel too old (78)" ended
-why="wanderlan needs Linux 6.6 or later, this box runs $OLD_RELEASE"
+why="wanderlan needs Linux 6.12 or later, this box runs $OLD_RELEASE"
 check "its journal says why" \
   eval 'journal_since alpha "$cursor" | grep -F "wanderland does not start: $why" >/dev/null'
 out=$(x alpha "wanderlan status" 2>&1) && fail "wanderlan status ends with 0"
