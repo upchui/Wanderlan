@@ -85,10 +85,10 @@
   them arrive, with lanes also `wlgx1` and so on); it must accept them (see [Firewall and port
   forwarding](installation.md#firewall-and-port-forwarding)).
 * **Some TCP connections through an encrypted tunnel hang, others pass**
-  (since an update, often): the tunnel has lanes now (four where both
-  boxes run the [lane relay](how-it-works.md#the-lane-relay)), and a
-  firewall on a box lets in `wlgx` by its name but not `wlgx1` to
-  `wlgx3`, or lets in the VXLAN port inside but not the relay's TCP
+  (since an update, often): the tunnel has several lanes now (2 to 16
+  where both boxes run the [lane relay](how-it-works.md#the-lane-relay)),
+  and a firewall on a box lets in `wlgx` by its name but not `wlgx1` to
+  `wlgx15`, or lets in the VXLAN port inside but not the relay's TCP
   51824 to 51827 (with more than four lanes 51804 to 51815 too): the
   flows pinned to those lanes, or the relay's
   subflows, are dropped without a sign. Let in `wlg*` (`iifname "wlg*"
