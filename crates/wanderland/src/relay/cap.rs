@@ -524,6 +524,10 @@ const LOADED_HOLD: Duration = Duration::from_secs(600);
 /// legs without a cap 180 more.
 const OVER_BUSY: f64 = 75_000.0;
 
+/// How long the legs that begin together share the window alike until one
+/// that had nothing to send leaves it to the others ([`Caps::share_again`]):
+/// what a device asks for comes a round trip after its connection.
+const SHARE_WAIT: Duration = Duration::from_millis(100);
 /// What the legs of a tunnel with a send limit hold together at most
 /// ([`Caps::set_limits`]): what leaves at its rate in this time and two
 /// round trips. The limit paces what leaves, not what MPTCP gives a lane
@@ -1087,9 +1091,12 @@ struct Peer {
     open: [usize; 3],
     /// The counts of its splits that began since the last tick.
     fresh: Vec<Arc<Counts>>,
-    /// Somebody looks at their shares until the next tick
-    /// ([`Caps::share_again`]).
-    looked: bool,
+    /// Their shares are looked at again from then on until the next tick
+    /// ([`Caps::share_again`]; none: nobody looks).
+    look: Option<Instant>,
+    /// Those of them that had nothing to send have the least
+    /// ([`Self::idles`]).
+    apart: bool,
     /// The round trips of the probes since the last tick (µs), and when one
     /// was answered last.
     rtts: Vec<f64>,
@@ -1396,12 +1403,25 @@ fn waited(counts: &Counts) -> bool {
 
 impl Peer {
     /// Of the legs that began since the last tick those that share the
-    /// window: the ones that had a backlog, as soon as one had, else all.
-    fn begun(&self) -> usize {
-        match self.fresh.iter().filter(|c| waited(c)).count() {
-            0 => self.fresh.len(),
-            n => n,
-        }
+    /// window.
+    fn sharing(&self) -> usize {
+        self.fresh.iter().filter(|c| !self.idles(c)).count()
+    }
+
+    /// Whether the leg of `counts` is one that began since the last tick
+    /// and leaves the window to those of them that have something to send.
+    fn idles(&self, counts: &Arc<Counts>) -> bool {
+        self.apart && !waited(counts) && self.fresh.iter().any(|c| Arc::ptr_eq(c, counts))
+    }
+
+    /// The cap of the leg of `counts` where `legs` share the window.
+    fn cap_of(&self, counts: &Arc<Counts>, legs: usize, queue_ms: u32, max: u32) -> Option<u32> {
+        let cap = self.cap(legs, queue_ms, max)?;
+        Some(if self.idles(counts) {
+            cap.min(relay::LEG_CAP_MIN)
+        } else {
+            cap
+        })
     }
 
     /// What `legs` legs have on the way per byte of send buffer set.
@@ -3052,7 +3072,7 @@ impl Caps {
         }
         let rtt = rtt.as_secs_f64() * 1e6;
         p.rtts.push(rtt);
-        let n = p.busy.max(p.begun()).max(1);
+        let n = p.busy.max(p.sharing()).max(1);
         let (Some(aim), Some(load)) = (p.aim(n, queue_ms), per.get(&peer)) else {
             return;
         };
@@ -3248,9 +3268,9 @@ impl Caps {
             let busy = busy.is_none_or(|b| b.contains(id));
             let queue_ms = self.queue(*peer).0;
             let cap = self.peers.get(peer).filter(|_| queue_ms > 0).and_then(|p| {
-                let n = p.busy.max(p.begun());
+                let n = p.busy.max(p.sharing());
                 let n = if busy { n.max(1) } else { n + 1 };
-                p.cap(n, queue_ms, self.max)
+                p.cap_of(counts, n, queue_ms, self.max)
             });
             if let Some(p) = self.peers.get(peer) {
                 counts.anew.store(p.anew, Ordering::Relaxed);
@@ -3551,7 +3571,9 @@ impl Caps {
         }
         counts.anew.store(p.anew, Ordering::Relaxed);
         p.fresh.push(counts.clone());
-        let look = capped && p.fresh.len() > 1 && !std::mem::replace(&mut p.looked, true);
+        p.apart = false;
+        let look =
+            capped && p.fresh.len() > 1 && p.look.replace(Instant::now() + SHARE_WAIT).is_none();
         let cap = capped
             .then(|| p.cap(p.busy + p.fresh.len(), queue_ms, max))
             .flatten();
@@ -3565,32 +3587,36 @@ impl Caps {
     }
 
     /// The caps of the legs to `peer` that began since the last tick, by
-    /// which of them have something to send ([`Peer::begun`]): one that only
-    /// says a word now and then takes no share from the transfer it belongs to,
-    /// and has what one more would get, as at a tick. False where no two are
-    /// left to look at (the tick came). (iperf3 steers by a connection of its
-    /// own, begun just before that of its data: the data had half the window for
-    /// up to a second, and a download of 4 s got 93.5 instead of 94.7 Mbit/s.
-    /// At its start none of them has sent anything: which one will shows only
-    /// then.)
-    pub fn share_again(&mut self, peer: Ipv4Addr) -> bool {
+    /// which of them had something to send once the last of them had
+    /// [`SHARE_WAIT`] for it: these share the window, and one that only says a
+    /// word now and then has the least of a leg, not a share the transfer it
+    /// belongs to lacks. (iperf3 steers by a connection of its own, begun just
+    /// before that of its data: the data had half the window until the next
+    /// tick, up to a second, and a download of 4 s got 93.5 instead of 94.7
+    /// Mbit/s.) One that sends later has its share from the next look on; until
+    /// then all of them together have the window and that least. False where no
+    /// two are left to look at (the tick came).
+    pub fn share_again(&mut self, peer: Ipv4Addr, now: Instant) -> bool {
         let queue_ms = self.queue(peer).0;
         let bound = self.bound(peer, true);
         let Some(p) = self.peers.get_mut(&peer) else {
             return false;
         };
-        if queue_ms == 0 || p.fresh.len() < 2 {
-            p.looked = false;
+        let from = p.look.filter(|_| queue_ms > 0 && p.fresh.len() > 1);
+        let Some(from) = from else {
+            p.look = None;
             return false;
-        }
-        let (n, some) = (p.busy + p.begun(), p.fresh.iter().any(|c| waited(c)));
-        for c in &p.fresh {
-            let more = usize::from(some && !waited(c));
-            give(
-                c,
-                least(p.cap(n + more, queue_ms, self.max), bound),
-                p.grown(),
-            );
+        };
+        p.apart = now >= from && p.fresh.iter().any(|c| waited(c));
+        if p.apart {
+            let n = p.busy + p.sharing();
+            for c in &p.fresh {
+                give(
+                    c,
+                    least(p.cap_of(c, n, queue_ms, self.max), bound),
+                    p.grown(),
+                );
+            }
         }
         true
     }
@@ -3691,8 +3717,9 @@ mod tests {
 
     /// A program opens a connection to steer by and one for its data: soon
     /// after its first bytes the data has the whole window, not only from the
-    /// next tick on. While none of them waits for room, and where both do,
-    /// each has its share.
+    /// next tick on. Where the other one sends too, late or not, each has its
+    /// half, and at no time do both have more than the window and the least of
+    /// a leg.
     #[test]
     fn a_leg_with_nothing_to_send_leaves_the_window_to_the_one_that_has() {
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
@@ -3702,31 +3729,39 @@ mod tests {
         let caps_of = |n: usize| legs[..n].iter().map(cap).collect::<Vec<_>>();
         assert!(!caps.start(PEER, &legs[0].2), "one has it all");
         let whole = cap(&legs[0]);
-        assert!(!caps.share_again(PEER));
+        assert!(!caps.share_again(PEER, now + S));
         assert_eq!(cap(&legs[0]), whole);
         assert!(caps.start(PEER, &legs[1].2), "two: looked at again");
         let half = cap(&legs[1]);
         assert!(half < whole / 10 * 7, "{half} of {whole}");
-        assert!(caps.share_again(PEER));
+        assert!(caps.share_again(PEER, now + S));
         assert_eq!(caps_of(2), [half, half], "none sends yet");
         backlog(&legs[1], 60, 200_000);
-        assert!(caps.share_again(PEER));
-        assert_eq!(caps_of(2), [half, whole]);
+        // What the device asked of the other may still be on its way.
+        assert!(caps.share_again(PEER, now));
+        caps.put(&legs[..2], None);
+        assert_eq!(caps_of(2), [half, half], "too soon");
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(2), [relay::LEG_CAP_MIN, whole]);
         // What the probes between the ticks make of the window goes by the
         // same legs.
         caps.put(&legs[..2], None);
-        assert_eq!(cap(&legs[1]), whole);
+        assert_eq!(caps_of(2), [relay::LEG_CAP_MIN, whole]);
         backlog(&legs[0], 1, 2_000);
-        assert!(caps.share_again(PEER));
+        assert!(caps.share_again(PEER, now + S));
         assert_eq!(caps_of(2), [half, half], "both send");
-        // One more that begins has its share at once, and nobody else looks.
+        // One more that begins has its share at once, nobody else looks, and
+        // it has its time, too.
         assert!(!caps.start(PEER, &legs[2].2));
-        assert!(cap(&legs[2]) < half);
-        assert!(caps.share_again(PEER));
-        assert_eq!(caps_of(2), [half, half], "the third sends nothing");
+        let third = cap(&legs[2]);
+        assert!(third < half);
+        assert!(caps.share_again(PEER, now));
+        assert_eq!(caps_of(3), [third; 3]);
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(3), [half, half, relay::LEG_CAP_MIN]);
         // From the tick on it goes by who was busy.
         caps.tick(now + S, &floors(40_000), &Rtts::new(), &legs);
-        assert!(!caps.share_again(PEER));
+        assert!(!caps.share_again(PEER, now + S));
         assert!(!caps.start(PEER, &legs[0].2));
         assert!(caps.start(PEER, &legs[1].2), "looked at again");
     }

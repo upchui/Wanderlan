@@ -117,8 +117,10 @@ const PAST_FOR: Duration = Duration::from_secs(24 * 3600);
 /// answered to another MAC ([`Splitter::other_mac`]).
 const LOOK: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(200));
 /// How often the shares of the legs that began together are looked at again
-/// until the next tick ([`cap::Caps::share_again`]).
-const SHARE_LOOK: Duration = Duration::from_millis(100);
+/// until the next tick ([`cap::Caps::share_again`]): less than the round trip
+/// in which one that begins to send late gets no further than its first
+/// packets.
+const SHARE_LOOK: Duration = Duration::from_millis(20);
 /// How long a prune waits for the workers to reset the splits.
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 /// How long a leg that answered a header with a refusal stays open (the
@@ -1625,7 +1627,7 @@ impl Splitter {
                 let Some(s) = splitter.upgrade() else {
                     return;
                 };
-                if !lock(&s.caps).share_again(peer) {
+                if !lock(&s.caps).share_again(peer, std::time::Instant::now()) {
                     return;
                 }
             }
