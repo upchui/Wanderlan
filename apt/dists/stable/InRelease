@@ -1,0 +1,33 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Acquire-By-Hash: yes
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Fri, 25 Dec 2026 21:50:07 +0000
+Description: wanderlan APT repository
+Label: wanderlan
+Origin: wanderlan
+Suite: stable
+SHA256:
+ 33d110757c769600b044fd8aaab4c952af542ec42bbf0eb24e661a86dfc80a9a            27462 main/binary-amd64/Packages
+ a6f98463bb9650c09dd5643a2be8b17479ce67bac3584f7425e88dc971a10398             4696 main/binary-amd64/Packages.gz
+ 08343129a77eb439e93953611f7077d850f9f51eae0acc59fc33cc7884b4e6a3            27458 main/binary-arm64/Packages
+ e82549afc6fba75999e41e1e9c4c51a1d742346eae7f4b0a5a2c95607e257383             4693 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEE9sQAzzGL/Ufjprine8LXrmaZgtQFAmsu5Q8ACgkQe8LXrmaZ
+gtQQ4Q//bfiWGNKLKPRtZc0Vk9CjcmB4jJ9kgZZtRFQNyFgxGqzQbPc//TOUWPcN
+B0kjaTMmwHVa4ZTiJslvU0icU7OkkWIFJaa1GXd0D3qKZrF6lGD0X53nkiHjahxg
+fC0el5f3KH/4+zeo149oVweQY3/R0S3H1JFYTGQGbe7QLfGBCp52Zhn3Ted7+E41
+ByIdzsRsW0zwrELev5fTPnImGTwrTC5Omf+fJ+WfLOeqCxfSWG97rU4wcs1fmTIO
++tyjTXHpJM2yiYUeUqzR++YbHC4/j/Rh5oR1oUc4ewsOm4LBFrW8Oi1ijHQTFIS2
+kKIuA3pR14Pkm+4U4rQngYvtv/19i7J21lpKRPfoun8Sgc2I9BG3DQ0OAFmcoWPZ
+loBlHROk05Jp+XbmdVrLhLsjxs4eBnIBg4sgFmC878RuJ3xZIbjzULRwcAdSVqaX
+m3g36JaeD4q8v/uIZJAYNm0c9TN2AFsgCZ3GYXwHHV6Ia2sOnAH7FSy/ucOpHOp9
+m2A7NQDFvDxYTVQ99st4qPMIFLc8fFzF1rUJggsGNkZPhDMDkCKQcviN3z0KdgCo
+Q2FHK38Rpp5UcHRQbb+JJUx1CLung9fF0qkQrncHglsTQKfTnZiCqAyb6jwiSFJH
+Iw0PIbNGrGVj95DvR4HIVKEZrnR+2QsRXUR2NyEgxGSjNzX/yKo=
+=MAo0
+-----END PGP SIGNATURE-----
