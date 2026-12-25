@@ -17,7 +17,7 @@ use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     BreakoutCheck, Changes, CheckGateway, CheckMode, CheckPace, CheckSilent, Diagnostic, FieldPath,
     Forward, ForwardProto, LaneAuto, LaneKey, Local, LocalVid, LossBudget, Network, PortRange,
-    RelayQueue, Severity, Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
+    RelayQueue, Severity, Shape, Site, SplitSize, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
     site_name_error,
 };
 use wanderlan_core::identity::SiteId;
@@ -56,7 +56,8 @@ pub enum FormKind {
     /// one.
     Forward(Option<(SiteId, Forward)>),
     /// The settings of the tunnel of this box to a site (local.toml): its
-    /// relay queue, shape, loss budget, lanes, mode and address.
+    /// relay queue, shape, loss budget, split size, lanes, mode and
+    /// address.
     Tunnel(SiteId),
     /// An address of this box in a VLAN (local.toml).
     BoxInterface(BoxForm),
@@ -317,6 +318,7 @@ impl Form {
                 draft.local.tunnel_pin(site.id),
             ));
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
+            fields.push(split_size_field(draft.local.split_size(site.id)));
             fields.extend(relay_queue_fields(draft.local.relay_queue(site.id)));
             fields.extend(shape_fields(&draft.local, site.id));
             fields.extend(lanes_fields(&draft.local, site.id));
@@ -845,6 +847,7 @@ impl Form {
         let mut fields = relay_queue_fields(local.relay_queue(site));
         fields.extend(shape_fields(local, site));
         fields.push(loss_budget_field(local.loss_budget(site)));
+        fields.push(split_size_field(local.split_size(site)));
         fields.extend(lanes_fields(local, site));
         fields.push(tunnel_mode_field("Mode", local.tunnel_pin(site)));
         // Where this box reaches it: not for a client of this site, as in
@@ -1022,6 +1025,12 @@ impl Form {
                     .0
                     .map(|secs| secs.to_string())
                     .unwrap_or_default(),
+            ),
+            Field::text(
+                Setting::BreakoutKeep.key(),
+                "Breakout keep (s)",
+                "how long connections of the local breakouts outlive a stop, for a restart or an update: 0 to 60, 0: they end with it",
+                l.breakout_keep.to_string(),
             ),
             setting_choice(
                 Setting::TcpCongestion,
@@ -1479,6 +1488,9 @@ impl Form {
             }
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "relay_queue" => {
                 FieldPath::local(&format!("tunnels.{id}.relay_queue"))
+            }
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "split_size" => {
+                FieldPath::local(&format!("tunnels.{id}.split_size"))
             }
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "shape" => {
                 FieldPath::local(&format!("tunnels.{id}.shape"))
@@ -2310,6 +2322,18 @@ impl Form {
         }
     }
 
+    /// The split size field: empty is the default.
+    fn parse_split_size(&mut self) -> Option<SplitSize> {
+        let text = self.value("split_size");
+        let parsed = match text.trim() {
+            "" | "default" => Ok(SplitSize::default()),
+            other => other.parse(),
+        };
+        parsed
+            .map_err(|e: String| self.set_error("split_size", e))
+            .ok()
+    }
+
     /// The shape fields: one of the choices, or a rate of one's own in the
     /// field beside it (`None` within: as the box).
     fn parse_shape(&mut self) -> Option<Option<Shape>> {
@@ -2348,6 +2372,9 @@ impl Form {
         }
         if touched(self, "loss_budget") {
             local.set_loss_budget(id, self.parse_loss_budget()?);
+        }
+        if touched(self, "split_size") {
+            local.set_split_size(id, self.parse_split_size()?);
         }
         if touched(self, "lanes") {
             if matches!(self.value("lanes").trim(), "" | "default") {
@@ -2594,6 +2621,19 @@ fn loss_budget_field(budget: LossBudget) -> Field {
         "the share of retransmitted segments this box's tunnel to it may have: auto (1 %), \
          0.1% to 10%, or off (only measured); only on this box",
         budget.to_string(),
+    )
+}
+
+/// The field `split_size`: the packets into which this box cuts what does not
+/// fit the path to a site.
+fn split_size_field(size: SplitSize) -> Field {
+    Field::text(
+        "split_size",
+        "Split size",
+        "how large the packets are for what does not fit the path whole (UDP, not TCP): auto (as \
+         large as arrives in order there, measured), off (as large as the path takes), or 1280 \
+         to 1500 bytes; only what this box sends",
+        size.to_string(),
     )
 }
 
@@ -3530,6 +3570,7 @@ mod tests {
                 "shape",
                 "shape_rate",
                 "loss_budget",
+                "split_size",
                 "lanes",
                 "lanes_min",
                 "lanes_max",
@@ -3567,6 +3608,34 @@ mod tests {
         type_text(&mut form, &d, "2001:db8::7");
         assert!(form.submit(&d).is_none(), "another family");
         assert!(!keys(&Form::tunnel(&d, id("shop"))).contains(&"tunnel_address"));
+    }
+
+    #[test]
+    fn the_split_size_is_set_in_the_tunnel_settings() {
+        let d = draft();
+        let mut form = Form::tunnel(&d, id("lab"));
+        assert_eq!(form.value("split_size"), "auto");
+        form.focus_on("split_size");
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        form.handle_key(&clear);
+        type_text(&mut form, &d, "1600");
+        assert!(form.submit(&d).is_none());
+        let error = form.field("split_size").and_then(|f| f.error.clone());
+        assert!(error.is_some_and(|e| e.contains("1280 to 1500 bytes")));
+        form.handle_key(&clear);
+        type_text(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.split_size(id("lab")), SplitSize::Off);
+        // Back: no entry (an empty field too).
+        for back in ["auto", ""] {
+            let mut form = Form::tunnel(&off, id("lab"));
+            assert_eq!(form.value("split_size"), "off");
+            form.focus_on("split_size");
+            form.handle_key(&clear);
+            type_text(&mut form, &off, back);
+            let gone = form.submit(&off).unwrap();
+            assert!(gone.local.split_sizes.is_empty(), "{back:?}");
+        }
     }
 
     #[test]
@@ -3792,6 +3861,7 @@ mod tests {
                 "breakout_fastpath",
                 "breakout_check_mode",
                 "breakout_check_outage",
+                "breakout_keep",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

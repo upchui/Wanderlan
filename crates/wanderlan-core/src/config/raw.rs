@@ -38,10 +38,10 @@ use super::model::{
     Breakout, BreakoutCheck, Breakouts, Changes, CheckMode, CheckSilent, ConntrackSkip,
     DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT, DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward,
     ForwardProto, Fragments, Local, LocalVid, LossBudget, Network, PortRange, Priority, RelayQueue,
-    RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
-    VlanMap, site_pair,
+    RpsMode, STORM_MAX, Shape, Site, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin,
+    TunnelVlans, VlanMap, site_pair,
 };
-use super::strict::{CheckPace, OwnOutage, OwnPace};
+use super::strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
@@ -283,6 +283,7 @@ struct RawLocal {
     breakout_fastpath: Option<Spanned<String>>,
     breakout_check_mode: Option<Spanned<String>>,
     breakout_check_outage: Option<Spanned<RawLimit>>,
+    breakout_keep: Option<Spanned<RawLimit>>,
     tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
@@ -343,6 +344,7 @@ struct RawLocalTunnel {
     mode: Option<Spanned<String>>,
     loss_budget: Option<Spanned<String>>,
     relay_queue: Option<Spanned<String>>,
+    split_size: Option<Spanned<RawLimit>>,
     shape: Option<Spanned<String>>,
     lanes: Option<Spanned<RawLimit>>,
     lanes_min: Option<Spanned<RawLane>>,
@@ -2035,6 +2037,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut tunnel_modes = std::collections::BTreeMap::new();
     let mut loss_budgets = std::collections::BTreeMap::new();
     let mut relay_queues = std::collections::BTreeMap::new();
+    let mut split_sizes = std::collections::BTreeMap::new();
     let mut shapes = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_lane_settings = std::collections::BTreeMap::new();
@@ -2047,6 +2050,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             (tunnel.mode.is_some(), "mode"),
             (tunnel.loss_budget.is_some(), "loss_budget"),
             (tunnel.relay_queue.is_some(), "relay_queue"),
+            (tunnel.split_size.is_some(), "split_size"),
             (tunnel.shape.is_some(), "shape"),
             (tunnel.lanes.is_some(), "lanes"),
             (tunnel.lanes_min.is_some(), "lanes_min"),
@@ -2130,6 +2134,27 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 Err(e) => lw.error(
                     path,
                     format!("the relay queue of the tunnel to \"{name}\": {e}"),
+                ),
+            }
+        }
+        // The packets for what does not fit its path: the default is no
+        // entry.
+        let path = FieldPath::local(&format!("tunnels.{id}.split_size"));
+        if let Some(raw) = lw.take(&path, tunnel.split_size) {
+            let text = match raw {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            match text.parse::<SplitSize>() {
+                Ok(size) if size == SplitSize::default() => {}
+                Ok(size) => {
+                    if split_sizes.insert(id, size).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(e) => lw.error(
+                    path,
+                    format!("the split size of the tunnel to \"{name}\": {e}"),
                 ),
             }
         }
@@ -2247,6 +2272,19 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             };
             text.parse::<OwnOutage>()
                 .map_err(|e| lw.error(path, format!("breakout_check_outage: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
+    let path = FieldPath::local("breakout_keep");
+    let breakout_keep = lw
+        .take(&path, raw.breakout_keep)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<BreakoutKeep>()
+                .map_err(|e| lw.error(path, format!("breakout_keep: {e}")))
                 .ok()
         })
         .unwrap_or_default();
@@ -2376,6 +2414,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         tunnel_modes,
         loss_budgets,
         relay_queues,
+        split_sizes,
         shapes,
         lanes,
         box_lanes,
@@ -2394,6 +2433,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         breakout_fastpath,
         breakout_check_mode,
         breakout_check_outage,
+        breakout_keep,
         tcp_congestion,
         storm,
         storm_vlans,

@@ -7,8 +7,8 @@
 //!   a lane server or still has joins there, its signal
 //!   endpoints at the inner address and the ports of the subflows beside
 //!   the first (the kernel listens there for joins and announces them on
-//!   every MPTCP connection; before one is added, the sockets in TIME_WAIT
-//!   there are cleared, which would keep the kernel from listening). As many
+//!   every MPTCP connection; before one is added, what is left there of closed
+//!   sockets is cleared, which would keep the kernel from listening). As many
 //!   as a leg of this box can have, from the start on and in one order
 //!   ([`announced`]): an endpoint that goes takes the subflows of running
 //!   legs with it;
@@ -198,9 +198,9 @@ pub struct Setup {
     keep_timestamps: bool,
     /// Failures by what failed, as logged (once until they change).
     told: BTreeMap<&'static str, String>,
-    /// That the sockets in TIME_WAIT at the lane ports could not be
+    /// That the closed sockets at the lane ports could not be
     /// cleared was logged (once a run).
-    told_time_wait: bool,
+    told_closed: bool,
     /// Something of the relay may be in the kernel or the record: a claim
     /// came since the start or the last withdrawal ([`Setup::settle`]).
     put: bool,
@@ -449,7 +449,7 @@ impl Setup {
             .copied()
             .collect();
         if let (Some((own, _)), false) = (own, missing.is_empty()) {
-            self.clear_time_wait(own);
+            self.clear_closed(own);
         }
         // (Each one is tried; the first failure is told.)
         let mut failed = None;
@@ -470,23 +470,23 @@ impl Setup {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Clears the sockets in TIME_WAIT at `own` and the ports of the subflows
-    /// beside the first before signal endpoints are added: the kernel's listener
-    /// there binds without `SO_REUSEADDR`, and those of the closed
-    /// subflows of a run before would keep it out (`EADDRINUSE`) for up to
-    /// a minute after a restart. Where the kernel cannot, that is told
+    /// Clears the closed sockets at `own` and the ports of the subflows
+    /// beside the first ([`subflows::clear_closed`]) before signal endpoints
+    /// are added: the kernel's listener there binds without `SO_REUSEADDR`,
+    /// and those of a run before would keep it out (`EADDRINUSE`) for up to
+    /// a minute after a restart or a crash. Where the kernel cannot, that is told
     /// once; the endpoints then come at a check after that minute.
-    fn clear_time_wait(&mut self, own: Ipv4Addr) {
-        match subflows::clear_time_wait(own) {
+    fn clear_closed(&mut self, own: Ipv4Addr) {
+        match subflows::clear_closed(own) {
             Ok(0) => {}
             Ok(n) => log_change!(
-                "Lane relay: {n} sockets in TIME_WAIT at the lane ports cleared, so the kernel can listen there again"
+                "Lane relay: {n} closed sockets at the lane ports cleared, so the kernel can listen there again"
             ),
             Err(e) => {
-                if !self.told_time_wait {
-                    self.told_time_wait = true;
+                if !self.told_closed {
+                    self.told_closed = true;
                     warn!(
-                        "Lane relay: the sockets in TIME_WAIT at the lane ports cannot be cleared ({e}): after a restart, a signal endpoint may come up to a minute late"
+                        "Lane relay: the closed sockets at the lane ports cannot be cleared ({e}): after a restart, a signal endpoint may come up to a minute late"
                     );
                 }
             }

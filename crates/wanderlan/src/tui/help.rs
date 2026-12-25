@@ -78,8 +78,10 @@ pub const SECTIONS: &[Section] = &[
                the path drops) or a rate of your own. The loss \
                budget is the share of retransmitted segments the tunnel may have (auto: 1 %; \
                0.1 % to 10 %; or off: only measured), which the pacer holds its TCP to; b \
-               opens the window there. Beside them the lanes, the mode and, for a server, \
-               the address this box reaches it at. \
+               opens the window there. The split size is how large the packets are for what does \
+               not fit the path whole (UDP, not TCP): auto (as large as arrives in order there, \
+               measured), off (as large as the path takes) or a number of bytes. Beside them \
+               the lanes, the mode and, for a server, the address this box reaches it at. \
                The rows Open ports show which ports the tunnel needs open, or forwarded \
                with the same numbers by a router in front, at the ends that listen (a \
                client needs none; all lanes arrive at the lane server's WireGuard port): ✓ \

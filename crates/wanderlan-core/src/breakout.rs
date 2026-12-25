@@ -309,6 +309,8 @@ mod tests {
         }
         assert!(parse_except("none").unwrap().is_empty());
         assert!(parse_except(" ").unwrap().is_empty());
+        // (A number with a leading zero may be meant as an octal one.)
+        assert!(parse_except("010.1.0.0/16").is_err());
         assert_eq!(
             parse_except("203.0.113.0/24, example.com").unwrap_err(),
             "\"example.com\" is not an address or a network like 203.0.113.0/24"

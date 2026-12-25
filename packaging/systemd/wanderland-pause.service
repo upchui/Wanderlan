@@ -1,0 +1,28 @@
+[Unit]
+Description=wanderlan: the end of the pause of a restart
+Documentation=https://github.com/upchui/Wanderlan
+# Started by wanderland.service after its end, where that left the table of
+# the pause (the box has local breakouts): waits until the pause is over (a
+# minute at most; the next start of wanderlan ends it before) and removes what
+# is left of it.
+
+[Service]
+Type=simple
+# The nft of the distribution, as for wanderland.service: without this
+# systemd looks into /usr/local/sbin and /usr/local/bin first.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/wanderland --end-pause
+Restart=on-failure
+RestartSec=1s
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

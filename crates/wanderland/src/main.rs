@@ -87,6 +87,24 @@ const KERNEL_TOO_OLD: u8 = 78;
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    // (No lock: the daemon may start, and ends the pause itself.)
+    if args.end_pause {
+        logging::init();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        return match runtime.map(|r| r.block_on(wanderlan_core::sys::pause::end())) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(e)) => {
+                tracing::error!("{e}");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                tracing::error!("Cannot start the async runtime: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     if !args.foreground && !args.cleanup && !under_systemd && std::io::stdin().is_terminal() {
         eprintln!("{TERMINAL_HINT}");

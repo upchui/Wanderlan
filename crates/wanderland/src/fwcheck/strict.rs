@@ -830,11 +830,12 @@ impl Strict {
             (targets.iter()).any(|t| t.router == *router && t.check.gateway == g.setting())
         });
         for t in targets {
-            let known = self
+            let gateways = self
                 .gateways
                 .entry(t.router.clone())
-                .or_insert_with(|| gateway::Gateways::new(t.check.gateway))
-                .status();
+                .or_insert_with(|| gateway::Gateways::new(t.check.gateway));
+            gateways.over(t.way.as_ref().map(|w| w.tunnel.as_str()));
+            let known = gateways.status();
             with_status(&t.router, |s| s.gateways = known);
         }
     }
@@ -1219,8 +1220,10 @@ impl Strict {
             // The answers to some devices may still be lost on the way: it
             // is refused, but that says nothing about the target.
             Verdict::Unanswered
-                if !(sent.as_ref().zip(w.sent))
-                    .is_some_and(|(sent, at)| self.carries.counts(sent.way.server, at)) =>
+                if !(sent.as_ref().zip(w.sent)).is_some_and(|(sent, at)| {
+                    let started = crate::probe::peer_started(&self.probes, sent.way.server);
+                    self.carries.counts(sent.way.server, at, started)
+                }) =>
             {
                 Some("unsettled")
             }

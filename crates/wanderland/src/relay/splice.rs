@@ -2180,7 +2180,11 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(1500));
         let (now, held) = (buffer(&waits.0, libc::SO_RCVBUF), held());
-        assert!(held <= now && now < made(MADE), "{now}, it holds {held}");
+        // (What it held when it was cut. A buffer that is just full takes
+        // one more segment.)
+        let last = libc::c_int::try_from(2 * LAST_SEGMENT).unwrap();
+        assert!(held <= now + last, "{now}, it holds {held}");
+        assert!(now < made(MADE), "{now}, it holds {held}");
         assert!(now > made(128 << 10), "{now}, it holds {held}");
         assert_eq!(buffer(&moves.0, libc::SO_RCVBUF), made(MADE));
         // Its device takes it all: its full buffer again, however little

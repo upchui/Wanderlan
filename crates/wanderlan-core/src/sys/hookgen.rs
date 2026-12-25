@@ -1747,6 +1747,9 @@ mod tests {
                     .map(|k| crate::sys::hook::BundlePeer {
                         inner: [10, 99, 0, 2 + k].into(),
                         port: 51823,
+                        // (Of three, one with smaller packets for the
+                        // pieces.)
+                        whole: 1440 - 16 * u16::from(k / 2),
                         room: 1440 - 16 * u16::from(k),
                     })
                     .collect(),
@@ -1871,7 +1874,8 @@ mod tests {
                     .map(|i| crate::sys::hook::BundlePeer {
                         inner: inner(i),
                         port: 51823,
-                        room: 1440 - 16 * u16::from(i % 22),
+                        whole: 1440 - 16 * u16::from(i % 22),
+                        room: 1440 - 16 * u16::from(i % 22) - 48 * u16::from(i % 3),
                     })
                     .collect(),
                 hold: Some(crate::sys::hook::BundleHold {
@@ -1938,7 +1942,8 @@ mod tests {
                     .map(|i| BundlePeer {
                         inner: inner(i),
                         port: 51823,
-                        room: 1440,
+                        whole: 1440,
+                        room: 1392,
                     })
                     .collect(),
                 hold: Some(BundleHold {
@@ -2175,12 +2180,14 @@ mod tests {
     /// programs and 14 873 instructions more; since a window scale of 255 is
     /// read as 14, [`crate::sys::pace`], 1 092 fewer; since the IPv6 routers
     /// are learned only from valid advertisements and within the share of
-    /// their VLAN, [`crate::sys::breakout_hook`], 2 550 more.)
+    /// their VLAN, [`crate::sys::breakout_hook`], 2 550 more; since the
+    /// sender of a box that asks for a device is no device,
+    /// [`crate::sys::neigh`], 72 more, 3 in each of the 24 that learn.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x10b5_842e, 502, 1_013_978));
+        assert_eq!(relay_off_digest(), (0xd942_d7e1, 502, 1_014_050));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2315,16 +2322,18 @@ mod tests {
     /// since the scratch is in the value of the counters,
     /// [`crate::sys::pace::scr`]; the incoming ones since they count the
     /// broadcasts that come in, [`crate::sys::neigh`]; all since a window
-    /// scale of 255 is read as 14, [`crate::sys::pace`].)
+    /// scale of 255 is read as 14, [`crate::sys::pace`]; the incoming ones
+    /// since the sender of a box that asks for a device is no device,
+    /// [`crate::sys::neigh`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0x7690_239f,
-                0xfcc9_5983,
-                0x7c03_f23f,
-                0x8d53_8485,
+                0xeb7a_c6fc,
+                0x7d3d_e0ea,
+                0x0831_673b,
+                0x60bc_8353,
                 0x627c_5cf6,
                 0x4671_bc98,
                 0xd835_60b5,

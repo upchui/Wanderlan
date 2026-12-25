@@ -105,6 +105,11 @@ relay_legs96() {
     awk '$1 != cur { if (cur != "") print line; cur = $1; line = $2; next } { line = line " " $2 }
          END { if (cur != "") print line }' | sort
 }
+# relay_whole96 <box>: whether it has two legs at least, and each a subflow
+# on every lane.
+relay_whole96() {
+  relay_legs96 "$1" | awk '!/^51824 51825 51826 51827 / { part = 1 } END { exit !(NR >= 2 && !part) }'
+}
 # relay_sent96 <box>: of the legs it dialed the one that sent the most by
 # now: per subflow "<lane>:<bytes sent>", sorted by lane.
 relay_sent96() {
@@ -180,6 +185,21 @@ comp_ping96() {
   out=$(x c-natc1 "ping -c $1 -i 0.02 -W 2 -s $2 -M ${3:-do} 10.20.0.2 2>&1" || true)
   echo "$(awk '/packets transmitted/ { print $1 - $4; f = 1 } END { if (!f) print "x" }' <<<"$out") $(grep -c 'wrong data' <<<"$out") $(comp_seen96)"
 }
+# asked96 <box> <its address>: how many of the short packets from it in the
+# last capture are questions of the box itself: after a flush of its bridges
+# it asks each device it knew behind the tunnel for its address, from the
+# tunnel's MAC address, by ARP from 192.0.0.170 or by a neighbour
+# solicitation from the link-local address of that MAC address. (Byte by byte
+# behind the IPv4 header, the kind and the index; only a checksum and the
+# address asked for are left open.)
+asked96() {
+  local mac from
+  mac=$(x "$1" "cat /sys/class/net/\$(tun $([ "$1" = natc1 ] && echo site2 || echo natc1))/address" | tr -d ':\r\n')
+  from=$(printf 'fe80000000000000%02x%sfffe%s' $((0x${mac:0:2} ^ 2)) "${mac:2:4}" "${mac:6:6}")
+  x natc1 "tcpdump -nxr /tmp/comp96.pcap 'ip proto 254 and ip[20] & 0x10 == 0 and src host $2' 2>/dev/null" |
+    awk '/^[0-9]/ { if (p != "") print p; p = ""; next } { for (i = 2; i <= NF; i++) p = p $i } END { if (p != "") print p }' |
+    grep -cE "^.{40}(0[3b]..0001080006040001${mac}c00000aa0{12}.{8}0{36}|0[2a]..6000000000203aff$from.{32}8700.{4}0{8}.{32}0101$mac)\$" || true
+}
 # comp_udp96 <bytes>: 3 s of iperf3 -u at 5 Mbit/s in datagrams of <bytes>
 # from natc1's client to site2's while natc1 captures: "<less than 1 % lost>
 # <compressed to site2> <from site2> <short to site2> <from site2>"
@@ -209,11 +229,11 @@ told96() {
     index(\$0, p \" started again: \") { seen = 1 }
     END { exit !(seen && !gone) }'"
 }
-# settled96 <tag> <lines of natc1's log> <lines of site2's>: waits for that at
+# decodes96 <tag> <lines of natc1's log> <lines of site2's>: waits for that at
 # both. (A peer whose request came before its first answer was never said to
 # decode before: nothing to see in the log, and nothing to come once two
 # rounds of the probes, 5 s each, are over.)
-settled96() {
+decodes96() {
   local b peer n start
   for b in "natc1 site2 $2" "site2 natc1 $3"; do
     read -r b peer n <<<"$b"
@@ -434,6 +454,9 @@ wait_for 30 "natc1: site2 is ready for the relay" \
   x natc1 "grep -q 'Lane relay: $s2 is ready' /var/log/wanderland.log"
 client_vlan c-natc1 20 10.20.0.31/24
 client_vlan c-site2 20 10.20.0.2/24
+# What site2's client is asked by ARP without an address of who asks, until
+# the end of this case: see there.
+x c-site2 "rm -f /tmp/asked96.txt; (timeout 7200 tcpdump -Q in -nli trunk0.20 'arp and (arp[14:4] = 0 or arp[14:4] = 0xc00000aa)' > /tmp/asked96.txt 2>/dev/null &); sleep 1"
 expect_ping c-natc1 10.20.0.2 "VLAN 20: natc1 reaches site2's client through the tunnel"
 client_vlan c-site1 20 10.20.0.1/24
 expect_ping c-site2 10.20.0.1 "VLAN 20: site2's other tunnel (to site1) carries on"
@@ -480,15 +503,14 @@ relay_once96() {
 }
 # settled96: from here on every connection between the two clients is split.
 # A box makes its bridges forget what they learned at a change of the
-# topology (a start of its daemon too), and again 10 and 30 s later. The
-# first connection to a device after that passes unsplit to its end, by
-# design: only its answer tells the bridge where the device is
-# (docs/how-it-works.md, "The copy never has a MAC the bridge has
+# topology (a start of its daemon too), and again 10 and 30 s later. It asks
+# for the devices behind its tunnels right after that; the first connection
+# to one it did not know, or that does not answer in time, passes unsplit to
+# its end (docs/how-it-works.md, "The copy never has a MAC the bridge has
 # forgotten"). And while a transfer is split no frame of the far client
-# crosses the tunnel: with a flush during one transfer the next went
-# unsplit (the first run of 1.5.1 in the CI). So the last flush is waited
-# for, then a ping tells both bridges where the other client is.
-settled96() {
+# crosses the tunnel. So the last flush is waited for (flushed96), then a
+# ping tells both bridges where the other client is.
+flushed96() {
   local s
   for s in natc1 site2; do
     wait_for 45 "$s: it flushes its bridges no more (32 s since the last change of the topology)" x "$s" \
@@ -496,6 +518,9 @@ settled96() {
           grep 'Flushing learned MAC addresses of .* because the topology changed' | tail -n 1 | cut -d' ' -f1)
         [ -z \"\$at\" ] || [ \$((\$(date +%s) - \$(date -d \"\$at\" +%s))) -ge 32 ]"
   done
+}
+settled96() {
+  flushed96
   wait_for 10 "VLAN 20: the clients reach each other (each bridge knows the other's)" \
     x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
 }
@@ -512,6 +537,13 @@ x c-site2 "head -c 64M /dev/urandom > /tmp/down96.bin"
 up_sum=$(x c-natc1 "sha256sum < /tmp/up96.bin | cut -c1-64")
 hc_sum=$(x c-natc1 "sha256sum < /tmp/hc96.bin | cut -c1-64")
 down_sum=$(x c-site2 "sha256sum < /tmp/down96.bin | cut -c1-64")
+# Known by the split above, and since the last flush by its own answer only.
+# (It answers a request from 192.0.0.170 only where it has a way back there, as
+# a device with a default route in its VLAN has: this one has no default route,
+# and where rp_filter is 2, as on Ubuntu, or 1, its kernel says nothing then.)
+x c-site2 "ip route replace 192.0.0.170/32 dev trunk0.20"
+flushed96
+check "natc1 splits the first connection after its last flush too (it asked for the device)" relay_once96
 settled96
 # The daemons under strace (all threads) while the bytes go: what they read
 # and write, and what they splice.
@@ -1087,12 +1119,19 @@ dev96() { # dev96 <box> <address>: the interface it reaches the address by
 # (The subflows' own path MTU, as ss shows it, changes only when they next
 # send: their packets on the path tell it.)
 relay_fit96() {
-  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus before after dev sizes up down me
+  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus late whole before after dev sizes up down me
   for s in natc1:site2 site2:natc1; do
     wait_eq 60 "path $pmtu: ${s%%:*}: the legs' packets go without the MPTCP option" true \
       relay_st96 "${s%%:*}" "${s#*:}" '.short'
   done
   for s in natc1 site2; do
+    # (A leg may be younger than a second here: the one that filled the pool
+    # again. Where its kernel dropped the announcement of an address, that
+    # lane joins a second late. A lane that does not come: the box soon opens
+    # one more leg, without it too, so the number of subflows tells nothing.)
+    late=$((SECONDS + 5)) whole=false
+    until relay_whole96 "$s" && whole=true || [ "$SECONDS" -ge "$late" ]; do sleep 0.25; done
+    check "path $pmtu: $s: each of its legs has a subflow on every lane" test "$whole" = true
     read -r n none ts mtus <<<"$(relay_subflows96 "$s")"
     info "path $pmtu: $s: its legs' subflows: $n, $none without timestamps (MSS = path MTU - 40), $ts with them (- 52), path MTU $mtus"
     check "path $pmtu: $s: its legs' $n subflows run without TCP timestamps" \
@@ -1662,7 +1701,7 @@ wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 nat
 
 begin "Compression: the VXLAN packets between the WireGuard devices, all but TCP"
 
-settled96 "after natc1's restart" "$log_natc1" "$log_site2"
+decodes96 "after natc1's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "natc1: its tunnel to site2 compresses both ways, none undecodable" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2: its tunnel to natc1 too" "true true true 0 0" comp96 site2 natc1
 check "wanderlan status says it in the lines of the tunnel" \
@@ -1714,7 +1753,7 @@ log_natc1=$(log_lines96 natc1)
 log_site2=$(log_lines96 site2)
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
-settled96 "after site2's restart" "$log_natc1" "$log_site2"
+decodes96 "after site2's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2 too" "true true true 0 0" comp96 site2 natc1
 wait_for 60 "after site2's restart: VLAN 20: pings pass again" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
@@ -1765,7 +1804,9 @@ check "wanderlan status says it in the lines of the tunnel" \
 # The confirmations lost (the NAT drops every message of the table, both
 # ways): a new conversation (natc1's client with another MAC address)
 # goes as definitions, which decode by themselves; nothing short, nothing
-# lost. Once they pass again, it goes short.
+# lost. Once they pass again, it goes short. (site2 started again less than
+# a minute ago and still asks for the client at the MAC address it had: that
+# conversation has its entry from before, so these questions may go short.)
 mac96=$(x c-natc1 "cat /sys/class/net/trunk0.20/address")
 newmac96() { # newmac96 <mac>: natc1's client on VLAN 20 with it, ARP anew
   x c-natc1 "ip link set dev trunk0.20 address $1 && ip neigh flush all"
@@ -1778,9 +1819,10 @@ newmac96 02:96:00:00:00:01
 wait_for 30 "confirmations lost: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
 read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
 dropped=$(x nat "nft list table ip tab96 | grep -o 'packets [0-9]*' | awk '{ n += \$2 } END { print n + 0 }'")
-info "confirmations lost: 50 pings: $lost lost, $wrong with wrong data; compressed: $out to site2, $in from it, short: $sout, $sin; messages of the table dropped at the NAT: $dropped"
-check "confirmations lost: 50 pings pass, none lost, no wrong data, none short" \
-  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 0 0"
+asked_out=$(asked96 natc1 "$n1") asked_in=$(asked96 site2 "$s2")
+info "confirmations lost: 50 pings: $lost lost, $wrong with wrong data; compressed: $out to site2, $in from it, short: $sout, $sin (questions of the boxes: $asked_out, $asked_in); messages of the table dropped at the NAT: $dropped"
+check "confirmations lost: 50 pings pass, none lost, no wrong data, none short but the boxes' own questions" \
+  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 ${asked_out:-y} ${asked_in:-y}"
 check "confirmations lost: the NAT dropped messages of the table" test "${dropped:-0}" -gt 0
 wait_for 5 "confirmations lost: natc1 defines an entry towards site2" \
   eval '[ "$(tabn96 natc1 site2 defining)" -ge 1 ]'
@@ -1840,7 +1882,7 @@ short96() {
 # packets site2 dropped after its start)
 restart_loss96() {
   local n0 end seen
-  n0=$(x natc1 "grep -ac 'its WireGuard peer is set anew' /var/log/wanderland.log")
+  n0=$(x natc1 "grep -ac 'WireGuard peer \"site2\" is set anew' /var/log/wanderland.log")
   x c-natc1 "rm -f /tmp/rs96.txt; (ping -D -c 1500 -i 0.02 -W 1 10.20.0.2 > /tmp/rs96.txt 2>&1 &); sleep 3"
   if [ "$2" = unit ]; then
     xp site2 "wl-daemon stop && wanderland --cleanup >/dev/null 2>&1; $relay_env wl-daemon start"
@@ -1851,7 +1893,7 @@ restart_loss96() {
   wait_for 90 "$1: the pings are through" x c-natc1 "grep -q 'packets transmitted' /tmp/rs96.txt"
   lost96=$(x c-natc1 "awk '/packets transmitted/ { print \$1 - \$4 }' /tmp/rs96.txt")
   read -r out96 end <<<"$(x c-natc1 "awk -F'icmp_seq=' 'NF > 1 { t = substr(\$1, 2, 17) + 0; if (lt && t - lt > m) { m = t - lt; e = t }; lt = t } END { printf \"%d %.6f\", m * 1000, e }' /tmp/rs96.txt")"
-  seen=$(x natc1 "sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log | grep -a 'its WireGuard peer is set anew' | sed -n '$((${n0:-0} + 1))p' | cut -d' ' -f1")
+  seen=$(x natc1 "sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log | grep -a 'WireGuard peer \"site2\" is set anew' | sed -n '$((${n0:-0} + 1))p' | cut -d' ' -f1")
   back96=$(x natc1 "date -d '${seen:-none}' +%s.%N" 2>/dev/null | awk -v e="${end:-0}" '{ printf "%d", (e - $1) * 1000 }')
   dropped96=$(tabn96 site2 natc1 dropped)
   info "$1: ${out96:-?} ms without a reply, ${back96:-?} ms of them after natc1 saw the new run (${seen:-never}), ${lost96:-?} of 1500 pings lost, ${dropped96:-?} short packets dropped at site2 after its start"
@@ -1873,7 +1915,7 @@ log_natc1=$(log_lines96 natc1)
 log_site2=$(log_lines96 site2)
 xp natc1 "WANDERLAN_COMPRESS_TABLE=0 $relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again, the table off" x natc1 "wanderlan status --json"
-settled96 "table off at natc1" "$log_natc1" "$log_site2"
+decodes96 "table off at natc1" "$log_natc1" "$log_site2"
 check "natc1: its log says the table is off" \
   x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
 wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off
@@ -1916,11 +1958,10 @@ check "site2: the cleanup removed them" test "$(x site2 'ip mptcp endpoint show 
 xp site2 "$relay_env wl-daemon start"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
-# (Not always at once: a socket of the killed daemon in FIN_WAIT_2 can keep
-# its port for up to a minute, the daemon clears those in TIME_WAIT only.
-# Until then the kernel refuses the announcement of that lane, "Address in
-# use", and the daemon tries again every second. So it was in 1.5.0.)
-wait_eq 90 "site2: it announces them again" 3 endpoints96 site2
+# (What the kernel keeps of the killed daemon's sockets would hold their
+# ports for up to a minute, "Address in use": the daemon clears it. One whose
+# last data is not confirmed yet goes a little later, tried every second.)
+wait_eq 10 "site2: it announces them again" 3 endpoints96 site2
 # natc1's daemon is killed, the cleanup the unit runs before every start
 # removes what the relay left, and the daemon starts without CAP_SYS_ADMIN
 # (no namespace for the relay). (site2's stop below is the other way out.)
@@ -2029,6 +2070,14 @@ check "site2: no rules by TCP port" test "$(relay_rules96 site2)" = 0
 check "site2: no rules in the chains of the relay" x site2 "! nft list ruleset | grep -q 'wl relay'"
 check "site2: no veths of the relay" x site2 "! ip -o link show | grep -q ' wlr[0-9]*@'"
 
+# natc1 asked for site2's client each time its bridges forgot the devices, from
+# 192.0.0.170. Never with an ARP probe (from 0.0.0.0): that says that natc1 takes
+# the address itself, and a device that just checks whether its own is free, as
+# a box with an address by DHCP does after a start, gives it up.
+asked=$(x c-site2 "pkill -x tcpdump; sleep 0.5; cat /tmp/asked96.txt; rm -f /tmp/asked96.txt")
+info "site2's client was asked $(grep -c 'tell 192\.0\.0\.170' <<<"$asked") times from 192.0.0.170"
+check "natc1 asked for site2's client after its bridges forgot it" grep -q 'tell 192\.0\.0\.170' <<<"$asked"
+check "never with an ARP probe" eval "! grep -v 'tell 192\.0\.0\.170' <<<\"\$asked\" | grep -q ."
 xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"
 wait_eq 60 "site2 has no tunnel to natc1 any more" "" eval "x site2 'tun natc1'"

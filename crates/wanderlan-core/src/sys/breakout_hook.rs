@@ -119,7 +119,10 @@
 //! box is through with. A tagged one passes it as it is (`br_nf_pre_routing`,
 //! `bridge-nf-filter-vlan-tagged` 0), as the frames of the devices do on a
 //! tagged trunk. Only where the bridge does that: elsewhere there is no
-//! program for it.
+//! program for it. The port of a box interface ([`crate::boxif`]) has the
+//! same one: connection tracking put the fragments of a large packet of the
+//! box together there, and the bridge cuts a packet that has a tag by then
+//! no more (`br_nf_post_routing`), so it was too large for every port.
 //!
 //! Where it differs, harmless: the map holds
 //! [`super::hook::ROUTERS6_MAP_SIZE`] routers of all VLANs, the oldest go
@@ -743,7 +746,7 @@ fn tree128(a: &mut Asm, ranges: &[(u128, u128)], inside: Label, outside: Label) 
 /// registers.
 pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next: Label) {
     if let Some(vid) = bo.tag.filter(|v| (1..=0x0fff).contains(v)) {
-        // (A port of a router has nothing else to do for its frames.)
+        // (Such a port has nothing else to do for its frames.)
         a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
         a.jmpi(JNE, R2, 0, next);
         a.mov(R1, R6);

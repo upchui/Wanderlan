@@ -715,7 +715,14 @@ check "beta: the flowtable of the fast path holds wlbo20 and $uplink" \
   x beta "devs=\$(nft list flowtable inet wanderlan-breakout ft | grep devices) && grep -qw wlbo20 <<<\"\$devs\" && grep -qw $uplink <<<\"\$devs\""
 wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded under the unit)" \
   x beta "wl-hooks trunk0 ingress | grep -q ' bo=20'"
+# pause_over <host>: the table that holds the connections of the breakouts
+# after a stop is gone, and the unit that waits for its end too.
+pause_over() { x "$1" "! nft list table inet wanderlan-pause 2>/dev/null && [ \"\$(systemctl show -p ActiveState --value wanderland-pause)\" = inactive ]"; }
+check "beta: the connections of its breakouts outlive a stop for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
 x beta "systemctl stop wanderland"
+check "beta: a table that drops the packets of its connections takes the place of the breakout's" \
+  x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+wait_for 15 "beta: and goes, with the unit that waited for it" pause_over beta
 check "beta: after a stop forwarding on $uplink is off again" test "$(forwarding)" = 0
 check "beta: no breakout interface, table or rule is left" \
   x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87' && [ ! -e /var/lib/wanderlan/breakout-sysctl ]"
@@ -723,6 +730,10 @@ nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta: the breakout is back after the start" \
   x beta "wanderlan status --json | jq -e '.breakout[0].ready'"
+x beta "systemctl restart wanderland"
+wait_for 30 "beta: and after a restart, which ended the pause itself" \
+  x beta "wanderlan status --json | jq -e '.breakout[0].ready' && ! nft list table inet wanderlan-pause 2>/dev/null"
+check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
 wait_for 30 "beta: forwarding on $uplink is off again" eval '[ "$(forwarding)" = 0 ]'
 x beta "ip route del default via 10.8.0.254"
@@ -830,10 +841,36 @@ check "alpha opens a UDP port too" \
   x alpha "wanderlan interface set 20 --allow ssh,ping,udp/5296 --confirm"
 wait_for 90 "alpha bundles to beta" eval '[[ "$(bundled_of alpha beta)" = *" true" ]]'
 cut_of() { x alpha "wanderlan status --json" | jq '.peers[0].wireguard.bundle.frames // 0'; }
+# How WireGuard hands on at a box what it decrypted: "1" in a kernel thread
+# per peer (threaded NAPI, the default from Linux 6.16 on), "0" in softirq.
+napi_of() { x "$1" "cat /sys/class/net/wlgx*/threaded 2>&1 | sort -u | paste -sd ' '"; }
+# How many bundles came to a box behind a later one, by its own count.
+late_at() { x "$1" "wanderlan status --json" | jq '.peers[0].wireguard.bundle.behind'; }
+# in_order <what> <box that received> <arrived> <behind a later one> <its count
+# of late bundles before>: in softirq two CPUs empty their queues each in its
+# own time, bundled or not (docs/how-it-works.md): there at most 2 % may come
+# behind a later one, and the box's own count has to stay (as in case 96 of
+# the integration test).
+in_order() {
+  local napi late
+  napi=$(napi_of "$2")
+  case $napi in
+    1) check "$1: in order" test "${4:-x}" = 0 ;;
+    0)
+      late=$(late_at "$2")
+      check "$1: at most 2 % behind a later one ($2's WireGuard receives in softirq)" \
+        test "${3:-0}" -gt 0 -a $((${4:-${3:-0}} * 100)) -le $((${3:-0} * 2))
+      check "$1: no bundle came to $2 behind a later one (its count: ${5:-none} before, ${late:-none} after)" \
+        test "${late:-none}" -eq "${5:-none}"
+      ;;
+    *) fail "$1: in order: cannot tell how $2's WireGuard receives (/sys/class/net/wlgx*/threaded there: '$napi', not 0 or 1)" ;;
+  esac
+}
 # udp_ok <what> <from> <its address> <to> <its address> <order|any> <sizes>:
 # 3 s of datagrams of these sizes in turn arrive with their content, once.
 udp_ok() {
-  local sent got wrong behind twice gap from
+  local sent got wrong behind twice gap from late
+  late=$(late_at "${4#c-}")
   x "$4" "rm -f /tmp/udp.txt; (timeout 60 udp-check recv 5296 >/tmp/udp.txt 2>&1 &)
     for i in \$(seq 50); do ss -Hlun | grep -q ':5296 ' && break; sleep 0.1; done"
   sent=$(x "$2" "udp-check send $5 5296 3 4 1000 $7")
@@ -843,7 +880,7 @@ udp_ok() {
   check "$1: at most 1 % lost" test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
   check "$1: each with its content, once, from its sender" \
     test "${wrong:-x} ${twice:-x} ${from:-x}" = "0 0 ::ffff:$3"
-  [ "$6" = any ] || check "$1: in order" test "${behind:-x}" = 0
+  [ "$6" = any ] || in_order "$1" "${4#c-}" "$got" "$behind" "$late"
 }
 cut_before=$(cut_of)
 udp_ok "alpha to the client behind beta" alpha 10.20.0.200 c-beta 10.20.0.2 order "1472 60 1472 1400 700 1472"
@@ -1165,6 +1202,10 @@ wait_for 30 "beta has alpha's network in effect" synced
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get installs $prev_ver with the strict check and a box interface set" \
   beta install --allow-downgrades "$DEBS/prev.deb"
+if prev_is lt 1.5.3~; then
+  check "beta: no pause is left that $prev_ver would not end" \
+    x beta "! nft list table inet wanderlan-pause 2>/dev/null && [ ! -e /run/wanderlan/no-pause ]"
+fi
 if [ "$prev_strict" = yes ]; then
   wait_for 30 "beta runs $prev_ver with them" runs beta "$prev_ver"
   wait_for 60 "beta ($prev_ver) runs the check strict, and the breakout is open" beta_open
@@ -1183,6 +1224,20 @@ else
   nothing_out
 fi
 strict_again
+# The same where the daemon was stopped before: the pause that the stop left
+# goes with this version, not up to a minute later.
+if prev_is lt 1.5.3~; then
+  wait_for 30 "beta: the breakout is there again" beta_open
+  x beta "systemctl stop wanderland"
+  check "beta stopped: the pause of its breakout stands" \
+    x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+  apt_get "beta: apt-get installs $prev_ver after the stop" \
+    beta install --allow-downgrades "$DEBS/prev.deb"
+  check "beta: that pause is gone too, with the unit that waited for its end" \
+    x beta "! nft list table inet wanderlan-pause 2>/dev/null && ! pgrep -af '[w]anderland --end-pause'"
+  wait_for 30 "beta runs $prev_ver after it" runs beta "$prev_ver"
+  strict_again
+fi
 # A local setting that $prev_ver does not know yet: with it that version has
 # no network. (For a later version: a setting that came after it.)
 newer=""
@@ -1351,18 +1406,24 @@ healthy
 
 begin "kill -9 without a restart, and a stop: the cleanup alone leaves nothing"
 dropin=/run/systemd/system/wanderland.service.d
+check "beta: the connections of its breakout outlive the end for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
 x beta "mkdir -p $dropin && printf '[Service]\nRestart=no\n' > $dropin/no-restart.conf && systemctl daemon-reload"
 x beta "kill -KILL \$(systemctl show -p MainPID --value wanderland)"
 wait_for 30 "beta: the daemon is dead and its cleanup ran (ExecStopPost)" x beta "systemctl is-failed -q wanderland"
+check "beta: a table that drops the packets of its connections stands after a crash too" \
+  x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
+wait_for 15 "beta: and goes" pause_over beta
 nothing_left "beta killed: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
 x beta "rm -r $dropin && systemctl daemon-reload && systemctl start wanderland"
 wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
 works "after the start"
 x beta "systemctl stop wanderland"
+wait_for 15 "beta: the pause of its breakout is over" pause_over beta
 nothing_left "beta stopped: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
 x beta "systemctl start wanderland"
 wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
 works "after the start"
+check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
 # The mapping and the split stay for the rest: beta keeps BPF programs while
 # alpha is checked.
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
@@ -1476,6 +1537,7 @@ begin "apt-get remove (not purge) on beta, with its mapping and split on; then a
 check "beta still has its BPF programs" x beta "wl-state --bpf | grep -q '^prog'"
 apt_get "beta: apt-get remove wanderlan" beta remove wanderlan
 check "beta: the package is removed" x beta "! test -x /usr/bin/wanderland"
+check "beta: no unit of wanderlan counts as failed" x beta "! systemctl list-units --all --state=failed --plain --no-legend | grep wanderland"
 nothing_left "beta: nothing of wanderlan is left" beta alpha
 check "beta: the configuration is kept" x beta "grep -q '^self' /etc/wanderlan/local.toml"
 x alpha "systemctl stop wanderland"

@@ -638,7 +638,7 @@ const RELAY_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
 /// at the start of the daemon, `CAP_SYS_ADMIN` for its namespace, which
 /// the unit grants and no file shows). Where it runs, it does without:
 /// `inet_diag` and `tcp_diag` (the subflows per lane in the status, the
-/// sockets in TIME_WAIT at the lane ports cleared after a restart, which
+/// closed sockets at the lane ports cleared after a restart, which
 /// needs `CONFIG_INET_DIAG_DESTROY` too), `mptcp_diag` (`ss -M`),
 /// `nft_reject_ipv4` (the join guard resets a join it refuses, else it
 /// drops it).

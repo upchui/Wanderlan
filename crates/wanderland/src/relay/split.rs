@@ -116,6 +116,11 @@ const PAST_FOR: Duration = Duration::from_secs(24 * 3600);
 /// The first and the longest wait between two looks at whether the server
 /// answered to another MAC ([`Splitter::other_mac`]).
 const LOOK: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(200));
+/// How often the shares of the legs that began together are looked at again
+/// until the next tick ([`cap::Caps::share_again`]): less than the round trip
+/// in which one that begins to send late gets no further than its first
+/// packets.
+const SHARE_LOOK: Duration = Duration::from_millis(20);
 /// How long a prune waits for the workers to reset the splits.
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 /// How long a leg that answered a header with a refusal stays open (the
@@ -1066,6 +1071,17 @@ impl Splitter {
         }
     }
 
+    /// A split goes to `address` behind the tunnel of `inj`, whose frames
+    /// have the source MAC there ([`super::again`]).
+    fn behind(&self, bridge: u32, inj: &InjValue, address: SocketAddr) {
+        let device = FdbKey {
+            net: bridge,
+            vlan: inj.vlan,
+            mac: inj.src,
+        };
+        self.shared.again.spoke(device, address.ip());
+    }
+
     /// A: the device's connection `conn` of the network VLAN `key`.
     async fn begin_a(self: Arc<Self>, conn: OwnedFd, (bridge, vlan): (u32, u16)) {
         let conn = std::net::TcpStream::from(conn);
@@ -1081,6 +1097,7 @@ impl Splitter {
             return;
         };
         self.shared.hold(keys.flow());
+        self.behind(bridge, &inj, server);
         let ctx = Ctx {
             side: Side::Device,
             shown: self.next_id(),
@@ -1320,6 +1337,7 @@ impl Splitter {
             return;
         }
         self.shared.hold(keys.flow());
+        self.behind(tunnel.bridge, &inj, device);
         let ctx = Ctx {
             side: Side::Server,
             shown: header.split_id,
@@ -1564,12 +1582,14 @@ impl Splitter {
 
     /// Hands a split to the workers; it counts for its peer (`load`) until
     /// it ends.
-    fn run(&self, ctx: Ctx, load: Load, mut job: Job) {
+    fn run(self: &Arc<Self>, ctx: Ctx, load: Load, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
         let floor = lock(&self.floors).get(&ctx.peer).copied();
         job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
-        lock(&self.caps).start(ctx.peer, &job.counts);
+        if lock(&self.caps).start(ctx.peer, &job.counts) {
+            self.look_at_shares(ctx.peer);
+        }
         if job.lan_receive > 0 {
             // (By its cap from the first byte on: a full buffer does not
             // shrink.)
@@ -1595,6 +1615,23 @@ impl Splitter {
             // (Closed with their SO_LINGER 0: resets.)
             drop(job);
         }
+    }
+
+    /// Looks at the shares of the legs to `peer` that began since the last
+    /// tick until the next one ([`cap::Caps::share_again`]).
+    fn look_at_shares(self: &Arc<Self>, peer: Ipv4Addr) {
+        let splitter = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SHARE_LOOK).await;
+                let Some(s) = splitter.upgrade() else {
+                    return;
+                };
+                if !lock(&s.caps).share_again(peer, std::time::Instant::now()) {
+                    return;
+                }
+            }
+        });
     }
 
     /// The end of a split from the workers.

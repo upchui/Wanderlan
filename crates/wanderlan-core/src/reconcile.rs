@@ -81,7 +81,7 @@ pub struct Actual {
     pub breakout_error: Option<String>,
     /// The bridge hands its untagged frames to netfilter
     /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]; read only
-    /// with breakouts).
+    /// with breakouts or a box interface).
     pub bridge_netfilter: bool,
     /// Why this kernel runs no BPF programs of wanderlan
     /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
@@ -230,7 +230,12 @@ impl Actual {
         let left = links
             .values()
             .any(|l| is_owned(l) && is_breakout_name(&l.name));
-        let bridge_netfilter = breakout.is_some() && net.bridge_netfilter();
+        let boxed = || {
+            links
+                .values()
+                .any(|l| is_owned(l) && crate::boxif::is_port_name(&l.name))
+        };
+        let bridge_netfilter = (breakout.is_some() || boxed()) && net.bridge_netfilter();
         let (breakout, breakout_error) = match breakout {
             Some(sysctls) => net.breakout_state(sysctls).await,
             None if left => net.breakout_state(&[]).await,
@@ -424,7 +429,11 @@ pub enum Change {
     /// routers ([`crate::sys::breakout::BreakoutOps::set_breakout`]).
     SetBreakout { specs: Vec<BreakoutSpec> },
     /// Remove everything of the breakouts but their veth pairs.
-    DeleteBreakout,
+    DeleteBreakout {
+        /// Its connections outlive that for so many seconds
+        /// ([`crate::sys::pause`]).
+        pause: Option<u32>,
+    },
     /// Delete a link created by wanderlan.
     DeleteLink { name: String, reason: String },
     /// Set the MTU of a link.
@@ -880,7 +889,7 @@ impl fmt::Display for Change {
                 let parts: Vec<String> = specs.iter().map(describe_breakout).collect();
                 write!(f, "Local breakout: {}", parts.join("; "))
             }
-            Self::DeleteBreakout => write!(
+            Self::DeleteBreakout { .. } => write!(
                 f,
                 "Removing the local breakout (nftables table inet {}, routing rules, sysctls)",
                 crate::sys::breakout::TABLE
@@ -2270,7 +2279,7 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
     // Not read: removed all the same (what can be removed without it is,
     // the sysctls of the uplinks above all).
     if !actual.breakout.is_empty() || actual.breakout_error.is_some() {
-        out.push(Change::DeleteBreakout);
+        out.push(Change::DeleteBreakout { pause: None });
     }
     out.extend(tunnels);
     out.extend(wireguard);
@@ -2498,7 +2507,7 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.label_new(port, OWNER_ALIAS).await?;
         }
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
-        Change::DeleteBreakout => net.delete_breakout().await?,
+        Change::DeleteBreakout { pause } => net.delete_breakout(*pause).await?,
         Change::SetShaper {
             dev,
             rate,
@@ -2604,7 +2613,12 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     // programs fails, the rest of it stays as it is too: the routers keep
     // what they route with, and their veth pairs stay, while a program may
     // still send frames there.
-    let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
+    let is_breakout = |c: &Change| {
+        matches!(
+            c,
+            Change::SetBreakout { .. } | Change::DeleteBreakout { .. }
+        )
+    };
     let mut breakout_failed: Option<SysError> = None;
     // A program the kernel refuses that neither maps VLANs nor keeps the
     // split horizon (it clamps the MSS, asks for broadcast DHCP replies,
@@ -3098,6 +3112,17 @@ pub async fn flush_learned<N: System>(net: &N, bridge: &str) -> Result<(), SysEr
 /// the failed step is tried once more, and the error then lists what failed.
 pub async fn teardown<N: System>(
     net: &N,
+    log: impl FnMut(&Change),
+) -> Result<Vec<Change>, ReconcileError> {
+    teardown_for(net, None, log).await
+}
+
+/// [`teardown`] where the next start may come soon: with `pause` the
+/// connections of the breakouts outlive it for so many seconds
+/// ([`crate::sys::pause`]).
+pub async fn teardown_for<N: System>(
+    net: &N,
+    pause: Option<u32>,
     mut log: impl FnMut(&Change),
 ) -> Result<Vec<Change>, ReconcileError> {
     let mut applied = Vec::new();
@@ -3113,7 +3138,10 @@ pub async fn teardown<N: System>(
         }
         failed.clear();
         // Deleting links does not change the indices of the remaining ones.
-        for change in changes {
+        for mut change in changes {
+            if let Change::DeleteBreakout { pause: its } = &mut change {
+                *its = pause;
+            }
             log(&change);
             match apply(net, &last.0, &change).await {
                 Ok(()) => applied.push(change),

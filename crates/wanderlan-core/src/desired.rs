@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use crate::boxif::IpNet;
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, PathGuard,
-    SHAPE_AUTO_PERCENT, SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
+    SHAPE_AUTO_PERCENT, SHAPE_MIN, Shape, SplitSize, TunnelMode, control_ports_needing,
 };
 use crate::forwarding;
 use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
@@ -543,6 +543,9 @@ pub struct Runtime {
     pub df_pmtu: BTreeMap<SiteId, u16>,
     /// The address of the peer that search went to.
     pub df_address: BTreeMap<SiteId, IpAddr>,
+    /// The largest packets that arrive in order at a peer, where those of
+    /// the path MTU do not (the probes found out; see [`split_size`]).
+    pub in_order: BTreeMap<SiteId, u16>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
@@ -1506,7 +1509,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
     let whole: BTreeSet<String> = whole_split.keys().cloned().collect();
-    let bundle = bundle_tunnels(&tunnels, &whole_split, runtime);
+    let bundle = bundle_tunnels(cfg, &tunnels, &whole_split, runtime);
     let bundled: BTreeSet<String> = bundle.keys().cloned().collect();
     let wireguard: Vec<WgSpec> = match &runtime.wg_private {
         Some(private_key) if encrypted => vec![WgSpec {
@@ -1558,6 +1561,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                         Some(SocketAddr::V4(r)) => Some(BundlePeer {
                             inner: *r.ip(),
                             port: r.port(),
+                            whole: 0,
                             room: 0,
                         }),
                         _ => None,
@@ -2460,9 +2464,23 @@ fn bundle_room(t: &TunnelSpec, runtime: &Runtime) -> Option<u16> {
     crate::sys::bundle::room_of(crate::relay::leg_mtu(Some(pmtu), t.encap.family.is_v6()))
 }
 
+/// How large the packets are into which frames to `peer` are cut, where that
+/// is less than what the path takes ([`split_pmtu`]): what its `split_size`
+/// says, with `auto` the largest that arrive in order. Only those: TCP puts
+/// its packets in order itself, and smaller ones carry less per byte.
+pub fn split_size(cfg: &Config, runtime: &Runtime, peer: SiteId) -> Option<u16> {
+    let most = match cfg.local.split_size(peer) {
+        SplitSize::Auto => runtime.in_order.get(&peer).copied(),
+        SplitSize::Off => None,
+        SplitSize::Bytes(n) => Some(n),
+    };
+    most.filter(|n| *n < split_pmtu(runtime, peer))
+}
+
 /// The tunnels of `whole` that bundle ([`bundle_room`]), with what the
 /// WireGuard devices need for it ([`WgSpec::bundle`]).
 fn bundle_tunnels(
+    cfg: &Config,
     tunnels: &[TunnelSpec],
     whole: &BTreeMap<String, (Ipv4Addr, u16)>,
     runtime: &Runtime,
@@ -2471,9 +2489,23 @@ fn bundle_tunnels(
         .iter()
         .filter_map(|t| {
             let (inner, _) = whole.get(&t.name).copied()?;
-            let room = bundle_room(t, runtime)?;
+            let whole = bundle_room(t, runtime)?;
+            // (A smaller size that has no room for two pieces per frame:
+            // that of the path.)
+            let room = split_size(cfg, runtime, t.peer)
+                .and_then(|n| {
+                    let inner = crate::relay::leg_mtu(Some(n), t.encap.family.is_v6());
+                    crate::sys::bundle::room_of(inner)
+                })
+                .map_or(whole, |room| room.min(whole));
             let port = t.remote?.port();
-            Some((t.name.clone(), BundlePeer { inner, port, room }))
+            let peer = BundlePeer {
+                inner,
+                port,
+                whole,
+                room,
+            };
+            Some((t.name.clone(), peer))
         })
         .collect()
 }
@@ -2920,10 +2952,38 @@ mod tests {
             [BundlePeer {
                 inner: *remote.ip(),
                 port: remote.port(),
+                whole: 1440,
                 room: 1440,
             }]
         );
         assert_eq!(b.wireguard[0].route_mtu, d.wireguard[0].route_mtu);
+        // Smaller packets for the pieces: as set, or as large as arrives in
+        // order. All else stays, also what goes whole.
+        let cuts = |size: SplitSize, in_order: Option<u16>, path: u16| {
+            let (mut cfg, mut runtime) = (cfg.clone(), runtime.clone());
+            cfg.local.set_split_size(nat1, size);
+            runtime.pmtu.insert(nat1, path);
+            runtime.in_order = in_order.map(|n| (nat1, n)).into_iter().collect();
+            let mut d = derive(&cfg, &runtime);
+            let to = d.wireguard[0].bundle[0];
+            d.wireguard[0].bundle[0].room = to.whole;
+            if path == 1500 {
+                assert_eq!(d, b, "{size}");
+            }
+            assert_eq!(
+                split_size(&cfg, &runtime, nat1).is_some(),
+                to.room < to.whole,
+                "{size}"
+            );
+            (to.whole, to.room)
+        };
+        assert_eq!(cuts(SplitSize::Auto, None, 1500), (1440, 1440));
+        assert_eq!(cuts(SplitSize::Auto, Some(1452), 1500), (1440, 1392));
+        assert_eq!(cuts(SplitSize::Off, Some(1452), 1500), (1440, 1440));
+        assert_eq!(cuts(SplitSize::Bytes(1400), Some(1452), 1500), (1440, 1328));
+        // (Never more than the path takes.)
+        assert_eq!(cuts(SplitSize::Bytes(1500), None, 1420), (1360, 1360));
+        assert_eq!(cuts(SplitSize::Auto, Some(1452), 1420), (1360, 1360));
         // Off here: neither way.
         runtime.bundle_off = true;
         let off = derive(&cfg, &runtime);

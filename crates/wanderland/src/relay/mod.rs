@@ -109,6 +109,7 @@
 //! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
 //! switch it off there); a setting per tunnel.
 
+mod again;
 mod cap;
 mod headers;
 mod intercept;
@@ -126,7 +127,7 @@ mod trips;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -297,6 +298,15 @@ impl NetInput {
             })
     }
 
+    /// Whether it has a peer that `before` lacks, or that peer at another
+    /// address of this box.
+    fn has_more(&self, before: Option<&Self>) -> bool {
+        let had = |p: &PeerInput| {
+            before.is_some_and(|b| b.own == self.own && b.peers.iter().any(|q| q.inner == p.inner))
+        };
+        !self.peers.iter().all(had)
+    }
+
     /// Whether `port` is the VXLAN port of one of its tunnels.
     fn has_port(&self, port: u32) -> bool {
         let of = |p: &PeerInput| p.tunnel.as_ref().is_some_and(|t| t.vx == port);
@@ -449,14 +459,15 @@ struct Inner {
     setup: tokio::sync::Mutex<setup::Setup>,
     /// The stop came: the task changes nothing any more.
     stopped: AtomicBool,
-    /// The interception, where it runs ([`intercept`]), with its maps and
-    /// the MACs that left their tunnels.
+    /// The interception, where it runs ([`intercept`]), with its maps, the
+    /// MACs that left their tunnels, and what it shares with the splits.
     intercept: tokio::sync::Mutex<Option<intercept::Intercept>>,
     maps: Arc<relay_hook::RelayMaps>,
     left: Arc<intercept::Left>,
+    shared: Arc<intercept::Shared>,
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
-    hooks: AtomicU64,
+    hooks: tokio::sync::watch::Sender<u64>,
     /// The legs' packets without the MPTCP option ([`headers`]).
     follow: Mutex<headers::Follow>,
     /// What the status shows, as the last tick left it.
@@ -467,6 +478,8 @@ struct Inner {
     moves: tokio::sync::Notify,
     /// A bridge learned a MAC behind a tunnel ([`Relay::learned`]).
     learned: tokio::sync::Notify,
+    /// Something a peer waits for: the next tick comes now ([`spawn`]).
+    early: Arc<pm_events::Stir>,
 }
 
 /// What the status of the relay shows, as the last tick left it.
@@ -566,7 +579,8 @@ impl Relay {
     /// encrypted tunnels or no inner address; its tunnels with lanes may be
     /// none). Where it sends on another number of lanes to a peer than at
     /// the last tick, the subflows move now and not at the next one: what is
-    /// measured with that number begins with this.
+    /// measured with that number begins with this. A peer the last tick did
+    /// not have gets its legs now too.
     pub fn feed(&self, network: &str, input: Option<NetInput>) {
         if let Some(input) = &input
             && let Some(applied) = self.applied().as_ref()
@@ -574,12 +588,17 @@ impl Relay {
         {
             self.inner.moves.notify_one();
         }
+        let more = input
+            .as_ref()
+            .is_some_and(|i| i.has_more(self.applied().as_ref()));
         let mut inputs = self.inputs();
         match input {
             Some(input) => {
-                inputs
-                    .by_network
-                    .insert(network.to_string(), (input, Instant::now()));
+                let now = Instant::now();
+                inputs.by_network.insert(network.to_string(), (input, now));
+                if more && claim(&inputs.by_network, now).as_deref() == Some(network) {
+                    self.inner.early.now();
+                }
             }
             None => {
                 inputs.by_network.remove(network);
@@ -674,9 +693,9 @@ impl Relay {
 
     /// Another program changed the firewall, and the reconcile put the table
     /// of the guards back: they are compared now and not within
-    /// [`setup::CHECK_EVERY`]; where it took something out (`taken`), they
+    /// [`setup::CHECK_EVERY`]; where it `changed` a table of wanderlan, they
     /// are written anew (a chain may be there without its rules).
-    pub async fn firewall_changed(&self, taken: bool) {
+    pub async fn firewall_changed(&self, changed: bool) {
         let mut setup = self.inner.setup.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
@@ -684,7 +703,7 @@ impl Relay {
         let Some(input) = self.applied().clone() else {
             return;
         };
-        setup.look_again(taken);
+        setup.look_again(changed);
         setup
             .apply(&self.inner.net, &self.inner.record, Some(&input))
             .await;
@@ -713,13 +732,22 @@ impl Relay {
     /// Runs `flush`, which makes `bridges` forget what they learned, with
     /// nothing of them in the mirror from before it until after it: they
     /// flood a SYN then, also to a device that moved to a port of this box,
-    /// and only that one is to answer. What is split already goes on.
+    /// and only that one is to answer. What is split already goes on. The
+    /// devices it had there are asked for right after the flush ([`again`]),
+    /// in a task of its own.
     pub async fn flushing(&self, bridges: &[u32], flush: impl Future<Output = ()>) {
         let mut intercept = self.inner.intercept.lock().await;
-        if let Some(i) = intercept.as_mut() {
-            i.flushing(bridges);
-        }
+        let mirrored = intercept.as_mut().map(|i| i.flushing(bridges));
         flush.await;
+        drop(intercept);
+        let Some(mirrored) = mirrored else {
+            return;
+        };
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let back = |key| inner.maps.fdb_of(key).is_ok_and(|vx| vx.is_some());
+            inner.shared.again.ask(&inner.net, mirrored, back).await;
+        });
     }
 
     /// The mirror of the FDBs read again between two ticks, all else as the
@@ -749,7 +777,9 @@ impl Relay {
     /// toward a box that cannot serve it). Without a network for a while
     /// and without legs, nothing of it stays in the kernel
     /// ([`setup::Setup::settle`], [`intercept::Intercept::withdraw`]).
-    async fn tick(&self) {
+    /// `early`: between two of the task, for a peer that is not ready; what
+    /// measures from tick to tick is left to those.
+    async fn tick(&self, early: bool) {
         let mut input = self.claimed();
         self.headers(input.as_mut());
         let mut setup = self.inner.setup.lock().await;
@@ -773,6 +803,14 @@ impl Relay {
                 .settle(&self.inner.net, &self.inner.record, subflows::legs_left)
                 .await;
         drop(setup);
+        // (The lock let go between: who waits for it gets it first.)
+        while let Some(i) = self.inner.intercept.lock().await.as_mut() {
+            if self.inner.stopped.load(Ordering::SeqCst)
+                || !i.veths(&self.inner.net, input.as_ref()).await
+            {
+                break;
+            }
+        }
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
@@ -806,11 +844,14 @@ impl Relay {
             )
             .await
             {
-                self.inner.hooks.fetch_add(1, Ordering::SeqCst);
+                self.inner.hooks.send_modify(|n| *n += 1);
             }
             peers = i.peers();
         }
         drop(intercept);
+        if early {
+            return;
+        }
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
@@ -875,7 +916,7 @@ impl Relay {
             .map(|(p, _)| *p)
             .collect();
         if core::set_peers(&peers) {
-            self.inner.hooks.fetch_add(1, Ordering::SeqCst);
+            self.inner.hooks.send_modify(|n| *n += 1);
         }
         let now = std::time::Instant::now();
         let maps = core::made_header_maps();
@@ -1186,7 +1227,18 @@ impl Relay {
     /// changed (B1, [`wanderlan_core::relay::hooked`]): a network that sees
     /// a new count reconciles.
     pub fn hooks(&self) -> u64 {
-        self.inner.hooks.load(Ordering::SeqCst)
+        *self.inner.hooks.borrow()
+    }
+
+    /// Wakes a network at each new count of [`Self::hooks`].
+    pub fn watch_hooks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.hooks.subscribe()
+    }
+
+    /// A network reconciled for a new count of [`Self::hooks`]: the relay
+    /// goes on with it now.
+    pub fn hooked(&self) {
+        self.inner.early.now();
     }
 
     /// At the stop: the legs closed, what the relay added to the kernel
@@ -1308,6 +1360,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         }
     };
     let legs = Arc::new(leg::Legs::new());
+    let early = legs.stir();
     // (A split that waits for a leg looks again at each event of the path
     // manager, else every 10 ms.)
     let events = match net.pm_events_group().await {
@@ -1373,6 +1426,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         },
     );
     let ((_, maps), left) = (intercept.kernel(), intercept.left());
+    let shared = intercept.shared();
     Some(Relay {
         inner: Arc::new(Inner {
             net: net.clone(),
@@ -1386,12 +1440,14 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             intercept: tokio::sync::Mutex::new(Some(intercept)),
             maps,
             left,
-            hooks: AtomicU64::new(0),
+            shared,
+            hooks: tokio::sync::watch::Sender::new(0),
             follow: Mutex::default(),
             view: Mutex::default(),
             applied: Mutex::default(),
             moves: tokio::sync::Notify::new(),
             learned: tokio::sync::Notify::new(),
+            early,
         }),
     })
 }
@@ -1588,12 +1644,21 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
         let mut sample = tokio::time::interval(SAMPLE);
         sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut rereads = Rereads::default();
+        let (early, mut soon) = (relay.inner.early.clone(), Rereads::default());
         loop {
             let sampled = relay.inner.splitter.as_ref().filter(|s| s.samples());
             tokio::select! {
                 _ = tick.tick() => {
                     rereads.begin(&relay.inner.learned);
-                    relay.tick().await;
+                    soon.begin(early.task());
+                    relay.tick(false).await;
+                }
+                () = soon.wait(early.task()) => {
+                    rereads.begin(&relay.inner.learned);
+                    soon.begin(early.task());
+                    relay.tick(true).await;
+                    let now = Instant::now();
+                    soon.read(now, now);
                 }
                 () = rereads.wait(&relay.inner.learned) => {
                     let began = Instant::now();
@@ -1743,6 +1808,21 @@ mod tests {
             let n = between.len();
             assert!((most / 2..=most + 1).contains(&n), "{took:?}: {n}");
         }
+    }
+
+    #[test]
+    fn only_a_peer_the_last_tick_did_not_have_calls_the_next_one() {
+        let one = input(1);
+        assert!(one.has_more(None));
+        assert!(!one.has_more(Some(&one)));
+        assert!(!one.has_more(Some(&input(2))), "one less waits");
+        assert!(input(2).has_more(Some(&one)));
+        assert!(!input(0).has_more(None), "no lanes yet");
+        let moved = NetInput {
+            own: Ipv4Addr::new(240, 0, 0, 2),
+            ..input(1)
+        };
+        assert!(moved.has_more(Some(&one)));
     }
 
     #[test]

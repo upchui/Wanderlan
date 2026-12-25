@@ -89,12 +89,16 @@ once more before every start in case that could not run):
   still sent from the old one draws the endpoint back there. So it is set
   once more three seconds later, where it is the one it was before.) A
   peer whose probes say it restarted is set anew at once (no wait for the
-  next handshake), and again every second for 10 s, where no handshake
-  followed: the peer learns this site's key from the same probe whose
-  answer tells of its new run, so the first handshake may come before it
-  put this site into its device, and WireGuard itself would try again only
-  5 s later. (Where the round trip is more than half a second, twice that
-  apart: set anew, the peer drops the answer on its way.) A device of the
+  next handshake), in the device and in those of its
+  [lanes](#wireguard-lanes). Each of them that waits for its first handshake,
+  there or because it was just put in, is looked at every 0.1 s, for 10 s, and
+  set anew after 0.2 s, then after 0.4, 0.8 and every 0.9 s: the peer learns
+  this site's key from the same probe whose answer tells of its new run, so
+  the first handshake mostly comes before it put this site into its device,
+  and its lanes come a little later still. WireGuard itself would try again
+  only 5 s later. (Never sooner than two round trips of the path: set anew,
+  the peer drops the answer on its way.) A lane that shook hands is taken into
+  use at once, at both ends. A device of the
   run before is taken over as it is, its sessions kept. A rule in the
   chain `pre` of the nftables table `ip wanderlan` drops UDP to the tunnel
   port + 2 that did not come in at the device or, with
@@ -284,7 +288,11 @@ What it does is constants in
   a VLAN: a veth pair, `wlhp<vid>` a port of the bridge (only in that VLAN,
   untagged), `wlh<vid>` its other end, a network card of the box. No BPF
   program is on either, and those of the trunk and the tunnels do not
-  change: to them it is one more device. The main routing table does not
+  change: to them it is one more device. (Only where `br_netfilter` hands
+  bridged frames to iptables, `wlhp<vid>` has the program that gives the
+  frames of the box the tag of their VLAN, as the port of a router has it:
+  connection tracking would put the fragments of a large packet together, and
+  the bridge drops the whole as too large.) The main routing table does not
   change either. Each has a table of its own (from `0x57800000` on) with
   its subnet, its `routes`, a default via its gateway when known and
   `unreachable default` last. Routing rules of protocol 89 lead there.
@@ -336,10 +344,15 @@ What it does is constants in
   through the WireGuard device yet. And only tests count that began 15 s
   after something did or later (`SETTLE`), and again after the server was
   away (it did not answer, and three of the control probes in a row got lost:
-  one question lost on a full line is not enough): a server that did not
-  start anew itself spreads its packets over the
+  one question lost on a full line is not enough) or was seen to start again
+  (its answers name its run): it answers at its control port before its
+  tunnel carries, and a server of 1.5.2 or older spreads its packets over the
   [WireGuard lanes](#wireguard-lanes) of the run before for up to 10 s, until
-  the box that did has them again, and an answer on such a lane is lost. A
+  the box that started has them again, and an answer on such a lane is lost.
+  What passed unchecked, and what ran already when the daemon started, is
+  tested after that: up to 20 tests a second per breakout, from a port of its
+  own, each refused target's connections are cut, and no answer counts as a
+  refusal only after three tests 5 s apart. A
   TCP connection whose first packet here
   is no SYN began in the tunnel: where its test gets no answer, the firewall
   may know it, and only this connection goes into a set of its own (`reset`)
@@ -412,10 +425,16 @@ What it does is constants in
   and `ip6 wanderlan`, `inet wanderlan-breakout`, `wanderlan-upnp`,
   `wanderlan-fwcheck` and `wanderlan-strict`, and those of the box
   interfaces, `wanderlan-box`): the kernel tells of every change of
-  nftables, and where another program empties or deletes one of them (`nft
-  flush ruleset`, `nft delete table`, a restart of `nftables.service`) or
-  empties one of their chains, the rules come back at once, not with the
-  next look half a minute later. A program that does so all the time is not
+  nftables, and where another program changes one of them, they are written
+  anew at once, not with the next look half a minute later: after `nft flush
+  ruleset`, `nft delete table` or a restart of `nftables.service` (also one
+  that loads a saved ruleset with older rules of wanderlan), and after a
+  single chain, rule or set element deleted or replaced, or a rule put into
+  one of the chains. So rules of your own belong into a table of your own. (A
+  chain of its own that somebody adds to `ip wanderlan` stays. It can open
+  nothing: what the other chains drop is dropped.) The daemon also writes the rules
+  anew once at its start, so none of another version stay. A program that
+  changes them all the time is not
   raced: after six looks, 0.25 s apart at least, there is one every 5 s,
   and the status names the program. One that does so every 5 s or less
   often is answered at once each time;
@@ -556,7 +575,10 @@ sender's configuration (the sync starts from there), carry the test of a
 client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)),
 the ports their sender uses now (its peers follow a change at once) and
 the version of wanderlan it runs (the status shows it per neighbour and
-warns where one runs another version). An
+warns where one runs another version). A neighbour that did not answer is
+asked on every 0.5 s until it does, for a minute at most, so that one that
+starts again is found at once: a server knows only from its requests where a
+client behind NAT is. (Only the probes every 5 s count as lost.) An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
 is asked there and answers its server from there. A copy of a request may
@@ -609,7 +631,7 @@ per probe, so that no counter has to be kept across restarts:
 | Probe | In the clear (authenticated with the rest) | Then | Encrypted |
 |-------|--------------------------------------------|------|-----------|
 | request | `WLP4`, kind (1), sequence number (4 bytes), identity of the sender (32; the receiver finds the key by it), length (2) | nonce (24) | flags, revision (8), fingerprint (32), nonce of its run (16), control and tunnel port, public key of its WireGuard device (32), its version of wanderlan (at most 48) |
-| reply | `WLP4`, kind (2, or 6 with a second byte of flags), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint, (kind 6) the second byte of flags |
+| reply | `WLP4`, kind (2, 6 with a second byte of flags, 7 with the run of the responder too), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint, (kinds 6 and 7) the second byte of flags, (kind 7) the nonce of the responder's run (16) |
 
 The first byte of a reply's flags is full (among them whether the
 responder reads the compression's table, and a tag of its run). A site
@@ -617,7 +639,9 @@ that reads a second byte says so in the nonce of its run (bytes 1 to 4
 are `WLm1`), and only such a requester gets a reply of kind 6, one byte
 longer, with it: whether the responder puts fragments together for the
 split between the boxes. A version before reads kind 2 only and gets
-that.
+that. From 1.5.3 on bytes 5 to 8 of that nonce are `WLr1`: such a requester
+gets kind 7, which names the whole run of the responder instead of only its
+tag.
 
 The tag (16 bytes) follows the encrypted part, and the zeros up to the
 size measured (path MTU probes) follow outside the encryption, so a large
@@ -637,9 +661,16 @@ its control traffic in the clear …"). Anyone may send such a probe from
 the address of a neighbour: while the probes of version 4 of a neighbour
 count (one counted within the last minute), those of an older version say
 nothing of it, and one that names no version is only logged. A request
-counts only if it is newer than every one of the same run of the peer
-before it (nonce and sequence number), so a copy sent again changes
-nothing; after a change of the control port the old socket answers on and
+counts only if it is of the run of the peer's daemon that gave its last
+answer, and newer than every one before it (nonce and sequence number), so a
+copy sent again changes nothing, however old it is and also right after a
+start of the site that gets it. A request of another run (the peer started
+again, or this site did) gets a request back where it came from, and counts
+as soon as the answer names that run: one round trip after a start. A peer
+of 1.5.2 or older names only the tag of its run (4 bits). There a copy of an
+older run with the same tag (one run in 15) may count too, once the run
+that counts was quiet for 10 s; and such a peer itself takes the requests of a
+site that started again only after 10 s. After a change of the control port the old socket answers on and
 sends the peer a request with the new ports, until every neighbour uses
 them (over a restart of the daemon too: a neighbour that is off finds the
 site there when it comes back). Where the site needs the old port for its
@@ -1006,6 +1037,54 @@ with a smaller MSS). TCP needs none of it: its MSS is clamped, every segment
 fits. Not split, fragmented outside as before: IPv4 with options. A kernel
 without BPF (`wanderlan kernel`) fragments outside only; the status says
 so.
+
+**Packets that arrive out of order.** Some paths take full packets and
+still cut them on the way, out of sight: a provider that carries IPv4
+inside IPv6 has room for 1460 bytes in a frame of 1500. Every probe
+arrives there, but on such a line one packet in ten above that size came
+behind the one sent after it, whatever the rate, and none below. After the
+path MTU the daemon therefore measures the order towards every peer that
+takes [bundles](#the-rest-in-the-next-packet): 24 times four probes of one
+size leave at once, without DF as the tunnel packets do, and the answers
+tell in which order they arrived.
+Where those of the path MTU come mixed, it looks for the largest size that
+keeps its order, down to 96 bytes less (at most five sizes, 140 to 280 kB
+every few seconds); where that size is mixed too, the size is not the cause
+and nothing follows.
+
+A cut packet changes places with the one right behind it. On a busy line that
+is mostly a packet of somebody else, so far fewer probes are seen to come
+late, and a size that is too large would pass for a good one. So probes of
+the path MTU leave between those of each smaller size, and a size counts as
+one that keeps its order only where theirs come mixed at the same time (at
+least eight, and four more for each late one of its own). Where that cannot
+be told, the smaller size is taken: too small costs a few bytes, too large
+is worse than none. The smallest is in use after one round in which nothing
+spoke against it, about 15 seconds after the start, and larger ones as they
+are found.
+
+Where a round does not decide, the next one adds to it: at once, or after a
+pause of 10 seconds that grows to 10 minutes while many are lost. What was
+found is checked again after a minute, 10 minutes and an hour, and measured
+anew every 6 hours, when the path MTU or the address of the neighbour
+changes, and with `wanderlan probe`. The size stays in use until another one
+is found, also over a start of the daemon: `packet-order.json` is written
+when a size is found, and the new run tests that one first. The status names
+the size (`packets of more than 1452 bytes arrive out of order`) and how the
+measurement stands (`order of the packets to it`), the log its beginning and
+its result.
+
+The frames that do not fit the path whole go in packets of that size then,
+so a stream of full UDP packets arrives in order. All else stays as it is:
+what fits the path goes whole, and TCP keeps its MSS and the [lane
+relay](#the-lane-relay) its packets, as TCP puts them in order itself and
+smaller ones carry less per byte. Each box measures the way it sends on:
+where nothing comes mixed nothing changes. The smaller packets take 0.2 %
+more of the line for full frames (1452 instead of 1500 bytes). `split_size`
+of the tunnel in `local.toml` sets it by hand (`wanderlan settings
+split-size <site> auto|off|<bytes>`, "Split size" in the tunnel settings of
+the terminal UI): `auto` (the default) as described, `off` as large as the
+path takes, without a measurement, or 1280 to 1500 bytes.
 
 A VM or container on the box itself (a tap or veth port of the bridge)
 sends nearly every packet with its checksum still to be computed: the
@@ -1716,8 +1795,11 @@ its own for it.
   after 30 minutes, then twice as long each time, up to 8 hours
   (`lanes_retest`); after 5 minutes to an hour where a test had no clear
   result. At once where the line became another one: it has another address,
-  carries half or twice as much, or the send limit was found at a place a
-  quarter higher or a fifth lower.
+  carries half as much or clearly more than after the last test (from a
+  quarter more on, twice as much where its rate varies a lot by itself), or
+  the send limit was found at a place a quarter higher or a fifth lower. A
+  line that limits each lane does not show that it carries more now, so there
+  more lanes are tested every hour at least.
 * More lanes than the relay's running connections have subflows for are tested
   with the next ones: from the first test on that kept the number, the next
   larger one is set up ahead, and connections that begin then can use it.
@@ -1756,7 +1838,10 @@ waiting until its first handshake after its peer was put into its device
 gives it once the lane's mark is in place, keeps its session, and the
 handshake of that session counts), up while it shakes hands and what it
 sends comes back, stalled when it sends more than 512 bytes beyond what
-it gets for 15 s, has no handshake for 240 s, or its device is gone. A
+it gets for 15 s, has no handshake for 240 s, or its device is gone. When
+the daemon at the other end started again (its next answer to a probe says
+so), no lane above the first takes flows until it is heard again: by a
+handshake, or by data where the other end kept the lane over its start. A
 lane of a client that gets no handshake within 60 s while lane 1 runs and
 another lane of the tunnel shook hands fails alone: the path and the
 other end take the lanes, so what fails is this lane's 5-tuple. It takes
@@ -2012,6 +2097,27 @@ unsplit to its end; from its answer the bridge learns the MAC, and the
 connections after it are split (as above: after 0.1 s at the latest). What is
 split already goes on: the copy counts for new connections only.
 
+After it emptied the bridges the daemon asks for the devices the copy had: an
+ARP request to each one's own MAC (a neighbour solicitation where only an IPv6
+address is known), into the tunnel it was behind, at once, after 0.3 s and
+after 1 s, until the device is back in the copy. The box has no address in the
+VLAN, so the request comes from 192.0.0.170, an address no device anywhere has
+(RFC 8880), and a solicitation from the link-local address of the tunnel's
+interface. Two others would not do. An ARP probe, from 0.0.0.0, says that the
+box is about to take the address itself: a device that is just checking
+whether its address is free, as after a start, would give it up. And 192.0.0.8
+is the address of the router of the local breakouts: a box that has one does
+not answer who asks from it. So a device is unknown for about a round trip
+only, not until the next connection to it. The daemon takes the address from
+the ARP and ND of the last hour, else from the last split to the device; a
+device with neither, such as a router nobody asked for, stays unknown until it
+sends something, and at most 1024 are asked. What the daemon remembered
+decides nothing by itself: the bridge learns a MAC from the device's own
+answer only, so one that moved meanwhile, or is off, is not looked for in the
+wrong place. Those that did not answer are asked again when the daemon empties
+the bridges again within a minute. After a start the daemon knows no device
+yet: the first connection to each one is still unsplit.
+
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
 on the box, `rv<k>` in the namespace, at most 64), where the relay's
@@ -2217,9 +2323,11 @@ within a second: the peer's own hello (both boxes restarted, and the one
 that was up first found no listener at the other), and an answer to the
 daemon's probes after at least two in a row went unanswered (the path is
 back). A peer that answers "busy" relays but does not have its tunnel's
-programs in place yet: it is asked again every second. A box puts them in
-place once the peer answered a hello or sent one. While the relay runs,
-the path manager sends an
+programs in place yet: it is asked again after half a second. A box puts them
+in place once the peer answered a hello or sent one. After a start no step
+waits for the next second of the relay's task: a tunnel that gets its lanes,
+an answer, a hello, the joins of the first leg and the programs in place each
+call the next one. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
@@ -2662,9 +2770,10 @@ programs, interception and splits. `wanderlan kernel` checks what a
 kernel has for it (the line `Lane relay`). Only one network of a box
 relays: the first by name of those with encrypted tunnels. Without
 `CONFIG_INET_DIAG_DESTROY` (not set in the kernels of Raspberry Pi OS)
-or without `inet_diag` and `tcp_diag` it runs, but the sockets in
-TIME_WAIT at the lane ports stay after a restart of the daemon, and a
-lane takes up to a minute for its subflows. Where it does not run
+or without `inet_diag` and `tcp_diag` it runs, but the closed sockets of
+the run before at the lane ports (in TIME_WAIT, after a crash in FIN_WAIT2)
+stay after a restart of the daemon, and a lane takes up to a minute for its
+subflows. Where it does not run
 (another architecture, a vendor kernel without MPTCP, an older kernel,
 the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
 in its status (`lane relay: off (this box: …)`); its tunnels set at
@@ -2934,8 +3043,8 @@ in place; it says so in its answers to the control probes of a peer (a
 bit of the answer, per tunnel). A box compresses towards a peer only once
 that peer's answer said it, and stops when an answer no longer says it or
 the peer started again (until it says it again; from 1.3.29 on every
-answer carries a tag of the daemon's run, so a box sees a new run in its
-first answer, not only up to 10 s later in its requests). A peer of 1.3.27 or older
+answer carries a tag of the daemon's run, from 1.5.3 on the whole nonce of
+it, so a box sees a new run in its first answer). A peer of 1.3.27 or older
 never says it and gets its packets as before; a box of 1.3.28 decodes what
 a peer sends either way. Only a peer that goes back to an older version
 can lose a few packets: those its old self gets before the next probe
@@ -3121,7 +3230,13 @@ nothing else of `/sys`); a stop removes them and the cleanup the
 directory, so a stop leaves nothing behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
-same way. Only one daemon
+same way. (Such a stop or cleanup leaves one table behind for a minute at
+most, `inet wanderlan-pause`, where the box has [local
+breakouts](local-breakout.md#restarts-and-updates): it drops the packets of
+their connections, and the transaction that brings the breakout's table back
+removes it. Its rules match only as long as the elements of its set last,
+which the kernel ends itself, and the unit `wanderland-pause` then removes
+the table and the connections.) Only one daemon
 runs at a time: `wanderland` started from a shell only explains that it is
 the daemon. Logs go to the journal (`journalctl -u wanderland`) and to the
 event log (`wanderlan log`: the last 1000 events of a network, `--net` for

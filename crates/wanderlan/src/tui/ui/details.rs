@@ -668,10 +668,9 @@ fn mode_line(peer: &PeerStatus) -> Line<'static> {
 }
 
 /// The settings of this box's tunnel to the peer (local.toml), with the key
-/// that opens all of them: the relay queue, the shape, the loss budget and
-/// the lanes,
-/// each as it holds and where it comes from. (The mode and the address have
-/// rows of their own.)
+/// that opens all of them: the relay queue, the shape, the loss budget, the
+/// split size and the lanes, each as it holds and where it comes from. (The
+/// mode and the address have rows of their own.)
 fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>> {
     use wanderlan_core::config::RelayQueue;
     let Some(running) = app.running.as_ref() else {
@@ -702,8 +701,9 @@ fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'stati
         |shape| format!("{shape} (set here)"),
     );
     let text = format!(
-        "relay queue {queue}, shape {shape}, loss budget {}, lanes {lanes}",
-        local.loss_budget(id).label()
+        "relay queue {queue}, shape {shape}, loss budget {}, split size {}, lanes {lanes}",
+        local.loss_budget(id).label(),
+        local.split_size(id)
     );
     let name = "Tunnel settings: ";
     // (The key and the name once, the values wrapped beside them.)
@@ -1231,6 +1231,18 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll:
             relayed(peer, false),
         ]),
     ]);
+    if let Some(note) = peer.size_note() {
+        lines.push(Line::from(vec![
+            label("Packets"),
+            Span::styled(note, theme::dim()),
+        ]));
+    }
+    if let Some(order) = &peer.order {
+        lines.push(Line::from(vec![
+            label("Order"),
+            Span::styled(order.text(), theme::dim()),
+        ]));
+    }
     if let Some(note) = peer.fragments_note() {
         let style = if peer.split_above.is_some() {
             theme::dim()

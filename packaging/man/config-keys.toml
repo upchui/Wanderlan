@@ -441,7 +441,7 @@ network of a box has this bridge; further networks bridge their trunks in \
 [[table.key]]
 key = "tunnels"
 type = "table"
-meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, shape, lanes or address of their own; below."
+meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, split size, shape, lanes or address of their own; below."
 
 [[table.key]]
 key = "commit_timeout"
@@ -555,6 +555,16 @@ default = "network"
 meaning = """
 The longest `check_outage` of the strict breakout checks on this box: the \
 shorter one of the two counts."""
+
+[[table.key]]
+key = "breakout_keep"
+type = "integer, 0 to 60 (seconds), or \"off\""
+default = "60"
+meaning = """
+How long the connections of the local breakouts and port forwards of this \
+box outlive a stop of wanderlan, so that a restart or an update does not \
+end them. Until the next start nothing of them passes; after that time \
+nothing of them is left. `0` or `"off"`: they end with the stop."""
 
 [[table.key]]
 key = "tcp_congestion"
@@ -793,6 +803,21 @@ it at both ends for both ways. A change holds at once. \
 `wanderlan settings relay-queue <site> <ms>|off|auto`; `"auto"` is never \
 written. Older versions refuse a local.toml with it: set it back to auto \
 before a downgrade."""
+
+[[table.key]]
+key = "split_size"
+type = "\"auto\", \"off\" or a number of bytes"
+default = "auto"
+meaning = """
+How large the packets are into which this box cuts what does not fit the \
+path to that site whole (full UDP packets, not TCP), as IP packets on the \
+path: `"auto"` as large as arrives in order there (this box measures it: \
+some providers cut full packets out of sight, and their parts arrive out \
+of order), `"off"` as large as the path takes, `1280` to `1500` that many \
+bytes at most. \
+`wanderlan settings split-size <site> auto|off|<bytes>`; `"auto"` is \
+never written. Older versions refuse a local.toml with it: set it back to \
+auto before a downgrade."""
 
 [[table.key]]
 key = "shape"

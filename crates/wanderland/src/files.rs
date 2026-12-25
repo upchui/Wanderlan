@@ -221,6 +221,22 @@ impl Layout {
         (out, warnings)
     }
 
+    /// How long the connections of the breakouts outlive a stop (seconds;
+    /// `None`: not at all): the shortest `breakout_keep` of the networks of
+    /// the box, the default where none can be read.
+    pub fn breakout_keep(&self) -> Option<u32> {
+        let networks = std::fs::read_dir(self.config_dir.join(NETWORKS_DIR));
+        let others = networks.into_iter().flatten().flatten().map(|e| e.path());
+        std::iter::once(self.config_dir.clone())
+            .chain(others)
+            .filter_map(|dir| read_optional(&dir.join("local.toml")).ok())
+            .filter_map(|text| wanderlan_core::config::parse_local(&text, None).ok())
+            .map(|parsed| parsed.local.breakout_keep)
+            .min_by_key(|keep| keep.0)
+            .unwrap_or_default()
+            .secs()
+    }
+
     /// The highest number of a network of the box.
     fn last_seq(&self) -> u64 {
         let dir = self.state_dir.join(NETWORKS_DIR);
@@ -400,6 +416,12 @@ impl Paths {
     /// `Runtime::note_server_ports`), for the next start.
     pub fn server_ports(&self) -> PathBuf {
         self.state_dir.join("server-ports.json")
+    }
+
+    /// The largest packets that arrive in order at each peer, where not all
+    /// do (see `crate::probe::load_sizes`), for the next start.
+    pub fn packet_order(&self) -> PathBuf {
+        self.state_dir.join("packet-order.json")
     }
 
     /// The names the devices gave in their DHCP requests (see
@@ -1163,6 +1185,27 @@ mod tests {
             .network
             .unwrap();
         render_network(&network)
+    }
+
+    #[test]
+    fn the_connections_of_the_breakouts_outlive_a_stop_as_long_as_every_network_says() {
+        let (base, paths) = temp_paths("breakout-keep");
+        let layout = Layout {
+            config_dir: paths.config_dir.clone(),
+            state_dir: paths.state_dir.clone(),
+        };
+        let local = |extra: &str| format!("self = \"lab\"\ntrunk = \"ens19\"\n{extra}");
+        assert_eq!(layout.breakout_keep(), Some(60), "no configuration");
+        std::fs::write(paths.local(), local("breakout_keep = 20\n")).unwrap();
+        assert_eq!(layout.breakout_keep(), Some(20));
+        std::fs::write(paths.local(), "not a configuration").unwrap();
+        assert_eq!(layout.breakout_keep(), Some(60));
+        std::fs::write(paths.local(), local("")).unwrap();
+        let other = layout.paths("guests");
+        std::fs::create_dir_all(&other.config_dir).unwrap();
+        std::fs::write(other.local(), local("breakout_keep = \"off\"\n")).unwrap();
+        assert_eq!(layout.breakout_keep(), None);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

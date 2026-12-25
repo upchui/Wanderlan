@@ -2,6 +2,189 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.3] - 2026-12-25
+
+A restart, an update or a crash of wanderlan no longer ends the connections of
+the local breakouts, and the tunnels are back sooner. The TCP connections that
+the lane relay carries through the tunnels are still reset, as before. Uploads
+keep their rate where `shape = "auto"` limited the other end by mistake, a
+transfer is soon at full rate again after the line stood for a moment, and full
+UDP packets arrive in order on more lines.
+
+### Before you upgrade from 1.5.2
+
+- **This update itself still ends connections of the local breakouts** whose
+  far end sends while the daemon restarts, as every update before it: 1.5.2
+  stops without the table that keeps them. From 1.5.3 on they stay (see
+  Restarts and updates).
+- **Send limits that `shape = "auto"` learned before are not used any more**,
+  as they may be far too low. Each tunnel learns its limit anew once, in its
+  next transfers.
+- **A network with a number that begins with a zero is refused**, such as
+  `010.1.0.0/16`: in the `except` list of a breakout, the sources of a port
+  forward, and the address, `routes` and `allow_from` of a box interface.
+  1.5.2 read it as `10.1.0.0/16`. Where you wrote one into a file by hand, take
+  the zero out before you upgrade: the daemon does not take a configuration
+  with it. What the commands and the terminal UI wrote has none.
+- **Rules of your own in a chain of wanderlan's nftables tables** (`ip
+  wanderlan`, `inet wanderlan-breakout` and the others with that name) are
+  removed at the start of the daemon, and within seconds when somebody adds one
+  later. Put them into a table of your own.
+- **Before you go back to 1.5.2**, reset `breakout_keep` and `split_size` where
+  you set them: that version refuses them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
+
+### Restarts and updates
+
+- A restart or an update of wanderlan, or a crash of its daemon, no longer
+  ends the connections of the [local
+  breakouts](docs/local-breakout.md#restarts-and-updates) and port forwards.
+  Where the far end sent something meanwhile, the box itself answered it with
+  a reset. Now a small nftables table (`inet wanderlan-pause`) drops these
+  packets until the daemon is back, and the far end sends them again. Without
+  a new start it is gone after 60 s at most, and with it the connections; the
+  new unit `wanderland-pause` sees to that. The new setting `breakout_keep`
+  (`wanderlan settings breakout-keep`, 0 to 60 s) shortens the time or turns
+  it off.
+- After a start of a box or of its daemon the other end uses its lanes and
+  takes its requests after one round trip. Before, a server sent on the lanes
+  of the run before for up to 10 s, and what went there was lost. Both ends
+  need 1.5.3 for this.
+- After a restart of a server alone its tunnels carry sooner, and with all
+  their lanes. The first WireGuard handshake of the other end came before the
+  server knew it, and was tried again only 1 to 2 s later; now it is after
+  0.2 s, for each lane on its own. A box whose control probe got no answer
+  asks on every 0.5 s; before, the next probe came 6 s later, and only then
+  the server knew where a client behind NAT is. The server probes a client as
+  soon as it knows that, takes what the client says of its tunnel in one step
+  instead of four, and uses new lanes, and with them the lane relay, from their
+  first handshake on, not up to 5 s later.
+- After a crash of the daemon every lane of the lane relay is back at once.
+  Closed connections of the crashed run held the ports of the lanes for up to
+  a minute.
+- After a change of the topology (and 10 and 30 s after it, so also after a
+  start) the daemon makes its bridges forget the devices, and the next
+  connection to each one passed the lane relay by, on one lane to its end. Now
+  the box asks for the devices behind its tunnels right away, and that
+  connection uses all lanes too.
+- The breakout check in fast mode tests afterwards what it had to let pass
+  while no test said anything, and what ran before the start of the daemon:
+  no connection stays unchecked for good. And after a restart of the server
+  alone neither mode takes its missing answers for a refusal before the tunnel
+  carries again. Both modes ask for the gateways of `check_gateway` as soon as
+  the tunnel is there, not up to 2 s later: until one answers, strict mode
+  refuses every new connection.
+- A connection through a port forward is cut where the answers of its device
+  no longer come to the box: its breakout was switched off, or got an exception
+  that has the sender, and the forward stayed. The connection hung; now the
+  sender connects again.
+- Known limitation: where the very first download begins 17 to 18 s after a
+  start of the daemon, its first half second is slower than with 1.5.1 (47
+  instead of 54 Mbit/s in the lab), as the lane relay has been ready for longer
+  by then. A little later there is no difference any more.
+- A gateway given in `check_gateway` by its IPv6 address keeps that address
+  when it starts while a box asks for it. The box asked as a device does that
+  is about to take the address itself, and the gateway gave it up.
+
+### The send limit, large packets and the number of lanes
+
+- `shape = "auto"` no longer takes lost acknowledgements of an upload for the
+  limit of the line, however long the line loses up to a tenth of them. The
+  limit could fall from 100 to 2 Mbit/s that way on a line that loses 1 % at
+  any rate, and the upload and the downloads after it were slower until it was
+  back. The same holds where the upload begins right after a download.
+- `shape = "auto"` is back at the rate of the line sooner after that carried
+  less for a moment: a pause in the traffic no longer throws away how far a try
+  for more had come, and what is lost far below the known rate right after the
+  limit was lowered does not lower it once more.
+- `shape = "auto"` no longer falls to 1 Mbit/s after the line was gone for some
+  seconds, or where the first packets of a transfer are lost: what a transfer
+  that gives way loses then is no measure of the line. Where such a loss goes on
+  for more than 5 s the limit is lowered as before, but goes back up within
+  seconds once the loss is over, and the transfers through the lane relay go up
+  with it. Where the line does carry less from then on, a queue or the way the
+  packets are lost mostly shows it within a second, and the limit follows without
+  that wait.
+- A send limit gives UDP that comes in bursts its whole rate. A stream that
+  sends what is due every 15 ms at once, as programs on Windows do, got 60 %
+  of the limit, and the rest was dropped, also far below the limit and with
+  nothing else in the tunnel. That was so in every version with a send limit,
+  for `shape = "auto"` and for a rate you set.
+- Full UDP packets arrive in order on lines that cut large packets on the
+  way, out of sight. Each box measures up to which size its packets keep
+  their order, and sends the parts of what does not fit the path whole no
+  larger than that; where a busy line leaves it in doubt, it takes the smaller
+  size. In the lab almost no packets of a download of 80 Mbit/s came out of
+  order, with 1.5.1 about 1,600 of 27,000. Where nothing comes out of order,
+  nothing changes, and TCP goes as before. The size stays over a restart, and
+  `wanderlan status` and the log say how its measurement stands. The new
+  setting `split_size` of a tunnel turns this off or sets a size (`wanderlan
+  settings split-size`, "Split size" in the tunnel settings of the terminal
+  UI).
+- `lanes = "auto"` tests again 30 minutes after its first clear result, also
+  where tests before it were open; that could take 8 hours.
+- `lanes = "auto"` notices a line that got faster also where it found no send
+  limit, and tests more lanes at least once an hour where the line limits
+  each lane.
+- `shape = "auto"` that is switched on while `lanes = "auto"` compares two
+  numbers of lanes begins with the limit of the number that holds.
+- On a box with Docker (`net.bridge.bridge-nf-call-iptables = 1`), UDP packets
+  of more than 1476 bytes that the box itself sends from its [address in a
+  VLAN](docs/box-interfaces.md) arrive. All of them were lost. Those that
+  devices send to another site without a VLAN tag are still lost there; the
+  warning of the daemon now says so, and [what
+  helps](docs/troubleshooting.md).
+- With a send limit, a program that opens a second connection to steer its
+  transfer by, as iperf3 does, has the full rate after 0.1 s. For up to a second
+  the lane relay kept half of its window for that connection, though it had
+  nothing to send. In the lab, the second and the third download of 4 s after a
+  start ran at 94.7 and 94.8 Mbit/s, with 1.5.1 at 93.9 and 93.6.
+
+### Changes made at a client
+
+- Three ways in which a change made at a client could be lost are gone. After
+  each of them the client had its earlier settings again, though the command
+  had said that the change was made:
+  - A change that follows within a few seconds on one that was taken back, such
+    as a setting that is switched on, off and on again. The client took an
+    older message of its server for the current one and gave the change a number
+    that was too low, and the server refused it.
+  - A change that takes the one before back while that is still being sent. The
+    client took it for sent with the first.
+  - The same, where the server made two changes of its own before it had the
+    last one of the client.
+
+  The first two came with 1.5.2, the third is older. Two rare cases are left.
+  Where the daemon of the client starts again within seconds of such a change,
+  the change can still be lost. And where something is changed at the server and
+  a setting of the client is switched twice within about 10 s, both sides can
+  have different settings until the next change at the server; then those of the
+  server hold.
+- Known limitation, as in 1.5.2: a change at a server that is made within
+  seconds after a change at one of its clients can reach that client late. Both
+  can count on to the same revision then, and the client keeps the earlier
+  settings of the server until the next change there. Nothing is lost at the
+  server.
+- Known limitation, as in 1.5.2: sites can stay apart after a change of a role.
+  It takes a site that is made a client or a server, a line that breaks or a
+  daemon that ends before this is confirmed, and then a change to the VLANs of
+  that site while it still has the earlier role. From then on they refuse each
+  other's network, and the log says `changed without a signature` or `goes back
+  to an older signed state`.
+  In the lab two such servers came together again once one of them was reset
+  (`sudo wanderlan reset`) and joined anew with an invitation of the other one
+  that names it (`wanderlan invite --name <site>`). The settings of the other
+  one hold then. Its clients need the same after it, with an invitation of it.
+
+### The firewall rules
+
+- Whatever another program changes in wanderlan's nftables rules is undone
+  within seconds. So far only what was deleted was noticed, and not all of
+  that: a rule replaced by another with the same comment, a rule put before the
+  others, or an older saved ruleset loaded again stayed until the next restart
+  or longer. The log and `wanderlan status` name the program, as before.
+- The daemon writes its rules anew at every start, whatever it finds there.
+
 ## [1.5.2] - 2026-12-24
 
 Security fixes. Other users of a box no longer reach the tunnels, the

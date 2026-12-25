@@ -81,14 +81,14 @@ fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
     let mut status = fixtures::status();
     status.collisions = vec!["\"lab\": the VNI of \"office\"".into()];
     status.guard_problem = Some("no cgroup v2 hierarchy".into());
-    status.firewall_problem = Some("another program (nft) takes the rules away".into());
+    status.firewall_problem = Some("another program (nft) changes the rules".into());
     status.peers[0].offered_identity = Some("x".repeat(44));
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     let screen = render_size(&app, 160, 40);
     for text in [
         "Tunnel not built, its identity collides: \"lab\": the VNI of \"office\"",
         "Other users of the box are not kept from the tunnels: no cgroup v2 hierarchy",
-        "Another program (nft) takes the rules away",
+        "Another program (nft) changes the rules",
         "office offers an identity, not confirmed yet",
     ] {
         assert!(screen.contains(text), "{text}\n{screen}");
@@ -479,6 +479,37 @@ fn peer_details_refused() {
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     key(&mut app, KeyCode::Enter);
     insta::assert_snapshot!(render(&app));
+}
+
+/// How the measurement of the order of the packets stands, where there is
+/// one.
+#[test]
+fn peer_details_say_how_the_order_is_measured() {
+    use wanderlan_core::api::{OrderFound, OrderStatus};
+    let mut app = connected();
+    key(&mut app, KeyCode::Enter);
+    let whole = |app: &App| render_size(app, 80, 60);
+    let details = whole(&app);
+    assert!(
+        details.contains("│ Sent") && !details.contains("│ Order"),
+        "{details}"
+    );
+    let mut status = fixtures::status();
+    status.peers[0].order = Some(OrderStatus {
+        found: Some(OrderFound::All),
+        found_secs: Some(200),
+        testing: None,
+        answers: 0,
+        late: 0,
+        lost: 0,
+        next_secs: None,
+    });
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let details = whole(&app);
+    assert!(
+        details.contains("│ Order        all arrive in order, measured 3 min ago"),
+        "{details}"
+    );
 }
 
 #[test]

@@ -3,6 +3,16 @@ set -e
 
 #DEBHELPER#
 
+# Ends the unit that waits for the end of the pause of the local breakouts,
+# which a stop of the service starts: it goes with this version, and what it
+# waits for the cleanup below takes away. (It is started without waiting for
+# it: once the program is gone it would only fail, and stay listed so.)
+no_wait() {
+    if [ -d /run/systemd/system ]; then
+        systemctl stop wanderland-pause.service >/dev/null 2>&1 || true
+    fi
+}
+
 case "$1" in
     remove)
         # The service is stopped above (and cleans up after itself).
@@ -11,12 +21,28 @@ case "$1" in
         # /run/wanderlan (systemd removed the directory with the service,
         # the cleanup makes it again); if it got it, no daemon runs and the
         # lock file goes too, with the directory if that is empty.
+        no_wait
         if [ -x /usr/bin/wanderland ] && /usr/bin/wanderland --cleanup; then
             rm -f /run/wanderlan/wanderland.lock
             rmdir /run/wanderlan 2>/dev/null || true
         fi
         ;;
     upgrade|deconfigure)
+        # Back to a version before 1.5.3: it would not end the pause of the
+        # local breakouts (wanderland-pause goes with this version), so the
+        # daemon leaves none when it stops now. (systemd removes the file
+        # with the directory of the service.) One that a stop just before left
+        # ends here, with this version's cleanup. (It is asked without pgrep:
+        # the table says that no daemon runs here, and pgrep also sees the
+        # unit that waits for the end, and a wanderland in a container. A
+        # daemon that starts right now has the lock, and ends the pause.)
+        if [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt 1.5.3~; then
+            [ ! -d /run/wanderlan ] || : > /run/wanderlan/no-pause || true
+            if nft list table inet wanderlan-pause >/dev/null 2>&1 && [ -x /usr/bin/wanderland ]; then
+                no_wait
+                /usr/bin/wanderland --cleanup || true
+            fi
+        fi
         # What a daemon that is not running any more left (a crash), with
         # this version, which knows all of it: an older one, after a
         # downgrade, would not know the TCX links and their pins under

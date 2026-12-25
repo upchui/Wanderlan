@@ -15,12 +15,13 @@
 //! leg's buffer may wait there for seconds), and over how many subflows
 //! its connections go ([`Moved::spread`]). Read only.
 //!
-//! One thing here does touch sockets: [`clear_time_wait`] destroys
-//! (`SOCK_DESTROY`) the sockets in TIME_WAIT whose local end is the inner
-//! address and the port of a subflow beside the first. The kernel's listener of a signal
-//! endpoint binds without `SO_REUSEADDR`: after a restart, the closed
-//! subflows of the run before would keep it from listening there for up
-//! to a minute.
+//! One thing here does touch sockets: [`clear_closed`] destroys
+//! (`SOCK_DESTROY`) what the kernel still keeps of closed sockets whose
+//! local end is the inner address and the port of a subflow beside the
+//! first. The kernel's listener of a signal endpoint binds without
+//! `SO_REUSEADDR`: after a restart, the closed subflows of the run before
+//! would keep it from listening there for up to a minute. After a crash
+//! they wait for the other end to close too (FIN_WAIT2), not in TIME_WAIT.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -48,9 +49,14 @@ const BC_S_GE: u8 = 2;
 const BC_S_LE: u8 = 3;
 const BC_D_GE: u8 = 4;
 const BC_D_LE: u8 = 5;
-/// `TCP_ESTABLISHED`, `TCP_TIME_WAIT`.
+/// `TCP_ESTABLISHED`, `TCP_FIN_WAIT2`, `TCP_TIME_WAIT`.
 const ESTABLISHED: u32 = 1;
+const FIN_WAIT2: u32 = 5;
 const TIME_WAIT: u32 = 6;
+/// `idiag_timer` of what the kernel keeps of a closed socket: no process has
+/// it, and all it sent was confirmed. In FIN_WAIT2 a socket a program holds
+/// shows the same state with another timer.
+const TIMER_TIME_WAIT: u8 = 3;
 /// The size of `struct inet_diag_msg`.
 const DIAG_MSG: usize = 72;
 /// `tcpi_bytes_acked` and `tcpi_bytes_received` in `struct tcp_info`.
@@ -190,21 +196,22 @@ pub fn request(seq: u32) -> Vec<u8> {
 }
 
 /// The dump request (sequence number `seq`) for the TCP sockets of IPv4
-/// in TIME_WAIT with the local port of a subflow beside the first.
-fn time_wait_request(seq: u32) -> Vec<u8> {
+/// in FIN_WAIT2 or TIME_WAIT with the local port of a subflow beside the
+/// first.
+fn closed_request(seq: u32) -> Vec<u8> {
     diag_request(
         seq,
         (SOCK_DIAG_BY_FAMILY, DUMP),
         TCP4,
         0,
-        1 << TIME_WAIT,
+        1 << FIN_WAIT2 | 1 << TIME_WAIT,
         &[0; 48],
         &lane_ports(),
     )
 }
 
 /// The request (sequence number `seq`, acknowledged) that destroys the
-/// socket in TIME_WAIT `id` as dumped (`struct inet_diag_sockid`: ports,
+/// closed socket `id` as dumped (`struct inet_diag_sockid`: ports,
 /// addresses, interface and its cookie, so that no other socket that took
 /// its addresses since goes).
 fn destroy_request(seq: u32, id: &[u8; 48]) -> Vec<u8> {
@@ -212,13 +219,15 @@ fn destroy_request(seq: u32, id: &[u8; 48]) -> Vec<u8> {
 }
 
 /// The id (`struct inet_diag_sockid`) of the socket of one `struct
-/// inet_diag_msg`, where it is in TIME_WAIT with its local end at `own`
-/// and the port of a subflow beside the first (the kernel's filter again:
-/// never another).
-fn time_waiting(msg: &[u8], own: Ipv4Addr) -> Option<[u8; 48]> {
+/// inet_diag_msg`, where that is closed (in TIME_WAIT, or in FIN_WAIT2 and
+/// nobody's: [`TIMER_TIME_WAIT`]) with its local end at `own` and the port
+/// of a subflow beside the first (the kernel's filter again: never
+/// another).
+fn closed(msg: &[u8], own: Ipv4Addr) -> Option<[u8; 48]> {
     if msg.len() < DIAG_MSG
         || i32::from(msg[0]) != libc::AF_INET
-        || u32::from(msg[1]) != TIME_WAIT
+        || !(u32::from(msg[1]) == TIME_WAIT
+            || u32::from(msg[1]) == FIN_WAIT2 && msg[2] == TIMER_TIME_WAIT)
         || Ipv4Addr::new(msg[8], msg[9], msg[10], msg[11]) != own
         || !PORTS[1..].contains(&u16::from_be_bytes([msg[4], msg[5]]))
     {
@@ -366,26 +375,26 @@ pub fn any(own: Ipv4Addr) -> io::Result<std::collections::BTreeSet<(Ipv4Addr, u1
     Ok(out)
 }
 
-/// The ids of the sockets in TIME_WAIT at `own` and the port of a subflow
-/// beside the first now.
-fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
+/// The ids of the closed sockets at `own` and the port of a subflow beside
+/// the first now ([`closed`]).
+fn closed_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
     let mut out = Vec::new();
-    diag.dump(&time_wait_request(1), |msg| {
-        out.extend(time_waiting(msg, own));
+    diag.dump(&closed_request(1), |msg| {
+        out.extend(closed(msg, own));
     })?;
     Ok(out)
 }
 
-/// Destroys the sockets in TIME_WAIT whose local end is `own` and the
-/// port of a subflow beside the first: how many went (one whose time ran out
-/// meanwhile does not count). An error where the kernel cannot (`EPERM` without
+/// Destroys the closed sockets whose local end is `own` and the port of a
+/// subflow beside the first ([`closed`]): how many went (one whose time
+/// ran out meanwhile does not count). An error where the kernel cannot (`EPERM` without
 /// `CAP_NET_ADMIN`; `EOPNOTSUPP` without `CONFIG_INET_DIAG_DESTROY`, or
 /// where it destroys no socket in TIME_WAIT): those then go when their
 /// time runs out, within a minute.
-pub fn clear_time_wait(own: Ipv4Addr) -> io::Result<usize> {
+pub fn clear_closed(own: Ipv4Addr) -> io::Result<usize> {
     let mut diag = Diag::open()?;
     let mut cleared = 0;
-    for (seq, id) in (2..).zip(time_wait_dump(&mut diag, own)?) {
+    for (seq, id) in (2..).zip(closed_dump(&mut diag, own)?) {
         diag.send(&destroy_request(seq, &id))?;
         match diag.receive(|_| {})? {
             Part::Done => cleared += 1,
@@ -753,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn the_time_wait_filter_takes_only_the_local_ports_of_the_endpoints() {
+    fn the_filter_of_the_closed_takes_only_the_local_ports_of_the_endpoints() {
         let code = lane_ports();
         assert_eq!(code.len(), 36);
         for p in &PORTS[1..] {
@@ -764,27 +773,27 @@ mod tests {
         assert!(!takes(&code, 51824, 40000));
         assert!(!takes(&code, 51828, 40000));
         assert!(!takes(&code, 40000, 51825));
-        let req = time_wait_request(1);
+        let req = closed_request(1);
         assert_eq!(req.len(), 16 + 56 + 40);
         assert_eq!(u16_at(&req, 4), Some(SOCK_DIAG_BY_FAMILY));
         assert_eq!(u16_at(&req, 6), Some(DUMP));
-        // (No extensions; the states: TIME_WAIT only.)
+        // (No extensions; the states: FIN_WAIT2 and TIME_WAIT only.)
         assert_eq!(req[18], 0);
-        assert_eq!(u32_at(&req, 20), Some(1 << 6));
+        assert_eq!(u32_at(&req, 20), Some(1 << 5 | 1 << 6));
         assert_eq!(u16_at(&req, 72), Some(40));
         assert_eq!(u16_at(&req, 74), Some(REQ_BYTECODE));
         assert_eq!(&req[76..], &code[..]);
     }
 
-    /// The ids of the sockets `clear_time_wait` destroys in an answer.
+    /// The ids of the sockets `clear_closed` destroys in an answer.
     fn to_clear(buf: &[u8], own: Ipv4Addr) -> Vec<[u8; 48]> {
         let mut out = Vec::new();
-        assert_eq!(walk(buf, |m| out.extend(time_waiting(m, own))), Part::More);
+        assert_eq!(walk(buf, |m| out.extend(closed(m, own))), Part::More);
         out
     }
 
     #[test]
-    fn only_a_socket_in_time_wait_at_the_inner_address_and_a_lane_port_is_cleared() {
+    fn only_a_closed_socket_at_the_inner_address_and_a_lane_port_is_cleared() {
         let own = Ipv4Addr::new(240, 0, 0, 1);
         let (o, p) = ([240, 0, 0, 1], [240, 0, 0, 2]);
         assert_eq!(
@@ -802,6 +811,16 @@ mod tests {
         assert!(to_clear(&answer_in(TIME_WAIT, o, p, 51824, 40000), own).is_empty());
         assert!(to_clear(&answer_in(TIME_WAIT, o, p, 40000, 51826), own).is_empty());
         assert!(to_clear(&answer_in(TIME_WAIT, o, p, 51828, 40000), own).is_empty());
+        // In FIN_WAIT2 only what the kernel keeps of a closed one, not a
+        // socket a program still holds (another timer, or none).
+        for (timer, cleared) in [(TIMER_TIME_WAIT, 1), (0, 0), (2, 0)] {
+            let mut b = answer_in(FIN_WAIT2, o, p, 51825, 40000);
+            b[16 + 2] = timer;
+            assert_eq!(to_clear(&b, own).len(), cleared, "timer {timer}");
+        }
+        let mut other = answer_in(FIN_WAIT2, [10, 0, 0, 1], p, 51825, 40000);
+        other[16 + 2] = TIMER_TIME_WAIT;
+        assert!(to_clear(&other, own).is_empty());
     }
 
     #[test]
@@ -831,33 +850,19 @@ mod tests {
         assert_eq!(u64_at(&req, 64), Some(0x0123_4567_89ab_cdef));
     }
 
-    /// A socket of the running kernel in TIME_WAIT at lane 3's port on the
-    /// loopback (the end that closed first, and then got the other's
-    /// close): the dump finds it, and where the kernel lets this process
-    /// destroy it (`CAP_NET_ADMIN`), a socket without `SO_REUSEADDR` that
-    /// could not bind there before binds there after. (Skipped where the
-    /// port is taken.)
+    /// Sockets of the running kernel at lane 3's port on the loopback, closed
+    /// first at that end: with the other's close (TIME_WAIT) and without it
+    /// (FIN_WAIT2, as after a crash). The dump finds each, and where the
+    /// kernel lets this process destroy it (`CAP_NET_ADMIN`), a socket
+    /// without `SO_REUSEADDR` that could not bind there before binds there
+    /// after. One that only stopped sending, and that this process still
+    /// holds, stays. (Skipped where the port is taken, or the kernel tells
+    /// no sockets.)
     #[test]
-    fn a_socket_in_time_wait_at_a_lane_port_is_found_and_cleared() {
+    fn a_closed_socket_at_a_lane_port_is_found_and_cleared() {
         use std::io::Read as _;
         let own = Ipv4Addr::LOCALHOST;
         let at = std::net::SocketAddr::from((own, relay::PORTS[3]));
-        let Ok(l) = std::net::TcpListener::bind(at) else {
-            eprintln!("port {} taken: skipped", relay::PORTS[3]);
-            return;
-        };
-        let mut a = std::net::TcpStream::connect(at).unwrap();
-        let (mut b, _) = l.accept().unwrap();
-        drop(l);
-        b.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(a.read(&mut [0u8; 1]).unwrap(), 0);
-        drop(a);
-        assert_eq!(b.read(&mut [0u8; 1]).unwrap(), 0);
-        drop(b);
-        let bind = || {
-            let s = tokio::net::TcpSocket::new_v4().unwrap();
-            s.bind(at).map(|()| s)
-        };
         let mut diag = match Diag::open() {
             Ok(d) => d,
             Err(e) => {
@@ -865,29 +870,64 @@ mod tests {
                 return;
             }
         };
+        // (A kernel without `inet_diag` has the socket, but no answer.)
+        if let Err(e) = closed_dump(&mut diag, own)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            eprintln!("no sock_diag of TCP ({e}): skipped");
+            return;
+        }
         // (Those of the other tests at lane 2's port may show too.)
         let mut at_lane_3 = || {
-            time_wait_dump(&mut diag, own)
+            closed_dump(&mut diag, own)
                 .unwrap()
                 .iter()
                 .filter(|id| id[0..2] == relay::PORTS[3].to_be_bytes())
                 .count()
         };
-        assert!(at_lane_3() >= 1);
-        assert_eq!(
-            bind().err().and_then(|e| e.raw_os_error()),
-            Some(libc::EADDRINUSE)
-        );
-        match clear_time_wait(own) {
-            Ok(n) => assert!(n >= 1),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => {
-                eprintln!("cannot destroy ({e}): the rest skipped");
+        let bind = || tokio::net::TcpSocket::new_v4().unwrap().bind(at);
+        for both in [true, false] {
+            let Ok(l) = std::net::TcpListener::bind(at) else {
+                eprintln!("port {} taken: skipped", relay::PORTS[3]);
                 return;
+            };
+            let mut a = std::net::TcpStream::connect(at).unwrap();
+            let (mut b, _) = l.accept().unwrap();
+            drop(l);
+            b.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(a.read(&mut [0u8; 1]).unwrap(), 0);
+            assert_eq!(at_lane_3(), 0, "held: it may still get something");
+            // (Without the other end's close this one lives on to the end.)
+            let _a = if both {
+                drop(a);
+                assert_eq!(b.read(&mut [0u8; 1]).unwrap(), 0);
+                None
+            } else {
+                Some(a)
+            };
+            drop(b);
+            // (The acknowledgement of its close may take the delay of one,
+            // 40 ms: it is in FIN_WAIT1 until then.)
+            let since = std::time::Instant::now();
+            while at_lane_3() == 0 && since.elapsed().as_secs() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(e) => panic!("{e}"),
+            assert!(at_lane_3() >= 1, "closed by both: {both}");
+            assert_eq!(
+                bind().err().and_then(|e| e.raw_os_error()),
+                Some(libc::EADDRINUSE)
+            );
+            match clear_closed(own) {
+                Ok(n) => assert!(n >= 1),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => {
+                    eprintln!("cannot destroy ({e}): the rest skipped");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+            assert_eq!(at_lane_3(), 0);
+            bind().unwrap();
         }
-        assert_eq!(at_lane_3(), 0);
-        bind().unwrap();
     }
 
     #[test]

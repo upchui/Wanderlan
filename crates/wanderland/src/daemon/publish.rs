@@ -394,6 +394,11 @@ impl Controller {
             mtu_interval,
             announce,
             announce_to,
+            joining: self
+                .pending
+                .as_ref()
+                .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
+                .and_then(|p| p.peer),
             me: self.identity.clone().map(Me),
             // Former peers (in grace) are told apart by their key too.
             keys: self
@@ -434,6 +439,15 @@ impl Controller {
                 .collect(),
             uplink,
             nat,
+            // (Only what is bundled goes by it.)
+            order: self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
+                encrypted_peers
+                    .iter()
+                    .filter(|peer| self.runtime.unbundlers.contains(*peer))
+                    .filter(|peer| cfg.local.split_size(**peer) == config::SplitSize::Auto)
+                    .map(|peer| (*peer, self.runtime.in_order.get(peer).copied()))
+                    .collect()
+            }),
             encrypted: encrypted_peers.clone(),
             no_wireguard: self.runtime.wg_unavailable.is_some(),
             lanes: self.runtime.lane_offers.clone(),
@@ -836,6 +850,59 @@ mod tests {
             drop(ctl);
             crate::former::save(&this.paths.former(), &BTreeSet::from([51841_u16])).unwrap();
         }
+    }
+
+    /// The order of the packets to a peer is measured from when it says that
+    /// it takes bundles, a while after the start, and no longer than it
+    /// does; nothing else has to change for it.
+    #[tokio::test]
+    async fn the_order_is_measured_once_the_peer_takes_bundles() {
+        let this = TestBox::new("order");
+        let mut cfg = this.config(51821, false);
+        cfg.network.set_tunnel_encrypted(this.a, this.b, true);
+        let mut ctl = this.start(&cfg);
+        let measured = |ctl: &Controller| ctl.probe_config.borrow().order.contains_key(&this.b);
+        assert!(!measured(&ctl));
+        for bundles in [true, false, true] {
+            let peer = this.b;
+            let takes = crate::probe::Takes {
+                bundles,
+                ..crate::probe::Takes::default()
+            };
+            ctl.handle(Input::Probe(ProbeEvent::Takes { peer, takes }))
+                .await;
+            assert_eq!(measured(&ctl), bundles);
+        }
+    }
+
+    /// The size up to which the packets to a peer arrive in order is in use
+    /// from the start on, as the run before found it, until this one finds
+    /// another.
+    #[tokio::test]
+    async fn the_size_that_keeps_the_order_outlives_a_start() {
+        let this = TestBox::new("sizes");
+        let mut cfg = this.config(51821, false);
+        cfg.network.set_tunnel_encrypted(this.a, this.b, true);
+        let peer = this.b;
+        let sizes = |ctl: &Controller| ctl.runtime.in_order.clone();
+        let mut ctl = this.start(&cfg);
+        assert!(sizes(&ctl).is_empty());
+        for (kept, size) in [
+            (probe::Kept::UpTo(1452), Some(1452)),
+            (probe::Kept::UpTo(1436), Some(1436)),
+            (probe::Kept::All, None),
+            (probe::Kept::UpTo(1452), Some(1452)),
+            (probe::Kept::None, None),
+        ] {
+            ctl.handle(Input::Probe(ProbeEvent::Order { peer, kept }))
+                .await;
+            let now: BTreeMap<SiteId, u16> = size.map(|n| (peer, n)).into_iter().collect();
+            assert_eq!(sizes(&ctl), now, "{kept:?}");
+            drop(ctl);
+            ctl = this.start(&cfg);
+            assert_eq!(sizes(&ctl), now, "{kept:?} after a start");
+        }
+        assert!(!this.paths.packet_order().exists());
     }
 
     /// A client asks its silent server at the other ports where it may be:

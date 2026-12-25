@@ -20,7 +20,7 @@ Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # What an earlier run left behind if its ExecStopPost could not run (some
 # kernels also kill a process started into the unit's cgroup after
 # `systemctl kill`); usually nothing.
-ExecStartPre=-+/usr/bin/wanderland --cleanup
+ExecStartPre=-+/usr/bin/wanderland --cleanup --keep-connections
 # The kernel modules only while wanderlan runs ("+": with full rights, the
 # daemon itself may not load modules; "-": not possible in a container, and
 # a module the kernel does not have, or has built in, keeps neither the
@@ -46,11 +46,15 @@ ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/ker
 # without a BPF file system there is none, and the programs hang on
 # filters of cls_bpf. The cleanup removes it again.
 ExecStartPre=-+/bin/mkdir -p -m 0700 /sys/fs/bpf/wanderlan
-ExecStart=/usr/bin/wanderland
+ExecStart=/usr/bin/wanderland --keep-connections
 ExecReload=/bin/kill -HUP $MAINPID
 # After every end of the service (stop, restart, update, crash, kill):
-# nothing of wanderlan stays. A start builds everything anew.
-ExecStopPost=-+/usr/bin/wanderland --cleanup
+# nothing of wanderlan stays but, for a minute at most, a table that drops
+# the packets of the connections of the local breakouts, so that they
+# outlive a restart. A start builds everything anew and removes it; without
+# one, wanderland-pause does.
+ExecStopPost=-+/usr/bin/wanderland --cleanup --keep-connections
+ExecStopPost=-+/bin/sh -c 'if nft list table inet wanderlan-pause >/dev/null 2>&1; then systemctl --no-block start wanderland-pause.service; fi'
 # Also after a crash or a kill; `systemctl stop` stops it for good.
 Restart=always
 RestartSec=2s

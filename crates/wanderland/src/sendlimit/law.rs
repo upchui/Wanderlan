@@ -29,6 +29,24 @@
 //!   does not come from the rate (a mobile cell): the limit goes back to
 //!   what it was, and that loss counts as the path's own from then on.
 //!   Where most of it stays, the path carries still less: once more.
+//! * **Far below** what the path is known to carry a loss is none of the rate:
+//!   where the tunnel sent less than half of that for some seconds (the ACKs
+//!   of an upload the other way), nothing is cut for it. Where no limit is known
+//!   the same holds for a tunnel that gets [`ACKS`] times what it sends. Only
+//!   where the loss goes on for [`LASTS`] the path may carry so much less by now
+//!   ([`Tunnel::not_of_rate`]), or at once where a queue stands beside it or it is
+//!   lost as a full path loses: all that is too much, no more and no less
+//!   ([`Tunnel::goes_by_rate`]). The ACKs of an upload that lose little say nothing
+//!   of the rate however long it lasts ([`Tunnel::acks_find_room`]). What they
+//!   lost is the path's own as soon as far more gets through
+//!   ([`Tunnel::note_acks`]).
+//! * **The way back.** A cut for so little traffic, or for a loss with no queue
+//!   beside it, says little: the loss may have ended by itself (a line that
+//!   stood, a lane that was not back yet). So the tries go up to the limit
+//!   before it at once, in steps up to [`STEP_BACK`]. Where one does not arrive
+//!   the line is still slow (of the first one that proves no edge): the tries go
+//!   on in small steps, and as soon as a large one arrives whole it is there at
+//!   once ([`Back`]).
 //! * **Loss that comes and goes** ends by itself, and a cut made for it seems
 //!   to have helped. So nothing is cut for a loss that ended while the
 //!   tunnel sent as much as before ([`Tunnel::goes_on`]), and where it comes
@@ -109,8 +127,10 @@ const LOST_FIRST: f64 = 25.0;
 const LATE_FIRST: f64 = 0.25;
 const LATE_MIN: f64 = 0.3;
 const LATE_MAX: f64 = 1.6;
-/// What was seen of that counts this much less each second.
+/// What was seen of that counts this much less each second, and on the way back up
+/// after a cut ([`Tunnel::lag`]).
 const LATE_FADES: f64 = 0.99;
+const LATE_FADES_BACK: f64 = 0.4;
 /// After a change of the limit: how long what left before it may still
 /// wait in fq, and on the way, at least ([`Tunnel::settles`]).
 const SETTLE: f64 = 0.15;
@@ -148,6 +168,54 @@ const EVEN: f64 = 5.0;
 const SENT_LEAST: f64 = 0.7;
 /// Loss in so many rounds one after the other goes on ([`Tunnel::goes_on`]).
 const GOES_ON: usize = 3;
+/// Below this share of what the path is known to carry a loss does not come of
+/// the rate, unless it goes on for this long (s): a mobile cell loses for a
+/// second or two whatever is sent. (The ACKs of an upload lost 53 % for a
+/// moment. The limit went from 101.6 to 2.2 Mbit/s and dropped ACKs itself from
+/// then on, and the upload got 44 instead of 60 Mbit/s.)
+const LITTLE: f64 = 0.5;
+const LASTS: f64 = 5.0;
+/// What says before that time that the loss does come of the rate
+/// ([`Tunnel::goes_by_rate`]), of so many packets at least: where more is sent, more
+/// than this share of what was added is lost, which is so many times what chance
+/// makes of it; ...
+const FULL_LOST: f64 = 10.0;
+const FULL_ADDED: f64 = 0.5;
+const FULL_SURE: f64 = 4.0;
+/// ... or in so many rounds with so many packets lost the share scatters by less than
+/// this much of what chance does; ...
+const FULL_ROUNDS: usize = 13;
+const FULL_LOST_EVENLY: f64 = 40.0;
+const FULL_EVENLY: f64 = 0.1;
+/// ... or it scatters by more than this many times of that, with a queue of so much
+/// (s) at least.
+const FULL_HEAPS: f64 = 3.0;
+const FULL_QUEUE: f64 = 0.015;
+/// Rounds with a loss belong together with no more than this from one to the next
+/// ([`Tunnel::sent_where_lost`]).
+const RUN_GAP: u64 = 3;
+/// A cut that says little is taken back in large steps where it left less than
+/// this share. The first step goes to twice the limit at most (where the path
+/// does carry so much less by now, that one fills its buffer), the next ones to
+/// four times of it.
+const FAR_CUT: f64 = 0.85;
+const FIRST_BACK: f64 = 1.0;
+const STEP_BACK: f64 = 3.0;
+/// A tunnel that gets more than so many times what it sends sends little but the
+/// ACKs of that (one of some 100 bytes for two full packets, or for more).
+const ACKS: f64 = 10.0;
+/// Packets of less than this carry no data (bytes on the path): an ACK takes 106
+/// to 172, and some 40 more with SACK blocks.
+const BARE: f64 = 300.0;
+/// ACKs that lose less than this say nothing of the rate where no queue stands.
+/// (On a line as fast as before those of an upload lost up to 6.6 % for a moment.
+/// And of what is too much for a path at most this much stays unseen.)
+const ACKS_LOSE: f64 = 0.1;
+/// What they lose is the path's own once this many times as much as they were
+/// gets through ([`Tunnel::note_acks`]). It counts as it falls, and grows by
+/// this share with each look: a moment with more says little.
+const ACKS_TIMES: f64 = 2.0;
+const ACKS_GROW: f64 = 0.02;
 /// So many cuts that seemed to help, with the loss back within this time
 /// (s), say that the loss is the path's own. Where the path then showed at
 /// once that it is not ([`REFUTED`], s), twice as many the next time, at
@@ -178,6 +246,10 @@ const STEP_LARGE: f64 = 0.24;
 /// long (s), until it is this much above. (A deep buffer takes a large step
 /// for a second, and then far more is lost than by a small one it is full of.)
 const FIRM: u32 = 2;
+/// ... and as long as the limit before a weak cut is the aim ([`Back`]), so many
+/// times: the cut and one small step that came too early find the same rate, and
+/// from there it took 12 s from 10 to 12 Mbit/s on a line that carried 100 again.
+const FIRM_BACK: u32 = 4;
 const FIRM_NEAR: f64 = 0.06;
 const FIRM_OVER: f64 = 1.1;
 const STEP_FIRM: f64 = 0.04;
@@ -436,6 +508,24 @@ fn even(rounds: &[Round]) -> bool {
     off / n < EVEN
 }
 
+/// The way back up after a cut that says little.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Back {
+    /// The limit before it.
+    to: f64,
+    /// A step came too early: it did not arrive.
+    early: bool,
+}
+
+impl Back {
+    /// Whether it goes up there at once behind a step of `step` that arrived
+    /// whole (0: that is the first one). Where one came too early, the small ones
+    /// have to show first that the path carries more by now, and not its buffer.
+    fn at_once(self, step: f64) -> bool {
+        !self.early || step >= STEP_LARGE
+    }
+}
+
 /// Why a limit was cut: the limit before, and the rounds that lost, with
 /// the share of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -565,6 +655,8 @@ pub struct Tunnel {
     before: [Option<(u64, Left, f64)>; limit::ROUNDS],
     /// How much later than a question the packets came lately (s).
     late: f64,
+    /// ... and lately ([`LATE_FADES_BACK`]).
+    late_now: f64,
     /// Rounds that began before this do not count.
     since: f64,
     /// Why the limit was cut last.
@@ -654,9 +746,28 @@ pub struct Tunnel {
     /// What WireGuard here had from the peer, and when that last was more.
     came: f64,
     heard: f64,
+    /// ... and by the last questions (when, bytes).
+    gets: VecDeque<(f64, f64)>,
     outage: Option<Outage>,
     /// When the last outage began.
     fell: Option<f64>,
+    /// The round in which a loss far below the known rate first showed
+    /// ([`Tunnel::not_of_rate`]).
+    little: Option<u64>,
+    /// ... but that loss is the one of a full path: what came through is all it
+    /// carries.
+    full: bool,
+    /// When packets last came long after a question that had left behind them, and
+    /// how long (s).
+    passed: Option<(f64, f64)>,
+    /// What the ACKs of the last upload lost while they found room, and how much
+    /// they were (bytes/s): not known yet to be the path's own.
+    acks: Option<(f64, f64)>,
+    /// The cut that is checked says little: it goes by a loss that far below,
+    /// or by one with no queue beside it. The limit before it.
+    weak: Option<f64>,
+    /// The way back up after such a cut.
+    back: Option<Back>,
     /// When the limit was last seen to hold.
     seen: f64,
     said: Vec<Said>,
@@ -675,6 +786,7 @@ impl Tunnel {
             rounds: VecDeque::new(),
             before: [None; limit::ROUNDS],
             late: LATE_FIRST,
+            late_now: LATE_FIRST,
             since: now,
             cause: None,
             dropped_at: 0.0,
@@ -728,8 +840,15 @@ impl Tunnel {
             trip: 0.0,
             came: 0.0,
             heard: now,
+            gets: VecDeque::new(),
             outage: None,
             fell: None,
+            little: None,
+            full: false,
+            passed: None,
+            acks: None,
+            weak: None,
+            back: None,
             seen: now,
             said: Vec::new(),
             held: None,
@@ -747,7 +866,12 @@ impl Tunnel {
     /// and goes with the limit of the number that holds. True where it is
     /// another number now: what was asked before says nothing.
     pub fn set_lanes(&mut self, lanes: Lanes, now: f64) -> bool {
-        let before = std::mem::replace(&mut self.lanes, lanes);
+        let mut before = std::mem::replace(&mut self.lanes, lanes);
+        if before.now == 0 {
+            // (A limit that is new is that of the number that holds, also where
+            // it comes in the middle of a block with the other one.)
+            (before.usual, before.now) = (lanes.usual, lanes.usual);
+        }
         let parked = self.parked.take();
         if before.now == lanes.now {
             self.parked = parked.filter(|p| lanes.keeps(p.tunnel.lanes.now));
@@ -812,11 +936,13 @@ impl Tunnel {
         self.trip = old.trip;
         self.came = old.came;
         self.heard = old.heard;
+        self.gets = old.gets;
         self.outage = old.outage;
         self.fell = old.fell;
         self.waits = old.waits;
         self.said = old.said;
         self.late = old.late;
+        self.late_now = old.late_now;
         self.along = old.along;
         self.free = old.free;
         self.used = old.used;
@@ -880,6 +1006,22 @@ impl Tunnel {
         }
     }
 
+    /// What the path is known to carry by now, for the window of the relay's
+    /// legs: in a try the steps of it that arrived whole count, and on the way
+    /// back up to a limit that was there before the one that runs, too. (With
+    /// the limit before the try the legs had one chunk of 64 KB a round trip,
+    /// 8.6 Mbit/s, while the limit went from 1.5 to 106.)
+    pub fn reached(&self) -> Option<f64> {
+        match self.state {
+            State::Probe { step, .. } => {
+                let back = self.back.is_some_and(|back| back.at_once(step));
+                let with = if back { 1.0 + step } else { 1.0 };
+                self.limit.map(|l| l * with)
+            }
+            _ => self.learned(),
+        }
+    }
+
     /// The limit as it stands, also while it is checked.
     #[cfg(test)]
     fn learned_now(&self) -> Option<f64> {
@@ -915,7 +1057,8 @@ impl Tunnel {
     /// delay did not show it: elsewhere a queue ends a small step at once.
     fn at_firm(&self) -> bool {
         let near = self.edge * (1.0 - FIRM_NEAR)..self.edge * FIRM_OVER;
-        self.blind && self.edges >= FIRM && self.limit.is_some_and(|l| near.contains(&l))
+        let times = if self.back.is_some() { FIRM_BACK } else { FIRM };
+        self.blind && self.edges >= times && self.limit.is_some_and(|l| near.contains(&l))
     }
 
     /// It tries more, or checks whether a loss went.
@@ -941,6 +1084,14 @@ impl Tunnel {
 
     /// A question went out; `came`: what WireGuard here had from the peer.
     pub fn asked(&mut self, came: f64, now: f64) {
+        if came < self.came {
+            // (A device made anew.)
+            self.gets.clear();
+        }
+        self.gets.push_back((now, came));
+        while self.gets.front().is_some_and(|f| now - f.0 > KEEP) {
+            self.gets.pop_front();
+        }
         if came != self.came {
             self.came = came;
             self.heard = now;
@@ -990,7 +1141,7 @@ impl Tunnel {
         let known = self.learned();
         let limit = match known {
             Some(l) if sent >= l * LOADED => Some(l * AFTER),
-            None if of_rate && arrived > LEAST => Some(arrived * BELOW),
+            None if of_rate && arrived > LEAST && !self.only_acks(sent) => Some(arrived * BELOW),
             l => l,
         };
         self.new |= known.is_none();
@@ -1033,6 +1184,31 @@ impl Tunnel {
         most
     }
 
+    /// The most that was sent per second over half a second of the rounds that lost,
+    /// of those that follow each other up to number `last`: what was sent before
+    /// them and arrived whole, or lost while data was sent and not the ACKs of now,
+    /// is no rate that this loss could come of. (The ACKs of an upload that began
+    /// right after a download lost 1 to 4 % for a moment. That counted as a loss at
+    /// the rate of the download, or at that of a try which had lost two seconds
+    /// before, and the limit went from 115 to 3.4 Mbit/s.)
+    fn sent_where_lost(&self, last: u64) -> f64 {
+        let bare = |r: &Round| r.bytes < r.packets * BARE;
+        let mut run: Vec<Round> = Vec::new();
+        for r in self.known().into_iter().rev() {
+            if r.n > last || last - r.n >= 19 || !self.lossy(&r) {
+                continue;
+            }
+            let after = run.last();
+            if after.is_some_and(|next| next.n - r.n > RUN_GAP || bare(next) != bare(&r)) {
+                break;
+            }
+            run.push(r);
+        }
+        run.windows(run.len().clamp(1, 4))
+            .map(|w| w.iter().map(|r| r.bytes).sum::<f64>() / w.len() as f64 / ROUND)
+            .fold(0.0, f64::max)
+    }
+
     /// When the limit was last seen to hold.
     pub fn seen(&self) -> f64 {
         self.seen
@@ -1066,6 +1242,9 @@ impl Tunnel {
 
     /// What was counted so far says nothing about what is counted next.
     fn forget(&mut self) {
+        self.little = None;
+        self.full = false;
+        self.passed = None;
         self.samples.clear();
         self.behind.clear();
         self.rounds.clear();
@@ -1091,11 +1270,20 @@ impl Tunnel {
                 self.floor = None;
                 self.restart(now);
             } else if s.sent - last.sent > GAP {
-                let state = self.state;
+                let (state, limit) = (self.state, self.limit);
                 self.restart(now.min(s.sent));
-                // A check goes on with what comes now.
-                if let State::Check { .. } = state {
-                    self.state = state;
+                match state {
+                    // A check goes on with what comes now.
+                    State::Check { .. } => self.state = state,
+                    // (The steps of a try before the last one arrived whole: they
+                    // hold, as where it ends for want of traffic.)
+                    State::Probe { from, .. } => {
+                        self.limit = limit;
+                        if let Some(limit) = limit.filter(|l| *l > from * 1.03) {
+                            self.said.push(Said::Raised { from, limit });
+                        }
+                    }
+                    State::Hold => {}
                 }
             }
         }
@@ -1131,7 +1319,9 @@ impl Tunnel {
     fn count(&mut self, s: &Sample) {
         let asked = self.samples.back().map(|l| l.sent);
         if let Some(asked) = asked {
-            self.late *= LATE_FADES.powf((s.sent - asked).max(0.0));
+            let secs = (s.sent - asked).max(0.0);
+            self.late *= LATE_FADES.powf(secs);
+            self.late_now *= LATE_FADES_BACK.powf(secs);
         }
         let oldest = (s.round + AHEAD + 1).saturating_sub(NUMBERS);
         while self.rounds.front().is_some_and(|r| r.n < oldest) {
@@ -1169,7 +1359,14 @@ impl Tunnel {
                     if round.got - old.got > (packets * 0.001).max(1.5)
                         && let Some(asked) = asked
                     {
-                        self.late = self.late.max((asked - old.gone()).min(LATE_MAX));
+                        let by = (asked - old.gone()).min(LATE_MAX);
+                        self.late = self.late.max(by);
+                        self.late_now = self.late_now.max(by);
+                        // (The longest of the last second.)
+                        let longer = |(at, was): (f64, f64)| by >= was || asked - at > 1.0;
+                        if self.passed.is_none_or(longer) {
+                            self.passed = Some((asked, by));
+                        }
                     }
                     self.rounds[i] = round;
                 }
@@ -1213,9 +1410,16 @@ impl Tunnel {
     }
 
     /// How long after a question the packets that left before it may still
-    /// come (s).
+    /// come (s). (On the way back up after a cut what came late at the lower rate
+    /// counts for a moment only: a step that fills the buffer shows that itself. With
+    /// the 1.6 s that a queue at 3 Mbit/s left behind each step took two seconds, and
+    /// a line that was back at 100 Mbit/s was used after ten.)
     fn lag(&self) -> f64 {
-        (self.late * 1.3 + 0.1).clamp(LATE_MIN, LATE_MAX)
+        let late = match self.back {
+            Some(_) => self.late_now,
+            None => self.late,
+        };
+        (late * 1.3 + 0.1).clamp(LATE_MIN, LATE_MAX)
     }
 
     /// The rounds that count and had their time to arrive, as the last
@@ -1354,6 +1558,178 @@ impl Tunnel {
             }
             _ => Some(false),
         }
+    }
+
+    /// The loss that goes on does not come of the rate: the tunnel, and the
+    /// others that send `others` now, sent far less than the path is known to
+    /// carry, or little but ACKs where nothing is known. Where it lasts, or a
+    /// queue stands beside it, it may all the same, as the path carries less by
+    /// now: then a cut and its check say so.
+    fn not_of_rate(&mut self, others: f64, now: f64) -> bool {
+        let Some(last) = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n) else {
+            return false;
+        };
+        // (What was sent where it was lost: that is known late, and after a line that
+        // stood the transfer is on its way up again by then.)
+        let sent = self.sent_where_lost(last) + others;
+        let little = match self.limit {
+            Some(limit) => sent < limit * LITTLE,
+            None => sent < self.shown * LITTLE || self.only_acks(sent),
+        };
+        // (With a queue beside the loss the path is full. That of the ACKs of an
+        // upload may be of the upload.)
+        let queue = QUEUE_STANDS.max(self.noise());
+        let stands = self.over(now, queue) || self.passes(now, queue);
+        self.full = false;
+        if !little || stands && !self.only_acks(self.busiest().0) {
+            self.little = None;
+            return false;
+        }
+        if self.acks_find_room(sent, now) {
+            self.little = None;
+            return true;
+        }
+        let first = *self.little.get_or_insert(last);
+        // (Of all the loss that goes on, or since it is that far below: what came
+        // before may have been another one.)
+        self.full =
+            self.goes_by_rate(self.lossy_since(first), now) || self.goes_by_rate(first, now);
+        !self.full && (last.saturating_sub(first) as f64) * ROUND < LASTS
+    }
+
+    /// The first of the rounds with a loss that follow each other up to number
+    /// `last`.
+    fn lossy_since(&self, last: u64) -> u64 {
+        let rounds = self.lost();
+        let before = rounds.iter().rev().filter(|r| r.n <= last);
+        let run = before.take_while(|r| self.lossy(r));
+        run.last().map_or(last, |r| r.n)
+    }
+
+    /// What was lost since round `first` is what a full path loses. It lets the same
+    /// through whatever is sent, so all that is too much is missing: with each packet
+    /// more one more, where chance takes its share of it; the same in every round as
+    /// long as the same is sent, where chance scatters; or in heaps, with a queue
+    /// beside them. (Of 144,000 moments with a loss far below the known rate each of
+    /// these was there in no more than 0.1 % of those where it came by chance. Of the
+    /// lines that carried less they showed 78 to 94 %, half of them within 0.6 s.)
+    fn goes_by_rate(&self, first: u64, now: f64) -> bool {
+        let rounds = self.lost();
+        let rounds: Vec<&Round> = rounds.iter().filter(|r| r.n >= first).collect();
+        let sum = |of: &dyn Fn(&Round) -> f64| rounds.iter().map(|r| of(r)).sum::<f64>();
+        let (n, sent, lost) = (rounds.len() as f64, sum(&|r| r.packets), sum(&Round::lost));
+        let lossy = rounds.iter().filter(|r| self.lossy(r)).count();
+        if rounds.len() <= GOES_ON || lossy < GOES_ON || lost < FULL_LOST {
+            return false;
+        }
+        let share = lost / sent;
+        // (By how much one round differs from the next by chance.)
+        let chance = sent / n * share * (1.0 - share);
+        let more = |r: &Round| r.packets - sent / n;
+        let wide = sum(&|r| more(r).powi(2)).max(1e-9);
+        let added = sum(&|r| more(r) * (r.lost() - lost / n)) / wide;
+        let off = sum(&|r| (r.lost() - lost / n - added * more(r)).powi(2)) / (n - 2.0);
+        let blur = (off.max(chance) / wide).sqrt();
+        let scatter = sum(&|r| (r.lost() - share * r.packets).powi(2)) / (n * chance).max(0.1);
+        let evenly = rounds.len() >= FULL_ROUNDS && lost >= FULL_LOST_EVENLY;
+        added > FULL_ADDED && added - share > FULL_SURE * blur
+            || evenly && scatter < FULL_EVENLY
+            || scatter > FULL_HEAPS && self.over(now, FULL_QUEUE.max(2.0 * self.noise()))
+    }
+
+    /// It sends (`sent` per second) the ACKs of an upload and nothing else, and
+    /// they find room: little of them is lost, and no queue stands. They do not
+    /// slow down for a loss, so where the path carried less than they take, all
+    /// that is too much would be missing. A little of it says nothing of the
+    /// rate, however long it lasts. (The ACKs of uploads of 30 s lost 1 to 6.6 %.
+    /// The limit went from 95 to 2.4 Mbit/s, and the next transfer had that.)
+    fn acks_find_room(&self, sent: f64, now: f64) -> bool {
+        let rounds = self.lost();
+        let last = self.span(&rounds, 1.0).or_else(|| Span::of(&rounds));
+        self.only_acks(sent)
+            && last.is_some_and(|s| s.lost < ACKS_LOSE && s.bytes < s.packets * BARE)
+            && !self.over(now, QUEUE_STANDS.max(self.noise()))
+    }
+
+    /// A cut that says little is checked, and the ACKs that are all it sends by now
+    /// still lose, far below the limit before it: it did not come of the rate, and
+    /// that limit holds again. (An upload that begins right after a download: the
+    /// cuts went on down to 2 Mbit/s, or nothing ended the check while the upload
+    /// lasted. The next transfer had 16 instead of 96 Mbit/s.)
+    fn lost_anyway(&mut self, others: f64, now: f64) -> bool {
+        let State::Check { from, share, .. } = self.state else {
+            return false;
+        };
+        let sent = self.busiest().0 + others;
+        let little = from.is_none_or(|from| sent < from * LITTLE);
+        if self.weak.is_none() || !little || !self.acks_find_room(sent, now) {
+            return false;
+        }
+        self.random(share, from, now);
+        true
+    }
+
+    /// The share that ACKs lose while they find room is what the path loses at any
+    /// rate, once far more than they were gets through: then it did not come of
+    /// theirs. (Where the path carries less than they take, that never comes.)
+    /// Without this the next transfer finds it out at a lower rate, and has 10 to
+    /// 15 % less in its first 10 s on a path that loses 1.2 to 3.5 %.
+    fn note_acks(&mut self, rounds: &[Round], others: f64, now: f64) {
+        if self.acks_find_room(self.busiest().0 + others, now) {
+            let span = self.span(rounds, SPANS[2].0);
+            if let Some(span) = span.filter(|s| s.bytes < s.packets * BARE) {
+                let lost = self.acks.map_or(span.lost, |(lost, _)| {
+                    span.lost.min(lost + (span.lost - lost) * ACKS_GROW)
+                });
+                self.acks = Some((lost, span.rate()));
+            }
+            return;
+        }
+        let through = self
+            .span(rounds, STEP_SPAN)
+            .map_or(0.0, |s| s.rate() * (1.0 - s.lost));
+        let Some((lost, _)) = self.acks.take_if(|(_, rate)| through > *rate * ACKS_TIMES) else {
+            return;
+        };
+        if lost > self.base + SPANS[2].1 {
+            self.base = lost;
+            self.blur = lost * 0.15;
+            self.said.push(Said::Random {
+                lost,
+                limit: self.limit,
+            });
+        }
+    }
+
+    /// The loss far below what the path is known to carry only pauses: a
+    /// transfer that finds its rate loses in waves, and its queue stands in
+    /// between. (That of the ACKs of an upload may be of the upload.)
+    fn in_waves(&self, now: f64) -> bool {
+        self.little.is_some() && !self.only_acks(self.busiest().0) && self.over(now, self.noise())
+    }
+
+    /// The queue of the last second is longer than `least` (s), as far as that is
+    /// known: the questions of the last second have no answer yet where it is long.
+    fn over(&self, now: f64, least: f64) -> bool {
+        let until = self.samples.back().map_or(now, |s| s.sent.min(now));
+        self.queue(until - 1.0, until).is_some_and(|q| q > least)
+    }
+
+    /// Packets came more than `least` (s) after a question that had left behind them
+    /// a moment ago: the queue, where the questions pass it. (What is lost never
+    /// comes, however late that shows.)
+    fn passes(&self, now: f64, least: f64) -> bool {
+        self.passed
+            .is_some_and(|(at, by)| now - at < 1.0 + self.trip && by > least)
+    }
+
+    /// What it sends (`sent` per second) is little but the ACKs of what it got
+    /// from the peer over the last seconds.
+    fn only_acks(&self, sent: f64) -> bool {
+        let (Some(a), Some(b)) = (self.gets.front(), self.gets.back()) else {
+            return false;
+        };
+        b.0 - a.0 >= STEP_SPAN && b.1 - a.1 > sent * ACKS * (b.0 - a.0)
     }
 
     /// What the path carried while it dropped: the most that arrived per
@@ -1703,6 +2079,15 @@ impl Tunnel {
         self.told || self.limit.is_some_and(|l| l < self.shown * LOW)
     }
 
+    /// The step from `rate` on the way back up to the limit before a cut that
+    /// says little, behind one of `step` that arrived whole (`None`: it is
+    /// there, or that says too little yet).
+    fn step_back(&self, rate: f64, step: f64) -> Option<f64> {
+        let back = self.back.filter(|back| back.at_once(step))?;
+        let most = if step > 0.0 { STEP_BACK } else { FIRST_BACK };
+        (back.to > rate * (1.0 + STEP)).then(|| (back.to / rate - 1.0).min(most))
+    }
+
     /// How large the step after one of `step` is.
     fn larger(&self, step: f64, alone: bool) -> f64 {
         if self.at_firm() {
@@ -1746,7 +2131,7 @@ impl Tunnel {
             (self.peak * PEAK_LEAST).max(out)
         } else if self.new {
             self.peak * PEAK_LEAST
-        } else if self.steady(rounds) {
+        } else if self.full || self.steady(rounds) {
             0.0
         } else {
             self.shown.min(self.limit.unwrap_or(f64::INFINITY))
@@ -1846,7 +2231,21 @@ impl Tunnel {
 
     /// Cuts the limit to `limit` for the loss `share`.
     fn cut(&mut self, limit: f64, share: f64, now: f64) {
-        if !matches!(self.state, State::Check { cuts: 1.., .. }) {
+        let last = self.known().iter().rfind(|r| self.lossy(r)).map(|r| r.n);
+        let sent = last.map_or(f64::INFINITY, |n| self.sent_where_lost(n));
+        let checks = matches!(self.state, State::Check { .. });
+        let again = matches!(self.state, State::Check { cuts: 1.., .. });
+        // (Of several cuts in a row the first one says it: the next ones go by
+        // what is sent and stands after that.)
+        let little = self.limit.is_some_and(|l| sent < l * LITTLE)
+            || !again && !self.over(now, self.noise());
+        let weak = self.weak.filter(|_| checks);
+        // (On the way back up after such a cut the limit is low because of it: the
+        // way goes on to where it went.)
+        let to = self.back.map(|back| back.to).or_else(|| self.learned());
+        self.weak = weak.or_else(|| to.filter(|_| little));
+        self.back = None;
+        if !again {
             self.cut_at = now;
             let rounds = self.lost();
             if self.limit.is_none() {
@@ -2079,6 +2478,7 @@ impl Tunnel {
             });
             self.hold(PROBE_MIN, now);
             self.next = now + if self.new { PROBE_NEW } else { PROBE_FIRST };
+            self.goes_back(now);
             return false;
         }
         let enough = if far_less {
@@ -2115,6 +2515,19 @@ impl Tunnel {
         if self.new {
             // (Nothing says yet that the path carries no more than this.)
             self.guess = true;
+            self.next = now + PROBE_NEW;
+        }
+        self.goes_back(now);
+    }
+
+    /// Where the cut that was checked said little, a loss that ends by itself
+    /// looks the same as one that it ended: back up at once, as far as that
+    /// arrives.
+    fn goes_back(&mut self, now: f64) {
+        let limit = self.limit.unwrap_or(f64::INFINITY);
+        let to = self.weak.take().filter(|to| limit < to * FAR_CUT);
+        if let Some(to) = to.filter(|_| !self.new) {
+            self.back = Some(Back { to, early: false });
             self.next = now + PROBE_NEW;
         }
     }
@@ -2198,7 +2611,15 @@ impl Tunnel {
                 .came_out(step, now)
                 .map(|less| less.map_or((Step::Whole, rate), |out| (Step::Queues, out)));
         }
-        (now - began > STEP_LONGEST + self.lag() + self.trip).then_some((Step::NotTaken, 0.0))
+        // (On the way back up to a limit that was there before, it is enough that
+        // nothing is lost: a stream that wants less than the step would stay
+        // below what it wants for good.)
+        let least = if self.back.is_some_and(|back| back.at_once(step)) {
+            (Step::Whole, rate)
+        } else {
+            (Step::NotTaken, 0.0)
+        };
+        (now - began > STEP_LONGEST + self.lag() + self.trip).then_some(least)
     }
 }
 
@@ -2370,6 +2791,15 @@ impl<K: Ord + Clone> Law<K> {
         let alone = others < t.sending(now) * ALONE;
         if t.checking() {
             if t.check(now) {
+                // (Far below the known rate it is no reason for the next cut
+                // either.)
+                if t.lost_anyway(others, now) {
+                    self.give_back(key, now);
+                    return;
+                }
+                if t.not_of_rate(others, now) {
+                    return;
+                }
                 // (Most of it went, the rest is a check of its own.)
                 let rest = matches!(t.state, State::Check { cuts: 0, .. });
                 if rest && self.keep_lent(key) {
@@ -2395,9 +2825,11 @@ impl<K: Ord + Clone> Law<K> {
             return;
         }
         let lost = t.lost();
+        t.note_acks(&lost, others, now);
         if t.overload(&lost, 1.0).is_some() {
             match t.goes_on(&lost) {
                 Some(true) if alone && t.too_early(&lost) => {}
+                Some(true) if t.not_of_rate(others, now) => {}
                 Some(true) => {
                     // (Without a limit the rate says it by itself at times.)
                     if alone
@@ -2411,10 +2843,17 @@ impl<K: Ord + Clone> Law<K> {
                     }
                     self.share(key, now);
                 }
-                Some(false) => t.ended(&lost, now),
+                Some(false) if t.in_waves(now) => {}
+                Some(false) => {
+                    t.little = None;
+                    t.ended(&lost, now);
+                }
                 None => {}
             }
             return;
+        }
+        if !t.in_waves(now) {
+            t.little = None;
         }
         t.settle_base(&lost, now);
         if t.let_go_queue(now) {
@@ -2759,8 +3198,9 @@ impl<K: Ord + Clone> Law<K> {
                         (t.peak * PEAK_SURE / limit - 1.0).clamp(STEP_NEW, STEP_LOW_MAX)
                     }
                     (true, false) => STEP_NEW,
-                    (false, true) if t.rose => STEP_NEW,
-                    (false, _) => STEP,
+                    (false, true) if t.rose => t.step_back(limit, 0.0).unwrap_or(STEP_NEW),
+                    (false, true) => t.step_back(limit, 0.0).unwrap_or(STEP),
+                    (false, false) => STEP,
                 };
                 best = Some((key.clone(), limit, step.max(least)));
             }
@@ -2811,9 +3251,11 @@ impl<K: Ord + Clone> Law<K> {
         let gave = had - others > (had * 0.05).max((rate - from) * 0.1);
         if step_was == Step::Whole && !gave {
             t.limit = Some(rate);
+            let back = t.step_back(rate, step);
+            t.back = t.back.filter(|back| back.to > rate * (1.0 + STEP));
             t.state = State::Probe {
                 from,
-                step: t.larger(step, had.max(others) < rate * ALONE),
+                step: back.unwrap_or_else(|| t.larger(step, had.max(others) < rate * ALONE)),
                 began: now,
                 delay,
             };
@@ -2822,6 +3264,16 @@ impl<K: Ord + Clone> Law<K> {
             return;
         }
         let before = t.limit.unwrap_or_default();
+        // (The first step back up came early, for a cut that said little: where
+        // it does not arrive that says no more than the cut did. That limit
+        // stays the aim either way: the path may carry as much again soon.)
+        let early = t.back.is_some_and(|back| !back.early) && before <= from;
+        if step_was != Step::NotTaken {
+            t.back = t.back.map(|back| Back {
+                early: true,
+                ..back
+            });
+        }
         if gave {
             // (How much of it is theirs shows only later. The step before
             // took nothing of them.)
@@ -2855,7 +3307,10 @@ impl<K: Ord + Clone> Law<K> {
         // (However it ended: from here on the next steps are small again.)
         t.guess = false;
         t.rose = limit > from * 1.1 && rate > 0.0;
-        if step_was == Step::Queues && t.low() && !t.calm() {
+        if early && step_was != Step::NotTaken {
+            t.hold(PROBE_MIN, now);
+            t.next = now + PROBE_FIRST;
+        } else if step_was == Step::Queues && t.low() && !t.calm() {
             // (No proof of an edge that far below what the path showed.)
             t.hold(PROBE_MIN, now);
         } else if rate > 0.0 {

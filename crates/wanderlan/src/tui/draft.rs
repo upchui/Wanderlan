@@ -303,6 +303,7 @@ impl Draft {
                 tunnel_modes: local_setting!(tunnel_modes),
                 loss_budgets: local_setting!(loss_budgets),
                 relay_queues: local_setting!(relay_queues),
+                split_sizes: local_setting!(split_sizes),
                 shapes: local_setting!(shapes),
                 box_lanes: local_setting!(box_lanes),
                 lanes: local_setting!(lanes),
@@ -321,6 +322,7 @@ impl Draft {
                 breakout_fastpath: local_setting!(breakout_fastpath),
                 breakout_check_mode: local_setting!(breakout_check_mode),
                 breakout_check_outage: local_setting!(breakout_check_outage),
+                breakout_keep: local_setting!(breakout_keep),
                 tcp_congestion: local_setting!(tcp_congestion),
                 storm: local_setting!(storm),
                 storm_vlans: local_setting!(storm_vlans),
@@ -505,6 +507,7 @@ impl Draft {
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
                 + usize::from(l.breakout_check_mode != self.local.breakout_check_mode)
                 + usize::from(l.breakout_check_outage != self.local.breakout_check_outage)
+                + usize::from(l.breakout_keep != self.local.breakout_keep)
                 + usize::from(l.tcp_congestion != self.local.tcp_congestion)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
@@ -547,6 +550,13 @@ impl Draft {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .filter(|k| l.relay_queue(**k) != self.local.relay_queue(**k))
+                    .count()
+                + l.split_sizes
+                    .keys()
+                    .chain(self.local.split_sizes.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.split_size(**k) != self.local.split_size(**k))
                     .count()
                 + l.shapes
                     .keys()
@@ -712,6 +722,18 @@ impl Draft {
                     ),
                 }
             });
+        let sizes = before
+            .split_sizes
+            .keys()
+            .chain(self.local.split_sizes.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.split_size(**id) != self.local.split_size(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                let size = self.local.split_size(*id).label();
+                format!("Split size of the tunnel to {name}: {size} (this box)")
+            });
         let shapes = before
             .shapes
             .keys()
@@ -779,6 +801,7 @@ impl Draft {
         let mut changes: Vec<String> = modes
             .chain(budgets)
             .chain(queues)
+            .chain(sizes)
             .chain(shapes)
             .chain(lanes)
             .chain(lane_settings)
@@ -1033,6 +1056,17 @@ mod tests {
         assert!(draft.tunnel_changes(Some(&running)).contains(
             &"Relay queue of the tunnel to lab: 10 ms, latency first (this box)".to_string()
         ));
+        // Its split size.
+        let before = draft.changes(Some(&running));
+        draft
+            .local
+            .set_split_size(id("lab"), wanderlan_core::config::SplitSize::Bytes(1452));
+        assert!(
+            draft
+                .tunnel_changes(Some(&running))
+                .contains(&"Split size of the tunnel to lab: 1452 bytes (this box)".to_string())
+        );
+        assert_eq!(draft.changes(Some(&running)), before + 1);
     }
 
     #[test]

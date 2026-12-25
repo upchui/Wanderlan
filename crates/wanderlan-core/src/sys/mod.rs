@@ -51,6 +51,7 @@ pub mod observe;
 pub mod pace;
 pub mod pacer;
 pub mod pacer_fq;
+pub mod pause;
 pub mod prio;
 pub mod record;
 pub mod rehash;

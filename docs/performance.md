@@ -764,6 +764,11 @@ limit, each gets half. The longest waits at the limit:
 (Below about 9 Mbit/s a few packets take longer than 15 ms, and may wait
 that long.)
 
+So UDP that comes in bursts has all of the limit, as long as a burst takes no
+longer than those 15 ms at it. (iperf3 on Windows sends every 15.6 ms what is
+due by then: at 100 Mbit/s it loses nothing up to the limit.) What a longer
+burst has beyond that is dropped.
+
 **How `auto` learns.** Every packet into the tunnel carries the number of the
 134 ms it left in (inside WireGuard, in bits of the headers that nothing else
 uses: the DSCP of a packet stays as it is), and the peer counts what arrives of
@@ -791,6 +796,31 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   asks for up to twice as much, until one shows what the line carries. What is
   still lost at it counts as the path's own only where much less is sent than
   before; else the limit goes down further.
+* Loss while the tunnel sends less than half of what the path is known to carry
+  does not come of the rate: the ACKs of an upload the other way are little, and
+  a mobile cell loses some of them for a moment. It makes no limit, unless the
+  path shows that it carries that much less by now. That shows at once where a
+  queue of 80 ms stands beside the loss, and by how packets are lost: a full
+  buffer lets the same through whatever is sent, so all that is too much is
+  missing, as much in every round of a steady stream and one more with every
+  packet more. By chance a share of what is sent is missing, and it scatters.
+  Where neither shows, the loss has to go on for 5 s. What counts is what was
+  sent where it was lost, not before or after it: a loss is known late, and a
+  download that just ended says nothing of the ACKs that follow it. For a tunnel
+  that gets more than ten times what it sends the queue does not count, as it may
+  be that of the upload, and the same holds while no limit is known. Where
+  such a tunnel sends nothing but ACKs, less than 10 % of them are lost and no
+  queue of 80 ms stands on their way, no limit comes of it however long it goes
+  on: ACKs do not slow down, so where the path carried less than they take, more
+  of them would be missing. What they lost counts as the path's own as soon as
+  twice as much gets through, in the next transfer.
+* A limit that was cut for so little traffic, or for a loss with no queue beside
+  it, may be far too low: the loss may have ended by itself. So it goes back up
+  to what it was at once, first to twice the rate, then to four times of it.
+  Where one of these steps does not arrive, the path is still slow, and the
+  tries go on in small steps until a larger one arrives whole. What came late by
+  the queue of the slow time holds up no step: each is judged by the delay it
+  makes itself. The windows of the relay's legs grow with each step.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the
@@ -803,7 +833,8 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   where that much more comes out at the other end at once: a deep buffer on the
   line takes far more than the line carries for a while. So it follows a line
   that gets faster. One that gets slower drops, and the limit follows within a
-  second or two.
+  second or two. Where the traffic pauses during a try, the steps that arrived
+  whole before hold.
 * A rate that it found twice at about the same place (within 6 %) it trusts.
   Where the delay did not show that edge, only a loss, a deep buffer hides a
   step that is too large until much is lost. There the next tries go over the

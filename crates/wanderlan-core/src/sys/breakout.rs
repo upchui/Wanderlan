@@ -256,6 +256,18 @@ impl BreakoutSpec {
         forward.reflection && self.public && self.forward_egress(forward).is_ok()
     }
 
+    /// True if a device does not send its answers to `from` to the router,
+    /// so that the box stands in for this sender of a port forward (the
+    /// rules of [`forward_snat`]).
+    fn stands_in_for(&self, from: IpAddr) -> bool {
+        let keep = keep_ranges(self);
+        !self.public
+            || match from {
+                IpAddr::V4(a) => in_ranges(&keep.v4, u32::from(a)),
+                IpAddr::V6(a) => in_ranges(&keep.v6, u128::from(a)),
+            }
+    }
+
     /// True if the frames to its address ([`crate::breakout::ROUTER_ADDRESS`])
     /// go to it: the answers of the devices to a sender it stands in for.
     pub fn takes_router_address(&self) -> bool {
@@ -651,6 +663,12 @@ fn merged<T: Copy + Ord>(mut ranges: Vec<(T, T)>, next: impl Fn(T) -> T) -> Vec<
         }
     }
     out
+}
+
+/// True if one of the ranges `of` ([`KeepRanges`]) has `address`.
+fn in_ranges<T: Copy + Ord>(of: &[(T, T)], address: T) -> bool {
+    of.iter()
+        .any(|(first, last)| (*first..=*last).contains(&address))
 }
 
 /// The rules of the table, without its comment.
@@ -1161,6 +1179,8 @@ pub struct Opened {
     pub port: u16,
     /// The device and port it went to (the sender of the answers).
     pub to: std::net::SocketAddr,
+    /// The device answers the box, which stands in for the sender.
+    pub masked: bool,
     /// The interface that has the address it came to: the uplink it came
     /// in at. `None` where that is not known (the address gone).
     pub uplink: Option<String>,
@@ -1172,10 +1192,14 @@ pub struct Opened {
 /// established TCP connection for days): one that none lets in any more
 /// (a forward removed, switched off, narrowed, to another device or
 /// another uplink; a mapping that closed) is cut
-/// ([`BreakoutOps::set_breakout`]). By the settings only: an uplink that
-/// is missing for the moment (a DHCP lease renewed, a router advertisement
-/// run out) cuts nothing, nor does the interface of the default route
-/// that changes (only a fixed uplink counts).
+/// ([`BreakoutOps::set_breakout`]). So is one whose device answers the
+/// sender itself where these answers do not come to the box any more (the
+/// breakout switched off, a new exception): connection tracking keeps the
+/// addresses it began with, and it would hang. The other way round it goes
+/// on: the box takes what goes to its address with a breakout too. By the
+/// settings only: an uplink that is missing for the moment (a DHCP lease
+/// renewed, a router advertisement run out) cuts nothing, nor does the
+/// interface of the default route that changes (only a fixed uplink counts).
 pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
     let base = conn.mark & MARK_MASK;
     if ![
@@ -1213,6 +1237,7 @@ pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
                     f.reflection && spec.public
                 } else {
                     (f.from.is_empty() || f.from.iter().any(|n| n.contains(&conn.from)))
+                        && (conn.masked || !spec.stands_in_for(conn.from))
                         && at(f.uplink.as_deref().or(spec.fixed_uplink(f.is_v6())))
                 }
         }),
@@ -1892,8 +1917,8 @@ pub trait BreakoutOps: Send + Sync {
 
     /// True if the bridge hands the untagged IP frames it gets to netfilter
     /// (`br_netfilter` with `bridge-nf-call-iptables` or `-ip6tables`, as
-    /// Docker sets it): the frames of a router get their tag before
-    /// ([`super::hook::BreakoutHook::tag`]).
+    /// Docker sets it): the frames of a router and those of a box interface
+    /// get their tag before ([`super::hook::BreakoutHook::tag`]).
     fn bridge_netfilter(&self) -> bool {
         false
     }
@@ -1919,7 +1944,9 @@ pub trait BreakoutOps: Send + Sync {
     /// rules in Docker's chain: [`Self::delete_docker_accept`]; with the
     /// connections of their port forwards and mappings) and puts the
     /// sysctls back.
-    fn delete_breakout(&self) -> impl Future<Output = SysResult<()>> + Send;
+    /// With `pause` its connections outlive that for so many seconds
+    /// ([`super::pause`]).
+    fn delete_breakout(&self, pause: Option<u32>) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Takes the rules of the breakouts out of Docker's chain
     /// ([`remove_docker_accept`]). The teardown does it whether a breakout
@@ -2652,6 +2679,7 @@ mod tests {
             from: "198.51.100.7".parse().unwrap(),
             port,
             to: to.parse().unwrap(),
+            masked: false,
             uplink: None,
         };
         let fwd = s.fwd_mark();
@@ -2773,6 +2801,60 @@ mod tests {
         assert!(!open(std::slice::from_ref(&gone), &mapped));
         // The breakout's own connections are not looked at.
         assert!(open(&[], &conn(s.mark(), 6, 443, "1.1.1.1:443")));
+    }
+
+    /// A forward stays, its breakout comes, goes or gets an exception: the
+    /// connection whose device answers past the box from then on is cut.
+    #[test]
+    fn a_connection_whose_answers_would_miss_the_box_does_not_stay() {
+        use crate::forward::{Forward, PortRange, Proto};
+        let mut on = spec(10);
+        let forward = |to: &str| {
+            let to = to.parse().unwrap();
+            Forward::new(10, Proto::Tcp, PortRange::single(443), to)
+        };
+        on.forwards = vec![forward("10.30.0.5"), forward("2001:db8:30::5")];
+        let off = BreakoutSpec {
+            public: false,
+            ..on.clone()
+        };
+        let mut excepted = on.clone();
+        for net in ["198.51.100.0/25", "2001:db8:99::/48"] {
+            excepted.except.insert(net.parse().unwrap());
+        }
+        let stays = |spec: &BreakoutSpec, from: &str, masked: bool| {
+            let from: IpAddr = from.parse().unwrap();
+            let to = if from.is_ipv4() {
+                "10.30.0.5:443"
+            } else {
+                "[2001:db8:30::5]:443"
+            };
+            let conn = Opened {
+                mark: spec.fwd_mark(),
+                proto: 6,
+                from,
+                port: 443,
+                to: to.parse().unwrap(),
+                masked,
+                uplink: None,
+            };
+            still_open(std::slice::from_ref(spec), &conn)
+        };
+        // As each began with the breakout: a public sender as itself, a
+        // private one as the box.
+        assert!(stays(&on, "198.51.100.7", false));
+        assert!(stays(&on, "2001:db8:99::7", false));
+        assert!(stays(&on, "10.99.0.7", true));
+        // Switched off: the device answers its own gateway.
+        assert!(!stays(&off, "198.51.100.7", false));
+        assert!(stays(&off, "10.99.0.7", true));
+        // A new exception: it answers through the tunnel.
+        assert!(!stays(&excepted, "198.51.100.7", false));
+        assert!(stays(&excepted, "198.51.100.200", false));
+        assert!(!stays(&excepted, "2001:db8:99::7", false));
+        // Switched on, an exception gone: what goes to the box still does.
+        assert!(stays(&on, "198.51.100.7", true));
+        assert!(stays(&on, "2001:db8:99::7", true));
     }
 
     #[test]

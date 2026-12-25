@@ -77,9 +77,9 @@ const KEEP_EVERY: f64 = 60.0;
 pub const FILE: &str = "send-limits.json";
 /// Which way to learn the kept rates come from: those of another are not
 /// used. (1 and 2, test builds only: took packets that came late for lost, and
-/// a pause of the connections for the rate of the path. Their rates may be far
-/// too low.)
-const WAY: u32 = 3;
+/// a pause of the connections for the rate of the path. 3, up to 1.5.2: took what
+/// arrived of the ACKs of an upload for that. Their rates may be far too low.)
+const WAY: u32 = 4;
 
 // --- The messages ---------------------------------------------------------------
 
@@ -253,7 +253,8 @@ struct Shown {
 pub struct Passed {
     pub bytes: u64,
     pub allowed: u64,
-    /// The steady rate without a temporary trial (bits/s, 0 if unknown).
+    /// The steady rate without a temporary trial (bits/s, 0 if unknown;
+    /// [`law::Tunnel::reached`]).
     pub rate: u64,
 }
 
@@ -761,7 +762,8 @@ impl Core {
                         info!(
                             "The tunnel to \"{}\": send limit {} as learned before (shape = auto)",
                             fed.name,
-                            rate_text(l.rate)
+                            // (What it begins with: [`Tunnel::new`].)
+                            rate_text(l.rate.max(l.firm))
                         );
                     }
                     self.law.tunnels.insert(key.clone(), Tunnel::new(kept, now));
@@ -1128,7 +1130,7 @@ impl Core {
                 let finds = law.filter(|t| {
                     live.limit.setting == Shape::Auto && live.limit.holds() && !t.on_other()
                 });
-                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::learned).unwrap_or(r)));
+                let steady = rate.map_or(0, |r| bits(law.and_then(Tunnel::reached).unwrap_or(r)));
                 (
                     key.clone(),
                     Shown {
@@ -1451,7 +1453,8 @@ mod tests {
         };
         let text = serde_json::to_string(&now).unwrap();
         assert_eq!(kept(&text), now.tunnels);
-        assert!(kept(&text.replace("\"way\":3", "\"way\":2")).is_empty());
+        assert!(text.contains("\"way\":4"));
+        assert!(kept(&text.replace("\"way\":4", "\"way\":3")).is_empty());
         assert!(kept("").is_empty());
     }
 

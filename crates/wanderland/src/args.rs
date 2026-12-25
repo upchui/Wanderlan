@@ -31,4 +31,15 @@ pub struct Args {
     /// service; refused while a daemon runs.
     #[arg(long)]
     pub cleanup: bool,
+    /// The next start may come soon (the systemd unit says so): what this
+    /// stop or cleanup takes away drops the packets of the connections of
+    /// the local breakouts for a while (setting `breakout_keep`, a minute at
+    /// most), so that they outlive a restart. `--end-pause` removes that
+    /// once it is over.
+    #[arg(long)]
+    pub keep_connections: bool,
+    /// Wait until the pause of a restart is over, remove what is left of it
+    /// and exit (the unit wanderland-pause runs it).
+    #[arg(long)]
+    pub end_pause: bool,
 }

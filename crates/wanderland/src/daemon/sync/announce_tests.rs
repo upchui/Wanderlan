@@ -9,13 +9,20 @@ use crate::daemon::publish::fingerprint_bytes;
 /// `peer` announces the network with the fingerprint `fingerprint` at
 /// `revision` to the daemon `at`: in a probe that counted (`authenticated`,
 /// the peer is reachable), else in a hello.
-fn announces(at: &Daemon, peer: SiteId, revision: u64, fingerprint: &str, authenticated: bool) {
+pub(super) fn announces(
+    at: &Daemon,
+    peer: SiteId,
+    revision: u64,
+    fingerprint: &str,
+    authenticated: bool,
+) {
     let mut table = at.ctl.probes.write().unwrap();
     let entry = table.entry(peer).or_default();
     entry.announce = Some(wire::Announce {
         revision,
         fingerprint: fingerprint_bytes(fingerprint),
     });
+    entry.announced_at = Some(std::time::Instant::now());
     entry.reachable = authenticated;
     entry.signs = authenticated;
 }
@@ -149,6 +156,7 @@ async fn a_client_ahead_of_its_server_takes_the_revision_its_change_got() {
     assert_eq!(theirs, 6, "{}", server.said());
     // (Its signatures went up with the push.)
     client.ctl.signing.bump_wanted = false;
+    client.pushed_long_ago();
     let view = config::fingerprint(&client.network());
     announces(&client, s.id, theirs, &view, true);
     client.ctl.maybe_sync();

@@ -21,6 +21,14 @@ use crate::rate::{Buckets, Rate, SourceLimits};
 /// (the joining site waits 30 s for the answer).
 const JOIN_UPLINK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A new site counts as up with an answer to a probe this long after it was
+/// let in ([`Controller::join_begins`]). It answers the first ones while it
+/// still sets itself up, and is gone again where that fails: its entry here
+/// would stay, and its code be used up. (Before 1.5.3 the first probe came
+/// only a second later. A setup that takes longer and fails then is still
+/// taken for one that went well.)
+pub(super) const JOIN_SETTLES: Duration = Duration::from_secs(2);
+
 /// How long a joining site asks again while the site it takes over still
 /// answered a moment ago (it was just reset): longer than [`ALIVE_WINDOW`].
 const JOIN_TAKEOVER_RETRY: Duration = Duration::from_secs(30);
@@ -120,8 +128,8 @@ impl Controller {
 
     /// A site asks to join with an invitation of this site: check the code,
     /// add the site (its address is the source of the connection) and answer
-    /// with the new network. The change is confirmed as soon as the new site
-    /// answers probes, or rolled back after `commit_timeout`.
+    /// with the new network. The change is confirmed once the new site is up
+    /// ([`Self::confirm_join`]), or rolled back after `commit_timeout`.
     ///
     /// The connection proved that the joining box holds the code and the
     /// key of `request.id` (see [`crate::sync_net`]): its attempt does not
@@ -389,6 +397,7 @@ impl Controller {
                     }
                     return answer;
                 }
+                self.join_begins();
                 // (Its probes come to the control port of this site.)
                 let (control, within) = self
                     .config
@@ -410,6 +419,49 @@ impl Controller {
                 }
             }
             Err(e) => error(format!("cannot add the site here: {}", e.message)),
+        }
+    }
+
+    /// The new site gets its answer now, and sets itself up: the time it has
+    /// for that, and [`JOIN_SETTLES`], count from here. The server of this
+    /// site may have taken seconds to take it ([`Self::uplink_takes_join`]).
+    /// From here on it is probed often, until it is confirmed.
+    pub(super) fn join_begins(&mut self) {
+        let within = self.config.as_ref().map(Config::commit_timeout);
+        if let (Some(p), Some(within)) = (&mut self.pending, within) {
+            p.applied_at = std::time::Instant::now();
+            p.deadline = Instant::now() + within;
+        }
+        self.publish();
+    }
+
+    /// Confirms the join that waits here once the new site is up
+    /// ([`JOIN_SETTLES`]). (Without that it is rolled back in time.)
+    pub(super) fn confirm_join(&mut self) {
+        let Some((site, joined, since)) = self.pending.as_ref().and_then(|p| match &p.source {
+            ChangeSource::Join { site } => Some((site.clone(), p.peer?, p.applied_at)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let last = self
+            .probes
+            .read()
+            .ok()
+            .and_then(|t| t.get(&joined).and_then(|p| p.last_reply_at));
+        if last.is_none_or(|at| at < since + JOIN_SETTLES) {
+            return;
+        }
+        match self.confirm(false) {
+            Ok(c) => self.events.emit(
+                Level::Info,
+                Some(&site),
+                format!(
+                    "Site \"{site}\" joined the network; network revision {}",
+                    c.revision
+                ),
+            ),
+            Err(e) => self.error_once(e.message),
         }
     }
 

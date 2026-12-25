@@ -26,6 +26,7 @@ they are made with (\fBnetwork\-names\fR), the open invitations
 whom each came), and what is kept for the next start
 (\fBancestry\fR, the networks the confirmed one was made from, which the
 sync merges from, \fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR,
+\fBpacket\-order.json\fR, the largest packets that arrive in order at a peer,
 \fBpacer.json\fR, the edges of the laws of the tunnels of the box,
 \fBrelay\-caps.json\fR, the window of the lane relay's last transfer to each
 peer and what its connections kept on the way, and
@@ -57,6 +58,10 @@ of the lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.
+.TP
+.B /usr/lib/systemd/system/wanderland-pause.service
+Started after every end of the daemon: removes what keeps the connections of
+the local breakouts for the next start, once \fBbreakout_keep\fR is over.
 .TP
 .B /usr/share/doc/wanderlan/examples/
 Examples of network.toml and local.toml (\fBwanderlan init\fR prints them).

@@ -1705,6 +1705,73 @@ impl std::str::FromStr for RelayQueue {
     }
 }
 
+/// How large the packets are into which this box cuts the frames to a peer
+/// that do not fit the path, as IP packets on it
+/// (`[tunnels."<id>"] split_size` in `local.toml`; [`crate::sys::bundle`]).
+/// Some paths take full packets and still cut them on the way, out of sight:
+/// they arrive out of order there, smaller ones do not (the prober of the
+/// daemon measures it). What fits the path goes as it is, and so does TCP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SplitSize {
+    /// As large as arrives in order there, measured by this box; the path
+    /// MTU where that keeps the order, or no size does. The default, never
+    /// written.
+    #[default]
+    Auto,
+    /// As large as the path takes (the path MTU), without a measurement.
+    Off,
+    /// That many bytes at most, [`Self::MIN`] to [`Self::MAX`] (the path
+    /// MTU where that is less).
+    Bytes(u16),
+}
+
+impl SplitSize {
+    /// The smallest (the least MTU of IPv6) and the largest of one's own.
+    pub const MIN: u16 = 1280;
+    /// See [`Self::MIN`].
+    pub const MAX: u16 = 1500;
+
+    /// For displays: `auto (as large as arrives in order)`, `off (as large
+    /// as the path takes)`, `1452 bytes`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto (as large as arrives in order)".into(),
+            Self::Off => "off (as large as the path takes)".into(),
+            Self::Bytes(n) => format!("{n} bytes"),
+        }
+    }
+}
+
+impl fmt::Display for SplitSize {
+    /// Its value as written: `auto`, `off`, `1452`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::Bytes(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for SplitSize {
+    type Err = String;
+
+    /// `auto`, `off`, or a number of bytes.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (min, max) = (Self::MIN, Self::MAX);
+        match text.trim() {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
+            text => match text.parse::<u16>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(Self::Bytes(n)),
+                _ => Err(format!(
+                    "\"{text}\" is no split size: \"auto\" (as large as arrives in order), \"off\" (as large as the path takes), or {min} to {max} bytes"
+                )),
+            },
+        }
+    }
+}
+
 /// The local side of a VLAN mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocalVid {
@@ -1806,6 +1873,10 @@ pub struct Local {
     /// its setting here); every other tunnel has [`RelayQueue::Auto`],
     /// which is never kept here.
     pub relay_queues: BTreeMap<SiteId, RelayQueue>,
+    /// The packets for what does not fit the path of single tunnels (peer
+    /// site → its setting here); every other tunnel has the default, which is
+    /// never kept here.
+    pub split_sizes: BTreeMap<SiteId, SplitSize>,
     /// What the box sends into single tunnels at most (peer site → its
     /// setting here); every other tunnel has that of the box
     /// ([`Local::shape`], no entry). `off` is kept: it is not the same as
@@ -1857,6 +1928,8 @@ pub struct Local {
     pub breakout_check_mode: super::OwnPace,
     /// The longest `check_outage` of the breakout checks on this box.
     pub breakout_check_outage: super::OwnOutage,
+    /// How long the connections of the local breakouts outlive a stop.
+    pub breakout_keep: super::BreakoutKeep,
     /// The TCP congestion control of the box.
     pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,
@@ -1995,6 +2068,22 @@ impl Local {
         }
     }
 
+    /// How large the packets are into which frames to `peer` are cut, as set
+    /// here.
+    pub fn split_size(&self, peer: SiteId) -> SplitSize {
+        self.split_sizes.get(&peer).copied().unwrap_or_default()
+    }
+
+    /// Sets how large the packets are into which frames to `peer` are cut
+    /// (the default is no entry).
+    pub fn set_split_size(&mut self, peer: SiteId, size: SplitSize) {
+        if size == SplitSize::default() {
+            self.split_sizes.remove(&peer);
+        } else {
+            self.split_sizes.insert(peer, size);
+        }
+    }
+
     /// What the box sends into the tunnel to `peer` at most: its setting
     /// here, else that of the box.
     pub fn shape_of(&self, peer: SiteId) -> Shape {
@@ -2128,6 +2217,9 @@ impl Local {
         }
         if let Some(queue) = self.relay_queues.remove(&old) {
             self.relay_queues.insert(new, queue);
+        }
+        if let Some(size) = self.split_sizes.remove(&old) {
+            self.split_sizes.insert(new, size);
         }
         if let Some(shape) = self.shapes.remove(&old) {
             self.shapes.insert(new, shape);

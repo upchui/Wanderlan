@@ -27,7 +27,8 @@
 //!   A flood reaches the ports of this box too, where a device may be that
 //!   moved here: it would answer beside the relay. So the mirror has no MAC
 //!   the bridge has not: those of a bridge go before the daemon flushes its
-//!   FDB ([`Intercept::flushing`]), one goes before it ages out
+//!   FDB ([`Intercept::flushing`]; the devices are asked for right after
+//!   it: [`super::again`]), one goes before it ages out
 //!   ([`AGE_MARGIN`]), and at once where the bridge says it is elsewhere or
 //!   nowhere now ([`Left`]);
 //!   entries of flows no split holds go after [`SWEEP_AGE`]; the
@@ -58,6 +59,7 @@ use wanderlan_core::sys::relay_hook::{
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
 use super::NetInput;
+use super::again::Again;
 use crate::logging::log_change;
 
 /// How long a peer stays ready for new splits after a tick saw it so (the
@@ -75,6 +77,8 @@ const SWEEP_AGE: Duration = Duration::from_secs(30);
 const AGE_MARGIN: u64 = 6;
 /// The ageing of a bridge that does not say its own (the kernel's default).
 const AGEING: u64 = 300;
+/// How long the veths are made at a stretch ([`Intercept::veths`]).
+const VETHS_FOR: Duration = Duration::from_millis(100);
 /// How long a network VLAN whose veth failed waits for the next try.
 const RETRY: Duration = Duration::from_secs(60);
 /// How long the blocks of a peer may take into the kernel before the log
@@ -117,6 +121,9 @@ pub struct Shared {
     held: Mutex<BTreeMap<AnyFlow, u32>>,
     /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
+    /// The devices they went to, asked for again after a flush of the
+    /// bridges.
+    pub again: Again,
 }
 
 impl Shared {
@@ -276,6 +283,14 @@ impl Mirror {
             told: None,
             full: false,
         }
+    }
+
+    /// What is mirrored of the `bridges`, but for what left meanwhile.
+    fn of(&self, bridges: impl Fn(u32) -> bool) -> BTreeMap<FdbKey, u32> {
+        let left = self.left.now();
+        let of = |k: &FdbKey| bridges(k.net) && !left.macs.contains(k);
+        let of = self.fdb.iter().filter(|(k, _)| of(k));
+        of.map(|(k, vx)| (*k, *vx)).collect()
     }
 
     /// Nothing of the `bridges` is mirrored any more (new connections pass
@@ -552,7 +567,8 @@ impl Intercept {
         (self.ns, self.maps.clone())
     }
 
-    /// One tick (see the module): whether the peers with B1 changed.
+    /// One tick (see the module), once every veth is there
+    /// ([`Self::veths`]): whether the peers with B1 changed.
     /// `capable`: the peer relays (its tunnel gets B1 and B2); `ready`: it
     /// takes new splits now (where the splits serve it); `ipv6`: those of
     /// IPv6 too (its hello said so).
@@ -564,10 +580,6 @@ impl Intercept {
         ready: impl Fn(Ipv4Addr) -> bool,
         ipv6: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
-        if input.is_some() {
-            self.pin();
-        }
-        self.veths(net, input).await;
         let peers: BTreeSet<Ipv4Addr> = input
             .map(|i| i.peers.iter().map(|p| p.inner).collect())
             .unwrap_or_default();
@@ -659,13 +671,25 @@ impl Intercept {
 
     /// Before the FDBs of `bridges` are flushed: nothing of them is
     /// mirrored, so B1 splits no SYN they then flood. (No reading runs until
-    /// the flush is done: [`super::Relay::flushing`].)
-    pub fn flushing(&mut self, bridges: &[u32]) {
-        self.mirror.clear(|b| bridges.contains(&b), &*self.maps);
+    /// the flush is done: [`super::Relay::flushing`].) What was mirrored of
+    /// them until now, with the tunnels.
+    pub fn flushing(&mut self, bridges: &[u32]) -> BTreeMap<FdbKey, u32> {
+        let these = |b| bridges.contains(&b);
+        let mirrored = self.mirror.of(these);
+        self.mirror.clear(these, &*self.maps);
+        mirrored
     }
 
-    /// The veths as the segments of `input` want them.
-    async fn veths(&mut self, net: &Netlink, input: Option<&NetInput>) {
+    /// The veths as the segments of `input` want them, for [`VETHS_FOR`]:
+    /// true where some are still to be made. (Each takes the kernel tens of
+    /// milliseconds, all of a box with many VLANs seconds, and the daemon
+    /// waits for the relay's lock where it flushes a bridge: a tunnel that
+    /// comes up goes in between.)
+    pub async fn veths(&mut self, net: &Netlink, input: Option<&NetInput>) -> bool {
+        if input.is_some() {
+            self.pin();
+        }
+        let (began, mut made) = (Instant::now(), false);
         let want: BTreeMap<(u32, u16), u32> = input
             .map(|i| {
                 i.segments
@@ -704,6 +728,10 @@ impl Intercept {
             if self.veths.contains_key(&key) || self.told.contains_key(&key) {
                 continue;
             }
+            if made && began.elapsed() >= VETHS_FOR {
+                return true;
+            }
+            made = true;
             let taken: BTreeSet<u8> = self.veths.values().map(|p| p.veth.k).collect();
             let free = (0..VETHS_MAX).find(|k| !taken.contains(k) && !self.foreign.contains(k));
             let free = match free {
@@ -740,6 +768,7 @@ impl Intercept {
                 }
             }
         }
+        false
     }
 
     /// Makes the veth pair `k` of the network VLAN `key`: B3, B4, the
@@ -1171,8 +1200,11 @@ mod tests {
         assert_eq!(bench.read(Ok(&fdb)).await, there);
         // Before the daemon flushes the bridge: a SYN to it is a flood from
         // here on, wherever the device is. (Not of another bridge.)
+        assert!(bench.mirror.of(|b| b == 20).is_empty());
         bench.mirror.clear(|b| b == 20, &bench.map);
         assert_eq!(bench.macs(), there);
+        // (What it had is known before it, to ask for it.)
+        assert_eq!(bench.mirror.of(|b| b == 10), there);
         bench.mirror.clear(|b| b == 10, &bench.map);
         assert!(bench.macs().is_empty());
         assert!(bench.read(Ok(&[])).await.is_empty());

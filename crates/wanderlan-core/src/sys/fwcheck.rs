@@ -322,6 +322,13 @@ pub fn cut_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
     super::netlink_breakout::delete_marked(mark)
 }
 
+/// The connections of the breakout whose mark is `mark`
+/// ([`crate::breakout::MARK_BASE`] with its number) that run now: TCP, UDP
+/// and echoes, each by its original tuple. Blocking, like [`cut`].
+pub fn running(mark: u32) -> io::Result<Vec<Conn>> {
+    super::netlink_breakout::running(mark)
+}
+
 /// Writes the table of the check anew (see [`crate::fwcheck::nft_script`]).
 pub async fn apply_table(script: &str) -> SysResult<()> {
     super::nft_ip::apply_script("apply the nftables table of the breakout check", script).await

@@ -117,6 +117,60 @@ impl std::str::FromStr for OwnOutage {
     }
 }
 
+/// `breakout_keep` in `local.toml`: how long the connections of the local
+/// breakouts outlive a stop of the daemon, for the next start (seconds; 0:
+/// they end with it, see [`crate::sys::pause`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BreakoutKeep(pub u32);
+
+impl BreakoutKeep {
+    /// The longest: nothing of wanderlan stays longer after a stop.
+    pub const MOST: u32 = 60;
+
+    /// How long, `None`: not at all.
+    pub const fn secs(self) -> Option<u32> {
+        match self.0 {
+            0 => None,
+            secs => Some(secs),
+        }
+    }
+}
+
+impl Default for BreakoutKeep {
+    fn default() -> Self {
+        Self(Self::MOST)
+    }
+}
+
+impl fmt::Display for BreakoutKeep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::str::FromStr for BreakoutKeep {
+    type Err = String;
+
+    /// Seconds, or `off` (0).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim() {
+            "off" => Ok(Self(0)),
+            "" => Ok(Self::default()),
+            text => text
+                .parse()
+                .ok()
+                .filter(|secs| *secs <= Self::MOST)
+                .map(Self)
+                .ok_or_else(|| {
+                    format!(
+                        "\"{text}\" is neither off nor seconds from 0 to {}",
+                        Self::MOST
+                    )
+                }),
+        }
+    }
+}
+
 impl BreakoutCheck {
     /// The range of `check_outage`.
     pub const OUTAGE_RANGE: std::ops::RangeInclusive<u32> = 0..=86_400;

@@ -698,6 +698,102 @@ fn a_line_that_becomes_another_one_is_tested_at_once() {
 }
 
 #[test]
+fn a_line_that_gets_faster_shows_without_a_send_limit() {
+    // Seconds until something is tested on it again, 8 hours at most.
+    let after = |t: &mut Tunnel| {
+        (0..8 * 3600)
+            .find(|_| {
+                t.run(1);
+                t.law.trying()
+            })
+            .unwrap_or(u32::MAX)
+    };
+    let mut looked_at = 0;
+    for (varies, faster) in [(0.0, 1.4), (0.1, 1.5), (0.2, 1.9)] {
+        for seed in 110..115 {
+            let mut line = Line::new(seed);
+            line.varies = varies;
+            let mut t = Tunnel::new(limits(), line);
+            t.run(3 * 3600);
+            assert!(!t.law.trying(), "{varies} {seed}");
+            let Test::Waiting(left) = t.law.test(t.now) else {
+                panic!("{:?}", t.law.test(t.now));
+            };
+            // (A test that is due soon anyway says nothing.)
+            if left < 600.0 {
+                continue;
+            }
+            looked_at += 1;
+            t.line.total *= faster;
+            let took = after(&mut t);
+            assert!(took <= 240, "{varies} {seed}: {took}");
+        }
+    }
+    assert!(looked_at >= 11, "{looked_at}");
+    // Slowly, by 1.4 % a minute: before it is one and a half times as fast.
+    let mut t = Tunnel::new(limits(), Line::new(116));
+    t.run(3 * 3600);
+    let minutes = (1..=60).find(|_| {
+        t.line.total *= 1.014;
+        t.run(60);
+        t.law.trying()
+    });
+    assert!(minutes.is_some_and(|m| m <= 29), "{minutes:?}");
+}
+
+#[test]
+fn a_line_that_varies_by_itself_is_not_another_one_all_the_time() {
+    // The times it counts as another one in 12 hours, also beside another's
+    // upload for some minutes now and then, which takes half of it.
+    for (varies, beside, most) in [
+        (0.0, false, 0),
+        (0.2, false, 2),
+        (0.4, false, 6),
+        (0.1, true, 1),
+    ] {
+        for seed in 120..125 {
+            let mut line = Line::new(seed);
+            line.varies = varies;
+            let mut t = Tunnel::new(limits(), line);
+            let mut times = 0;
+            for minute in 0..12 * 60 {
+                let half = beside && minute % 40 >= 30;
+                t.line.total = if half { 50.0 } else { 100.0 };
+                t.with = if half { |s| s.free = false } else { |_| {} };
+                let before = t.law.line_at;
+                t.run(60);
+                times += u32::from(t.law.line_at != before);
+            }
+            assert!(times <= most, "{varies} {beside} {seed}: {times}");
+        }
+    }
+}
+
+#[test]
+fn a_line_that_limits_each_lane_is_tested_with_more_every_hour() {
+    // Four lanes at 25 Mbit/s fill it. When it carries twice as much they do
+    // not show that.
+    let mut t = Tunnel::new(limits(), Line::new(130));
+    t.line.per_flow = 25.0;
+    t.run(12 * 3600);
+    assert_eq!((t.went(), t.law.lanes_full), (vec![], true));
+    let left = t.law.up.at - t.now;
+    assert!(left <= HOLD_FULL, "{left}");
+    // (Fewer carry half, and are tested as seldom as ever.)
+    assert!(t.law.down.kept[1] >= 4, "{:?}", t.law.down);
+    t.line.total = 200.0;
+    t.run(3600 + 900);
+    assert_eq!(t.went(), [8]);
+    assert!(t.law.lanes_full);
+    // Where the lanes have room the rate shows it: up to 8 hours.
+    let mut t = Tunnel::new(limits(), Line::new(131));
+    t.line.per_flow = 40.0;
+    t.run(12 * 3600);
+    assert_eq!((t.went(), t.law.lanes_full), (vec![], false));
+    assert!(t.law.up.kept[1] >= 4, "{:?}", t.law.up);
+}
+
+#[test]
 fn a_send_limit_at_another_place_is_another_line() {
     // (The rate shows it only from half or twice as much on.)
     let mut t = Tunnel::new(limits(), Line::new(101));
@@ -742,6 +838,29 @@ fn an_open_result_is_looked_at_again_sooner_than_a_clear_one() {
     let of = |clear| [1, 2, 3, 4, 5, 9].map(|n| after(clear, n));
     assert_eq!(of(true), [30.0, 60.0, 120.0, 240.0, 480.0, 480.0]);
     assert_eq!(of(false), [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]);
+}
+
+#[test]
+fn an_open_result_does_not_put_off_the_test_after_a_clear_one() {
+    // How long each of these holds (minutes).
+    let holds = |results: &[bool]| {
+        let mut due = Due::from(0.0);
+        let hold = |clear: &bool| {
+            due.rest(0.0, LaneRetest::Auto, *clear);
+            due.at / 60.0
+        };
+        results.iter().map(hold).collect::<Vec<f64>>()
+    };
+    let (open, clear) = (false, true);
+    // Four open ones, then the first clear one: not 8 hours.
+    assert_eq!(
+        holds(&[open, open, open, open, clear, clear, open]),
+        [5.0, 10.0, 20.0, 40.0, 30.0, 60.0, 60.0]
+    );
+    assert_eq!(
+        holds(&[clear, clear, clear, open, open, clear]),
+        [30.0, 60.0, 120.0, 5.0, 10.0, 240.0]
+    );
 }
 
 #[test]

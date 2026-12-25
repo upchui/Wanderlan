@@ -7,7 +7,8 @@
 //! rules: the VLAN of the network).
 //!
 //! * ARP (requests and replies): the source MAC and the sender's address
-//!   (not 0.0.0.0, a probe);
+//!   (not 0.0.0.0, a probe, and not that of a box that asks without one,
+//!   [`crate::fwcheck::ask::NOBODY`]);
 //! * neighbour discovery to a group (router and neighbour solicitations and
 //!   advertisements, ICMPv6 133 to 136): the source MAC and the source
 //!   address (not `::`, the duplicate address detection);
@@ -52,6 +53,7 @@ use std::time::Duration;
 
 use super::bpf::*;
 use super::hook::{Count, DHCP_OPTIONS_MAX, NEIGH_REFRESH_SECS, Neigh};
+use crate::fwcheck::ask::NOBODY;
 
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
@@ -154,6 +156,10 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
     a.alui(LSH, R3, 16);
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, next);
+    // (On all 64 bits: as an immediate it is negative, and no address equals
+    // that.)
+    let nobody = u32::from_ne_bytes(NOBODY.octets());
+    a.jmp64(JEQ, R2, u64::from(nobody), R4, next);
     // As `::ffff:a.b.c.d`.
     a.alui(LSH, R2, 32);
     a.movi(R3, 0xffff);
@@ -698,8 +704,8 @@ mod tests {
         /// Frames of each kind into a trunk port (`BPF_PROG_TEST_RUN`, in
         /// both variants): every one passes as it was; ARP, neighbour discovery to a group and DHCP requests to
         /// everyone teach the address, the name, under the VLAN of the
-        /// tag or the PVID; a probe, the duplicate address detection, a
-        /// unicast advertisement, a request to a server, a tag of 802.1ad
+        /// tag or the PVID; a probe, a question of a box without an address,
+        /// the duplicate address detection, a unicast advertisement, a request to a server, a tag of 802.1ad
         /// teach nothing. An address that counts is written again only for
         /// another MAC.
         #[test]
@@ -721,6 +727,7 @@ mod tests {
                 send(None, arp(DEVICE, [10, 30, 0, 5], 1));
                 send(q(20), arp(DEVICE, [10, 20, 0, 5], 2));
                 send(q(20), arp(OTHER, [0, 0, 0, 0], 1));
+                send(q(20), arp(OTHER, NOBODY.octets(), 1));
                 send(Some((true, 20)), arp(OTHER, [10, 20, 0, 9], 1));
                 send(q(0x2000), arp(OTHER, [10, 30, 0, 9], 1));
                 send(q(20), nd(solicited, DEVICE, global, 135));

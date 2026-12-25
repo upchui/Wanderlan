@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 34] = [
+pub const ROWS: [SettingRow; 35] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -131,6 +131,12 @@ pub const ROWS: [SettingRow; 34] = [
         label: "Check outage",
         scope: Scope::Local,
         help: "With a strict breakout check: how long after its last test a target the firewall allowed still counts while the server is away, at most on this box, in seconds. 0: every new connection is refused as soon as the server counts as away. Empty: as the network says (check_outage of the VLAN). A box can only shorten it. It works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began: nobody tells it that address while the server is away.",
+    },
+    SettingRow {
+        key: "breakout_keep",
+        label: "Breakout keep",
+        scope: Scope::Local,
+        help: "How long the connections of the local breakouts of this box outlive a stop of wanderlan, in seconds (0 to 60, default 60), so that a restart or an update does not end them. Until the next start nothing of them passes: what the far end sends meanwhile is dropped without a word, and it sends it again. After that time nothing of them is left on the box. 0: they end with the stop.",
     },
     SettingRow {
         key: "tcp_congestion",
@@ -301,6 +307,10 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
         if old.local.relay_queue(site.id) != new.local.relay_queue(site.id) {
             let queue = new.local.relay_queue(site.id).label();
             out.push(format!("the relay queue of the tunnel to {name} {queue}"));
+        }
+        if old.local.split_size(site.id) != new.local.split_size(site.id) {
+            let size = new.local.split_size(site.id).label();
+            out.push(format!("the split size of the tunnel to {name} {size}"));
         }
         if old.local.shapes.get(&site.id) != new.local.shapes.get(&site.id) {
             out.push(match new.local.shapes.get(&site.id) {
@@ -530,7 +540,7 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 ""
             };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, shape, loss budget, lanes): {overview}, Enter on {name}, s.",
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, shape, loss budget, split size, lanes): {overview}, Enter on {name}, s.",
                 overview = View::Overview.key()
             )
         }

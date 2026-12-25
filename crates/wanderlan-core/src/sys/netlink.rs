@@ -175,6 +175,26 @@ impl Netlink {
         Ok(out)
     }
 
+    /// The MAC addresses of the neighbours (ARP and ND) of interface
+    /// `index`, those not known left out.
+    pub async fn neighbours(&self, index: u32) -> SysResult<BTreeMap<IpAddr, [u8; 6]>> {
+        let list = self
+            .run_dump(
+                "list the neighbours",
+                RouteNetlinkMessage::GetNeighbour(NeighbourMessage::default()),
+            )
+            .await?;
+        Ok(list
+            .iter()
+            .filter_map(|m| match m {
+                RouteNetlinkMessage::NewNeighbour(m) if m.header.ifindex == index => {
+                    Some((neighbour_address(m)?, parse_neigh(m).lladdr?))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Labels the new link `name` `alias` by its name (one request), and
     /// deletes it again where that fails.
     async fn label(&self, name: &str, alias: &str) -> SysResult<()> {
@@ -363,6 +383,15 @@ fn probe_message(
         _ => msg.header.flags = NeighbourFlags::Use,
     }
     Some(msg)
+}
+
+/// The address of a neighbour (ARP or ND) in the kernel's message.
+fn neighbour_address(msg: &NeighbourMessage) -> Option<IpAddr> {
+    msg.attributes.iter().find_map(|a| match a {
+        NeighbourAttribute::Destination(NeighbourAddress::Inet(a)) => Some(IpAddr::V4(*a)),
+        NeighbourAttribute::Destination(NeighbourAddress::Inet6(a)) => Some(IpAddr::V6(*a)),
+        _ => None,
+    })
 }
 
 /// An ARP entry from the kernel's message.

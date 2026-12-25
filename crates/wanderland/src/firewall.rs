@@ -1,6 +1,7 @@
-//! The watch over wanderlan's tables of nftables: what another program took
-//! out of them (`nft flush ruleset`, a restart of `nftables.service`) comes
-//! back at once, not with the next look of whoever wrote it. One watch for
+//! The watch over wanderlan's tables of nftables: what another program
+//! changed in them (`nft flush ruleset`, a restart of `nftables.service`, a
+//! rule deleted or put in) is as it was at once, not with the next look of
+//! whoever wrote it. One watch for
 //! the box, from the start of the daemon on ([`nft_watch`]); it tells those
 //! who write the tables ([`Looks`]): the networks (`ip wanderlan`, the
 //! breakouts), the lane relay after them, the breakout check in both modes
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::debug;
-use wanderlan_core::sys::nft_watch::{self, Heard, Taken};
+use wanderlan_core::sys::nft_watch::{self, Changed, Heard};
 
 /// The least wait between two looks: what a program does in several
 /// transactions gets few of them.
@@ -31,10 +32,10 @@ const EVERY: Duration = Duration::from_secs(5);
 const AT_ONCE: u32 = 6;
 /// The tables are looked at this often without a watch.
 const UNWATCHED: Duration = Duration::from_secs(30);
-/// After this long without anything taken away the next time is the first
+/// After this long without a change of another program the next is the first
 /// again, for the log and the status.
 const QUIET: Duration = Duration::from_secs(60);
-/// This many looks in a row for a program that takes something away: it
+/// This many looks in a row for a program that changes something: it
 /// does so again and again.
 const AGAIN: u32 = 5;
 /// The wait until a watch that ended, or could not begin, is tried again.
@@ -77,12 +78,12 @@ impl Pace {
     }
 }
 
-/// What a program takes away and how often, for the log and the status.
+/// What a program changes and how often, for the log and the status.
 #[derive(Debug, Default)]
 struct Meddler {
-    /// What went since the last look.
-    new: Option<Taken>,
-    /// The looks in a row that something was taken before, and the last.
+    /// What it changed since the last look.
+    new: Option<Changed>,
+    /// The looks in a row that something was changed before, and the last.
     looks: u32,
     last: Option<Instant>,
     /// What the status says while it goes on.
@@ -90,17 +91,17 @@ struct Meddler {
 }
 
 impl Meddler {
-    fn took(&mut self, taken: Taken) {
+    fn changed(&mut self, changed: Changed) {
         match &mut self.new {
-            Some(new) => new.tables.extend(taken.tables),
-            None => self.new = Some(taken),
+            Some(new) => new.tables.extend(changed.tables),
+            None => self.new = Some(changed),
         }
     }
 
-    /// A look at `now`: whether something was taken before it, and what the
+    /// A look at `now`: whether something was changed before it, and what the
     /// log says of it (the first of a row only).
     fn look(&mut self, now: Instant) -> (bool, Option<String>) {
-        let Some(taken) = self.new.take() else {
+        let Some(changed) = self.new.take() else {
             return (false, None);
         };
         if !self.lately(now) {
@@ -108,24 +109,29 @@ impl Meddler {
         }
         self.looks += 1;
         self.last = Some(now);
-        let by = taken.by.map(|by| format!(" ({by})")).unwrap_or_default();
-        let tables = names(&taken.tables);
+        let by = changed.by.map(|by| format!(" ({by})")).unwrap_or_default();
+        let tables = names(&changed.tables);
         // (The same text while it goes on: a new one is a new event.)
         if self.looks >= AGAIN && self.problem.is_none() {
             self.problem = Some(format!(
-                "another program{by} takes the rules of wanderlan out of nftables again and again ({tables}); they come back up to {} s late",
+                "another program{by} changes the rules of wanderlan in nftables again and again ({tables}); they come back up to {} s late",
                 EVERY.as_secs()
             ));
         }
         let said = (self.looks == 1).then(|| {
             format!(
-                "Another program changed the firewall{by}: what it took out of {tables} is put in place again"
+                "Another program changed the firewall{by}: {tables} {} rules again",
+                if changed.tables.len() == 1 {
+                    "has its"
+                } else {
+                    "have their"
+                }
             )
         });
         (true, said)
     }
 
-    /// Something was taken a short while ago.
+    /// Something was changed a short while ago.
     fn lately(&self, now: Instant) -> bool {
         self.last
             .is_some_and(|last| now.saturating_duration_since(last) < QUIET)
@@ -150,7 +156,7 @@ fn meddler() -> std::sync::MutexGuard<'static, Meddler> {
     MEDDLER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The program that takes wanderlan's rules away again and again, while it
+/// The program that changes wanderlan's rules again and again, while it
 /// does, for the status.
 pub fn problem() -> Option<String> {
     let meddler = meddler();
@@ -160,12 +166,12 @@ pub fn problem() -> Option<String> {
         .filter(|_| meddler.lately(Instant::now()))
 }
 
-/// The looks so far: how many, the last one after something was taken, and
+/// The looks so far: how many, the last one after something was changed, and
 /// what was said last (with the look it was said at).
 #[derive(Debug, Clone, Default)]
 struct Told {
     looks: u64,
-    taken: u64,
+    changed: u64,
     said: (u64, Arc<str>),
 }
 
@@ -174,9 +180,9 @@ static TOLD: LazyLock<watch::Sender<Told>> = LazyLock::new(|| watch::Sender::new
 /// A look that is due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
-    /// Another program took something out of the tables: what is there may
-    /// lack rules though its table is there. (Else changes were lost.)
-    pub taken: bool,
+    /// Another program changed the tables: what is there may lack rules, or
+    /// have others, though its table is there. (Else changes were lost.)
+    pub changed: bool,
     /// What the log says of it, once for each time.
     pub said: Option<Arc<str>>,
 }
@@ -209,7 +215,7 @@ impl Looks {
         let before = std::mem::replace(&mut self.seen, now);
         let said = (self.seen.said.0 != before.said.0).then(|| Arc::clone(&self.seen.said.1));
         Look {
-            taken: self.seen.taken != before.taken,
+            changed: self.seen.changed != before.changed,
             said,
         }
     }
@@ -239,7 +245,7 @@ async fn listen(tell: mpsc::UnboundedSender<Heard>) {
         first = false;
         if let Err(e) = ended {
             debug!(
-                "{e}; rules another program takes away come back within {} s",
+                "{e}; rules another program changes are as they were within {} s",
                 UNWATCHED.as_secs()
             );
         }
@@ -255,8 +261,8 @@ async fn look(mut heard: mpsc::UnboundedReceiver<Heard>) {
         tokio::select! {
             what = heard.recv() => match what {
                 Some(what) => {
-                    if let Heard::Taken(taken) = what {
-                        meddler().took(taken);
+                    if let Heard::Changed(changed) = what {
+                        meddler().changed(changed);
                     }
                     pace.heard(Instant::now());
                 }
@@ -266,18 +272,18 @@ async fn look(mut heard: mpsc::UnboundedReceiver<Heard>) {
         }
         let now = Instant::now();
         if pace.fire(now) {
-            let (taken, said) = meddler().look(now);
-            tell_all(&TOLD, taken, said);
+            let (changed, said) = meddler().look(now);
+            tell_all(&TOLD, changed, said);
         }
     }
 }
 
 /// Tells everybody of a look.
-fn tell_all(told: &watch::Sender<Told>, taken: bool, said: Option<String>) {
+fn tell_all(told: &watch::Sender<Told>, changed: bool, said: Option<String>) {
     told.send_modify(|t| {
         t.looks += 1;
-        if taken {
-            t.taken = t.looks;
+        if changed {
+            t.changed = t.looks;
         }
         if let Some(said) = said {
             t.said = (t.looks, said.into());
@@ -297,8 +303,8 @@ async fn sleep_until(at: Option<Instant>) {
 mod tests {
     use super::*;
 
-    fn taken(table: &'static str) -> Taken {
-        Taken {
+    fn changed(table: &'static str) -> Changed {
+        Changed {
             tables: [table].into(),
             by: Some("nft".into()),
         }
@@ -355,34 +361,34 @@ mod tests {
     }
 
     #[test]
-    fn who_takes_rules_away_is_named_once_and_in_the_status_while_it_goes_on() {
+    fn who_changes_rules_is_named_once_and_in_the_status_while_it_goes_on() {
         let start = Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
         let mut meddler = Meddler::default();
         assert_eq!(meddler.look(start), (false, None), "changes lost");
-        meddler.took(taken("wanderlan"));
-        meddler.took(taken("wanderlan-box"));
+        meddler.changed(changed("wanderlan"));
+        meddler.changed(changed("wanderlan-box"));
         let (was, said) = meddler.look(start);
         assert!(was);
         assert_eq!(
             said.as_deref(),
             Some(
-                "Another program changed the firewall (nft): what it took out of the tables wanderlan, wanderlan-box is put in place again"
+                "Another program changed the firewall (nft): the tables wanderlan, wanderlan-box have their rules again"
             )
         );
         for n in 1..u64::from(AGAIN) {
             assert_eq!(meddler.problem, None);
-            meddler.took(taken("wanderlan"));
+            meddler.changed(changed("wanderlan"));
             assert_eq!(meddler.look(at(n)), (true, None));
         }
         let problem = meddler.problem.clone().unwrap();
         assert!(problem.contains("(nft)") && problem.contains("the table wanderlan)"));
-        meddler.took(taken("wanderlan-box"));
+        meddler.changed(changed("wanderlan-box"));
         meddler.look(at(30));
         assert_eq!(meddler.problem, Some(problem), "one text while it goes on");
         assert!(meddler.lately(at(89)) && !meddler.lately(at(90)));
         // Later it is the first again.
-        meddler.took(taken("wanderlan"));
+        meddler.changed(changed("wanderlan"));
         assert!(meddler.look(at(200)).1.is_some());
         assert_eq!(meddler.problem, None);
     }
@@ -396,13 +402,13 @@ mod tests {
         tell_all(&sender, true, Some("said".into()));
         tell_all(&sender, false, None);
         let both = looks.next().await;
-        assert!(both.taken);
+        assert!(both.changed);
         assert_eq!(both.said.as_deref(), Some("said"));
         tell_all(&sender, false, None);
         assert_eq!(
             looks.next().await,
             Look {
-                taken: false,
+                changed: false,
                 said: None
             }
         );

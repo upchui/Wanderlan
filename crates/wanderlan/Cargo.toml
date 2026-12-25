@@ -78,6 +78,9 @@ assets = [
     # (read at their next start; nothing in /etc: the admin overrides them
     # there with files of the same name).
     ["../../packaging/networkmanager/90-wanderlan.conf", "usr/lib/NetworkManager/conf.d/90-wanderlan.conf", "644"],
+    # Started by wanderland.service after its end, never enabled: no unit of
+    # `systemd-units` below.
+    ["../../packaging/systemd/wanderland-pause.service", "usr/lib/systemd/system/wanderland-pause.service", "644"],
     ["../../packaging/networkd/10-wanderlan.network", "usr/lib/systemd/network/10-wanderlan.network", "644"],
 ]
 maintainer-scripts = "../../packaging/debian/"

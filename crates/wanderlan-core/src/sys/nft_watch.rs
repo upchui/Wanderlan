@@ -1,15 +1,16 @@
-//! Hears when another program takes something out of wanderlan's tables of
-//! nftables (`nft flush ruleset`, a restart of `nftables.service`): until
-//! they are back, packets from outside reach the inner VXLAN ports without
-//! encryption, the VLANs of the box interfaces reach everything on the box
-//! and a breakout masquerades nothing, so the daemon does not wait for its
-//! next look.
+//! Hears when another program changes wanderlan's tables of nftables (`nft
+//! flush ruleset`, a restart of `nftables.service`, a rule deleted, replaced
+//! or put in, a saved ruleset with the rules of an earlier day loaded
+//! again): until they are as they should be, packets from outside reach the
+//! inner VXLAN ports without encryption, the VLANs of the box interfaces
+//! reach everything on the box and a breakout masquerades nothing, so the
+//! daemon does not wait for its next look.
 //!
 //! The kernel tells every change of nftables to the group
 //! `NFNLGRP_NFTABLES`, one transaction after the other, each ended by
 //! `NFT_MSG_NEWGEN`, which names the program. What this process changes
-//! itself is none of it: a transaction of one of its runs of `nft`
-//! ([`nft_ip::is_own_run`]), or one that deletes a table and makes it anew.
+//! itself is none of it: the transactions of its runs of `nft`
+//! ([`nft_ip::is_own_run`]).
 
 use std::collections::BTreeSet;
 
@@ -33,12 +34,12 @@ pub const TABLES: [&str; 6] = [
 const NFNLGRP_NFTABLES: u32 = 7;
 /// The subsystem of nftables, the upper byte of a message's type.
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
-/// The messages looked at, the lower byte.
-const NEWTABLE: u16 = 0;
+/// The messages looked at, the lower byte: the end of a transaction, and all
+/// up to `NFT_MSG_DELFLOWTABLE`, which tell of a table, or of a chain, a rule,
+/// a set, its elements and so on that came or went, with the name of the
+/// table in attribute 1. (Later ones tell of devices.)
 const NEWGEN: u16 = 15;
-/// Those that take something away, with the name of the table in attribute
-/// 1: a table, a chain, a rule.
-const DELETES: [u16; 3] = [2, 5, 8];
+const DELFLOWTABLE: u16 = 24;
 const TABLE_NAME: u16 = 1;
 /// Attributes of `NFT_MSG_NEWGEN`: the process (in the first PID
 /// namespace) and its name.
@@ -52,8 +53,8 @@ const RX_BUFFER: usize = 1024 * 1024;
 /// What was heard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
-    /// Another program took something out of the tables.
-    Taken(Taken),
+    /// Another program changed the tables.
+    Changed(Changed),
     /// Messages were lost, nobody knows what of: more changed at once than
     /// the buffer holds. That need not be the tables: a set of some thousand
     /// elements written anew does it, also the one of the strict breakout
@@ -61,65 +62,59 @@ pub enum Heard {
     Lost,
 }
 
-/// What another program took something out of, and its name (`None` from a
-/// kernel that does not say).
+/// The tables another program changed, and its name (`None` from a kernel
+/// that does not say).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Taken {
+pub struct Changed {
     pub tables: BTreeSet<&'static str>,
     pub by: Option<String>,
 }
 
-/// What a transaction did so far to the tables of [`TABLES`], by family.
+/// The tables of [`TABLES`] a transaction changed so far.
 #[derive(Debug, Default)]
 struct Transaction {
-    taken: BTreeSet<(u8, &'static str)>,
-    made: BTreeSet<(u8, &'static str)>,
+    tables: BTreeSet<&'static str>,
 }
 
 impl Transaction {
     /// Takes one message (its type, the port of who changed something, and
-    /// what follows the header). What was taken, at the end of a transaction
-    /// that took something out of a table, did not make the table anew, and
-    /// is not `own` (asked with the port of its socket and with its process,
-    /// which are the same where both are in one PID namespace).
+    /// what follows the header). What was changed, at the end of a
+    /// transaction that changed a table and is not `own` (asked with the port
+    /// of its socket and with its process, which are the same where both are
+    /// in one PID namespace).
     fn message(
         &mut self,
         kind: u16,
         port: u32,
         body: &[u8],
         own: &impl Fn(u32) -> bool,
-    ) -> Option<Taken> {
+    ) -> Option<Changed> {
         if kind >> 8 != NFNL_SUBSYS_NFTABLES {
             return None;
         }
-        // `struct nfgenmsg`: the family first, 4 bytes in all.
-        let (family, attrs) = (body.first(), body.get(4..).unwrap_or_default());
+        // (After `struct nfgenmsg`.)
+        let attrs = body.get(4..).unwrap_or_default();
         let kind = kind & 0xff;
         if kind == NEWGEN {
-            let done = std::mem::take(self);
-            let tables: BTreeSet<&str> = done.taken.difference(&done.made).map(|t| t.1).collect();
+            let tables = std::mem::take(self).tables;
             let pid = attribute(attrs, GEN_PROC_PID)
                 .and_then(|v| Some(u32::from_be_bytes(v.try_into().ok()?)));
             if tables.is_empty() || own(port) || pid.is_some_and(own) {
                 return None;
             }
             let by = attribute(attrs, GEN_PROC_NAME).map(text);
-            return Some(Taken { tables, by });
+            return Some(Changed { tables, by });
         }
-        let table = attribute(attrs, TABLE_NAME)
-            .and_then(|name| TABLES.into_iter().find(|t| t.as_bytes() == unended(name)));
-        if let (Some(family), Some(table)) = (family, table) {
-            if kind == NEWTABLE {
-                self.made.insert((*family, table));
-            } else if DELETES.contains(&kind) {
-                self.taken.insert((*family, table));
-            }
+        if kind <= DELFLOWTABLE {
+            let table = attribute(attrs, TABLE_NAME)
+                .and_then(|name| TABLES.into_iter().find(|t| t.as_bytes() == unended(name)));
+            self.tables.extend(table);
         }
         None
     }
 
-    /// The messages in one datagram; each [`Taken`] as [`Self::message`].
-    fn datagram(&mut self, mut got: &[u8], own: &impl Fn(u32) -> bool) -> Vec<Taken> {
+    /// The messages in one datagram; each [`Changed`] as [`Self::message`].
+    fn datagram(&mut self, mut got: &[u8], own: &impl Fn(u32) -> bool) -> Vec<Changed> {
         let mut out = Vec::new();
         while let Some(header) = got.get(..16) {
             let word = |at: usize| {
@@ -164,8 +159,8 @@ fn text(value: &[u8]) -> String {
         .collect()
 }
 
-/// Calls `heard` whenever another program took something out of the tables,
-/// and where messages were lost (what was read of the tables before is old
+/// Calls `heard` whenever another program changed one of the tables, and
+/// where messages were lost (what was read of the tables before is old
 /// then: [`nft_ip::forget`]). The first call says that the watch runs, as
 /// [`Heard::Lost`]: nobody heard what went before. Ends only with an error.
 pub async fn watch(heard: impl Fn(Heard)) -> SysResult<()> {
@@ -182,7 +177,7 @@ pub async fn watch(heard: impl Fn(Heard)) -> SysResult<()> {
         .map_err(err)?;
     let tell = |what: Heard| {
         nft_ip::forget(match &what {
-            Heard::Taken(taken) => Some(&taken.tables),
+            Heard::Changed(changed) => Some(&changed.tables),
             Heard::Lost => None,
         });
         heard(what);
@@ -192,8 +187,8 @@ pub async fn watch(heard: impl Fn(Heard)) -> SysResult<()> {
     loop {
         match socket.recv_from_full().await {
             Ok((got, _)) => {
-                for taken in transaction.datagram(&got, &nft_ip::is_own_run) {
-                    tell(Heard::Taken(taken));
+                for changed in transaction.datagram(&got, &nft_ip::is_own_run) {
+                    tell(Heard::Changed(changed));
                 }
             }
             Err(e) if e.raw_os_error() == Some(ENOBUFS) => {
@@ -268,7 +263,7 @@ mod tests {
         )
     }
 
-    fn heard(port: u32, pid: u32, messages: &[(u16, u8, &str)]) -> Vec<Taken> {
+    fn heard(port: u32, pid: u32, messages: &[(u16, u8, &str)]) -> Vec<Changed> {
         let mut all: Vec<u8> = messages
             .iter()
             .flat_map(|(kind, family, table)| of_table(*kind, port, *family, table))
@@ -293,38 +288,43 @@ mod tests {
             .collect();
         assert_eq!(
             heard(THEIRS, THEIRS, &all),
-            [Taken {
+            [Changed {
                 tables: TABLES.into(),
                 by: Some("nft".into())
             }]
         );
-        // A chain or a rule taken out by hand.
+        // A chain or a rule taken out by hand, a rule, a set or an element put
+        // in (a rule replaced is both).
         assert_eq!(tables(&[(5, NETDEV, BOX)]), [BOX]);
-        assert_eq!(tables(&[(8, IP, nft_ip::TABLE)]), [nft_ip::TABLE]);
+        for kind in [6, 8, 9, 12, 14, DELFLOWTABLE] {
+            assert_eq!(tables(&[(kind, IP, nft_ip::TABLE)]), [nft_ip::TABLE]);
+        }
         // Other tables, also one whose name only begins like wanderlan's.
         assert!(tables(&[(2, INET, "firewalld"), (2, IP, "wanderlan2")]).is_empty());
     }
 
+    /// `nft list ruleset > /etc/nftables.conf` (which begins with `flush
+    /// ruleset`) and a restart of its service: the table goes and comes with
+    /// the rules of that day, in one transaction.
     #[test]
-    fn a_table_made_anew_at_once_is_not_taken() {
-        assert!(
-            tables(&[
-                (2, NETDEV, BOX),
-                (2, INET, BOX),
-                (NEWTABLE, NETDEV, BOX),
-                (NEWTABLE, INET, BOX),
-            ])
-            .is_empty()
-        );
-        // Only one of the two is back.
-        assert_eq!(
-            tables(&[(2, NETDEV, BOX), (2, INET, BOX), (NEWTABLE, INET, BOX)]),
-            [BOX]
-        );
+    fn a_saved_ruleset_loaded_again_is_a_change() {
+        let saved = [
+            (2, IP, nft_ip::TABLE),
+            (2, INET, "firewalld"),
+            (0, IP, nft_ip::TABLE),
+            (3, IP, nft_ip::TABLE),
+            (6, IP, nft_ip::TABLE),
+        ];
+        assert_eq!(tables(&saved), [nft_ip::TABLE]);
+        assert!(heard(OURS, OURS, &saved).is_empty(), "written anew by us");
+        // Loaded without the flush: its rules come beside those there.
+        assert_eq!(tables(&saved[2..]), [nft_ip::TABLE]);
+        // What tells of a device is no change of a rule.
+        assert!(tables(&[(DELFLOWTABLE + 1, IP, nft_ip::TABLE)]).is_empty());
     }
 
     #[test]
-    fn what_this_process_takes_away_is_its_own() {
+    fn what_this_process_changes_is_its_own() {
         // Known by the port of the socket, or (a port another socket had) by
         // the process.
         let flushed = [(8, IP, nft_ip::TABLE)];
@@ -338,12 +338,12 @@ mod tests {
             end(THEIRS, THEIRS),
         ];
         let mut transaction = Transaction::default();
-        let mut taken = Vec::new();
+        let mut changed = Vec::new();
         // (Each in a datagram of its own.)
         for datagram in &both {
-            taken.extend(transaction.datagram(datagram, &|p| p == OURS));
+            changed.extend(transaction.datagram(datagram, &|p| p == OURS));
         }
-        assert_eq!(taken.len(), 1);
+        assert_eq!(changed.len(), 1);
     }
 
     #[test]

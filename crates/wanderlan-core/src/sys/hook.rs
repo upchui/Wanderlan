@@ -243,7 +243,11 @@ pub struct BundlePeer {
     pub inner: std::net::Ipv4Addr,
     /// The UDP port of its VXLAN tunnels inside (outgoing).
     pub port: u16,
-    /// The largest inner packet the path to it carries (outgoing).
+    /// The largest inner packet that goes to it whole: what the path carries
+    /// (outgoing).
+    pub whole: u16,
+    /// The largest one with pieces of those that do not: as many bytes, or
+    /// fewer where such packets are to be smaller (outgoing).
     pub room: u16,
 }
 
@@ -515,8 +519,9 @@ pub struct BreakoutHook {
     pub port_filter: Vec<(u32, bool)>,
     /// Egress of a breakout port: what may reach its router.
     pub to_port: Option<ToPort>,
-    /// Ingress of a breakout port: the frames of its router get the tag of
-    /// this VLAN (its PVID) here, before the bridge would give it to them.
+    /// Ingress of a breakout port or of the port of a box interface: the
+    /// frames of its router, or of the box, get the tag of this VLAN (its
+    /// PVID) here, before the bridge would give it to them.
     /// Only where the bridge hands its untagged frames to netfilter
     /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]).
     pub tag: Option<u16>,
@@ -1191,7 +1196,14 @@ impl HookSpec {
         if let Some(b) = &self.bundle {
             rest.push(match self.direction {
                 Direction::Egress => {
-                    let rooms: Vec<String> = b.peers.iter().map(|p| p.room.to_string()).collect();
+                    let rooms: Vec<String> = b
+                        .peers
+                        .iter()
+                        .map(|p| match p.whole {
+                            whole if whole > p.room => format!("{}/{whole}", p.room),
+                            _ => p.room.to_string(),
+                        })
+                        .collect();
                     format!("bundle={}", rooms.join(","))
                 }
                 Direction::Ingress => "unbundle".into(),

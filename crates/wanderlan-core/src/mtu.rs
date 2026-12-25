@@ -430,6 +430,9 @@ pub mod wire {
     pub const REPLY_LEN: usize = REPLY_CLEAR + AEAD_NONCE_LEN + REPLY_PLAIN + AEAD_TAG;
     /// Size of a reply with a second byte of flags ([`reads_more`]).
     pub const REPLY_MORE_LEN: usize = REPLY_LEN + 1;
+    /// Size of a reply that says the run of the responder too
+    /// ([`reads_run`]).
+    pub const REPLY_RUN_LEN: usize = REPLY_MORE_LEN + NONCE_LEN;
     /// Size of a hello and of its answer: magic, kind, flags, seq,
     /// revision, fingerprint, identity of the sender.
     pub const HELLO_LEN: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN;
@@ -441,6 +444,9 @@ pub mod wire {
     const KIND_TABLE: u8 = 5;
     /// A reply with a second byte of flags, to a run that reads it.
     const KIND_REPLY_MORE: u8 = 6;
+    /// A reply with a second byte of flags and the nonce of the responder's
+    /// run, to a run that reads it.
+    const KIND_REPLY_RUN: u8 = 7;
     /// The clear header of a message of the table: magic, kind, sender,
     /// length.
     const TABLE_CLEAR: usize = 4 + 1 + KEY_LEN + 2;
@@ -519,12 +525,11 @@ pub mod wire {
     /// The bytes of the nonce of a run (1 to 4; byte 0 gives the run's tag)
     /// that say: this run reads replies with a second byte of flags
     /// ([`reply`] with `more`). A box of this version sets them in the
-    /// nonce of its run ([`mark_reads_more`]); the other 12 bytes stay
-    /// random. A responder answers such a request with a reply of its own
-    /// kind, one byte longer, which a version before cannot decode: it
-    /// gets the reply as before. The nonce of a version before has these
-    /// bytes one time in 2^32 (that run would then take no answer from a
-    /// box of this version until its daemon started again).
+    /// nonce of its run ([`mark_run`]). A responder answers such a request
+    /// with a reply of its own kind, one byte longer, which a version before
+    /// cannot decode: it gets the reply as before. The nonce of a version
+    /// before has these bytes one time in 2^32 (that run would then take no
+    /// answer from a box of this version until its daemon started again).
     pub const MORE_MARK: [u8; 4] = *b"WLm1";
 
     /// Whether the run with the nonce `run` reads a second byte of flags.
@@ -532,9 +537,24 @@ pub mod wire {
         run[1..5] == MORE_MARK
     }
 
-    /// Marks the nonce of this box's run as reading a second byte of flags.
-    pub fn mark_reads_more(run: &mut Nonce) {
+    /// The bytes of the nonce of a run (5 to 8) that say, behind
+    /// [`MORE_MARK`]: this run reads replies that say the nonce of the
+    /// responder's run ([`Reply::run`]), and its own replies say it. The
+    /// other 8 bytes stay random. A version before gets the reply as before
+    /// (its nonce has these bytes one time in 2^32).
+    pub const RUN_MARK: [u8; 4] = *b"WLr1";
+
+    /// Whether the run with the nonce `run` reads the nonce of the
+    /// responder's run in a reply.
+    pub fn reads_run(run: &Nonce) -> bool {
+        reads_more(run) && run[5..9] == RUN_MARK
+    }
+
+    /// Marks the nonce of this box's run as reading a second byte of flags
+    /// and the nonce of the responder's run.
+    pub fn mark_run(run: &mut Nonce) {
         run[1..5].copy_from_slice(&MORE_MARK);
+        run[5..9].copy_from_slice(&RUN_MARK);
     }
 
     /// Flag of the second byte of a reply ([`Reply::more`]): the responder
@@ -659,6 +679,10 @@ pub mod wire {
         /// The second byte of flags ([`MORE_REASSEMBLES`]); 0 in a reply
         /// without it.
         pub more: u8,
+        /// The nonce of the responder's run, as its requests carry it;
+        /// `None` in a reply without it (of a version before, which says
+        /// only its tag, [`run_tag_of`]).
+        pub run: Option<Nonce>,
         /// Payload length of the request as received.
         pub received: u16,
         /// The responder's configuration state.
@@ -829,7 +853,8 @@ pub mod wire {
     /// sequence number `seq`, `received` bytes long as it arrived, of the
     /// run with `run` (its nonce), encrypted with `nonce` (random, never
     /// used twice); with `more` a second byte of flags (only to a run that
-    /// reads it, [`reads_more`]).
+    /// reads it, [`reads_more`]), and behind it the nonce `own` of this
+    /// site's run (only to a run that reads it, [`reads_run`]).
     #[allow(clippy::too_many_arguments)]
     pub fn reply(
         seq: u32,
@@ -837,23 +862,26 @@ pub mod wire {
         run: &Nonce,
         flags: u8,
         more: Option<u8>,
+        own: Option<&Nonce>,
         announce: &Announce,
         responder: &SiteId,
         keys: &PairKeys,
         nonce: &AeadNonce,
     ) -> Vec<u8> {
-        let mut plain = Vec::with_capacity(REPLY_PLAIN + 1);
+        let own = own.filter(|_| more.is_some());
+        let mut plain = Vec::with_capacity(REPLY_PLAIN + 1 + NONCE_LEN);
         plain.push(flags);
         plain.extend_from_slice(&u16::try_from(received).unwrap_or(u16::MAX).to_be_bytes());
         plain.extend_from_slice(&announce.revision.to_be_bytes());
         plain.extend_from_slice(&announce.fingerprint);
         plain.extend(more);
-        let mut clear = Vec::with_capacity(REPLY_MORE_LEN);
+        plain.extend(own.into_iter().flatten());
+        let mut clear = Vec::with_capacity(REPLY_RUN_LEN);
         clear.extend_from_slice(MAGIC);
-        clear.push(if more.is_some() {
-            KIND_REPLY_MORE
-        } else {
-            KIND_REPLY
+        clear.push(match (more, own) {
+            (_, Some(_)) => KIND_REPLY_RUN,
+            (Some(_), None) => KIND_REPLY_MORE,
+            (None, None) => KIND_REPLY,
         });
         clear.extend_from_slice(&seq.to_be_bytes());
         seal(clear, &plain, &[run, responder.as_bytes()], keys, nonce).unwrap_or_default()
@@ -873,14 +901,23 @@ pub mod wire {
         };
         let plain = open(buf, REPLY_CLEAR, &[run, responder.as_bytes()], keys)?;
         // (The kind is in the clear header, under the tag.)
-        let more = *buf.get(4)? == KIND_REPLY_MORE;
-        if plain.len() != REPLY_PLAIN + usize::from(more) {
+        let (more, own) = match *buf.get(4)? {
+            KIND_REPLY_RUN => (true, true),
+            kind => (kind == KIND_REPLY_MORE, false),
+        };
+        let own_len = if own { NONCE_LEN } else { 0 };
+        if plain.len() != REPLY_PLAIN + usize::from(more) + own_len {
             return None;
         }
         Some(Reply {
             seq: header.seq,
             flags: *plain.first()?,
             more: if more { *plain.get(REPLY_PLAIN)? } else { 0 },
+            run: if own {
+                Some(array(&plain, REPLY_PLAIN + 1)?)
+            } else {
+                None
+            },
             received: u16::from_be_bytes(array(&plain, 1)?),
             announce: announce(&plain, 3)?,
         })
@@ -990,6 +1027,13 @@ pub mod wire {
             }
             KIND_REPLY_MORE if buf.len() == REPLY_MORE_LEN => {
                 sealed_len(buf, REPLY_CLEAR, REPLY_PLAIN + 1, REPLY_PLAIN + 1)?;
+                Some(Probe::Reply(ReplyHeader {
+                    seq: u32::from_be_bytes(array(buf, 5)?),
+                }))
+            }
+            KIND_REPLY_RUN if buf.len() == REPLY_RUN_LEN => {
+                let len = REPLY_PLAIN + 1 + NONCE_LEN;
+                sealed_len(buf, REPLY_CLEAR, len, len)?;
                 Some(Probe::Reply(ReplyHeader {
                     seq: u32::from_be_bytes(array(buf, 5)?),
                 }))
@@ -1269,6 +1313,7 @@ mod tests {
                 &run,
                 wire::FLAG_DIRECT,
                 None,
+                None,
                 &announce,
                 &responder.id(),
                 keys,
@@ -1284,8 +1329,8 @@ mod tests {
         );
         let r = wire::open_reply(&rep, &run, &b.id(), &ab).unwrap();
         assert_eq!(
-            (r.seq, r.received, r.flags, r.more),
-            (42, 1372, wire::FLAG_DIRECT, 0)
+            (r.seq, r.received, r.flags, r.more, r.run),
+            (42, 1372, wire::FLAG_DIRECT, 0, None)
         );
         // With a second byte of flags, to a run that reads it: of its own
         // kind, one byte longer (a version before decodes neither), still
@@ -1296,6 +1341,7 @@ mod tests {
             &run,
             wire::FLAG_DIRECT,
             Some(wire::MORE_REASSEMBLES),
+            None,
             &announce,
             &b.id(),
             &ba,
@@ -1306,9 +1352,43 @@ mod tests {
         assert_eq!(more[4], 6);
         let r = wire::open_reply(&more, &run, &b.id(), &ab).unwrap();
         assert_eq!(
-            (r.seq, r.received, r.flags, r.more),
-            (42, 1372, wire::FLAG_DIRECT, wire::MORE_REASSEMBLES)
+            (r.seq, r.received, r.flags, r.more, r.run),
+            (42, 1372, wire::FLAG_DIRECT, wire::MORE_REASSEMBLES, None)
         );
+        // With the run of the responder too, to a run that reads that: of
+        // its own kind again, still smaller than every request.
+        let own = [0x5a; wire::NONCE_LEN];
+        let with_run = wire::reply(
+            42,
+            1372,
+            &run,
+            wire::FLAG_DIRECT,
+            Some(wire::MORE_REASSEMBLES),
+            Some(&own),
+            &announce,
+            &b.id(),
+            &ba,
+            &[9; 24],
+        );
+        assert_eq!(with_run.len(), wire::REPLY_RUN_LEN);
+        const { assert!(wire::REPLY_RUN_LEN < wire::REQUEST_MIN) };
+        assert_eq!(with_run[4], 7);
+        assert_eq!(
+            wire::decode(&with_run),
+            Some(Probe::Reply(wire::ReplyHeader { seq: 42 }))
+        );
+        let said = wire::open_reply(&with_run, &run, &b.id(), &ab).unwrap();
+        assert_eq!(
+            said,
+            wire::Reply {
+                run: Some(own),
+                ..r
+            }
+        );
+        // (Nobody on the way takes the run out of it.)
+        let mut less = with_run[..wire::REPLY_MORE_LEN].to_vec();
+        less[4] = 6;
+        assert_eq!(wire::open_reply(&less, &run, &b.id(), &ab), None);
         // The kind changed to that of the other length: no reply.
         let mut short = more.clone();
         short[4] = 2;
@@ -1317,15 +1397,19 @@ mod tests {
         let mut cut = rep.clone();
         cut[4] = 6;
         assert_eq!(wire::open_reply(&cut, &run, &b.id(), &ab), None);
-        // A run says that it reads it by its nonce (bytes 1 to 4); the tag
-        // of the run stays (byte 0).
+        // A run says that it reads them by its nonce (bytes 1 to 4, 5 to
+        // 8); the tag of the run stays (byte 0). One of a version before
+        // reads only the flags.
         let mut marked = [0xa7; wire::NONCE_LEN];
-        assert!(!wire::reads_more(&marked));
+        assert!(!wire::reads_more(&marked) && !wire::reads_run(&marked));
         let tag = wire::run_tag(&marked);
-        wire::mark_reads_more(&mut marked);
-        assert!(wire::reads_more(&marked));
+        let mut before = marked;
+        before[1..5].copy_from_slice(&wire::MORE_MARK);
+        assert!(wire::reads_more(&before) && !wire::reads_run(&before));
+        wire::mark_run(&mut marked);
+        assert!(wire::reads_more(&marked) && wire::reads_run(&marked));
         assert_eq!(wire::run_tag(&marked), tag);
-        assert_eq!(marked[5..], [0xa7; wire::NONCE_LEN - 5]);
+        assert_eq!(marked[9..], [0xa7; wire::NONCE_LEN - 9]);
         assert_eq!(r.announce, announce);
         assert_eq!(wire::open_reply(&rep, &[6; 16], &b.id(), &ab), None);
         // Its own request sent back, a box with another key, a changed byte.

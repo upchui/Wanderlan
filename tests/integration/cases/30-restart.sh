@@ -19,6 +19,8 @@ begin "Daemon crash: the restarted daemon adopts the existing interfaces"
 wait_for 30 "site4: every tunnel carries VLANs 10-50" tunnels_carry site4 10-50
 wait_eq 30 "site4 has the network of site1" "$(jqs site1 .fingerprint)" jqs site4 .fingerprint
 wait_eq 30 "site4 has no change waiting" null jqs site4 .pending
+rules=$(x site4 "nft -s list table ip wanderlan")
+check "site4 has rules of its own" grep -q 'chain ' <<<"$rules"
 x site4 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
 check "site4's interfaces survive the crash" x site4 "[ -n \"\$(tun site1)\" ]"
 mark=$(daemon_log_lines site4)
@@ -28,10 +30,13 @@ sleep 6
 # tunnels for the pacer write into maps of the daemon, which makes them anew
 # when it starts: a new daemon replaces those programs its predecessor left
 # (in place, at once). The floor of the path MTU guard follows what a daemon
-# has measured: the default first, then the size of the paths again. Nothing
-# else changes.
+# has measured: the default first, then the size of the paths again. Rules it
+# finds it writes anew once, whatever they say (another program may have
+# changed them meanwhile): the same ones. Nothing else changes.
 expect_no_changes site4 "$mark" "the restarted daemon changed nothing" \
-  "the IP addresses and DHCP names of the devices are learned|is measured for its pacer|Dropping ICMP that would lower the path MTU"
+  "the IP addresses and DHCP names of the devices are learned|is measured for its pacer|Dropping ICMP that would lower the path MTU|\(table ip wanderlan\) change=true$"
+wait_eq 30 "its rules are those from before the crash" "$rules" \
+  x site4 "nft -s list table ip wanderlan"
 expect_ping c-site4 10.20.0.13 "VLAN 20: site4 reaches site5"
 
 begin "Upgrade from an older build: its configuration file is moved and converted"

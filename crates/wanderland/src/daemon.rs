@@ -412,48 +412,155 @@ const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
 /// The most a reconcile with a new breakout waits for the breakout check to
 /// take it up (a call of nft).
 const FWCHECK_READY: Duration = Duration::from_secs(2);
-/// How long after a peer's WireGuard was set anew at its restart a
-/// handshake must have come, else it is set anew once more
-/// ([`Controller::recheck_wireguard_resets`]): once a second, as the daemon
-/// looks every second (a little less, so that a look that comes a moment
-/// early does not leave a round out). On a slow path [`reset_wait`].
-const WG_RESET_RECHECK: Duration = Duration::from_millis(900);
-/// How long the WireGuard of a peer that started again is set anew that
-/// way, from the first time on. A daemon that starts on a busy box may need
-/// some seconds until it puts this site into its device.
-const WG_RESET_FOR: Duration = Duration::from_secs(10);
+/// How often the WireGuard lanes that wait for their first handshake are
+/// looked at ([`Controller::look_for_handshakes`]).
+const SHAKE_LOOK: Duration = Duration::from_millis(100);
+/// How long after a lane was put into its device (or set anew there) a
+/// handshake must have come, else it is set anew: this long the first time,
+/// twice as long each time after, up to [`SHAKE_MOST`]. (A daemon that starts
+/// puts this site into its device 0.1 to 0.5 s after it answered the first
+/// probe, its lanes a little later.) On a slow path [`shake_wait`].
+const SHAKE_FIRST: Duration = Duration::from_millis(200);
+/// The most of that wait (but for a slow path).
+const SHAKE_MOST: Duration = Duration::from_millis(900);
+/// How long a lane is looked at and set anew that way. A daemon that starts
+/// on a busy box may need some seconds until it puts this site into its
+/// device.
+const SHAKE_FOR: Duration = Duration::from_secs(10);
 
-/// How long a handshake may take before the peer is set anew once more:
-/// [`WG_RESET_RECHECK`], or twice the round trip of the path where that is
-/// more. Set anew, the peer drops the answer that is still on its way.
-fn reset_wait(rtt_ms: Option<f64>) -> Duration {
+/// How long a handshake may take before a lane set `tries` times is set anew
+/// once more: from [`SHAKE_FIRST`] to [`SHAKE_MOST`], or twice the round trip
+/// of the path where that is more. Set anew, the peer drops the answer that
+/// is still on its way.
+fn shake_wait(rtt_ms: Option<f64>, tries: u32) -> Duration {
     let trips = rtt_ms
         .and_then(|ms| Duration::try_from_secs_f64(2.0 * ms / 1e3).ok())
         .unwrap_or_default();
-    WG_RESET_RECHECK.max(trips)
+    let grown = SHAKE_FIRST.saturating_mul(1 << tries.saturating_sub(1).min(8));
+    grown.min(SHAKE_MOST).max(trips)
 }
 
-/// What follows a check of a peer whose WireGuard was set anew, first
-/// `since` ago and last at `set` (wall clock): `handshake` is its peer in
-/// the device (`None`: not there; `Some(None)`: no handshake yet).
+/// When `waiting` lanes are looked at next: after [`SHAKE_LOOK`], later where
+/// there are many (a server that starts, with hundreds of clients).
+fn shake_look(waiting: usize) -> Duration {
+    let many = u64::try_from(waiting).unwrap_or(u64::MAX);
+    SHAKE_LOOK.max(Duration::from_millis(many))
+}
+
+/// A WireGuard lane that waits for its first handshake: its peer started
+/// again, or it was just put into its device.
+#[derive(Debug, Clone, Copy)]
+struct Shake {
+    /// Since when it waits.
+    since: Instant,
+    /// A handshake after this counts (the wall clock, as the kernel tells
+    /// handshakes).
+    after: std::time::SystemTime,
+    /// When it was set the last time.
+    set: Instant,
+    /// How often it was.
+    tries: u32,
+}
+
+impl Shake {
+    /// One that waits since `at`.
+    fn since(at: Instant) -> Self {
+        Self {
+            since: at,
+            after: std::time::SystemTime::now() - at.elapsed(),
+            set: at,
+            tries: 1,
+        }
+    }
+
+    /// One that waits since `at` for the first handshake of all: a session
+    /// its peer already has in the device counts, and stays.
+    fn first(at: Instant) -> Self {
+        Self {
+            after: std::time::SystemTime::UNIX_EPOCH,
+            ..Self::since(at)
+        }
+    }
+}
+
+/// A lane to a peer (0: the device of the network), the name of its device
+/// and what is set there.
+type LaneOf<'a> = (u8, &'a str, &'a wanderlan_core::sys::WgPeerSet);
+
+/// The lanes to `peer` that `desired` wants.
+fn lanes_of(desired: &desired::Desired, peer: SiteId) -> Vec<LaneOf<'_>> {
+    let Some((device, first)) = desired
+        .wireguard
+        .iter()
+        .find_map(|w| Some((w, w.peer(peer)?)))
+    else {
+        return Vec::new();
+    };
+    let others = device.lanes.iter().filter_map(|l| {
+        let spec = l.peers.iter().find(|p| p.peer == peer)?;
+        Some((l.lane, l.name.as_str(), &spec.set))
+    });
+    std::iter::once((0, device.name.as_str(), &first.set))
+        .chain(others)
+        .collect()
+}
+
+/// The lanes (0: the device `device` of the network) the changes of a
+/// reconcile put a peer into that was not there.
+fn peers_added(changes: &[Change], device: &str) -> Vec<(SiteId, u8)> {
+    let lane = |name: &str| match topology::lane_of_name(name) {
+        _ if name == device => Some(0),
+        found => found.map(|(_, lane)| lane),
+    };
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::AddWgPeers { peers } => Some(peers),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(name, p)| Some((p.peer, lane(name)?)))
+        .collect()
+}
+
+/// The peers the changes of a reconcile set in the device `device` of the
+/// network: those that changed there, and as long as the network has no
+/// lanes (after a start they come after the tunnels) also the new ones.
+fn peers_set(changes: &[Change], device: &str) -> Vec<SiteId> {
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::SetWgPeers { name, upsert, .. } if name == device => Some(upsert),
+            _ => None,
+        })
+        .flatten()
+        .map(|p| p.peer)
+        .collect()
+}
+
+/// What follows a look at a lane that waits for a handshake after `after`
+/// (wall clock), for `waits` so far: `handshake` is its peer in the device
+/// of the lane (`None`: not there; `Some(None)`: no handshake yet).
 #[derive(Debug, PartialEq, Eq)]
-enum ResetNext {
-    /// Nothing more: it shook hands since, it is gone, or it was set anew
-    /// for long enough.
+enum ShakeNext {
+    /// It shook hands.
+    Shook,
+    /// It is gone, or waited long enough.
     Done,
-    /// Set it anew once more.
-    Again,
+    /// It waits on: set anew when it is time, where this site knows where
+    /// the peer is.
+    Waits,
 }
 
-fn reset_next(
+fn shake_next(
     handshake: Option<Option<std::time::SystemTime>>,
-    set: std::time::SystemTime,
-    since: Duration,
-) -> ResetNext {
+    after: std::time::SystemTime,
+    waits: Duration,
+) -> ShakeNext {
     match handshake {
-        Some(None) if since < WG_RESET_FOR => ResetNext::Again,
-        Some(Some(at)) if at < set && since < WG_RESET_FOR => ResetNext::Again,
-        _ => ResetNext::Done,
+        Some(Some(at)) if at >= after => ShakeNext::Shook,
+        Some(_) if waits < SHAKE_FOR => ShakeNext::Waits,
+        _ => ShakeNext::Done,
     }
 }
 /// A site that answered probes within this time (three probe rounds)
@@ -780,11 +887,11 @@ struct Controller {
     /// the network (the status counts the time without a handshake from
     /// there at most).
     wg_set: BTreeMap<SiteId, Instant>,
-    /// The peers whose WireGuard was set anew at their restart and that
-    /// have not shaken hands since: when (monotonic and wall clock, as
-    /// the kernel tells handshakes; taken before, so that a handshake that
-    /// comes while the lanes are set counts), and the first time.
-    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, Instant)>,
+    /// The WireGuard lanes (0: the device of the network) that wait for a
+    /// handshake.
+    shakes: BTreeMap<(SiteId, u8), Shake>,
+    /// When they are looked at next (`None`: there are none).
+    shakes_next: Option<Instant>,
     /// Since when each encrypted peer may shake hands with WireGuard: it
     /// answers the probes, its tunnel is up, both run the same network and
     /// no change waits here (as [`Self::watch_wireguard`] saw it last).
@@ -1243,7 +1350,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Clean up as far as possible (systemd's ExecStopPost does the
         // rest), then exit: systemd starts the daemon again, which builds
         // everything anew.
-        if let Err(e) = teardown(&host, limit).await {
+        if let Err(e) = teardown(&host, limit, pause_of(&args)).await {
             warn!("{e:#}");
         }
         crate::tuning::restore_all();
@@ -1256,7 +1363,7 @@ pub async fn run(args: Args) -> Result<()> {
         anyhow::bail!("internal error: {why}; exiting so that systemd restarts wanderland");
     }
     info!("Stopping; removing everything wanderlan created");
-    let removed = teardown(&host, limit).await;
+    let removed = teardown(&host, limit, pause_of(&args)).await;
     if let Some(hold) = &ack_hold {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
     }
@@ -1450,10 +1557,11 @@ impl Controller {
         let upnp_saved = crate::upnp::load(&paths.upnp());
         let names = crate::devices::load(&paths.names());
         // What was measured before the restart: `shape = "auto"` has its
-        // rate at once.
+        // rate at once, and `split_size = "auto"` its size.
         let runtime = Runtime {
             measured_up: crate::shaping::load(&paths.measured()),
             server_ports: crate::former::load(&paths.server_ports()),
+            in_order: probe::load_sizes(&paths.packet_order()),
             hardware: wanderlan_core::boxif::hardware::Hardware::read(std::path::Path::new("/")),
             ..runtime()
         };
@@ -1555,7 +1663,8 @@ impl Controller {
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
-            wg_reset: BTreeMap::new(),
+            shakes: BTreeMap::new(),
+            shakes_next: None,
             wg_ready: BTreeMap::new(),
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
@@ -1656,8 +1765,10 @@ impl Controller {
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
         let mut firewall = crate::firewall::looks();
+        let mut hooks = self.relay.as_ref().map(crate::relay::Relay::watch_hooks);
         loop {
             let wg_due = self.wg_watch_next.wake();
+            let shakes_next = self.shakes_next;
             let next_flush = self.flushes.first().copied();
             let deadline = self.pending.as_ref().map(|p| p.deadline);
             tokio::select! {
@@ -1674,8 +1785,14 @@ impl Controller {
                 Ok(()) = links.changed() => self.reconcile().await,
                 // Another program changed the firewall.
                 look = firewall.next() => self.firewall_changed(look).await,
+                // The relay wants its blocks in the programs of other
+                // tunnels: not only at the next look at the lanes.
+                () = changed(&mut hooks) => self.follow_relay_hooks().await,
                 _ = second.tick() => self.every_second().await,
                 () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
+                // The lanes that wait for a handshake: what goes to them is
+                // lost until then.
+                () = sleep_until_opt(shakes_next) => self.look_for_handshakes().await,
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,
                 () = sleep_until_opt(deadline) => {
@@ -1701,6 +1818,17 @@ impl Controller {
             }
         }
     }
+}
+
+/// The next change of `watched` (never without one, or once its sender is
+/// gone).
+async fn changed(watched: &mut Option<watch::Receiver<u64>>) {
+    if let Some(w) = watched
+        && w.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Adds network `name` to the box and starts its controller.
@@ -1964,8 +2092,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(28);
 /// Removes everything wanderlan made on the box within `limit` all told:
 /// also the wait for the host's lock, which a controller that did not
 /// stop in time may hold.
-async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
-    tokio::time::timeout(limit, host.teardown(limit))
+async fn teardown(host: &Host, limit: Duration, pause: Option<u32>) -> anyhow::Result<Vec<Change>> {
+    tokio::time::timeout(limit, host.teardown(limit, pause))
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
@@ -1974,6 +2102,23 @@ async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
             ))
         })
 }
+
+/// Made by the package before an older version comes, which would not end the
+/// pause of the breakouts: this run leaves none.
+const NO_PAUSE: &str = "/run/wanderlan/no-pause";
+
+/// How long the connections of the breakouts outlive this stop or cleanup
+/// (`--keep-connections`, [`Layout::breakout_keep`]).
+fn pause_of(args: &Args) -> Option<u32> {
+    let layout = Layout {
+        config_dir: args.config_dir.clone(),
+        state_dir: args.state_dir.clone(),
+    };
+    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
+        .then(|| layout.breakout_keep())
+        .flatten()
+}
+
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the cleanup may take for the device of the hold of the ACKs.
@@ -1991,6 +2136,7 @@ const NAMES_EVERY: Duration = Duration::from_secs(300);
 /// before every start (in case that could not run) and when the package is
 /// removed, so nothing stays behind. Does nothing if nothing is there.
 pub async fn cleanup(args: &Args) -> Result<()> {
+    let pause = pause_of(args);
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
@@ -2011,7 +2157,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     };
     let result = match tokio::time::timeout(
         CLEANUP_TIMEOUT,
-        reconcile::teardown(&sys, |c| log_change!("Cleanup: {c}")),
+        reconcile::teardown_for(&sys, pause, |c| log_change!("Cleanup: {c}")),
     )
     .await
     {
@@ -2029,6 +2175,14 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             CLEANUP_TIMEOUT.as_secs()
         )),
     };
+    // The pause of a restart too, unless the next start may end it.
+    if pause.is_none() {
+        match wanderlan_core::sys::pause::remove().await {
+            Ok(true) => log_change!("Cleanup: ended the pause of a restart"),
+            Ok(false) => {}
+            Err(e) => warn!("Cleanup: {e}"),
+        }
+    }
     // The ifb of the hold of the ACKs (an experiment; no alias of
     // wanderlan, so the teardown leaves it): also where a run ended without
     // its stop or made it and then failed. One of the name of another kind
@@ -2121,12 +2275,15 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 /// A warning if br_netfilter sends bridged frames through iptables (Docker
 /// loads it with `bridge-nf-call-iptables = 1`): the bridge option of
 /// wanderlan can only add to that, not switch it off, so untagged frames of
-/// the trunk then pass iptables and conntrack.
+/// the trunk then pass iptables and conntrack. That puts the fragments of a
+/// large packet together, and the bridge does not cut it again for a tunnel,
+/// where its frames are tagged (those of the box itself and of a router get
+/// their tag before: [`wanderlan_core::sys::hook::BreakoutHook::tag`]).
 fn bridge_netfilter_warning() -> Option<String> {
     let calls = wanderlan_core::sys::bridge_netfilter();
     (!calls.is_empty()).then(|| {
         format!(
-            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput. Set net.bridge.{} = 0 if nothing on this host needs it.",
+            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput, and UDP packets of more than 1472 bytes that devices send without a VLAN tag do not reach the other sites. Set net.bridge.{} = 0 if nothing on this host needs it.",
             calls.join(", "),
             calls[0]
         )
@@ -3070,6 +3227,9 @@ impl Controller {
             .mtu_held
             .retain(|peer| new_peers.contains_key(peer));
         self.runtime
+            .in_order
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
             .df_pmtu
             .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
@@ -3268,113 +3428,31 @@ impl Controller {
         self.runtime.wg_keys != before
     }
 
-    /// `peer` started again, with a new WireGuard device: its peer in the
-    /// device of this site is set anew, so that the old session goes and a
-    /// handshake follows at once (else the session of this site would wait
-    /// for its next rekey). Only where this site knows where the peer is:
-    /// else the peer starts the handshake itself. True where the peer was
-    /// set anew in the device of the network.
-    async fn reset_wireguard_peer(&mut self, peer: SiteId) -> bool {
+    /// `peer` started again, with new WireGuard devices (its answer to a
+    /// probe that left at `asked` says so): its peer in the device of this
+    /// site is set anew, and in those of its lanes, so that the old session
+    /// goes and a handshake follows at once (else the session of this site
+    /// would wait for its next rekey). Only where this site knows where the
+    /// peer is: else the peer starts the handshake itself. Whether they shake
+    /// hands [`Self::look_for_handshakes`] sees.
+    async fn reset_wireguard_peer(&mut self, peer: SiteId, asked: std::time::Instant) {
         let Some(desired) = self.derived().desired else {
-            return false;
+            return;
         };
-        let Some((device, spec)) = desired
-            .wireguard
-            .iter()
-            .find_map(|w| Some((w, w.peer(peer)?)))
-            .filter(|(_, p)| p.set.endpoint.is_some())
-        else {
-            return false;
-        };
-        let link = match self.sys.links().await {
-            Ok(links) => links
-                .into_iter()
-                .find(|l| l.name == device.name && desired::is_owner_alias(l.alias.as_deref())),
-            Err(e) => {
-                debug!("{e}");
-                return false;
-            }
-        };
-        let Some(link) = link else { return false };
-        let set = std::slice::from_ref(&spec.set);
-        let done = match self
-            .sys
-            .set_wg_peers(link.index, &device.name, set, &[spec.set.public_key])
-            .await
-        {
-            Ok(()) => {
-                debug!(
-                    "\"{}\" started again: its WireGuard peer is set anew",
-                    spec.peer_name
-                );
-                self.wg_set.insert(peer, Instant::now());
-                true
-            }
-            Err(e) => {
-                warn!("{e}");
-                false
-            }
-        };
-        // Its lanes alike, right after (where this site knows where they
-        // are: the lane client).
-        let links = self.sys.links().await.unwrap_or_default();
-        for lane in &device.lanes {
-            let Some(spec) = lane
-                .peers
-                .iter()
-                .find(|p| p.peer == peer && p.set.endpoint.is_some())
-            else {
-                continue;
-            };
-            let Some(link) = links
-                .iter()
-                .find(|l| l.name == lane.name && desired::is_owner_alias(l.alias.as_deref()))
-            else {
-                continue;
-            };
-            let set = std::slice::from_ref(&spec.set);
-            // (Before: a handshake right after counts.)
-            let put_at = Instant::now();
-            match self
-                .sys
-                .set_wg_peers(link.index, &lane.name, set, &[spec.set.public_key])
-                .await
-            {
-                Ok(()) => {
-                    self.lane_set.insert((peer, lane.lane), put_at);
-                }
-                Err(e) => warn!("{e}"),
-            }
+        let lanes = lanes_of(&desired, peer);
+        self.shakes.retain(|(of, _), _| *of != peer);
+        for (lane, _, _) in &lanes {
+            self.shakes
+                .insert((peer, *lane), Shake::since(asked.into()));
         }
-        done
+        self.set_lanes_anew(peer, &lanes).await;
+        if !self.shakes.is_empty() {
+            self.shakes_next = Some(Instant::now() + shake_look(self.shakes.len()));
+        }
     }
 
-    /// The peers whose WireGuard was set anew at their restart (see
-    /// [`Self::reset_wireguard_peer`]) and that did not shake hands within
-    /// [`reset_wait`]: set anew once more, for [`WG_RESET_FOR`]. The peer
-    /// learns this site's key from the same probe whose answer told of its
-    /// restart, so the first handshake comes before the peer put this site
-    /// into its device; WireGuard itself would try again only 5 s later.
-    async fn recheck_wireguard_resets(&mut self) {
-        if self.wg_reset.is_empty() {
-            return;
-        }
-        let due: Vec<_> = {
-            let probes = self.probes.read().ok();
-            let rtt = |peer| Some(probes.as_ref()?.get(peer)?.rtt_stats()?.avg_ms);
-            self.wg_reset
-                .iter()
-                .filter(|(peer, (at, ..))| at.elapsed() >= reset_wait(rtt(peer)))
-                .map(|(peer, r)| (*peer, *r))
-                .collect()
-        };
-        if due.is_empty() {
-            return;
-        }
-        let Some(desired) = self.derived().desired else {
-            self.wg_reset.clear();
-            return;
-        };
+    /// Sets `peer` anew in the devices of `lanes` that know where it is.
+    async fn set_lanes_anew(&mut self, peer: SiteId, lanes: &[LaneOf<'_>]) {
         let links = match self.sys.links().await {
             Ok(links) => links,
             Err(e) => {
@@ -3382,45 +3460,169 @@ impl Controller {
                 return;
             }
         };
-        for (peer, (_, wall, first)) in due {
-            let found = desired
-                .wireguard
+        let mut done = Vec::new();
+        for (lane, name, set) in lanes {
+            let Some(link) = links
                 .iter()
-                .find_map(|w| Some((w, w.peer(peer)?)))
-                .and_then(|(device, spec)| {
-                    let link = links.iter().find(|l| {
-                        l.name == device.name && desired::is_owner_alias(l.alias.as_deref())
-                    })?;
-                    Some((link.index, spec.set.public_key))
-                });
-            let handshake = match found {
-                Some((index, key)) => match self.sys.wireguard(index).await {
-                    Ok(device) => device.and_then(|d| d.peer(&key).map(|p| p.handshake)),
-                    Err(e) => {
-                        debug!("{e}");
-                        continue;
-                    }
-                },
-                None => None,
+                .find(|l| l.name == *name && desired::is_owner_alias(l.alias.as_deref()))
+                .filter(|_| set.endpoint.is_some())
+            else {
+                continue;
             };
-            match reset_next(handshake, wall, first.elapsed()) {
-                ResetNext::Done => {
-                    self.wg_reset.remove(&peer);
+            // (Before: a handshake right after counts.)
+            let at = Instant::now();
+            let one = std::slice::from_ref(*set);
+            if let Err(e) = self
+                .sys
+                .set_wg_peers(link.index, name, one, &[set.public_key])
+                .await
+            {
+                warn!("{e}");
+                self.shakes.remove(&(peer, *lane));
+                continue;
+            }
+            // (Set the first time counts: for how long there is no handshake,
+            // and until when a lane waits for its first one.)
+            let first = self.shakes.get(&(peer, *lane)).is_none_or(|s| s.tries == 1);
+            if first && *lane == 0 {
+                self.wg_set.insert(peer, at);
+            } else if first {
+                self.lane_set.insert((peer, *lane), at);
+            }
+            if let Some(s) = self.shakes.get_mut(&(peer, *lane)) {
+                let fresh = Shake::since(at);
+                (s.after, s.set) = (fresh.after, fresh.set);
+            }
+            done.push((lane + 1).to_string());
+        }
+        if !done.is_empty() {
+            debug!(
+                "The WireGuard peer \"{}\" is set anew (lanes {})",
+                self.peer_label(peer),
+                done.join(", ")
+            );
+        }
+    }
+
+    /// The lanes that wait for a handshake, every [`SHAKE_LOOK`]: one that
+    /// did not shake hands within [`shake_wait`] is set anew, for
+    /// [`SHAKE_FOR`]. A peer that started again learns this site's key from
+    /// the same probe whose answer told of its restart, so the first
+    /// handshake comes before the peer put this site into its device, and
+    /// its lanes come later still; WireGuard itself would try again only 5 s
+    /// later. What waits for the lanes goes on as soon as they shook hands.
+    async fn look_for_handshakes(&mut self) {
+        self.shakes_next = None;
+        self.shakes.retain(|_, s| s.since.elapsed() < SHAKE_FOR);
+        if self.shakes.is_empty() {
+            return;
+        }
+        let Some(desired) = self.derived().desired else {
+            self.shakes.clear();
+            return;
+        };
+        let next = Instant::now() + shake_look(self.shakes.len());
+        let links = match self.links_watched(KERNEL_TTL).await {
+            Ok((links, _)) => links,
+            Err(e) => {
+                debug!("{e}");
+                self.shakes_next = Some(next);
+                return;
+            }
+        };
+        // Each device read once.
+        let mut devices = BTreeMap::new();
+        let mut shook = false;
+        let peers: BTreeSet<SiteId> = self.shakes.keys().map(|(peer, _)| *peer).collect();
+        for peer in peers {
+            let mut lanes = lanes_of(&desired, peer);
+            self.shakes
+                .retain(|(of, n), _| *of != peer || lanes.iter().any(|(lane, _, _)| lane == n));
+            let rtt = self
+                .probes
+                .read()
+                .ok()
+                .and_then(|t| Some(t.get(&peer)?.rtt_stats()?.avg_ms));
+            let mut late = BTreeSet::new();
+            for (lane, name, set) in &lanes {
+                let Some(s) = self.shakes.get(&(peer, *lane)).copied() else {
+                    continue;
+                };
+                if !devices.contains_key(name) {
+                    let link = links
+                        .iter()
+                        .find(|l| l.name == *name && desired::is_owner_alias(l.alias.as_deref()));
+                    let device = match link {
+                        Some(link) => match self.sys.wireguard(link.index).await {
+                            Ok(device) => device,
+                            Err(e) => {
+                                debug!("{e}");
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    devices.insert(*name, device);
                 }
-                ResetNext::Again => {
-                    debug!(
-                        "\"{}\" shook no hands with WireGuard since it was set anew: set anew again",
-                        self.peer_label(peer)
-                    );
-                    let set = (Instant::now(), std::time::SystemTime::now());
-                    if self.reset_wireguard_peer(peer).await {
-                        self.wg_reset.insert(peer, (set.0, set.1, first));
-                    } else {
-                        self.wg_reset.remove(&peer);
+                let handshake = devices
+                    .get(name)
+                    .and_then(Option::as_ref)
+                    .and_then(|d| d.peer(&set.public_key))
+                    .map(|p| p.handshake);
+                match shake_next(handshake, s.after, s.since.elapsed()) {
+                    ShakeNext::Waits => {
+                        if set.endpoint.is_some() && s.set.elapsed() >= shake_wait(rtt, s.tries) {
+                            late.insert(*lane);
+                        }
+                    }
+                    next => {
+                        shook |= next == ShakeNext::Shook && !self.tunnel_comes_first(peer);
+                        self.shakes.remove(&(peer, *lane));
                     }
                 }
             }
+            if !late.is_empty() {
+                lanes.retain(|(lane, _, _)| late.contains(lane));
+                for lane in late {
+                    if let Some(s) = self.shakes.get_mut(&(peer, lane)) {
+                        s.tries = s.tries.saturating_add(1);
+                    }
+                }
+                self.set_lanes_anew(peer, &lanes).await;
+            }
         }
+        if shook {
+            self.look_at_lanes().await;
+        }
+        if !self.shakes.is_empty() {
+            self.shakes_next = Some(next);
+        }
+    }
+
+    /// The tunnel to `peer` is still to come up: its identity is not proved
+    /// yet.
+    fn tunnel_comes_first(&self, peer: SiteId) -> bool {
+        self.peer_keys.contains_key(&peer)
+            && self.runtime.identity.get(&peer) != Some(&PeerIdentity::Confirmed)
+    }
+
+    /// [`Self::look_at_lanes`], for something of the lanes to `peer`. Where
+    /// its tunnel is still to come up, that goes first: the lanes and the
+    /// relay take a moment to be made, and the tunnel would wait for them
+    /// ([`Self::peer_identity`] looks at them right after it).
+    async fn look_at_lanes_of(&mut self, peer: SiteId) {
+        if self.tunnel_comes_first(peer) {
+            return;
+        }
+        self.look_at_lanes().await;
+    }
+
+    /// Looks at the WireGuard lanes now, not only when that is due: something
+    /// of them changed, and what waits for them goes on (their ports on the
+    /// wire, new flows on them, the lane relay).
+    async fn look_at_lanes(&mut self) {
+        self.wg_watch_next = status::WatchAt::Regular(Instant::now());
+        self.watch_wireguard(false).await;
     }
 
     /// A join of this box whose inviting site did not answer within
@@ -3780,6 +3982,30 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::Order { peer, kept }) => {
+                let before = self.runtime.in_order.get(&peer).copied();
+                let size = kept.size();
+                match size {
+                    Some(size) => self.runtime.in_order.insert(peer, size),
+                    None => self.runtime.in_order.remove(&peer),
+                };
+                let auto = self
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.local.split_size(peer) == config::SplitSize::Auto);
+                if size != before {
+                    let path = self.paths.packet_order();
+                    if let Err(e) = probe::save_sizes(&path, &self.runtime.in_order) {
+                        self.error_once(format!(
+                            "Cannot keep the sizes that arrive in order for the next start in {}: {e:#}",
+                            path.display()
+                        ));
+                    }
+                }
+                if auto && size != before {
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::Identity { peer, state }) => {
                 self.peer_identity(peer, state).await;
             }
@@ -3792,92 +4018,8 @@ impl Controller {
             Input::Probe(ProbeEvent::Lanes { peer, offer }) => {
                 self.peer_lanes(peer, offer).await;
             }
-            Input::Probe(ProbeEvent::Decodes { peer, decodes }) => {
-                let changed = if decodes {
-                    self.runtime.decoders.insert(peer)
-                } else {
-                    self.runtime.decoders.remove(&peer)
-                };
-                if changed {
-                    let what = if decodes {
-                        "decodes"
-                    } else {
-                        "no longer decodes"
-                    };
-                    info!(
-                        "\"{}\" {what} compressed packets{}",
-                        self.peer_label(peer),
-                        if self.runtime.compress_off && decodes {
-                            " (this box compresses nothing: off here)"
-                        } else {
-                            ""
-                        }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Tables { peer, tables }) => {
-                let changed = if tables {
-                    self.runtime.table_peers.insert(peer)
-                } else {
-                    self.runtime.table_peers.remove(&peer)
-                };
-                if changed {
-                    debug!(
-                        "\"{}\" {} the table of the compression",
-                        self.peer_label(peer),
-                        if tables { "decodes" } else { "does not decode" }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Reassembles { peer, reassembles }) => {
-                // (Off here: nothing is sent split between the boxes.)
-                let changed = if reassembles && !crate::reasm::off() {
-                    self.runtime.reassemblers.insert(peer)
-                } else {
-                    self.runtime.reassemblers.remove(&peer)
-                };
-                if changed {
-                    info!(
-                        "\"{}\" {} the tunnel packets split between the boxes: frames larger than the path go to it {}",
-                        self.peer_label(peer),
-                        if reassembles {
-                            "reassembles"
-                        } else {
-                            "no longer reassembles"
-                        },
-                        if reassembles {
-                            "whole"
-                        } else {
-                            "in IP fragments"
-                        }
-                    );
-                    self.reconcile().await;
-                }
-            }
-            Input::Probe(ProbeEvent::Unbundles { peer, unbundles }) => {
-                // (Off here: this box sends none.)
-                let changed = if unbundles && !self.runtime.bundle_off {
-                    self.runtime.unbundlers.insert(peer)
-                } else {
-                    self.runtime.unbundlers.remove(&peer)
-                };
-                if changed {
-                    info!(
-                        "\"{}\" {} bundles: the rest of a tunnel packet too large for the path goes to it {}",
-                        self.peer_label(peer),
-                        if unbundles {
-                            "takes"
-                        } else {
-                            "no longer takes"
-                        },
-                        if unbundles {
-                            "in the packet of the next one, where one follows"
-                        } else {
-                            "in a packet of its own"
-                        }
-                    );
+            Input::Probe(ProbeEvent::Takes { peer, takes }) => {
+                if self.peer_takes(peer, takes) {
                     self.reconcile().await;
                 }
             }
@@ -3909,9 +4051,18 @@ impl Controller {
                 }
                 if self.settle_wg_keys() {
                     self.reconcile().await;
+                    // (Its lanes, agreed before the key came, get their
+                    // ports with a look at them.)
+                    self.look_at_lanes_of(peer).await;
                 }
             }
-            Input::Probe(ProbeEvent::Restarted { peer }) => {
+            Input::Probe(ProbeEvent::Restarted { peer, asked }) => {
+                // What goes out on its lanes above the first is lost until
+                // it has them again.
+                if self.lane_health.restarted(peer, asked) {
+                    self.runtime.lanes_live = self.lane_health.live();
+                    self.reconcile().await;
+                }
                 // The uplink started again: it learns at once where this
                 // site's tunnel packets come from (not with the next
                 // keepalive).
@@ -3925,11 +4076,7 @@ impl Controller {
                     .table_cmds
                     .send(crate::table::Cmd::Restarted(peer))
                     .await;
-                // (Before: a handshake right after counts.)
-                let set = (Instant::now(), std::time::SystemTime::now());
-                if self.reset_wireguard_peer(peer).await {
-                    self.wg_reset.insert(peer, (set.0, set.1, set.0));
-                }
+                self.reset_wireguard_peer(peer, asked).await;
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
                 self.control_endpoints.insert(peer, addr);
@@ -4053,6 +4200,77 @@ impl Controller {
         }
     }
 
+    /// What `peer` takes through the tunnel to it, as its answer said; true
+    /// where that changes what this box sends.
+    fn peer_takes(&mut self, peer: SiteId, takes: crate::probe::Takes) -> bool {
+        fn put(set: &mut BTreeSet<SiteId>, peer: SiteId, takes: bool) -> bool {
+            if takes {
+                set.insert(peer)
+            } else {
+                set.remove(&peer)
+            }
+        }
+        let label = self.peer_label(peer);
+        let mut any = false;
+        if put(&mut self.runtime.decoders, peer, takes.compressed) {
+            any = true;
+            info!(
+                "\"{label}\" {} compressed packets{}",
+                if takes.compressed {
+                    "decodes"
+                } else {
+                    "no longer decodes"
+                },
+                if self.runtime.compress_off && takes.compressed {
+                    " (this box compresses nothing: off here)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if put(&mut self.runtime.table_peers, peer, takes.table) {
+            any = true;
+            debug!(
+                "\"{label}\" {} the table of the compression",
+                if takes.table {
+                    "decodes"
+                } else {
+                    "does not decode"
+                }
+            );
+        }
+        // (Off here: nothing is sent split between the boxes.)
+        let split = takes.split && !crate::reasm::off();
+        if put(&mut self.runtime.reassemblers, peer, split) {
+            any = true;
+            info!(
+                "\"{label}\" {}",
+                if takes.split {
+                    "reassembles the tunnel packets split between the boxes: frames larger than the path go to it whole"
+                } else {
+                    "no longer reassembles the tunnel packets split between the boxes: frames larger than the path go to it in IP fragments"
+                }
+            );
+        }
+        // (Off here: this box sends none.)
+        let bundles = takes.bundles && !self.runtime.bundle_off;
+        if put(&mut self.runtime.unbundlers, peer, bundles) {
+            any = true;
+            info!(
+                "\"{label}\" {}",
+                if takes.bundles {
+                    "takes bundles: the rest of a tunnel packet too large for the path goes to it in the packet of the next one, where one follows"
+                } else {
+                    "no longer takes bundles: the rest of a tunnel packet too large for the path goes to it in a packet of its own"
+                }
+            );
+            // (The prober measures the order of the packets to those that
+            // take them.)
+            self.publish();
+        }
+        any
+    }
+
     /// What the probes found about the identity of a peer with a key. A
     /// confirmed peer stays confirmed until its identity changes (an answer
     /// with a wrong tag can come from anybody).
@@ -4090,9 +4308,10 @@ impl Controller {
         }
         self.reconcile().await;
         // The tunnel to the uplink just came up: its keepalive at once, so
-        // that the uplink learns where this site is.
+        // that the uplink learns where this site is. And now its lanes.
         if state == PeerIdentity::Confirmed {
             self.keepalive.send_modify(|k| k.kick += 1);
+            self.look_at_lanes().await;
         }
     }
 
@@ -4581,7 +4800,6 @@ impl Controller {
             Err(e) => self.error_once(format!("{e:#}")),
         }
         self.learn_endpoints().await;
-        self.recheck_wireguard_resets().await;
         self.watch_wireguard(false).await;
         self.refresh_carrying().await;
         // The names of the devices, for the next start.
@@ -4619,31 +4837,7 @@ impl Controller {
                 self.join_silent(since);
             }
         }
-        if let Some(p) = &self.pending
-            && let ChangeSource::Join { site } = &p.source
-            && let Some(joined) = p.peer
-        {
-            let since = p.applied_at;
-            let site = site.clone();
-            let up = self.probes.read().ok().is_some_and(|t| {
-                t.get(&joined)
-                    .and_then(|pp| pp.last_reply_at)
-                    .is_some_and(|r| r > since)
-            });
-            if up {
-                match self.confirm(false) {
-                    Ok(c) => self.events.emit(
-                        Level::Info,
-                        Some(&site),
-                        format!(
-                            "Site \"{site}\" joined the network; network revision {}",
-                            c.revision
-                        ),
-                    ),
-                    Err(e) => self.error_once(e.message),
-                }
-            }
-        }
+        self.confirm_join();
         self.maybe_sync();
         // A change made here that waits for the newer network of a peer:
         // applied once it is confirmed here, else refused in time.
@@ -4914,7 +5108,7 @@ impl Controller {
         }
         self.reconcile().await;
         if let Some(relay) = self.relay.clone() {
-            relay.firewall_changed(look.taken).await;
+            relay.firewall_changed(look.changed).await;
         }
     }
 
@@ -5247,6 +5441,33 @@ impl Controller {
                 .into_iter()
                 .map(|key| (key, put_at)),
         );
+        // Those not there before wait for a handshake; one that waits and
+        // was told only now where the peer is has its full time from here.
+        for key in peers_added(&changes, &device) {
+            self.shakes.insert(key, Shake::since(put_at));
+        }
+        for peer in peers_set(&changes, &device) {
+            self.shakes
+                .entry((peer, 0))
+                .or_insert_with(|| Shake::first(put_at));
+        }
+        for change in &changes {
+            if let Change::SetWgPeers { name, upsert, .. } = change {
+                for ((peer, lane), s) in &mut self.shakes {
+                    let of = if *lane == 0 {
+                        *name == device
+                    } else {
+                        topology::lane_of_name(name).is_some_and(|(_, n)| n == *lane)
+                    };
+                    if of && upsert.iter().any(|p| p.peer == *peer) {
+                        s.set = now;
+                    }
+                }
+            }
+        }
+        if !self.shakes.is_empty() && self.shakes_next.is_none() {
+            self.shakes_next = Some(now + shake_look(self.shakes.len()));
+        }
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
         if let Some((unbundles, bundling)) = applied.bundles {
@@ -7361,37 +7582,89 @@ mod tests {
         assert_eq!(newest(ages.clone(), 5, |a| *a), (ages, None));
     }
 
-    /// A peer set anew at its restart that has not shaken hands since (its
-    /// first handshake came before it knew this site's key) is set anew
-    /// again for `WG_RESET_FOR`; one that shook hands since, or is no longer
-    /// in the device, is done with.
+    /// A lane set anew at the restart of its peer that has not shaken hands
+    /// since (its first handshake came before the peer knew this site's key)
+    /// is waited for and set anew for `SHAKE_FOR`; one that is no longer in
+    /// its device is done with.
     #[test]
-    fn a_peer_set_anew_without_a_handshake_since_is_set_anew_again() {
+    fn a_lane_without_a_handshake_since_it_was_set_is_waited_for() {
         use std::time::SystemTime;
         let set = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let before = set - Duration::from_secs(30);
         let after = set + Duration::from_millis(5);
         let soon = Duration::from_secs(1);
-        assert_eq!(reset_next(Some(None), set, soon), ResetNext::Again);
+        assert_eq!(shake_next(Some(None), set, soon), ShakeNext::Waits);
         // (A handshake of the session before: none since.)
-        assert_eq!(reset_next(Some(Some(before)), set, soon), ResetNext::Again);
-        assert_eq!(reset_next(Some(Some(after)), set, soon), ResetNext::Done);
-        assert_eq!(reset_next(None, set, soon), ResetNext::Done);
+        assert_eq!(shake_next(Some(Some(before)), set, soon), ShakeNext::Waits);
+        assert_eq!(shake_next(Some(Some(after)), set, soon), ShakeNext::Shook);
+        assert_eq!(shake_next(None, set, soon), ShakeNext::Done);
         // (A box that needs 4.5 s to put this site into its device: without
         // another try WireGuard's own came 5 s after the last.)
         let late = Duration::from_secs(9);
-        assert_eq!(reset_next(Some(None), set, late), ResetNext::Again);
-        assert_eq!(reset_next(Some(None), set, WG_RESET_FOR), ResetNext::Done);
+        assert_eq!(shake_next(Some(None), set, late), ShakeNext::Waits);
+        assert_eq!(shake_next(Some(None), set, SHAKE_FOR), ShakeNext::Done);
+        assert_eq!(
+            shake_next(Some(Some(after)), set, SHAKE_FOR),
+            ShakeNext::Shook
+        );
     }
 
-    /// A peer is set anew about once a second, but not before the answer to
-    /// its handshake can be there.
+    /// A network without lanes so far (after a start they come after the
+    /// tunnels) sets a new peer with those that changed: it waits for its
+    /// first handshake all the same, so that it is set anew where the peer
+    /// started at the same moment and did not know this site yet. A session
+    /// that is there already stays.
     #[test]
-    fn a_peer_is_not_set_anew_while_its_answer_may_be_on_its_way() {
-        assert_eq!(reset_wait(None), WG_RESET_RECHECK);
-        assert_eq!(reset_wait(Some(20.0)), WG_RESET_RECHECK);
-        assert_eq!(reset_wait(Some(1_200.0)), Duration::from_millis(2_400));
-        assert_eq!(reset_wait(Some(f64::NAN)), WG_RESET_RECHECK);
+    fn a_new_peer_of_a_network_without_lanes_waits_for_its_handshake() {
+        use std::time::SystemTime;
+        use wanderlan_core::desired::WgPeerSpec;
+        let peer = SiteId::from_bytes([7; 32]);
+        let spec = WgPeerSpec {
+            tunnel: "vxx".into(),
+            peer,
+            peer_name: "hq".into(),
+            set: wanderlan_core::sys::WgPeerSet {
+                public_key: [3; 32],
+                psk: WgSecret::from_bytes([4; 32]),
+                endpoint: Some(SocketAddr::from(([192, 0, 2, 1], 51823))),
+                keepalive: 25,
+                inner: std::net::Ipv4Addr::new(198, 51, 100, 1),
+                range: None,
+            },
+        };
+        let set = |name: &str| Change::SetWgPeers {
+            name: name.into(),
+            upsert: vec![spec.clone()],
+            remove: Vec::new(),
+        };
+        assert_eq!(peers_set(&[set("wlgx1"), set("wlgx")], "wlgx"), [peer]);
+        assert!(peers_set(&[set("wlgx1")], "wlgx").is_empty());
+
+        let wait = Shake::first(Instant::now());
+        let soon = Duration::from_millis(300);
+        assert_eq!(shake_next(Some(None), wait.after, soon), ShakeNext::Waits);
+        let before = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(
+            shake_next(Some(Some(before)), wait.after, soon),
+            ShakeNext::Shook
+        );
+    }
+
+    /// A lane is set anew soon the first time, then at longer intervals, but
+    /// never before the answer to its handshake can be there; many lanes are
+    /// looked at less often.
+    #[test]
+    fn a_lane_is_not_set_anew_while_its_answer_may_be_on_its_way() {
+        let waits = |rtt| [1, 2, 3, 4, 40].map(|n| shake_wait(rtt, n).as_millis());
+        assert_eq!(waits(None), [200, 400, 800, 900, 900]);
+        assert_eq!(waits(Some(20.0)), [200, 400, 800, 900, 900]);
+        assert_eq!(waits(Some(150.0)), [300, 400, 800, 900, 900]);
+        assert_eq!(waits(Some(1_200.0)), [2_400; 5]);
+        assert_eq!(waits(Some(f64::NAN)), [200, 400, 800, 900, 900]);
+        assert_eq!(
+            [4, 100, 800].map(shake_look),
+            [100, 100, 800].map(Duration::from_millis)
+        );
     }
 
     /// The veths of the lane relay and of the detour of the split are

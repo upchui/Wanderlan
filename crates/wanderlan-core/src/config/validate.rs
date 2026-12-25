@@ -1296,6 +1296,12 @@ impl Validator {
                     .keys()
                     .map(|id| (id, "relay_queue", "relay queue")),
             )
+            .chain(
+                local
+                    .split_sizes
+                    .keys()
+                    .map(|id| (id, "split_size", "split size")),
+            )
             .chain(local.shapes.keys().map(|id| (id, "shape", "shape")))
             .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")))
             .chain(local.tunnel_lane_settings.iter().flat_map(|(id, s)| {

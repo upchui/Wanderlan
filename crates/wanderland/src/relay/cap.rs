@@ -17,7 +17,9 @@
 //! what is on the way.
 //!
 //! So the relay keeps per peer a **window**: the send buffers of its busy
-//! legs together (as set; the kernel doubles it), in equal shares. It is
+//! legs together (as set; the kernel doubles it), in equal shares (of those
+//! that began since the last tick, under a send limit, the ones that have
+//! something to send: [`Caps::share_again`]). It is
 //! steered by a round trip, not computed from a rate: bytes on the way are
 //! rate × round trip, so on a path whose queue never runs empty the round
 //! trip follows the window, whatever the path's rate is now, and the window
@@ -522,6 +524,10 @@ const LOADED_HOLD: Duration = Duration::from_secs(600);
 /// legs without a cap 180 more.
 const OVER_BUSY: f64 = 75_000.0;
 
+/// How long the legs that begin together share the window alike until one
+/// that had nothing to send leaves it to the others ([`Caps::share_again`]):
+/// what a device asks for comes a round trip after its connection.
+const SHARE_WAIT: Duration = Duration::from_millis(100);
 /// What the legs of a tunnel with a send limit hold together at most
 /// ([`Caps::set_limits`]): what leaves at its rate in this time and two
 /// round trips. The limit paces what leaves, not what MPTCP gives a lane
@@ -1085,6 +1091,12 @@ struct Peer {
     open: [usize; 3],
     /// The counts of its splits that began since the last tick.
     fresh: Vec<Arc<Counts>>,
+    /// Their shares are looked at again from then on until the next tick
+    /// ([`Caps::share_again`]; none: nobody looks).
+    look: Option<Instant>,
+    /// Those of them that had nothing to send have the least
+    /// ([`Self::idle`]).
+    apart: bool,
     /// The round trips of the probes since the last tick (µs), and when one
     /// was answered last.
     rtts: Vec<f64>,
@@ -1384,7 +1396,23 @@ impl Floor {
     }
 }
 
+/// Whether a leg had something to send that waited for room.
+fn waited(counts: &Counts) -> bool {
+    counts.backlog_ns.load(Ordering::Relaxed) > 0
+}
+
 impl Peer {
+    /// How many of the legs that began since the last tick share the window.
+    fn sharing(&self) -> usize {
+        self.fresh.len() - self.idle().count()
+    }
+
+    /// Those of them that had nothing to send and leave it to the others
+    /// ([`Caps::share_again`]).
+    fn idle(&self) -> impl Iterator<Item = &Arc<Counts>> {
+        self.fresh.iter().filter(|c| self.apart && !waited(c))
+    }
+
     /// What `legs` legs have on the way per byte of send buffer set.
     fn share(&self, legs: usize) -> f64 {
         self.shares
@@ -2800,6 +2828,11 @@ impl Caps {
         self.limits = limits;
     }
 
+    /// Whether a send limit with a rate paces the legs to `peer`.
+    fn paced(&self, peer: Ipv4Addr) -> bool {
+        self.limits.get(&peer).is_some_and(|rate| *rate > 0)
+    }
+
     /// What the send limits counted up to now, for the next tick: whether
     /// all that a tunnel carries fills its limit, the legs or a stream
     /// beside them.
@@ -3033,7 +3066,7 @@ impl Caps {
         }
         let rtt = rtt.as_secs_f64() * 1e6;
         p.rtts.push(rtt);
-        let n = p.busy.max(p.fresh.len()).max(1);
+        let n = p.busy.max(p.sharing()).max(1);
         let (Some(aim), Some(load)) = (p.aim(n, queue_ms), per.get(&peer)) else {
             return;
         };
@@ -3225,13 +3258,22 @@ impl Caps {
     /// The caps of `legs` into their counts (`busy`: those that are, at a
     /// tick).
     fn put(&self, legs: &[Leg], busy: Option<&BTreeSet<u64>>) {
+        // (Once for all: a burst of connections must not cost its square.)
+        let idle = |p: &Peer| p.idle().map(Arc::as_ptr).collect::<BTreeSet<_>>();
+        let idle: BTreeMap<_, _> = self.peers.iter().map(|(to, p)| (to, idle(p))).collect();
         for (id, peer, counts) in legs {
             let busy = busy.is_none_or(|b| b.contains(id));
             let queue_ms = self.queue(*peer).0;
             let cap = self.peers.get(peer).filter(|_| queue_ms > 0).and_then(|p| {
-                let n = p.busy.max(p.fresh.len());
+                let idle = &idle[peer];
+                let n = p.busy.max(p.fresh.len() - idle.len());
                 let n = if busy { n.max(1) } else { n + 1 };
-                p.cap(n, queue_ms, self.max)
+                let cap = p.cap(n, queue_ms, self.max)?;
+                Some(if idle.contains(&Arc::as_ptr(counts)) {
+                    cap.min(relay::LEG_CAP_MIN)
+                } else {
+                    cap
+                })
             });
             if let Some(p) = self.peers.get(peer) {
                 counts.anew.store(p.anew, Ordering::Relaxed);
@@ -3503,20 +3545,22 @@ impl Caps {
 
     /// A new split to `peer` (its `counts`): its cap, and that of the
     /// others that began since the last tick, as shares of one more each.
-    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) {
+    /// True where these are to be looked at again soon
+    /// ([`Self::share_again`]) and nobody does yet.
+    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) -> bool {
         let (queue_ms, max) = (self.queue(peer).0, self.max);
-        let limited = self.limits.contains_key(&peer);
+        let (limited, paced) = (self.limits.contains_key(&peer), self.paced(peer));
         if limited {
             self.peers.entry(peer).or_default();
         }
         let Some(p) = self.peers.get_mut(&peer) else {
             counts.cap.store(0, Ordering::Relaxed);
-            return;
+            return false;
         };
         let capped = queue_ms > 0 && p.aim(1, queue_ms).is_some();
         if !capped && !limited {
             counts.cap.store(0, Ordering::Relaxed);
-            return;
+            return false;
         }
         let first = p.busy == 0 && p.fresh.is_empty();
         if capped && first && p.met(Instant::now()) {
@@ -3530,6 +3574,11 @@ impl Caps {
         }
         counts.anew.store(p.anew, Ordering::Relaxed);
         p.fresh.push(counts.clone());
+        p.apart = false;
+        let look = capped
+            && paced
+            && p.fresh.len() > 1
+            && p.look.replace(Instant::now() + SHARE_WAIT).is_none();
         let cap = capped
             .then(|| p.cap(p.busy + p.fresh.len(), queue_ms, max))
             .flatten();
@@ -3539,6 +3588,49 @@ impl Caps {
                 give(c, cap, p.grown());
             }
         }
+        look
+    }
+
+    /// The caps of the legs to `peer` that began since the last tick, by
+    /// which of them had something to send once the last of them had
+    /// [`SHARE_WAIT`] for it: these share the window, and one that only says a
+    /// word now and then has the least of a leg, not a share the transfer it
+    /// belongs to lacks. (iperf3 steers by a connection of its own, begun just
+    /// before that of its data: the data had half the window until the next
+    /// tick, up to a second, and a download of 4 s got 93.5 instead of 94.7
+    /// Mbit/s.) One that sends later has its share from the next look on; until
+    /// then all of them together have the window and that least. False where no
+    /// two are left to look at (the tick came).
+    ///
+    /// Only while a send limit paces them ([`Self::paced`]). Without one the
+    /// window grows over the share that lies idle, and at the tick the data has
+    /// 2.7 times what it had: that fills the line, whose queue then sets the
+    /// rate. With the whole from the start and no such step, downloads of 14 s
+    /// got 1.9 ± 0.7 Mbit/s less.
+    pub fn share_again(&mut self, peer: Ipv4Addr, now: Instant) -> bool {
+        let (queue_ms, paced) = (self.queue(peer).0, self.paced(peer));
+        let bound = self.bound(peer, true);
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return false;
+        };
+        let from = p
+            .look
+            .filter(|_| queue_ms > 0 && paced && p.fresh.len() > 1);
+        let Some(from) = from else {
+            p.look = None;
+            p.apart = false;
+            return false;
+        };
+        p.apart = now >= from && p.fresh.iter().any(|c| waited(c));
+        if p.apart {
+            let cap = p.cap(p.busy + p.sharing(), queue_ms, self.max);
+            let (each, grown) = (least(cap, bound), p.grown());
+            let little = least(cap.map(|c| c.min(relay::LEG_CAP_MIN)), bound);
+            for c in &p.fresh {
+                give(c, if waited(c) { each } else { little }, grown);
+            }
+        }
+        true
     }
 
     /// What the status shows of the caps of `peer`: where they hold.
@@ -3633,6 +3725,134 @@ mod tests {
             caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
             assert!(legs.iter().all(|l| cap(l) == 0), "{queue_ms}");
         }
+    }
+
+    /// A program opens a connection to steer by and one for its data: soon
+    /// after its first bytes the data has the whole window, not only from the
+    /// next tick on. Where the other one sends too, late or not, each has its
+    /// half, and at no time do both have more than the window and the least of
+    /// a leg.
+    #[test]
+    fn a_leg_with_nothing_to_send_leaves_the_window_to_the_one_that_has() {
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        let now = Instant::now();
+        caps.set_limits([(PEER, 1_000_000_000)].into());
+        caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+        let legs: Vec<Leg> = (0..3).map(leg).collect();
+        let caps_of = |n: usize| legs[..n].iter().map(cap).collect::<Vec<_>>();
+        assert!(!caps.start(PEER, &legs[0].2), "one has it all");
+        let whole = cap(&legs[0]);
+        assert!(!caps.share_again(PEER, now + S));
+        assert_eq!(cap(&legs[0]), whole);
+        assert!(caps.start(PEER, &legs[1].2), "two: looked at again");
+        let half = cap(&legs[1]);
+        assert!(half < whole / 10 * 7, "{half} of {whole}");
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(2), [half, half], "none sends yet");
+        backlog(&legs[1], 60, 200_000);
+        // What the device asked of the other may still be on its way.
+        assert!(caps.share_again(PEER, now));
+        caps.put(&legs[..2], None);
+        assert_eq!(caps_of(2), [half, half], "too soon");
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(2), [relay::LEG_CAP_MIN, whole]);
+        // What the probes between the ticks make of the window goes by the
+        // same legs.
+        caps.put(&legs[..2], None);
+        assert_eq!(caps_of(2), [relay::LEG_CAP_MIN, whole]);
+        backlog(&legs[0], 1, 2_000);
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(2), [half, half], "both send");
+        // One more that begins has its share at once, nobody else looks, and
+        // it has its time, too.
+        assert!(!caps.start(PEER, &legs[2].2));
+        let third = cap(&legs[2]);
+        assert!(third < half);
+        assert!(caps.share_again(PEER, now));
+        assert_eq!(caps_of(3), [third; 3]);
+        assert!(caps.share_again(PEER, now + S));
+        assert_eq!(caps_of(3), [half, half, relay::LEG_CAP_MIN]);
+        // From the tick on it goes by who was busy.
+        caps.tick(now + S, &floors(40_000), &Rtts::new(), &legs);
+        assert!(!caps.share_again(PEER, now + S));
+        assert!(!caps.start(PEER, &legs[0].2));
+        assert!(caps.start(PEER, &legs[1].2), "looked at again");
+    }
+
+    /// Without a send limit, and with one that has no rate yet, the legs that
+    /// begin together share alike until the tick, and nobody looks. One whose
+    /// limit goes in between has its share back.
+    #[test]
+    fn without_a_send_limit_the_new_legs_share_alike_until_the_tick() {
+        for limits in [None, Some(0), Some(1_000_000_000)] {
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            let now = Instant::now();
+            caps.set_limits(limits.map(|rate| (PEER, rate)).into_iter().collect());
+            caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+            let legs: Vec<Leg> = (0..2).map(leg).collect();
+            caps.start(PEER, &legs[0].2);
+            let paced = limits.is_some_and(|rate| rate > 0);
+            assert_eq!(caps.start(PEER, &legs[1].2), paced, "{limits:?}");
+            let half = cap(&legs[1]);
+            backlog(&legs[1], 60, 200_000);
+            assert_eq!(caps.share_again(PEER, now + S), paced, "{limits:?}");
+            caps.put(&legs, None);
+            assert_eq!(cap(&legs[1]) > half, paced, "{limits:?}");
+            assert_eq!(cap(&legs[0]) < half, paced, "{limits:?}");
+            caps.set_limits(BTreeMap::new());
+            assert!(!caps.share_again(PEER, now + S));
+            caps.put(&legs, None);
+            assert_eq!([cap(&legs[0]), cap(&legs[1])], [half; 2], "{limits:?}");
+        }
+    }
+
+    /// How long this thread has computed so far: a clock that stands while a
+    /// busy computer does something else.
+    #[allow(unsafe_code)]
+    fn computed() -> Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` lives for the call.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) },
+            0
+        );
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    /// A burst of connections: a look at their shares costs their number, not
+    /// its square (it holds the lock every new connection needs). So with 64
+    /// times as many each costs the same, and not up to 64 times as much: two
+    /// pointers compared for each pair already make it ten times as much.
+    #[test]
+    fn a_look_at_many_new_legs_is_cheap() {
+        let each = [500, 32_000].map(|n| {
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            let now = Instant::now();
+            // (So high that what it leaves each of them is no bound here.)
+            caps.set_limits([(PEER, 1_000_000_000_000)].into());
+            caps.tick(now, &floors(40_000), &Rtts::new(), &[]);
+            let legs: Vec<Leg> = (0..n).map(leg).collect();
+            for l in &legs[..2] {
+                caps.start(PEER, &l.2);
+            }
+            // (Starts do cost the square: each gives all before it a share.)
+            let rest = legs[2..].iter().map(|l| l.2.clone());
+            caps.peers.get_mut(&PEER).unwrap().fresh.extend(rest);
+            backlog(&legs[0], 60, 200_000);
+            let look = |_| {
+                let began = computed();
+                assert!(caps.share_again(PEER, now + 2 * S));
+                caps.put(&legs, None);
+                computed() - began
+            };
+            let least = (0..5).map(look).min().unwrap();
+            assert!(cap(&legs[0]) > cap(&legs[1]));
+            least / n as u32
+        });
+        assert!(each[1] < each[0] * 4, "{each:?} for each leg");
     }
 
     /// A limit without a rate yet: the legs together hold what one may; on

@@ -547,6 +547,9 @@ impl Controller {
                 self.peer_label(peer)
             );
             self.reconcile().await;
+            // (The lanes get their ports with a look at them: now, not only
+            // when that is due without lanes.)
+            self.look_at_lanes_of(peer).await;
         }
     }
 
@@ -878,8 +881,7 @@ impl Controller {
         }
         if let Some(relay) = self.relay.clone() {
             relay.feed(&self.network, self.relay_input(spec, links));
-            // The peers whose tunnels split into the relay changed: their
-            // programs (B1, B2) follow.
+            // (Where its loop did not hear of it: `follow_relay_hooks`.)
             let hooks = relay.hooks();
             if hooks != self.relay_hooks {
                 self.relay_hooks = hooks;
@@ -898,6 +900,20 @@ impl Controller {
         }
         if again {
             self.reconcile().await;
+        }
+    }
+
+    /// The peers whose tunnels split into the relay changed: their programs
+    /// (B1, B2) follow, and the relay goes on with them.
+    pub(super) async fn follow_relay_hooks(&mut self) {
+        let Some(relay) = self.relay.clone() else {
+            return;
+        };
+        let hooks = relay.hooks();
+        if hooks != self.relay_hooks {
+            self.relay_hooks = hooks;
+            self.reconcile().await;
+            relay.hooked();
         }
     }
 
@@ -1418,9 +1434,10 @@ fn relayed(own: Result<(), String>, peer: Option<LaneOffer>) -> Result<(), Strin
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// How long the lanes of the run of the daemon before stay without a word of
-/// the other end: it takes 10 s until this run counts there
-/// (`NONCE_SWITCH` in [`crate::probe`]), then its note comes within a probe's
-/// interval; a lost one again after up to [`TELL_LANES_EVERY`].
+/// the other end: where that is of a version before 1.5.3 it takes 10 s until
+/// this run counts there (`NONCE_SWITCH` in [`crate::probe`]), then its note
+/// comes within a probe's interval; a lost one again after up to
+/// [`TELL_LANES_EVERY`].
 const KEEP_AT_START: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The lanes (lane 0 included) up to the highest one of `devices` that has the
