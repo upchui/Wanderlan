@@ -20,20 +20,21 @@
 # exactly like the version, see scripts/version.sh); per architecture only
 # the newest KEEP of them (default 20) stay. Tagged releases, listed in
 # KEEP_FOREVER ("0.1.0 1.0.7"; a Debian revision like the old 0.1.0-1 is
-# ignored), stay forever, and so does LAST_FOR_OLDER, tagged or not: the
-# last version for kernels before 6.6, which every later package tells a box
-# with such a kernel to install. Builds of the old scheme (0.2.0+57.gc256ea5-1) are
+# ignored), stay forever, and so do those of LAST_FOR_OLDER, tagged or not: the
+# last versions for older kernels, 1.3.31 for those before 6.6 and 1.5.3 for 6.6
+# to 6.11. Builds of the old scheme (0.2.0+57.gc256ea5-1) are
 # older than every 1.x and go first.
 #
 # A new package that is not newer than every one of its architecture in the
 # pool (other than a tagged release) fails the run before anything is
-# written, and so does one newer than LAST_FOR_OLDER while that is not
-# published.
+# written, and so does one newer than a version of LAST_FOR_OLDER while that is
+# not published.
 set -euo pipefail
 
-# As in packaging/debian/preinst (compared by scripts/test-apt-repo.sh) and
-# crates/wanderlan-core/src/kernel.rs (its test compares it with preinst).
-LAST_FOR_OLDER=1.3.31
+# Each version that packaging/debian/preinst names is here (compared by
+# scripts/test-apt-repo.sh), and so is each of crates/wanderlan-core/src/kernel.rs
+# (its test compares it with preinst).
+LAST_FOR_OLDER="1.3.31 1.5.3"
 # The signing key (docs/releases.md); key.gpg in the repository holds its
 # public part.
 KEY_FPR=F6C400CF318BFD47E3A6B8A77BC2D7AE669982D4
@@ -166,11 +167,13 @@ for deb in "$@"; do
     echo "error: $name ($v) is not newer than $newest, the newest $arch package in the repository; nothing was published" >&2
     exit 1
   fi
-  if [ -n "$newest" ] && dpkg --compare-versions "$v" gt "$LAST_FOR_OLDER" \
-    && [ ! -e "$pool/wanderlan_${LAST_FOR_OLDER}_$arch.deb" ]; then
-    echo "error: $name ($v) sends boxes with a kernel before 6.6 to $LAST_FOR_OLDER, which is not in the repository ($arch); nothing was published" >&2
-    exit 1
-  fi
+  for last in $LAST_FOR_OLDER; do
+    if [ -n "$newest" ] && dpkg --compare-versions "$v" gt "$last" \
+      && [ ! -e "$pool/wanderlan_${last}_$arch.deb" ]; then
+      echo "error: $name ($v) leaves boxes with an older kernel to $last, which is not in the repository ($arch); nothing was published" >&2
+      exit 1
+    fi
+  done
 done
 
 # A published file never changes: apt clients that already know its hash
@@ -284,9 +287,9 @@ sudo sh -c 'set -e; dir=\$(mktemp -d); trap "rm -rf \$dir" EXIT
 echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] https://upchui.github.io/Wanderlan/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list
 sudo apt update &amp;&amp; sudo apt install wanderlan
 </pre>
-<p>With an older kernel (Debian 12 with its own 6.1, Raspberry Pi OS with 6.1 or 5.15) wanderlan $LAST_FOR_OLDER is the last version; newer ones refuse to install there and leave the box as it is. Install a newer kernel, or stay on that version:</p>
+<p>With an older kernel (Debian 12 with its own 6.1, Raspberry Pi OS with 6.1 or 5.15) wanderlan ${LAST_FOR_OLDER%% *} is the last version; newer ones refuse to install there and leave the box as it is. Install a newer kernel, or stay on that version:</p>
 <pre>
-sudo apt install wanderlan=$LAST_FOR_OLDER
+sudo apt install wanderlan=${LAST_FOR_OLDER%% *}
 sudo apt-mark hold wanderlan
 </pre>
 <p>See <a href="https://github.com/upchui/Wanderlan">github.com/upchui/Wanderlan</a>.</p>

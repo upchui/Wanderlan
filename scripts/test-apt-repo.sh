@@ -2,7 +2,7 @@
 # Tests scripts/apt-repo.sh in the aptrepo image: dummy packages for commit
 # builds and tagged releases are published in several rounds with a throwaway
 # signing key; the test checks retention, that versions never go back, that
-# the last version for old kernels is there and stays, the indices and the
+# the last versions for older kernels are there and stay, the indices and the
 # signatures.
 # Usage: scripts/test-apt-repo.sh
 set -euo pipefail
@@ -294,30 +294,39 @@ grep -q 'evaluated\|\.\./' "$pages/apt/by-hash.replaced" && fail "by-hash.replac
 [ -f "$rel/main/binary-amd64/by-hash/SHA256/$index" ] || fail "the index replaced now is gone"
 echo "by-hash OK: indices by hash, those of the last hour kept, older ones gone"
 
-# The last version for kernels before 6.6: nothing newer is published while
-# it is missing, and it stays forever, tagged or not (KEEP_FOREVER lacks it).
-last=$(sed -n 's/^LAST_FOR_OLDER=//p' scripts/apt-repo.sh)
-[ -n "$last" ] || fail "apt-repo.sh names no last version for old kernels"
-grep -qxF "LAST_FOR_OLDER=$last" packaging/debian/preinst \
-  || fail "the preinst sends boxes with an old kernel to another version than $last"
-before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+# The last versions for older kernels: nothing newer is published while one of
+# them is missing, and they stay forever, tagged or not (KEEP_FOREVER lacks them).
+read -ra lasts <<<"$(sed -n 's/^LAST_FOR_OLDER="\(.*\)"$/\1/p' scripts/apt-repo.sh)"
+for v in 1.3.31 1.5.3; do
+  case " ${lasts[*]} " in *" $v "*) ;; *) fail "apt-repo.sh does not keep $v for older kernels" ;; esac
+done
+named=$(sed -n 's/^LAST_FOR_[A-Z0-9_]*=//p' packaging/debian/preinst)
+[ -n "$named" ] || fail "the preinst names no last version for older kernels"
+for v in $named; do
+  case " ${lasts[*]} " in *" $v "*) ;; *) fail "the preinst sends boxes with an older kernel to $v, which apt-repo.sh does not keep" ;; esac
+done
 newer=$(mkdeb 1000.0.0 amd64)
-if (cd "$work" && /w/scripts/apt-repo.sh pages "$newer") > "$work/publish.log" 2>&1; then
-  fail "publishing 1000.0.0 without $last succeeded"
-fi
-grep -q "to $last, which is not in the repository" "$work/publish.log" \
-  || { cat "$work/publish.log" >&2; fail "no reason given for the refusal without $last"; }
-[ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] \
-  || fail "a refused version changed the repository"
-publish "$(mkdeb "$last" amd64)" "$(mkdeb "$last" arm64)"
+for last in "${lasts[@]}"; do
+  before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+  if (cd "$work" && /w/scripts/apt-repo.sh pages "$newer") > "$work/publish.log" 2>&1; then
+    fail "publishing 1000.0.0 without $last succeeded"
+  fi
+  grep -q "to $last, which is not in the repository" "$work/publish.log" \
+    || { cat "$work/publish.log" >&2; fail "no reason given for the refusal without $last"; }
+  [ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] \
+    || fail "a refused version changed the repository"
+  publish "$(mkdeb "$last" amd64)" "$(mkdeb "$last" arm64)"
+done
 for i in $(seq 0 4); do
   publish "$(mkdeb "1000.0.$i" amd64)" "$(mkdeb "1000.0.$i" arm64)"
 done
-expected=$(printf '%s\n' 0.1.0-1 1.0.5 "$last" 1000.0.2 1000.0.3 1000.0.4 | sort)
+expected=$(printf '%s\n' 0.1.0-1 1.0.5 "${lasts[@]}" 1000.0.2 1000.0.3 1000.0.4 | sort)
 for arch in amd64 arm64; do
   indexed=$(sed -n 's/^Version: //p' "$rel/main/binary-$arch/Packages" | sort)
   [ "$indexed" = "$expected" ] || fail "Packages ($arch) lists:"$'\n'"$indexed"$'\n'"expected:"$'\n'"$expected"
 done
-grep -q "wanderlan=$last" "$pages/index.html" || fail "index.html does not name $last"
-echo "old kernels OK: $last must be there and stays"
+for v in $named; do
+  grep -q "wanderlan=$v" "$pages/index.html" || fail "index.html does not name $v"
+done
+echo "older kernels OK: ${lasts[*]} must be there and stay"
 echo "apt repository test passed"
