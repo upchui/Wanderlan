@@ -200,8 +200,8 @@ if [ "$*" = "-f -" ]; then
       sleep 14
     fi
   fi
-  /usr/sbin/nft -f - <<<"$script"
-  exit
+  # (In the process the daemon started: it knows its own changes by that.)
+  exec /usr/sbin/nft -f - <<<"$script"
 fi
 exec /usr/sbin/nft "$@"
 EOF
