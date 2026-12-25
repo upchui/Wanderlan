@@ -916,8 +916,8 @@ impl Controller {
 
     /// Why the new site of a join (`pending`, not rolled back yet) did not
     /// come up in time: no probe of it arrived here (its probes do not get
-    /// to this site, so what to forward and open), or this site's probes
-    /// got no answer.
+    /// to this site, so what to forward and open), this site's probes got no
+    /// answer, or none any more.
     fn not_up(&self, pending: &Pending) -> String {
         let Some((cfg, joined)) = self.config.as_ref().zip(pending.peer) else {
             return "The new site did not come up in time; it was removed again and its invitation can be used again".into();
@@ -928,12 +928,16 @@ impl Controller {
             .site(joined)
             .map_or_else(String::new, |s| format!(" ({})", s.address));
         let since = pending.applied_at;
-        let probed = self.probes.read().ok().is_some_and(|t| {
-            t.get(&joined)
-                .and_then(|p| p.requested_at)
-                .is_some_and(|r| r > since)
+        let (probed, answered) = self.probes.read().ok().map_or((false, false), |t| {
+            let after = |at: Option<std::time::Instant>| at.is_some_and(|at| at > since);
+            t.get(&joined).map_or((false, false), |p| {
+                (after(p.requested_at), after(p.last_reply_at))
+            })
         });
-        let why = if probed {
+        let why = if answered {
+            "it answered this site's probes at first, then no more: it could not be set up there, or the line between them went down"
+                .to_string()
+        } else if probed {
             "its probes reached this site, but it never answered this site's probes back"
                 .to_string()
         } else {

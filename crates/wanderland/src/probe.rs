@@ -161,6 +161,11 @@ const ASK_ON: Duration = Duration::from_millis(500);
 /// Up to this many lost probes in a row (a minute), then only the probes
 /// themselves: a peer that is off may stay so for long.
 const ASK_ON_LOST: u32 = 10;
+/// How often a new site whose join waits here is probed
+/// ([`ProbeConfig::joining`]): it counts as up with an answer some time
+/// after it was let in, and the one after the first would come 5 s later.
+/// Until then its path is not measured: that may take many seconds.
+const JOIN_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the round trips to a client that stopped answering
 /// ([`RoundTrips`]) are still asked for where it was. Its own next request
 /// says where it is now, but comes up to [`RTT_INTERVAL`] after the path is
@@ -309,6 +314,9 @@ pub struct ProbeConfig {
     /// The keys towards the peers whose identity is known: only those are
     /// probed; the others get hellos (see [`hello_peer`]).
     pub keys: BTreeMap<SiteId, PeerKeys>,
+    /// The new site whose join waits to be confirmed here: probed every
+    /// [`JOIN_INTERVAL`], its path measured once that is over.
+    pub joining: Option<SiteId>,
     /// Peers this site never sends anything to first (its clients with a
     /// key, maybe behind NAT): probed only where their authenticated probes
     /// come from, once that place answered a challenge.
@@ -3276,7 +3284,7 @@ async fn probe_peer(
     loop {
         let (current, wake) = {
             let cfg = shared.config.borrow();
-            (cfg.generation, wake_key(&cfg))
+            (cfg.generation, wake_key(&cfg, name))
         };
         if current != generation {
             generation = current;
@@ -3550,7 +3558,8 @@ async fn probe_peer(
         {
             next_mtu = Some(Instant::now());
         }
-        let due = next_mtu.is_some_and(|t| Instant::now() >= t);
+        let (.., joining) = wake;
+        let due = !joining && next_mtu.is_some_and(|t| Instant::now() >= t);
         if let (Some(interval), true, Some(rtt)) = (mtu_interval, due, rtt) {
             let started = Instant::now();
             let timeout = mtu_timeout(rtt);
@@ -3716,6 +3725,7 @@ async fn probe_peer(
         let used = shared.config.borrow().order.get(&name).copied();
         if let (Some(_), Some(rtt), Some(pmtu)) = (mtu_interval, rtt, last_pmtu)
             && let Some(used) = used
+            && !joining
             && shared.began.elapsed() >= NONCE_SWITCH
         {
             let encap = encap_to(&shared, name, target);
@@ -3765,8 +3775,8 @@ async fn probe_peer(
         // waits for one.)
         if place.is_some() {
             let on = (1..=ASK_ON_LOST).contains(&lost_in_row);
-            let on = on.then_some((name, target, flags));
-            pause(&shared, wake, on).await;
+            let on = on.then_some((target, flags));
+            pause(&shared, name, wake, on).await;
         }
     }
 }
@@ -4073,35 +4083,36 @@ pub(crate) fn peer_started(table: &ProbeTable, peer: SiteId) -> Option<Instant> 
 
 /// What makes a prober go on before its next probe is due: other ports of
 /// this site (the peer learns them with the next request), another
-/// interval of the path MTU measurement.
-fn wake_key(cfg: &ProbeConfig) -> (Option<wire::Ports>, Option<Duration>) {
-    (cfg.ports, cfg.mtu_interval)
+/// interval of the path MTU measurement, the start or the end of its join
+/// ([`ProbeConfig::joining`]).
+type WakeKey = (Option<wire::Ports>, Option<Duration>, bool);
+
+/// The [`WakeKey`] of the probes to `peer`.
+fn wake_key(cfg: &ProbeConfig, peer: SiteId) -> WakeKey {
+    (cfg.ports, cfg.mtu_interval, cfg.joining == Some(peer))
 }
 
-/// Waits until the next probe is due, or until [`wake_key`] differs from
-/// `sent` (what the last probe was made with). After a lost one (`on`: the
-/// peer, where it is, the flags of the requests) the peer is asked on every
+/// Waits until the next probe to `peer` is due, or until [`wake_key`]
+/// differs from `sent` (what the last probe was made with). After a lost one
+/// (`on`: where it is, the flags of the requests) the peer is asked on every
 /// [`ASK_ON`]: its first answer ends the pause. These requests count
 /// nowhere, neither as lost nor as answered: the probe after them does.
-async fn pause(
-    shared: &Arc<Shared>,
-    sent: (Option<wire::Ports>, Option<Duration>),
-    on: Option<(SiteId, SocketAddr, u8)>,
-) {
+async fn pause(shared: &Arc<Shared>, peer: SiteId, sent: WakeKey, on: Option<(SocketAddr, u8)>) {
     let mut config = shared.config.clone();
-    let sleep = tokio::time::sleep(RTT_INTERVAL);
+    let (.., joining) = sent;
+    let sleep = tokio::time::sleep(if joining { JOIN_INTERVAL } else { RTT_INTERVAL });
     tokio::pin!(sleep);
     let mut again = tokio::time::interval(ASK_ON);
     again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut asked: JoinSet<bool> = JoinSet::new();
-    if wake_key(&config.borrow_and_update()) != sent {
+    if wake_key(&config.borrow_and_update(), peer) != sent {
         return;
     }
     loop {
         tokio::select! {
             () = &mut sleep => return,
             _ = again.tick(), if on.is_some() => {
-                if let Some((peer, at, flags)) = on {
+                if let Some((at, flags)) = on {
                     let shared = shared.clone();
                     asked.spawn(async move {
                         let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
@@ -4122,7 +4133,7 @@ async fn pause(
                     (&mut sleep).await;
                     return;
                 }
-                if wake_key(&config.borrow_and_update()) != sent {
+                if wake_key(&config.borrow_and_update(), peer) != sent {
                     return;
                 }
             }
@@ -5045,6 +5056,43 @@ mod tests {
         assert_eq!(entry.recent.len(), 2, "{:?}", entry.recent);
         assert!(entry.recent[0].is_none() && entry.recent[1].is_some());
         prober.abort();
+    }
+
+    /// A new site whose join waits here is probed on every 0.5 s: with the
+    /// first answer it does not count as up yet, and the next one would come
+    /// 5 s later, or after the measurement of its path, which waits. The
+    /// start and the end of the join end a pause.
+    #[tokio::test]
+    async fn a_site_whose_join_waits_is_probed_often() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let answers = async |joining: Option<SiteId>| {
+            let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+                cfg.joining = joining;
+                cfg.mtu_interval = Some(Duration::from_secs(600));
+            })
+            .await
+            .unwrap();
+            let (sb, _) = service(&b, Some(a.id())).await;
+            let (events, _heard) = mpsc::channel(64);
+            let prober = tokio::spawn(probe_peer(sa, OTHER, port(&sb), table.clone(), events));
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            prober.abort();
+            let entry = table.read().unwrap()[&OTHER].clone();
+            (entry.recent.iter().flatten().count(), entry.pmtu.is_some())
+        };
+        let (joins, member) = tokio::join!(answers(Some(OTHER)), answers(Some(THIRD)));
+        assert!(joins.0 >= 3 && !joins.1, "{joins:?}");
+        assert_eq!(member, (1, true));
+        let key = |joining| {
+            let cfg = ProbeConfig {
+                joining,
+                ..ProbeConfig::default()
+            };
+            wake_key(&cfg, OTHER)
+        };
+        assert_ne!(key(None), key(Some(OTHER)));
+        assert_eq!(key(None), key(Some(THIRD)));
     }
 
     /// Claims of other identities from the address of a peer whose

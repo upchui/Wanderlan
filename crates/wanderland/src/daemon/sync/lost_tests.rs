@@ -881,3 +881,64 @@ async fn a_server_put_back_from_a_backup_gets_the_change_of_its_client_again() {
     assert!(!server.network().site(c.id).unwrap().online);
     assert_eq!(server.network().mss, None);
 }
+
+/// A new site answers the first probes while it still sets itself up, and is
+/// gone again where that fails: its join is confirmed only with an answer some
+/// time after it was let in, whatever version it runs. Else it is taken out
+/// again, and its invitation stays.
+#[tokio::test]
+async fn a_new_site_counts_as_up_once_it_answers_after_its_setup() {
+    use crate::daemon::join::JOIN_SETTLES;
+    let x = Identity::from_secret([9; 32]).id();
+    let early = JOIN_SETTLES.checked_sub(Duration::from_millis(1)).unwrap();
+    for (answers, up) in [
+        (vec![], false),
+        (vec![Duration::from_millis(7)], false),
+        (vec![Duration::from_millis(7), early], false),
+        (vec![Duration::from_millis(7), JOIN_SETTLES], true),
+    ] {
+        let (s, c, network) = boxes("joins");
+        let (mut server, _client) = settled(&s, &c, &network);
+        let rules = api::SiteRules::default();
+        let code = server.ctl.invites.create(now_secs(), rules, 0);
+        let code = code.unwrap().code;
+        let mut with = server.network();
+        with.revision += 1;
+        with.sites.push(Site {
+            id: x,
+            uplink: Some(s.id),
+            ..Site::new("x", std::net::Ipv4Addr::new(192, 0, 2, 9))
+        });
+        server.pending(with, ChangeSource::Join { site: "x".into() }, None);
+        // (It had to ask a server of its own first, which took a while.)
+        let pending = server.ctl.pending.as_mut().unwrap();
+        pending.peer = Some(x);
+        let applied = pending.applied_at;
+        pending.applied_at = applied.checked_sub(Duration::from_secs(9)).unwrap();
+        server.ctl.invites.reserve(&code);
+        server.ctl.join_begins();
+        let left = server.ctl.pending.as_ref().unwrap().deadline - Instant::now();
+        assert!(left > Duration::from_secs(50), "{left:?}");
+        assert_eq!(server.ctl.probe_config.borrow().joining, Some(x));
+        let since = server.ctl.pending.as_ref().unwrap().applied_at;
+        assert!(since >= applied, "{:?} before its answer", applied - since);
+        for after in &answers {
+            let mut table = server.ctl.probes.write().unwrap();
+            table.entry(x).or_default().last_reply_at = Some(since + *after);
+            drop(table);
+            server.ctl.confirm_join();
+            assert_eq!(server.ctl.pending.is_none(), *after >= JOIN_SETTLES);
+        }
+        assert_eq!(server.ctl.pending.is_none(), up, "{answers:?}");
+        if !up {
+            server.ctl.rollback("not confirmed in time").await.unwrap();
+            let said = server.said();
+            let gone = said.contains("at first, then no more");
+            assert_eq!(gone, !answers.is_empty(), "{said}");
+        }
+        assert_eq!(server.network().site(x).is_some(), up);
+        assert_eq!(server.ctl.probe_config.borrow().joining, None);
+        let free = server.ctl.invites.find_free(&code, now_secs()).is_some();
+        assert_eq!(free, !up, "{answers:?}");
+    }
+}

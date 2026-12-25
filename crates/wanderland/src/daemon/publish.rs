@@ -394,6 +394,11 @@ impl Controller {
             mtu_interval,
             announce,
             announce_to,
+            joining: self
+                .pending
+                .as_ref()
+                .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
+                .and_then(|p| p.peer),
             me: self.identity.clone().map(Me),
             // Former peers (in grace) are told apart by their key too.
             keys: self

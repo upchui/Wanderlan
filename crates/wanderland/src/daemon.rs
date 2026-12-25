@@ -4837,31 +4837,7 @@ impl Controller {
                 self.join_silent(since);
             }
         }
-        if let Some(p) = &self.pending
-            && let ChangeSource::Join { site } = &p.source
-            && let Some(joined) = p.peer
-        {
-            let since = p.applied_at;
-            let site = site.clone();
-            let up = self.probes.read().ok().is_some_and(|t| {
-                t.get(&joined)
-                    .and_then(|pp| pp.last_reply_at)
-                    .is_some_and(|r| r > since)
-            });
-            if up {
-                match self.confirm(false) {
-                    Ok(c) => self.events.emit(
-                        Level::Info,
-                        Some(&site),
-                        format!(
-                            "Site \"{site}\" joined the network; network revision {}",
-                            c.revision
-                        ),
-                    ),
-                    Err(e) => self.error_once(e.message),
-                }
-            }
-        }
+        self.confirm_join();
         self.maybe_sync();
         // A change made here that waits for the newer network of a peer:
         // applied once it is confirmed here, else refused in time.
