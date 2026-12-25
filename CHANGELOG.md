@@ -38,6 +38,11 @@ All notable changes to wanderlan are documented in this file.
   documentation. Nothing changes on 6.12 and later: the BPF programs loaded
   there are byte for byte those of 1.5.3.
 
+### Terminal UI
+
+- The firewall view (`F`) names all lanes a firewall on the box has to let in,
+  `wlgx1` to `wlgx15`; it still stopped at `wlgx3`.
+
 ### Crates
 
 - `humantime`, which is no longer maintained (RUSTSEC-2026-0542), is gone:
