@@ -25,29 +25,28 @@ pub enum MptcpSysctl {
     /// two minutes late. Resent after a second, its join comes within the
     /// leg's settle time.
     AddAddrTimeout,
-    /// `blackhole_timeout` (Linux 6.12 on; 3600 s by default): 0 while the
-    /// relay runs, which keeps the kernel's detection of MPTCP blackholes
-    /// from turning MPTCP off for the whole namespace. Where the SYN of an
-    /// MPTCP connection with `MP_CAPABLE` goes unanswered three times and
-    /// the one without it that the kernel sends next is answered (3 s after
-    /// the first: a SYN goes again every second at first,
-    /// `net.ipv4.tcp_syn_linear_timeouts`, within a leg's 5 s to connect),
-    /// the kernel takes the path for one that drops MPTCP and opens every
-    /// MPTCP connection the namespace dials as plain TCP for this long
-    /// (`MPTcpExtBlackhole`, then `MPTcpExtMPCapableSYNTXDisabled` for
-    /// each; twice as long each time it happens again right after). A peer
-    /// away for two or three seconds (its daemon restarts, its line drops
-    /// out) when the box dials a leg is enough, and every leg it dialed for
-    /// up to an hour after had lane 1 only (on a real 6.12 box: `degraded:
-    /// lane 2 has no subflow, …`). The legs run inside WireGuard, where
-    /// nothing on the path sees their options: there is no such blackhole
-    /// for them, and a leg of plain TCP is of no use to the relay. Without
-    /// the detection the connection whose `MP_CAPABLE` went unanswered
-    /// still goes on as plain TCP by itself (the legs' pool replaces such a
-    /// leg); the next one tries MPTCP again. Writing the setting, with any
-    /// value, also ends a period the kernel is in. Both as the test
-    /// `in_kernel` below shows on 6.12 and 6.18 (Debian, Raspberry Pi OS)
-    /// and 7.3.
+    /// `blackhole_timeout` (3600 s by default): 0 while the relay runs, which
+    /// keeps the kernel's detection of MPTCP blackholes from turning MPTCP
+    /// off for the whole namespace. Where the SYN of an MPTCP connection with
+    /// `MP_CAPABLE` goes unanswered three times and the one without it that
+    /// the kernel sends next is answered (3 s after the first: a SYN goes
+    /// again every second at first, `net.ipv4.tcp_syn_linear_timeouts`,
+    /// within a leg's 5 s to connect), the kernel takes the path for one that
+    /// drops MPTCP and opens every MPTCP connection the namespace dials as
+    /// plain TCP for this long (`MPTcpExtBlackhole`, then
+    /// `MPTcpExtMPCapableSYNTXDisabled` for each; twice as long each time it
+    /// happens again right after). A peer away for two or three seconds (its
+    /// daemon restarts, its line drops out) when the box dials a leg is
+    /// enough, and every leg it dialed for up to an hour after had lane 1
+    /// only (on a real 6.12 box: `degraded: lane 2 has no subflow, …`). The
+    /// legs run inside WireGuard, where nothing on the path sees their
+    /// options: there is no such blackhole for them, and a leg of plain TCP
+    /// is of no use to the relay. Without the detection the connection whose
+    /// `MP_CAPABLE` went unanswered still goes on as plain TCP by itself (the
+    /// legs' pool replaces such a leg); the next one tries MPTCP again.
+    /// Writing the setting, with any value, also ends a period the kernel is
+    /// in. Both as the test `in_kernel` below shows on 6.12 and 6.18 (Debian,
+    /// Raspberry Pi OS) and 7.3.
     BlackholeTimeout,
 }
 
@@ -368,14 +367,7 @@ mod tests {
             check(unsafe { libc::unshare(libc::CLONE_NEWNET) })
                 .expect("a network namespace (CAP_SYS_ADMIN)");
             let blackhole = MptcpSysctl::BlackholeTimeout;
-            match blackhole.read() {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    println!("this kernel has no blackhole detection of MPTCP: {e}");
-                    return;
-                }
-                Err(e) => panic!("{e}"),
-            }
+            blackhole.read().expect("the kernel has MPTCP");
             if let Err(e) = blackhole.write(3600) {
                 assert_eq!(e.kind(), io::ErrorKind::ReadOnlyFilesystem, "{e}");
                 relay_net::own_proc().expect("a proc of its own (CAP_SYS_ADMIN)");

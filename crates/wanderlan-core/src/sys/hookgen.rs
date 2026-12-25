@@ -3819,14 +3819,13 @@ mod tests {
             }
         }
 
-        /// Loads every spec of [`specs`] the daemon would load here
-        /// ([`loads_here`]) in the variant `access` with each of
+        /// Loads every spec of [`specs`] in the variant `access` with each of
         /// the maps of a daemon: why the kernel refused those it refused.
         /// Without a map it needs, none loads.
         fn load_all(access: Access) -> Vec<String> {
             let maps = DaemonMaps::new();
             let mut refused = Vec::new();
-            for spec in specs().into_iter().filter(loads_here) {
+            for spec in specs() {
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -3880,23 +3879,6 @@ mod tests {
             refused
         }
 
-        /// Whether the daemon would load `spec` on the running kernel, as
-        /// it decides there (every test that loads the programs of
-        /// [`specs`] skips the others): the lane relay's interception and
-        /// the packets of its legs without the MPTCP option only where the
-        /// relay runs (wanderland's `relay::can_try`,
-        /// [`crate::kernel::LANE_RELAY_KERNEL`]: on 6.6 the verifier gives
-        /// up on some of its programs at a million instructions).
-        fn loads_here(spec: &HookSpec) -> bool {
-            (spec.relay.is_none() && spec.headers.is_none()) || relay_kernel()
-        }
-
-        /// The running kernel is one the lane relay runs on
-        /// ([`crate::kernel::LANE_RELAY_KERNEL`] on).
-        fn relay_kernel() -> bool {
-            crate::kernel::running() >= Some(crate::kernel::LANE_RELAY_KERNEL)
-        }
-
         /// The way out of a WireGuard device loads with many peers too, each
         /// over a path of another size: what that costs the verifier (the
         /// instructions it follows, a million at most; a line `verifier:
@@ -3926,9 +3908,6 @@ mod tests {
                                 access,
                                 ..together(n, h, b, l)
                             };
-                            if !loads_here(&spec) {
-                                continue;
-                            }
                             let said = match load(&spec, maps.of(&spec, 0)) {
                                 Ok(fd) => {
                                     let info = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
@@ -3958,11 +3937,10 @@ mod tests {
             }
         }
 
-        /// The verifier of the running kernel takes every program the
-        /// daemon would load here ([`loads_here`]), also
-        /// blocks together that no interface has yet (VLAN rules and
-        /// splitting), in both variants with only the capabilities of the
-        /// service (the verifier's rules are stricter than for root); those
+        /// The verifier of the running kernel takes every program of the
+        /// daemon, also blocks together that no interface has yet (VLAN
+        /// rules and splitting), in both variants with only the capabilities
+        /// of the service (the verifier's rules are stricter than for root); those
         /// of the uplinks with any map of the learned endpoints. The probe
         /// of the daemon takes the direct variant. The line `BPF access on
         /// …` says so (scripts/pi-kernels.sh shows it per kernel).
@@ -4021,7 +3999,7 @@ mod tests {
                 for access in Access::ALL {
                     let many = MOST_TUNNELS.map(|n| many_tunnels(n, most_for(n), access, true));
                     let mut most = (0, String::new());
-                    for spec in specs().into_iter().chain(many).filter(loads_here) {
+                    for spec in specs().into_iter().chain(many) {
                         let spec = HookSpec { access, ..spec };
                         let insns = program(&spec);
                         // (That the kernel takes it is for other tests to say.)
@@ -4070,10 +4048,9 @@ mod tests {
         /// More than four lanes cost no tunnel anything else: with as many
         /// tunnels as a box has 16 and 8 lanes for
         /// ([`crate::lanes::most_for`]) the kernel takes the steering and all
-        /// that goes out with it in one program. (Linux 6.6 takes the short
-        /// headers with no number of tunnels.) With as many as have 4 and 2
-        /// lanes too, but for the verifier of older kernels, which gives up
-        /// after a million instructions: that is a refusal the daemon goes by
+        /// that goes out with it in one program. With as many as have 4 and 2
+        /// lanes too, but for the verifier of kernels before 6.18, which gives
+        /// up after a million instructions: that is a refusal the daemon goes by
         /// (no failure that passes), and the kernel takes the lanes with what
         /// the daemon leaves then ([`crate::datapath::hooks`]).
         #[test]
@@ -4092,7 +4069,6 @@ mod tests {
                 };
                 by(Access::Direct).or_else(|_| by(Access::Helper))
             };
-            let all = |n: usize, headers| many_tunnels(n, most_for(n), Access::Helper, headers);
             // What the daemon leaves out, one after the other.
             type Leave = fn(&mut HookSpec);
             let less: [(&str, Leave); 4] = [
@@ -4104,10 +4080,9 @@ mod tests {
             let old = crate::kernel::running() < Some((6, 18));
             restricted(|| {
                 let maps = DaemonMaps::new();
-                let headers = takes(&maps, &all(1, true)).is_ok();
                 for n in MOST_TUNNELS {
-                    let mut spec = all(n, headers);
-                    let what = format!("{n} tunnels, {} lanes, headers {headers}", most_for(n));
+                    let mut spec = many_tunnels(n, most_for(n), Access::Helper, true);
+                    let what = format!("{n} tunnels, {} lanes", most_for(n));
                     let mut without = Vec::new();
                     let mut left = less.iter();
                     let access = loop {
@@ -4365,8 +4340,7 @@ mod tests {
             Some(right)
         }
 
-        /// Both variants of every program the daemon would load on this
-        /// kernel ([`loads_here`]) give the same verdict and the same
+        /// Both variants of every program give the same verdict and the same
         /// frame for every frame of [`frames`], as forwarded from a trunk
         /// port, from a port of a breakout and from the box itself. The first
         /// part of a split
@@ -4381,7 +4355,7 @@ mod tests {
             let frames = frames();
             let mut differ = Vec::new();
             let mut runs = 0;
-            for spec in specs().into_iter().filter(loads_here) {
+            for spec in specs() {
                 let loaded: Vec<OwnedFd> = Access::ALL
                     .iter()
                     .map(|&access| {

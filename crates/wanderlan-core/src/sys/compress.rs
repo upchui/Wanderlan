@@ -2334,18 +2334,10 @@ pub(super) mod tests {
                     .unwrap();
                     restricted(|| crate::sys::bpf::load(&insns, "test_tab"))
                 };
-                // Only this test has both blocks in one program, on the same
-                // slots of the stack: 6.6 before its later stable
-                // releases refuses that (see `st8` in `frag`), so there is nothing to measure there. The two as
-                // the daemon loads them are above.
-                let (v1, short) = match (both(false), both(true)) {
-                    (Ok(v1), Ok(short)) => (v1, short),
-                    (Err(e), _) | (_, Err(e)) => {
-                        assert!(e.contains("corrupt spilled pointer"), "{access:?}: {e}");
-                        say!("{access:?}: not measured, both blocks in one program: {e}");
-                        continue;
-                    }
-                };
+                // (Only this test has both blocks in one program, on the same
+                // slots of the stack, which Linux 6.12.0 to 6.12.4 refuse: see
+                // `st8` in `frag`. The two as the daemon loads them are above.)
+                let (v1, short) = (both(false).unwrap(), both(true).unwrap());
                 let run = |prog: &std::os::fd::OwnedFd, p: &[u8]| {
                     test_run_repeat(prog, &eth(p), 0, 1_000_000).unwrap().ns
                 };

@@ -287,15 +287,6 @@ mod in_kernel {
     /// Those of a SYN that asks for a Fast Open cookie.
     const TFO_OPTS: [u8; 8] = [2, 4, 5, 0xb4, 34, 2, 1, 1];
 
-    /// The relay runs on 6.12 and later only (its gates).
-    fn relay_kernel() -> bool {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let mut v = release
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|n| n.parse::<u32>().ok());
-        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (6, 12)
-    }
-
     /// The device and the server of IPv6 (as [`DEV`] and [`SRV`]), those of
     /// the server's side of a split, a device's link-local address.
     const DEV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 1);
@@ -985,10 +976,6 @@ mod in_kernel {
     #[test]
     #[ignore = "needs CAP_BPF"]
     fn the_kernel_takes_the_relay_s_own_programs() {
-        if !relay_kernel() {
-            eprintln!("the relay needs 6.12 or later: the test skipped");
-            return;
-        }
         let maps = restricted(RelayMaps::create).unwrap();
         let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         for access in Access::ALL {
@@ -1137,10 +1124,6 @@ mod in_kernel {
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
     fn a_device_s_connection_ends_in_the_relay_and_the_rest_passes() {
-        if !relay_kernel() {
-            eprintln!("the relay needs 6.12 or later: the test skipped");
-            return;
-        }
         let ns = RelayNs::spawn().expect("the relay's namespace (CAP_SYS_ADMIN)");
         if !ns.notes().is_empty() {
             eprintln!("settings of the namespace not made: {:?}", ns.notes());
@@ -1547,10 +1530,6 @@ mod in_kernel {
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
     fn a_device_s_connection_of_ipv6_ends_in_the_relay_and_the_rest_passes() {
-        if !relay_kernel() {
-            eprintln!("the relay needs 6.12 or later: the test skipped");
-            return;
-        }
         let ns = RelayNs::spawn().expect("the relay's namespace (CAP_SYS_ADMIN)");
         assert!(ns.ipv6(), "IPv6 in the relay's namespace: {:?}", ns.notes());
         let ns = &ns;
