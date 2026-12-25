@@ -141,6 +141,10 @@ UDP packets arrive in order on more lines.
   the change a number that was too low. The server refused it, and 10 to 18 s
   later the client had the settings of its server again, though the command had
   said that the change was made. That came with 1.5.2.
+- A change that takes the one before back while that is still being sent is
+  sent too. The client took it for sent with the first, and had the first
+  change back once its server had confirmed it, without a word. That came with
+  1.5.2 as well.
 
 ### The firewall rules
 

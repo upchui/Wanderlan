@@ -127,12 +127,24 @@ impl Daemon {
 
     /// What it sends its server, which takes it.
     pub(super) fn sends(&mut self, server: SiteId) -> String {
+        let text = self.starts_to_send();
+        self.hears_that_it_took_it(server);
+        text
+    }
+
+    /// What it sends its server, which has not answered yet.
+    fn starts_to_send(&mut self) -> String {
         let network = self.network();
+        self.ctl.pushing = true;
         self.ctl.sync.pushed = Some(config::fingerprint(&network));
-        let ok = Ok(sync_net::PushAnswer::Ok);
-        self.ctl.push_answered(server, ok);
         let text = with_base(render_network(&network), &self.ctl.sync.ancestry);
         with_records(text, &self.ctl.signing.records)
+    }
+
+    /// The answer to what it sent: `server` took it.
+    fn hears_that_it_took_it(&mut self, server: SiteId) {
+        let ok = Ok(sync_net::PushAnswer::Ok);
+        self.ctl.push_answered(server, ok);
     }
 
     /// The push its server took is a few seconds ago: what the server
@@ -201,9 +213,14 @@ impl Daemon {
             own: merged.is_some(),
         };
         let network = merged.map_or(theirs, |m| m.network);
+        // (As in `take_over`: the uplink has the last word.)
+        let takeback = match self.ctl.has_uplink() {
+            true => Takeback::All,
+            false => Takeback::None,
+        };
         let incoming = self
             .ctl
-            .check_signed(from.id, &network, &received, Takeback::None, false);
+            .check_signed(from.id, &network, &received, takeback, false);
         let source = ChangeSource::Sync {
             peer: from.name.into(),
         };
@@ -708,6 +725,80 @@ async fn a_change_after_one_taken_back_is_not_refused() {
     assert_eq!(refused, "", "{}", server.said());
 }
 
+/// A client changes something while it still sends the change before, which
+/// that takes back: the server takes the first, and until it confirms it, it
+/// announces what it had, the content the client has again. The client does
+/// not take that for the answer to its last change: it sends that too.
+#[tokio::test]
+async fn a_change_made_while_the_last_one_is_sent_is_sent_too() {
+    // The last change is the second, or the third.
+    for first in [None, Some(false)] {
+        let (s, c, network) = boxes("under-way");
+        let (mut server, mut client) = settled(&s, &c, &network);
+        let turns = |online: bool| move |n: &mut Network| n.site_mut(c.id).unwrap().online = online;
+        if let Some(online) = first {
+            client.changes(turns(online));
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+        }
+        let last = first.is_none();
+        client.changes(turns(!last));
+        let text = client.starts_to_send();
+        server.takes(&c, &text);
+        client.changes(turns(last));
+        let revision = client.network().revision;
+        client.hears_that_it_took_it(s.id);
+        client.pushed_long_ago();
+        // (It announces what it has confirmed.)
+        hears(&client, s.id, &server.view_of(c.id));
+        looks(&mut client);
+        assert_eq!(client.network().revision, revision, "{}", client.said());
+        // It sends it at once: busy, until the server confirmed the first.
+        assert!(client.ctl.pushing, "{}", client.said());
+        let busy = sync_net::PushAnswer::Busy;
+        client.ctl.push_answered(s.id, Ok(busy));
+        client.ctl.sync.push_retry_at = Instant::now();
+        server.ctl.confirm(false).unwrap();
+        hears(&client, s.id, &server.view_of(c.id));
+        looks(&mut client);
+        assert!(client.ctl.pushing, "{}", client.said());
+        server.takes(&c, &client.sends(s.id));
+        server.ctl.confirm(false).unwrap();
+        assert_eq!(server.network().site(c.id).unwrap().online, last);
+    }
+}
+
+/// The same, and the server makes two changes of its own before it gets the
+/// last one of its client: its network is the newer one then. The client
+/// sends its change first all the same, and both are kept.
+#[tokio::test]
+async fn a_change_not_sent_yet_outlasts_two_of_the_server() {
+    let (s, c, network) = boxes("outlasts");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    client.changes(offline(c.id));
+    let text = client.starts_to_send();
+    server.takes(&c, &text);
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.hears_that_it_took_it(s.id);
+    client.pushed_long_ago();
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    let busy = sync_net::PushAnswer::Busy;
+    client.ctl.push_answered(s.id, Ok(busy));
+    client.ctl.sync.push_retry_at = Instant::now();
+    server.ctl.confirm(false).unwrap();
+    server.changes(|n| n.vlans = "10,20".parse().unwrap());
+    server.changes(|n| n.vlans = "10,20,30".parse().unwrap());
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    let both = server.network();
+    assert!(both.site(c.id).unwrap().online);
+    assert_eq!(both.vlans, "10,20,30".parse().unwrap());
+}
+
 /// A server put back from a backup has the content of its client at a lower
 /// revision, where the client changed something and took it back since. With
 /// the server's next probe the client goes back to it, and both go on from
@@ -715,7 +806,9 @@ async fn a_change_after_one_taken_back_is_not_refused() {
 /// takes the next one of the client.
 #[tokio::test]
 async fn a_client_goes_back_with_a_server_put_back_from_a_backup() {
-    for own in [false, true] {
+    // The client makes the next change; the server, of its own part, or of the
+    // one its client changed.
+    for (own, clients) in [(true, false), (false, false), (false, true)] {
         let (s, c, network) = boxes("put-back");
         let (mut server, mut client) = settled(&s, &c, &network);
         let backup = s.paths.backup().unwrap();
@@ -736,7 +829,10 @@ async fn a_client_goes_back_with_a_server_put_back_from_a_backup() {
             let refused = answer(&mut server, &c, &mut client, s.id).await;
             assert_eq!(refused, "", "{}", server.said());
         } else {
-            server.changes(|n| n.vlans = "10,20".parse().unwrap());
+            match clients {
+                false => server.changes(|n| n.vlans = "10,20".parse().unwrap()),
+                true => server.changes(offline(c.id)),
+            }
             let view = server.view_of(c.id);
             hears(&client, s.id, &view);
             looks(&mut client);

@@ -601,16 +601,21 @@ impl Controller {
                     }
                     if *kind == TunnelKind::Uplink && keyed {
                         self.sync.diverged_since = None;
-                        // The uplink has what this site passed on.
-                        self.sync.relayed.clear();
-                        self.sync.own_change_up = false;
-                        self.sync.sent_again = None;
-                        if unsent {
-                            self.keep_ancestry();
+                        // The uplink has what this site passed on. Not where
+                        // signatures made here did not go there yet: then it
+                        // may have the same content from before a change made
+                        // here that was taken back since.
+                        if !(self.signing.unsent && signs) {
+                            self.sync.relayed.clear();
+                            self.sync.own_change_up = false;
+                            self.sync.sent_again = None;
+                            if unsent {
+                                self.keep_ancestry();
+                            }
+                            self.signing.added.clear();
+                            self.signing.changed.clear();
+                            self.signing.before = Records::default();
                         }
-                        self.signing.added.clear();
-                        self.signing.changed.clear();
-                        self.signing.before = Records::default();
                         // But not the signatures signed here since.
                         if self.signing.unsent
                             && signs
@@ -1310,8 +1315,12 @@ impl Controller {
         match result {
             Ok(sync_net::PushAnswer::Ok) => {
                 debug!("\"{peer}\" took over the change of this site");
-                // With the signatures signed here.
-                self.signing.unsent = false;
+                // With the signatures signed here, unless this site changed
+                // the network again while it was sent.
+                let now = self.confirmed.as_ref();
+                if self.sync.pushed == now.map(|c| config::fingerprint(&c.network)) {
+                    self.signing.unsent = false;
+                }
                 let announced = self.probes.read().ok().and_then(|t| {
                     let a = t.get(&id)?.announce?;
                     Some(fingerprint_hex(&a.fingerprint))
