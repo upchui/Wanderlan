@@ -896,6 +896,19 @@ impl Controller {
         let Some(target) = self.control_target(peer) else {
             return;
         };
+        // Signed for a higher revision than it has: this site went back to
+        // that of its uplink, which had the same content, and lacks it now
+        // (put back from a backup). No network holds a signature numbered
+        // after it: the uplink would refuse the change.
+        let signed = self.signing.records.iter().map(|r| r.seq).max();
+        if let Some(signed) = signed
+            && self
+                .confirmed
+                .as_ref()
+                .is_some_and(|c| c.network.revision < signed)
+        {
+            self.adopt_revision(peer, signed);
+        }
         let Some(cfg) = &self.confirmed else { return };
         let (Some(me), Some(k)) = (self.identity.clone(), self.peer_keys.get(&peer).cloned())
         else {

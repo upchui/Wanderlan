@@ -969,6 +969,42 @@ async fn a_client_goes_back_with_a_server_put_back_from_a_backup() {
     }
 }
 
+/// A client signed its change for a higher revision than its server has with
+/// the same content, and went back to that one. The server is put back from a
+/// backup without the change: it gets it again, and takes it.
+#[tokio::test]
+async fn a_change_signed_for_a_higher_revision_is_taken_again() {
+    let (s, c, network) = boxes("numbered");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    let backup = s.paths.backup().unwrap();
+    client.changes(offline(c.id));
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    // On and off again, faster than it sends it.
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.changes(offline(c.id));
+    let text = client.sends(s.id);
+    let took = server.ctl.pushed_to_us(c.id, text).await;
+    assert_eq!(took, sync_net::PushAnswer::Ok, "{}", server.said());
+    client.pushed_long_ago();
+    let there = server.network().revision;
+    assert!(there < client.network().revision);
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert_eq!(client.network().revision, there, "{}", client.said());
+    drop(server);
+    s.paths.reset().unwrap();
+    s.paths.restore(&backup).unwrap();
+    let mut server = s.start();
+    server.ctl.signing.enforced = true;
+    hears(&client, s.id, &server.view_of(c.id));
+    client.ctl.sync.pushed = None;
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    let refused = answer(&mut server, &c, &mut client, s.id).await;
+    assert_eq!(refused, "", "{}", server.said());
+}
+
 /// A server put back from a backup lacks a change its client made since: it
 /// gets it again, onto the network it has, and keeps its own parts of that.
 #[tokio::test]
