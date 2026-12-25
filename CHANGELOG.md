@@ -128,6 +128,10 @@ UDP packets arrive in order on more lines.
   devices send to another site without a VLAN tag are still lost there; the
   warning of the daemon now says so, and [what
   helps](docs/troubleshooting.md).
+- With a send limit, a program that opens a second connection to steer its
+  transfer by, as iperf3 does, has the full rate after 0.1 s. For up to a second
+  the lane relay kept half of its window for that connection, though it had
+  nothing to send.
 
 ### The firewall rules
 
