@@ -44,6 +44,10 @@ All notable changes to wanderlan are documented in this file.
   wanderlan reads and writes durations (`90s`, `1h 30m`) and points in time
   itself. What was read before is read the same and written the same; only the
   reason why something is no duration has other words.
+- `RUST_LOG` of the daemon takes a level and levels of modules, as documented
+  (`info,wanderland::relay=debug`). It took filters for spans and fields too,
+  which needed the crates for regular expressions; those are gone. Fewer
+  parts of `ratatui` are built in as well (no calendar).
 
 ## [1.5.3] - 2026-12-25
 
