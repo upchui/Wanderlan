@@ -1872,7 +1872,12 @@ reserved byte of the WireGuard header); the uplinks of the lane server
 clear the mark and hand each packet to its lane's device (`bpf_sk_assign`:
 it keeps its ports, so the firewall and the port forward see only the
 WireGuard port), and its lanes answer from that port. The client's
-uplinks give the answers back the ports its lane device expects. No
+uplinks give the answers back the ports its lane device expects, before
+connection tracking sees them: a firewall on the client finds them at the
+lane's port on the box (51825 to 51827, 61004 to 61015), as answers to what
+the box sent from there. A stateful one lets them in by itself; only one
+without connection tracking needs a rule for these ports, as it needs one
+for the answers at the WireGuard port. No
 packet waits anywhere for this: each is rewritten in place (its UDP
 checksum with it) as it passes. <a id="lanes-and-fragments"></a>None of it
 depends on fragments of the path: a frame too large for the path is split

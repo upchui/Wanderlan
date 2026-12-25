@@ -490,7 +490,7 @@ behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 | tunnel port, UDP (51822) | the plain tunnels (VXLAN) |
 | tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
 | tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there for the box other than out of a WireGuard device of wanderlan (what the box forwards, say for a LAN it routes, passes) |
-| tunnel port + 3 to + 5, UDP (51825 to 51827), and + 9182 to + 9193 (61004 to 61015) from the fifth lane on | the WireGuard lanes of a tunnel that has them (`lanes`, see [WireGuard lanes](how-it-works.md#wireguard-lanes)): local on the box, no port forward and no firewall rule for them |
+| tunnel port + 3 to + 5, UDP (51825 to 51827), and + 9182 to + 9193 (61004 to 61015) from the fifth lane on | the WireGuard lanes of a tunnel that has them (`lanes`, see [WireGuard lanes](how-it-works.md#wireguard-lanes)): local on the box, no port forward and no firewall rule for them. At the server all lanes arrive at the WireGuard port; at the client only the answers to its own packets come in at these ports, which a stateful firewall lets in by itself |
 | TCP 51824 to 51827 and 51804 to 51815 (fixed) at the inner address | the [lane relay](how-it-works.md#the-lane-relay)'s connections between two boxes, inside WireGuard only (51824 and 51825 to 51827 for the first four lanes, the others from the fifth on): no port forward; a firewall on the box that does not let in all of `wlg*` must let these in |
 
 An encrypted tunnel needs the module `wireguard` and nftables (the guard

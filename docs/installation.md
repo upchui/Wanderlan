@@ -151,6 +151,7 @@ unless it has one of its own) and the two ports after the tunnel port
 | 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
 | 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server with encrypted tunnels (between servers at both) |
 | 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
+| 51825 to 51827 (tunnel port + 3 to + 5) and 61004 to 61015 | UDP | the [WireGuard lanes](how-it-works.md#wireguard-lanes) on the box | nowhere: at the server every lane arrives at the port of the encrypted tunnels, and at the client only answers come in |
 | 51824 to 51827 and 51804 to 51815 (fixed) | TCP | the [lane relay](how-it-works.md#the-lane-relay)'s connections between the inner addresses, inside WireGuard | nowhere: they never cross the network, and nftables drops what comes to them from outside WireGuard |
 
 * **A server** must be reached by its clients and the other servers: let
