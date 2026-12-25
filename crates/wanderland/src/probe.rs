@@ -457,6 +457,20 @@ impl ProbeConfig {
         wireguard | self.lanes.get(&peer).map_or(0, |o| wire::lane_flags(*o))
     }
 
+    /// What a request to `peer` that is none of its prober's (those carry
+    /// what the test of the tunnel found) says of the tunnel to it: at a
+    /// client whose tunnel runs direct, that the server still reaches it. A
+    /// request without that tells the server that the tunnel runs through
+    /// NAT now, and it makes it anew.
+    fn reached_flag(&self, peer: SiteId) -> u8 {
+        let uplink = self.uplink.as_ref().filter(|u| u.peer == peer);
+        if uplink.is_some_and(|u| u.direct && !u.nat) {
+            wire::FLAG_REACHED
+        } else {
+            0
+        }
+    }
+
     /// What to announce to `peer`.
     fn announce_of(&self, peer: SiteId) -> wire::Announce {
         self.announce_to
@@ -2613,7 +2627,19 @@ async fn challenge(shared: Arc<Shared>, asked: Asked, size: u16) {
     let (peer, at) = (asked.peer, asked.from);
     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
     let timeout = RTT_TIMEOUT;
-    probe_for(&shared, peer, at, size, timeout, 0, seq, false, Some(asked)).await;
+    let flags = shared.config.borrow().reached_flag(peer);
+    probe_for(
+        &shared,
+        peer,
+        at,
+        size,
+        timeout,
+        flags,
+        seq,
+        false,
+        Some(asked),
+    )
+    .await;
     if let Ok(mut c) = shared.candidates.lock()
         && let Some(waiting) = c.get_mut(&peer)
     {
@@ -3124,7 +3150,8 @@ async fn probe_once(
     timeout: Duration,
 ) -> Outcome {
     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-    probe_seq(shared, name, peer, size, timeout, 0, seq, false).await
+    let flags = shared.config.borrow().reached_flag(name);
+    probe_seq(shared, name, peer, size, timeout, flags, seq, false).await
 }
 
 /// [`probe_once`] with the flags and the sequence number of the request;
@@ -5067,6 +5094,68 @@ mod tests {
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(reported(), 1);
+    }
+
+    /// What a client asks its server beside the probes of its prober says
+    /// nothing against its tunnel: neither the question back about a request
+    /// of a run that does not count yet (the server's daemon started again)
+    /// nor one of the breakout check. The server took both for a tunnel that
+    /// runs through NAT now, and made it anew. A client that says itself
+    /// that it is not reached any more is believed as before.
+    #[tokio::test]
+    async fn a_question_of_a_client_leaves_its_tunnel_direct() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        for (direct, nat) in [(true, false), (false, false), (true, true)] {
+            // b is a client of a, which runs their tunnel direct.
+            let (sa, _, mut events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+                cfg.passive.insert(OTHER);
+                cfg.direct.insert(OTHER, IpAddr::from([127, 0, 0, 1]));
+            })
+            .await
+            .unwrap();
+            let at = port(&sa);
+            let (sb, ..) = service_with(&b, Some(a.id()), "127.0.0.1:0", |cfg| {
+                cfg.peers.insert(OTHER, at);
+                cfg.uplink = Some(UplinkTunnel {
+                    peer: OTHER,
+                    interface: "none".to_string(),
+                    direct,
+                    port: 4789,
+                    nat,
+                });
+            })
+            .await
+            .unwrap();
+            let mut through_nat = || {
+                let gone = |e: &ProbeEvent| matches!(e, ProbeEvent::Direct { at: None, .. });
+                drain(&mut events).iter().any(gone)
+            };
+            let stays = direct && !nat;
+            // The server knows where the client is, and asks it with a run
+            // that the client has not heard of yet.
+            sa.endpoints.lock().unwrap().insert(OTHER, port(&sb));
+            let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+            assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+            // (The question back was answered: that run counts now.)
+            assert!(soon(|| sb.run(OTHER) == Some(sa.nonce)).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(through_nat(), !stays, "asked back: {direct} {nat}");
+            // The breakout check asks whether the server answers. (Told
+            // once: nothing new where it ran through NAT before.)
+            let (answer, rx) = oneshot::channel();
+            let ask = Ask {
+                peer: OTHER,
+                probes: 1,
+                left: false,
+                answer,
+            };
+            answer_ask(sb.clone(), ask).await;
+            assert!(rx.await.unwrap().is_some());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!through_nat(), "asked: {direct} {nat}");
+        }
     }
 
     #[tokio::test]
