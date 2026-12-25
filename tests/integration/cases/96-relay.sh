@@ -105,6 +105,11 @@ relay_legs96() {
     awk '$1 != cur { if (cur != "") print line; cur = $1; line = $2; next } { line = line " " $2 }
          END { if (cur != "") print line }' | sort
 }
+# relay_whole96 <box>: whether it has two legs at least, and each a subflow
+# on every lane.
+relay_whole96() {
+  relay_legs96 "$1" | awk '!/^51824 51825 51826 51827 / { part = 1 } END { exit !(NR >= 2 && !part) }'
+}
 # relay_sent96 <box>: of the legs it dialed the one that sent the most by
 # now: per subflow "<lane>:<bytes sent>", sorted by lane.
 relay_sent96() {
@@ -1114,7 +1119,7 @@ dev96() { # dev96 <box> <address>: the interface it reaches the address by
 # (The subflows' own path MTU, as ss shows it, changes only when they next
 # send: their packets on the path tell it.)
 relay_fit96() {
-  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus late before after dev sizes up down me
+  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus late whole before after dev sizes up down me
   for s in natc1:site2 site2:natc1; do
     wait_eq 60 "path $pmtu: ${s%%:*}: the legs' packets go without the MPTCP option" true \
       relay_st96 "${s%%:*}" "${s#*:}" '.short'
@@ -1122,11 +1127,12 @@ relay_fit96() {
   for s in natc1 site2; do
     # (A leg may be younger than a second here: the one that filled the pool
     # again. Where its kernel dropped the announcement of an address, that
-    # lane joins a second late.)
-    late=$((SECONDS + 5))
-    while read -r n none ts mtus <<<"$(relay_subflows96 "$s")"; [ "${n:-0}" -lt 8 ] && [ "$SECONDS" -lt "$late" ]; do
-      sleep 0.25
-    done
+    # lane joins a second late. A lane that does not come: the box soon opens
+    # one more leg, without it too, so the number of subflows tells nothing.)
+    late=$((SECONDS + 5)) whole=false
+    until relay_whole96 "$s" && whole=true || [ "$SECONDS" -ge "$late" ]; do sleep 0.25; done
+    check "path $pmtu: $s: each of its legs has a subflow on every lane" test "$whole" = true
+    read -r n none ts mtus <<<"$(relay_subflows96 "$s")"
     info "path $pmtu: $s: its legs' subflows: $n, $none without timestamps (MSS = path MTU - 40), $ts with them (- 52), path MTU $mtus"
     check "path $pmtu: $s: its legs' $n subflows run without TCP timestamps" \
       test "${n:-0}" -ge 8 -a "${none:-0}" = "${n:-0}" -a "${ts:-1}" = 0
