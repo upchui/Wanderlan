@@ -645,6 +645,8 @@ fn the_firewall_window_lists_what_this_box_and_every_site_must_let_in() {
         "│   UDP 51822       VXLAN of the plain tunnels ",
         "│                   for cabin, home, lab ",
         "Not needed: UDP and TCP 51824-51827 (inside the box:",
+        "by the prefix (the lanes are wlgx1 to ",
+        "│ wlgx15): ",
         "│   nftables  iifname \"wlg*\" accept ",
         "│ The other sites (their firewall or router; ✓ checked from here) ",
         // office's other tunnels are plain.
