@@ -110,6 +110,24 @@ pub struct Merged {
     pub rekeyed: Vec<(SiteId, SiteId)>,
 }
 
+impl Merged {
+    /// The client `from` sent a view with the fingerprint `sent` and the
+    /// revision `revision`. True if it gets another one back (its change went
+    /// onto what changed here since, or what is here was kept): then the
+    /// network has a revision above that, else the client would keep what it
+    /// sent (it takes only a higher one from its uplink).
+    pub fn count_past(&mut self, from: SiteId, sent: &str, revision: u64) -> bool {
+        let now = self.rekeyed.iter().find(|(old, _)| *old == from);
+        let from = now.map_or(from, |(_, new)| *new);
+        let other = fingerprint(&view_for(&self.network, from)) != sent;
+        if other {
+            let past = next_revision(revision).min(MAX_REVISION);
+            self.network.revision = self.network.revision.max(past);
+        }
+        other
+    }
+}
+
 /// Merges the view of the client `from` into `full` (the network of its
 /// uplink): its own entry, the entries of the sites below it (new ones too,
 /// removed ones go), their mappings and the network settings. Anything else
@@ -167,22 +185,21 @@ fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result
     } else {
         view.revision.max(next_revision(full.revision))
     };
-    // The client gets back another view than it sent (it lacked a change
-    // made here): with a revision above its own, else it keeps what it sent.
-    if fingerprint(&view_for(&merged, from_now)) != fingerprint(view) {
-        merged.revision = merged.revision.max(next_revision(view.revision));
-    }
     merged.revision = merged.revision.min(MAX_REVISION);
-    if hop {
-        policy::check_relayed(full, &merged, from)?;
-    }
-    if let Some(error) = validate(&merged, None).into_iter().find(|d| d.is_error()) {
-        return Err(error.message);
-    }
-    Ok(Merged {
+    let mut merged = Merged {
         network: merged,
         rekeyed,
-    })
+    };
+    // (It lacked a change made here.)
+    merged.count_past(from, &fingerprint(view), view.revision);
+    if hop {
+        policy::check_relayed(full, &merged.network, from)?;
+    }
+    let mut problems = validate(&merged.network, None).into_iter();
+    if let Some(error) = problems.find(|d| d.is_error()) {
+        return Err(error.message);
+    }
+    Ok(merged)
 }
 
 /// [`merge`] after the new identities: `full` already has them.

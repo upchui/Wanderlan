@@ -161,3 +161,35 @@ async fn a_push_counts_the_revision_of_the_server_on_by_one_at_most() {
     }
     assert!(server.network().revision <= other.network().revision + config::MAX_REVISION_STEP);
 }
+
+/// Nor does a client that sends views one after the other that change nothing
+/// at its server, each other than the one it gets and as far ahead as a push
+/// may be: past the client the server counts on once in a while only.
+#[tokio::test]
+async fn pushes_of_another_view_count_the_revision_on_once_in_a_while() {
+    let ([_s, c, _t], [mut server, client, _other]) = servers("past-it");
+    server.changes(|n| n.vlans = "10-20".parse().unwrap());
+    let me = client.ctl.identity.clone().unwrap();
+    let before = server.network().revision;
+    for round in 0..20u8 {
+        let mut view = client.network();
+        view.revision = server.network().revision + view::CLIENT_AHEAD;
+        let ports = Record::sign(
+            &me,
+            Unit::Ports(c.id),
+            view.revision,
+            &view,
+            &[round; RANDOM_LEN],
+        );
+        let text = with_base(render_network(&view), &client.ctl.sync.ancestry);
+        let text = with_records(text, &client.ctl.signing.records);
+        let text = format!("# wanderlan: {}\n{text}", ports.line());
+        let answer = server.ctl.pushed_to_us(c.id, text).await;
+        assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+        // The first goes past it at once.
+        let now = server.network().revision;
+        assert!(now > before + view::CLIENT_AHEAD, "{now}");
+    }
+    let counted = server.network().revision - before;
+    assert!(counted <= view::CLIENT_AHEAD + 20, "{counted}");
+}

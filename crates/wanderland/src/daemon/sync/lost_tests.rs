@@ -262,6 +262,11 @@ fn mss(mss: u16) -> impl Fn(&mut Network) {
     move |n| n.mss = Some(mss)
 }
 
+/// The VLANs of the network, up to `last` (a part a server signs).
+fn network_vlans(last: u16) -> impl Fn(&mut Network) {
+    move |n| n.vlans = format!("10-{last}").parse().unwrap()
+}
+
 /// The server starts again before it confirmed the change, and changes the
 /// network itself, once and again: the change reaches it all the same.
 #[tokio::test]
@@ -686,6 +691,12 @@ fn looks(client: &mut Daemon) {
     client.ctl.maybe_sync();
 }
 
+/// `client` fetches the newer network its server announced (not only the
+/// name of the network).
+fn fetches_network(client: &Daemon) -> bool {
+    client.ctl.fetching && client.ctl.sync.fetch_announced.is_some()
+}
+
 /// c takes itself offline and online again, and its server takes both,
 /// before it announces anything anew.
 fn there_and_back(server: &mut Daemon, c: &TestBox, client: &mut Daemon, s: SiteId) {
@@ -797,6 +808,46 @@ async fn a_change_not_sent_yet_outlasts_two_of_the_server() {
     let both = server.network();
     assert!(both.site(c.id).unwrap().online);
     assert_eq!(both.vlans, "10,20,30".parse().unwrap());
+}
+
+/// A client counts its revision on for signatures it made while its server
+/// changes the network: both have the same revision then (or the client the
+/// higher one), each with another content. The client sends what it has,
+/// which changes nothing there; the server counts its revision on past that
+/// of the client, which so gets the change at once and not only with the next
+/// one.
+#[tokio::test]
+async fn a_change_made_while_the_client_counts_on_arrives() {
+    // Also where the server has all signatures of the client already.
+    for (counts, signed) in [(1, false), (1, true), (2, true), (3, true)] {
+        let (s, c, network) = boxes("beside");
+        let (mut server, mut client) = settled(&s, &c, &network);
+        if signed {
+            let revision = server.network().revision;
+            let records = client.ctl.signing.records.clone();
+            server.ctl.take_records(c.id, revision, &records, true);
+            server.ctl.signing.bump_wanted = false;
+        }
+        server.changes(network_vlans(20));
+        for _ in 0..counts {
+            client.ctl.count_on_for_records();
+        }
+        let ahead = client.network().revision - server.network().revision;
+        assert_eq!(ahead, counts - 1);
+        hears(&client, s.id, &server.view_of(c.id));
+        looks(&mut client);
+        assert!(!fetches_network(&client), "{}", client.said());
+        let text = client.sends(s.id);
+        let answer = server.ctl.pushed_to_us(c.id, text).await;
+        assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+        let view = server.view_of(c.id);
+        hears(&client, s.id, &view);
+        looks(&mut client);
+        assert!(fetches_network(&client), "{}", client.said());
+        client.takes_over(&s, view).await;
+        assert_eq!(client.network().vlans, server.network().vlans);
+        assert_eq!(client.network().revision, server.network().revision);
+    }
 }
 
 /// A server put back from a backup has the content of its client at a lower

@@ -493,8 +493,11 @@ pub fn rebase_view(
     // reached (a network here keeps the last revision it had): where the
     // client went back to the content of an older view (A, B, A: a change
     // undone), that A is not the older view, the newest both had is B.
-    // (Revision 0: not known, the content alone.)
-    let base = ancestry.from.iter().find_map(|(f, since)| {
+    // (Revision 0: not known, the content alone.) The pushed view itself
+    // first: one that was a view here, where the client changed nothing (it
+    // counted its revision on while this network changed).
+    let itself = (ancestry.since != 0).then(|| (fingerprint(pushed), ancestry.since));
+    let base = itself.iter().chain(&ancestry.from).find_map(|(f, since)| {
         views
             .iter()
             .find(|(vf, revision, _)| vf == f && revision >= since)
@@ -504,12 +507,8 @@ pub fn rebase_view(
         return None;
     }
     let mut m = merge3(base, pushed, &current);
+    // (The caller counts on past the client, see `view::Merged::count_past`.)
     m.network.revision = m.network.revision.max(pushed.revision);
-    // Not what the client has: above its revision, else it keeps its own
-    // (it takes only a higher one from its uplink).
-    if fingerprint(&m.network) != fingerprint(pushed) {
-        m.network.revision = crate::config::next_revision(m.network.revision);
-    }
     Some(m)
 }
 

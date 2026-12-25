@@ -65,6 +65,10 @@ const RESYNC_AFTER: Duration = Duration::from_secs(15);
 /// without sending it before its server counts its revision on (it does not
 /// know it is a client here: made one while it was away).
 const NUDGE_AFTER: Duration = Duration::from_secs(30);
+/// How long a server waits after it counted its revision on by more than one
+/// for a push of a client that changed nothing, before it does so again for
+/// that client (about as often as it could confirm a change of it).
+const COUNT_PAST_PAUSE: Duration = Duration::from_secs(5);
 
 /// Why the last change of a client was refused here, and when.
 #[derive(Debug, Clone)]
@@ -262,6 +266,10 @@ pub(super) struct SyncState {
     /// It counts as announced (not fetched again while they announce the
     /// same).
     pub(super) ahead: BTreeMap<SiteId, (u64, u64)>,
+    /// When this site counted its revision on by more than one for a push
+    /// that changed nothing here, by client (see
+    /// [`Controller::counts_for_client`]).
+    counted_past: BTreeMap<SiteId, Instant>,
 }
 
 impl SyncState {
@@ -361,6 +369,7 @@ impl SyncState {
             push_too_long: None,
             not_waited: BTreeMap::new(),
             ahead: BTreeMap::new(),
+            counted_past: BTreeMap::new(),
         }
     }
 }
@@ -639,10 +648,13 @@ impl Controller {
                         && now.duration_since(since) < RESYNC_AFTER;
                     if !first || self.sync.pushed.as_deref() == Some(ours.fingerprint.as_str()) {
                         // Taken over there a moment ago: what it announces
-                        // is from before (it confirms the change soon).
-                        let taken = self.sync.push_taken.as_ref().is_some_and(|(fp, at)| {
-                            *fp == theirs.fingerprint && now.duration_since(*at) < RESYNC_AFTER
-                        });
+                        // is from before (it confirms the change soon). Not
+                        // where nothing was changed here: then the uplink has
+                        // counted on past what this site sent.
+                        let taken = unsent
+                            && self.sync.push_taken.as_ref().is_some_and(|(fp, at)| {
+                                *fp == theirs.fingerprint && now.duration_since(*at) < RESYNC_AFTER
+                            });
                         if !self.pushing && !taken {
                             upstream.push((*name, theirs));
                         }
@@ -1003,7 +1015,7 @@ impl Controller {
             return;
         }
         debug!(
-            "Peer \"{}\" has revision {revision} with the same content; taken over",
+            "Network revision {revision} with the same content, for \"{}\"",
             self.peer_label(peer)
         );
         self.follow_lineage(&cfg.network, None);
@@ -1554,6 +1566,27 @@ impl Controller {
         false
     }
 
+    /// The revision up to which a push of client `peer` that changes nothing
+    /// here counts the one here on, where `wanted` is what its view asks for:
+    /// by one, and further (to get past what the client has) only once in
+    /// [`COUNT_PAST_PAUSE`]. Else a client that sends such views one after
+    /// the other would move the network out of reach of the sites that do not
+    /// fetch in between (see [`view::CLIENT_AHEAD`]).
+    fn counts_for_client(&mut self, peer: SiteId, wanted: u64) -> u64 {
+        let ours = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
+        let next = config::next_revision(ours);
+        if wanted <= next {
+            return wanted;
+        }
+        let now = Instant::now();
+        let last = self.sync.counted_past.get(&peer);
+        if last.is_some_and(|at| now.duration_since(*at) < COUNT_PAST_PAUSE) {
+            return next;
+        }
+        self.sync.counted_past.insert(peer, now);
+        wanted
+    }
+
     /// The change of this site that a newer network replaces: kept in a
     /// file next to `network.toml`, with a warning.
     fn keep_lost(&mut self, peer: &str, why: &str) {
@@ -1671,6 +1704,8 @@ impl Controller {
         // This site's change (or a part of it) was lost: what it signed may
         // go back.
         let mut lost = false;
+        // The client gets another view back than the one it sent.
+        let mut other_view = false;
         let network = match mode {
             FetchMode::Merge => {
                 let Some(own) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
@@ -1706,7 +1741,8 @@ impl Controller {
                     view::merge(&own, &network, id)
                 };
                 match merged {
-                    Ok(merged) => {
+                    Ok(mut merged) => {
+                        other_view = merged.count_past(id, &fingerprint, announced);
                         for (_, old, new) in wanderlan_core::rename::renames(&own, &merged.network)
                         {
                             self.events.emit(
@@ -1871,7 +1907,15 @@ impl Controller {
                 .is_some_and(|c| config::fingerprint(&c.network) == config::fingerprint(&network))
         {
             self.sync.refused.remove(&id);
-            self.take_records(id, network.revision, &received, false);
+            let revision = self.counts_for_client(id, network.revision);
+            self.take_records(id, revision, &received, false);
+            // It has something else at the revision here or a higher one
+            // (both counted on at the same time): it gets what is here only
+            // with one above that.
+            let ours = self.confirmed.as_ref().map(|c| c.network.revision);
+            if other_view && ours.is_some_and(|ours| ours < revision) {
+                self.adopt_revision(id, revision);
+            }
             return TakeOver::Applied;
         }
         // Every change signed by a site that may make it (stage 2: else
