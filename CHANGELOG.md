@@ -110,7 +110,9 @@ as rare cases and known limitations, are gone but for one:
   puts both changes together and signs the result. Where it may not, it leaves
   that to a server that may; the log names it. A change that the site may not
   make in its new role gives way to the role and is put aside in
-  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this.
+  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this. Servers that
+  went apart with an earlier version come together again once both run 1.5.4, in
+  some cases with the next change of the network.
 - A change made at a server within seconds after one at its client reaches that
   client by itself, mostly within seconds. The client could keep the earlier
   settings until the next change at the server. The server needs 1.5.4 for this.
