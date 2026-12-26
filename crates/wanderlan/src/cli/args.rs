@@ -1191,8 +1191,8 @@ pub enum SiteAction {
     Add {
         /// Its name (a-z, 0-9 and -, at most 12 characters).
         name: String,
-        /// The address the other sites reach it at (IPv4 or IPv6, the
-        /// family of the network).
+        /// The address the other sites reach it at, IPv4 or IPv6 (a server:
+        /// as the other servers).
         address: IpAddr,
         /// The site it is a client of (its only tunnel leads there); "none":
         /// a server. Default: this site.
@@ -1237,12 +1237,32 @@ pub enum SiteAction {
     },
     /// Set the address a site is reached at in the transport network (its
     /// server decides; a server: every server).
+    ///
+    /// The tunnel of a client runs over IPv4 or IPv6 as its address is one
+    /// of IPv4 or IPv6. A site moved to the other one keeps the address it
+    /// had as its second one while a client of it needs that.
     Address {
         /// The site.
         name: String,
         /// Its address in the transport network (e.g. the VPN), IPv4 or
         /// IPv6.
         address: IpAddr,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Set the second address of a site, for its clients over the other
+    /// family: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6
+    /// address; "none": it has one address.
+    ///
+    /// A server gets it by itself when the first box joins over that family.
+    /// The servers reach each other at their first address. Every server of
+    /// the network needs wanderlan 1.5.4 or later.
+    #[command(name = "second-address")]
+    SecondAddress {
+        /// The site.
+        name: String,
+        /// Its address of the other family, or "none".
+        address: String,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -1416,7 +1436,7 @@ pub enum SettingName {
     /// network: `<site> <address>` (e.g. the public address of a router in
     /// front of it that forwards its ports with the same numbers), `<site>
     /// default` its address in the network again. Only for its server or
-    /// another server, in the family of the network; never synced.
+    /// another server, in the family of the tunnel there; never synced.
     TunnelAddress,
     /// The share of retransmitted segments the tunnel to a site may have:
     /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (1 %), `<site> off`

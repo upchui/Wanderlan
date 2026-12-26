@@ -282,6 +282,10 @@ impl Controller {
             if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {
                 return Err(why);
             }
+            // Nor what a site with an older version could not read.
+            if let Some(why) = self.second_unread(&confirmed.network, &cfg.network) {
+                return Err(why);
+            }
         }
         // The first configuration takes ports no other network of the box
         // has (a later change of them is checked below).
@@ -963,7 +967,8 @@ impl Controller {
             // private one.
             let older = cfg
                 .self_site()
-                .map(|s| s.address)
+                .zip(cfg.network.site(joined))
+                .map(|(own, joined)| own.address_toward(joined))
                 .filter(|own| wanderlan_core::join::is_private(*own))
                 .map_or_else(String::new, |own| {
                     format!(

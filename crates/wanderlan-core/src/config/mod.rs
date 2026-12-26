@@ -148,7 +148,21 @@ impl Config {
     /// network. One set for a client of this site or of another family is
     /// not used ([`Local::reach_set`]; the validation warns).
     pub fn reach(&self, peer: &Site) -> std::net::IpAddr {
-        self.local.reach_set(peer).unwrap_or(peer.address)
+        let home = self.home_of(peer);
+        self.local.reach_set(peer, home).unwrap_or(home)
+    }
+
+    /// The address of `peer` in the network for this box: the one its tunnel
+    /// with this site ends at ([`Site::address_toward`]).
+    pub fn home_of(&self, peer: &Site) -> std::net::IpAddr {
+        self.self_site()
+            .map_or(peer.address, |me| peer.address_toward(me))
+    }
+
+    /// The address of this site for `peer`: the one its tunnel with it ends
+    /// at here.
+    pub fn own_toward(&self, peer: &Site) -> Option<std::net::IpAddr> {
+        Some(self.self_site()?.address_toward(peer))
     }
 }
 

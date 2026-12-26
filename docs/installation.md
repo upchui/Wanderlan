@@ -253,6 +253,17 @@ with one, such as `010.1.0.0/16`, where you wrote it into a file by hand (the
 configuration with it any more. Put nftables rules of your own into a table of
 your own: in those of wanderlan they are removed.
 
+**Before upgrading to 1.5.4**, nothing has to be done: a network keeps its
+addresses and tunnels. For a [second address](concepts.md#ipv4-or-ipv6),
+update every server first, and every client that has clients of its own below
+it with one.
+
+**Back to 1.5.3 or older**. Before downgrading, take the second addresses
+away: move the clients that use one to the other family first (`wanderlan site
+address <client> <address> --confirm`), then `wanderlan site second-address
+<site> none --confirm` for each site that has one. Older versions reject the
+key. A backup with one restores only on 1.5.4 or later.
+
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and
 `split_size` for each tunnel that has one: `wanderlan settings split-size <site>

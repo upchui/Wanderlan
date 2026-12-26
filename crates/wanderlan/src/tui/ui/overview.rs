@@ -183,7 +183,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
                 Span::styled(format!(" {site}"), theme::bold()),
                 Span::styled(format!("  {role}"), theme::title()),
                 Span::styled("  address ", theme::dim()),
-                Span::raw(value(&status.address)),
+                Span::raw(both(&value(&status.address), status.second_address.as_ref())),
                 Span::styled("  trunk ", theme::dim()),
                 Span::raw(if status.trunk_ports.len() > 1 {
                     status.trunk_ports.join(", ")
@@ -743,6 +743,14 @@ fn draw_peers(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     );
 }
 
+/// A site's address, with the one of the other family behind it.
+fn both(address: &str, second: Option<&String>) -> String {
+    match second {
+        Some(second) => format!("{address}, {second}"),
+        None => address.to_string(),
+    }
+}
+
 /// How traffic reaches a site from here.
 fn link(status: &Status, site: &SiteSummary) -> (String, Style) {
     if site.is_self {
@@ -779,7 +787,7 @@ fn draw_sites(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
             (
                 vec![
                     topology::tree_name(&site.name, depth),
-                    site.address.clone(),
+                    both(&site.address, site.second_address.as_ref()),
                     site.vlans.clone(),
                     format::role(
                         site.uplink.as_deref(),

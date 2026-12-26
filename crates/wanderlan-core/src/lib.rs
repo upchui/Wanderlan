@@ -106,6 +106,9 @@ pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
 }
 
 #[cfg(test)]
+mod second_address_tests;
+
+#[cfg(test)]
 mod version_tests {
     use super::{at_least, format_version, release};
 

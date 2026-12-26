@@ -21,8 +21,40 @@ All notable changes to wanderlan are documented in this file.
   before 6.6. Both stay in the APT repository for good. To stay on such a
   kernel: `sudo apt install wanderlan=1.5.3`, then `sudo apt-mark hold
   wanderlan`, so that updates leave it alone (see [Older
-  kernels](docs/installation.md#older-kernels)). Sites with 1.5.3 and 1.5.4
-  work together, so the boxes of a network need not change at the same time.
+  kernels](docs/installation.md#older-kernels)).
+- **A network stays as it is.** Nothing changes for a network without a second
+  address. Boxes with 1.5.3 and 1.5.4 work together in it, so they need not
+  change at the same time.
+- **A second address needs 1.5.4 on every server** of the network, and on a
+  client that has clients of its own below it with one. While a neighbour with
+  an older version could not read it, wanderlan refuses it: the command, the
+  terminal UI and a join over the other family say which site to update. The
+  same holds for making such a box a server where a site has one already. A
+  server that is off at that time cannot be checked; it takes no more changes
+  of the network until it is updated. A client with 1.5.3 can join over the
+  second address: it sees its server at the address it joined at.
+- **While an invitation is open, a site also listens on TCP port 51821 at its
+  addresses of the other family**, where only a join is served. A firewall that
+  is open for IPv4 only stays in charge.
+- **Before you go back to 1.5.3**, take the second addresses
+  away: that version refuses files and backups with them
+  (see [Versions and updates](docs/installation.md#versions-and-updates)).
+
+### IPv4 and IPv6
+
+- **The address a box joins at decides over what its tunnel runs.**
+  `wanderlan join 10.8.0.1 <code>` makes a tunnel over IPv4, `wanderlan join
+  2001:db8::1 <code>` one over IPv6, both to the same server. It stays that
+  way: nothing chooses or changes the family on its own, and no tunnel uses
+  both. Until now a whole network ran over one of the two.
+- A server can have a second address, of the other family, for its clients
+  there. The first box that joins over that family sets it; by hand: `wanderlan
+  site second-address <site> <address>|none`, "Second address" in the form of a
+  site, or `second_address` in `network.toml`. The tunnels between servers keep
+  running over their first addresses.
+- A client moves to the other family with `wanderlan site address <client>
+  <address>` on its server, or with an invitation that names it, once its box
+  was reset and joins at the other address. It keeps its VLANs and mappings.
 
 ### Joining
 

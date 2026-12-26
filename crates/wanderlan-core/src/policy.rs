@@ -512,6 +512,13 @@ fn denied(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Option<D
     if (now.address, now.uplink) != (site.address, site.uplink) && !may_manage(old, site, editor) {
         return Some(Denied::Move);
     }
+    // Its second address, for its own clients: itself too.
+    if now.second_address != site.second_address
+        && editor != site.id
+        && !may_manage(old, site, editor)
+    {
+        return Some(Denied::Move);
+    }
     let (before, mut after) = (rules(old, site), rules(new, now));
     // Made a server by its server: the option `changes`, the encryption,
     // the breakout and the port forwards of a client go with that.
@@ -713,7 +720,7 @@ pub fn same_settings(old: &Network, new: &Network) -> bool {
 ///   on its way up (the change travels through them); the other settings of
 ///   `[network]` nobody.
 /// * A site's address and server, and its removal: its server; a server
-///   every server.
+///   every server. Its second address: itself too.
 /// * A site that is added, with all its parts: a server, or a site it hangs
 ///   off (indirectly).
 /// * Its name: itself and its server. Its ports: itself. Its own VLANs:
@@ -747,6 +754,10 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
             None => adds(old, new, id, signer),
         },
         Unit::Ports(id) => signer == id || (old.site(id).is_none() && adds(old, new, id, signer)),
+        Unit::SecondAddress(id) => match old.site(id) {
+            Some(site) => signer == id || may_manage(old, site, signer),
+            None => adds(old, new, id, signer),
+        },
         Unit::Tunnel(id) => match (old.site(id), new.site(id)) {
             (Some(site), Some(now)) => {
                 may_change(old, site, signer) || promoted(old, new, site, now, signer)

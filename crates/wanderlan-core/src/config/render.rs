@@ -138,6 +138,11 @@ fn render_form(network: &Network, annotated: bool) -> String {
         if let Some(site) = site {
             let _ = writeln!(out, "name = {}", quote(&site.name));
             let _ = writeln!(out, "address = {}", quote(&site.address.to_string()));
+            // (Only where there is one: the file of a network over one
+            // family stays as it was, and versions before 1.5.4 read it.)
+            if let Some(second) = site.second_address {
+                let _ = writeln!(out, "second_address = {}", quote(&second.to_string()));
+            }
             if let Some(up) = site.uplink {
                 let _ = writeln!(
                     out,

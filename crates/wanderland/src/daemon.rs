@@ -15,6 +15,7 @@ mod lanes;
 mod pmtu;
 mod publish;
 mod report;
+mod second;
 mod signing;
 mod status;
 mod sync;
@@ -211,6 +212,8 @@ pub enum Input {
     JoinRequest {
         /// Source address of the connection: the new site's address.
         from: IpAddr,
+        /// The address of this box it came in at.
+        at: IpAddr,
         /// The request.
         request: JoinRequest,
         /// Where to send the answer.
@@ -2937,7 +2940,7 @@ impl Controller {
                 && peers.contains_key(&peer.id)
             {
                 let encap = wanderlan_core::mtu::Encap {
-                    family: wanderlan_core::mtu::Family::of(peer.address),
+                    family: wanderlan_core::mtu::Family::of(cfg.home_of(peer)),
                     wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
                 };
                 self.runtime.pmtu.insert(peer.id, encap.pmtu_for_mss(mss));
@@ -3700,7 +3703,7 @@ impl Controller {
         })
     }
 
-    /// This site's address where it is one of IPv6: the connections of this
+    /// This site's IPv6 address, if it has one: the connections of this
     /// daemon to its peers leave from there (see [`crate::net::connect`]),
     /// or from the one a client takes instead of it (see
     /// [`Self::follow_own_address`]). Over IPv4 they leave as the kernel
@@ -3710,8 +3713,7 @@ impl Controller {
             self.config
                 .as_ref()
                 .and_then(|cfg| cfg.self_site())
-                .map(|s| s.address)
-                .filter(IpAddr::is_ipv6)
+                .and_then(|s| s.address_of(true))
         })
     }
 
@@ -3745,7 +3747,8 @@ impl Controller {
                 };
                 (source, Some(problem))
             }
-            _ => (None, None),
+            Some(site) => (None, second::missing(site, crate::net::has_address)),
+            None => (None, None),
         };
         if problem != self.address_problem {
             match &problem {
@@ -3914,6 +3917,7 @@ impl Controller {
             }
             Input::JoinRequest {
                 from,
+                at,
                 request,
                 reply,
             } => {
@@ -3922,7 +3926,7 @@ impl Controller {
                 if reply.is_closed() {
                     return;
                 }
-                let answer = self.admit(from, request).await;
+                let answer = self.admit(from, at, request).await;
                 let _ = reply.send(answer);
             }
             Input::JoinCode {
@@ -4802,6 +4806,7 @@ impl Controller {
             }
             Err(e) => self.error_once(format!("{e:#}")),
         }
+        self.follow_door();
         self.learn_endpoints().await;
         self.watch_wireguard(false).await;
         self.refresh_carrying().await;
@@ -4959,6 +4964,8 @@ impl Controller {
                     .invites
                     .create(now_secs(), rules, valid)
                     .map_err(api_err)?;
+                // (Before the user reads where to join.)
+                self.follow_door();
                 let invitation = self.invitation(&invite);
                 // The whole code lets a box join: not in the logs.
                 let until = if valid == 0 {
@@ -6862,12 +6869,13 @@ impl Controller {
         // As in desired::derive_in, only IPv6 binds a source. The IPv4
         // address in the network may belong to a router in front of us,
         // in which case a lookup from that address finds no interface.
-        let local = self.own_address();
+        let own = self.own_address();
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             // (Where this box sends to it: its address, or the one set here.)
             let address = cfg.reach(tunnel.peer);
+            let local = own.filter(|_| address.is_ipv6());
             let index = match routes.get(&address) {
                 Some(index) => *index,
                 None => {

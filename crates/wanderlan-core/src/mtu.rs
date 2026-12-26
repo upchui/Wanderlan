@@ -54,7 +54,7 @@ pub const WIREGUARD_PADDING_MULTIPLE: u16 = 16;
 pub const WIREGUARD_MTU: u16 = 1500 + Family::V4.encap();
 
 /// The family of the outer packets of a tunnel: that of the addresses of
-/// its two sites (one family per network). It sets the sizes of the outer
+/// its two ends (see `config::Site::address_toward`). It sets the sizes of the outer
 /// headers and of the probes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Family {

@@ -3,6 +3,7 @@
 //! the VLANs of the network, VLAN mappings, the VLANs of a tunnel and its
 //! encryption.
 
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -444,15 +445,43 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
             address,
             change,
         } => {
-            edit_site(socket, &name, change, |entry, _| {
-                if entry.address == address {
-                    return Ok(Edit::Nothing(format!(
-                        "{} is at {address} already.",
-                        entry.name
-                    )));
+            edit_network(socket, change, |network, known| {
+                let id = known.find(&name)?;
+                let label = network.label(id);
+                if network.site(id).is_some_and(|s| s.address == address) {
+                    return Ok(Edit::Nothing(format!("{label} is at {address} already.")));
                 }
-                entry.address = address;
-                Ok(Edit::Done(format!("{} is at {address}", entry.name)))
+                network.set_address(id, address);
+                let second = network.site(id).and_then(|s| s.second_address);
+                let second = second.map_or_else(String::new, |at| {
+                    format!(" (its clients over {} at {at})", config::family_name(at))
+                });
+                Ok(Edit::Done(format!("{label} is at {address}{second}")))
+            })
+            .await
+        }
+        SiteAction::SecondAddress {
+            name,
+            address,
+            change,
+        } => {
+            let address = match address.trim() {
+                "none" => None,
+                text => Some(text.parse::<IpAddr>().map_err(|_| {
+                    anyhow!("\"{text}\" is no IP address (e.g. 10.8.0.1 or fd00:8::1), nor \"none\"")
+                })?),
+            };
+            edit_site(socket, &name, change, |entry, _| {
+                let name = &entry.name;
+                let text = match address {
+                    Some(at) => format!("{name} has the second address {at}"),
+                    None => format!("{name} has one address"),
+                };
+                if entry.second_address == address {
+                    return Ok(Edit::Nothing(format!("{text} already.")));
+                }
+                entry.second_address = address;
+                Ok(Edit::Done(text))
             })
             .await
         }

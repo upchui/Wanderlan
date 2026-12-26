@@ -448,7 +448,8 @@ fn both_ends_of_a_tunnel_need_one_family() {
         .replace("# uplink = \"heim\"", "uplink = \"heim\"");
     let errs = errors(&mixed, LOCAL);
     assert!(
-        errs.iter().all(|e| e.message.contains("same family")),
+        errs.iter().all(|e| e.message.contains("same family")
+            || e.message.contains("has the family of its address")),
         "{errs:#?}"
     );
     let heim = line_of(&mixed, "", "2001:db8::1");
@@ -1511,7 +1512,7 @@ fn a_tunnel_can_be_reached_at_another_address() {
         .map(|w| w.message.as_str())
         .collect();
     for says in [
-        "this box would reach \"heim\" over IPv6 (2001:db8::7), but the network runs over IPv4; this address is not used",
+        "this box would reach \"heim\" over IPv6 (2001:db8::7), but the tunnel runs over IPv4; this address is not used",
         "there is no tunnel to \"nowhere\" (not a peer of this site); this address is not used",
         "\"haus3\" has this address in the network anyway; the line changes nothing",
     ] {

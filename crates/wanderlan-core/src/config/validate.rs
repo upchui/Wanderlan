@@ -1,6 +1,7 @@
 //! Semantic validation of a parsed configuration.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -246,7 +247,7 @@ impl Validator {
         }
         let mut names: BTreeMap<&str, usize> = BTreeMap::new();
         // Every site seen at an address: each new one is compared with all.
-        let mut addresses: BTreeMap<std::net::IpAddr, Vec<&Site>> = BTreeMap::new();
+        let mut addresses: BTreeMap<IpAddr, Vec<&Site>> = BTreeMap::new();
         let mut ids: BTreeMap<SiteId, &str> = BTreeMap::new();
         let mut ifnames: BTreeMap<String, &str> = BTreeMap::new();
         for (i, site) in network.sites.iter().enumerate() {
@@ -303,6 +304,10 @@ impl Validator {
                         other.name
                     ),
                 );
+            }
+            if let Some(second) = site.second_address {
+                self.second_address(i, site, second, addresses.entry(second).or_default());
+                addresses.entry(second).or_default().push(site);
             }
             let id = site.id;
             if let Some(other) = ids.insert(id, name) {
@@ -647,10 +652,42 @@ impl Validator {
         }
     }
 
-    /// Both ends of every tunnel have addresses of the same family: a
-    /// network runs over IPv4 or over IPv6 (one family per network, see
-    /// the project decisions). Each pair is reported once, at the site
-    /// that comes later (a client: at the client).
+    /// The second address of the site `site` (number `i`): one of the other
+    /// family that no other site has (`there`: those at it), but clients
+    /// behind the same NAT.
+    fn second_address(&mut self, i: usize, site: &Site, second: IpAddr, there: &[&Site]) {
+        let name = &site.name;
+        let path = || FieldPath::site_field(i, "second_address");
+        if let Some(why) = address_error(second) {
+            self.error(path(), format!("site \"{name}\": {second} {why}"));
+        }
+        if second.is_ipv6() == site.address.is_ipv6() {
+            self.error(
+                path(),
+                format!(
+                    "site \"{name}\": second_address {second} is an {0} address like address ({1}): a site has one address of each family at most, the second one is for its clients of the other",
+                    family_name(second),
+                    site.address
+                ),
+            );
+        }
+        if let Some(other) = there.iter().find(|other| !shares_address(site, other)) {
+            self.error(
+                path(),
+                format!(
+                    "site \"{name}\": address {second} is already used by site \"{}\"",
+                    other.name
+                ),
+            );
+        }
+    }
+
+    /// Both ends of every tunnel have addresses of the same family. The
+    /// servers reach each other at `address`, so they all have one of the
+    /// same family; the tunnel of a client has the family of the client's
+    /// address, and its server an address of that family, its second one if
+    /// need be. Each pair is reported once, at the site that comes later (a
+    /// client: at the client).
     fn families(&mut self, network: &Network) {
         let mut position: HashMap<SiteId, usize> = HashMap::new();
         for (i, site) in network.sites.iter().enumerate() {
@@ -661,7 +698,8 @@ impl Validator {
                 continue;
             };
             let (first, second) = (&network.sites[i.min(j)], &network.sites[i.max(j)]);
-            if first.address.is_ipv6() == second.address.is_ipv6() {
+            let (one, other) = (first.address_toward(second), second.address_toward(first));
+            if one.is_ipv6() == other.is_ipv6() {
                 continue;
             }
             let (late, early, at) = if first.uplink == Some(second.id) {
@@ -669,10 +707,21 @@ impl Validator {
             } else {
                 (second, first, i.max(j))
             };
+            if late.uplink == Some(early.id) {
+                let family = family_name(late.address);
+                self.error(
+                    FieldPath::site_field(at, "address"),
+                    format!(
+                        "site \"{0}\" has an {family} address ({1}) and its server \"{2}\" none ({3}): the tunnel of a client has the family of its address; give \"{2}\" an {family} address as its second one",
+                        late.name, late.address, early.name, early.address
+                    ),
+                );
+                continue;
+            }
             self.error(
                 FieldPath::site_field(at, "address"),
                 format!(
-                    "site \"{}\" has an {} address ({}) and a tunnel to site \"{}\" with an {} address ({}): both ends of a tunnel need the same family, a network runs over IPv4 or over IPv6",
+                    "site \"{}\" has an {} address ({}) and a tunnel to site \"{}\" with an {} address ({}): both ends of a tunnel need the same family, and the servers of a network reach each other over one",
                     late.name,
                     family_name(late.address),
                     late.address,
@@ -1380,6 +1429,8 @@ impl Validator {
         // network: unused (and only warned about) where it cannot apply;
         // [`super::Config::reach`] then takes the address in the network.
         let tunnels = me.map_or_else(Vec::new, |me| crate::topology::tunnels_for(network, me));
+        let own = me.and_then(|id| network.site(id));
+        let home = |peer: &Site| own.map_or(peer.address, |own| peer.address_toward(own));
         for (id, address) in &local.tunnel_addresses {
             if address_error(*address).is_some() {
                 continue;
@@ -1392,12 +1443,12 @@ impl Validator {
                 Some(t) if t.kind == crate::topology::TunnelKind::Client => format!(
                     "\"{label}\" is a client of this site, which answers it where its packets come from; this address is not used"
                 ),
-                Some(t) if address.is_ipv6() != t.peer.address.is_ipv6() => format!(
-                    "this box would reach \"{label}\" over {} ({address}), but the network runs over {}; this address is not used",
+                Some(t) if address.is_ipv6() != home(t.peer).is_ipv6() => format!(
+                    "this box would reach \"{label}\" over {} ({address}), but the tunnel runs over {}; this address is not used",
                     family_name(*address),
-                    family_name(t.peer.address)
+                    family_name(home(t.peer))
                 ),
-                Some(t) if *address == t.peer.address => format!(
+                Some(t) if *address == home(t.peer) => format!(
                     "\"{label}\" has this address in the network anyway; the line changes nothing"
                 ),
                 Some(_) => continue,

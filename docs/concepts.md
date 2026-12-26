@@ -179,7 +179,7 @@ the tunnel. `wanderlan settings tunnel-address <site> <address>|default`
 and "Address from here" in the form of the site change it, also later (a
 new public address of the router), and also between servers: where both
 sit behind routers, each sets the other's public address. A box in the
-server's own LAN joins at the address the invitation shows; one that
+server's own LAN joins at the internal address of the invitation; one that
 joined at the router's address goes through the router until `wanderlan
 settings tunnel-address <server> default`. Where the server does not
 answer 10 s after a join, the joining box says which ports must lead to
@@ -187,28 +187,63 @@ it (`wanderlan join`, the setup and `wanderlan status`).
 
 ## IPv4 or IPv6
 
-A site's address in the transport network is an IPv4 or an IPv6 address.
-Both ends of every tunnel have the same family, so a network runs over IPv4
-or over IPv6 (see [Project decisions](design-decisions.md#one-family-per-network)):
-the servers have addresses of one family, and the clients join over it. The
-VLANs themselves carry both, whatever the network runs over. Over IPv6 a
-site sends its probes and tunnel packets from its address (no NAT), not from
-a temporary address of the privacy extensions, and a box that joins gives
-its public address. A server needs that address on the box: the other sites
-send there. A client whose address is gone (its provider gave it a new
-prefix; its address in the network is its server's to change) sends from
-the address the box has now towards its server, and its server finds it
-there as it finds a client behind NAT; `wanderlan status` warns about it
-until the address is back or its server changed it
-(`wanderlan site address <client> <address>` there). A box joins a network over IPv6
-with the address of the inviting site in brackets where a port follows:
-`wanderlan join [2001:db8::1]:51821 <code>` (without a port also
-`wanderlan join 2001:db8::1 <code>`).
+The address of a site in the transport network is an IPv4 or an IPv6
+address. A site can have a second address of the other family. Both ends of
+a tunnel always have the same family:
 
-A network over IPv4 moves to IPv6 with one change of every address at
-once (in the terminal UI, which applies its draft as one change, or in
-`network.toml`; one address alone would leave tunnels between the
-families).
+* **Between servers** a tunnel runs between their first addresses
+  (`address`), so all servers have a first address of the same family.
+* **Between a client and its server** it runs over the family the client
+  joined with. `wanderlan join 10.8.0.1 <code>` makes a tunnel over IPv4,
+  `wanderlan join 2001:db8::1 <code>` one over IPv6. It stays that way:
+  wanderlan never chooses or changes the family on its own, and no tunnel
+  uses both (see [Project
+  decisions](design-decisions.md#one-family-per-tunnel)).
+
+So one server can have some clients over IPv4 and others over IPv6. The
+VLANs themselves carry both, whatever the tunnels run over.
+
+A server with one address gets its second one from the first box that joins
+over the other family. While an invitation is open, it also takes joins at
+its addresses of that family (nothing else is served there), and the address
+the box joined at becomes its second one. It has to be a stable address: a
+join at a temporary address of the privacy extensions is refused. By hand:
+`wanderlan site second-address <site> <address>`, or `none` to take it away.
+From then on the site serves that family at this address alone. So where a
+box has an internal and a public IPv6 address and boxes elsewhere are to join
+over IPv6 too, set the public one by hand first: its LAN reaches it there as
+well.
+The second address is only for the clients of that family. Every server of
+the network needs wanderlan 1.5.4 or later for it. While one runs an older
+version, an invitation names no address of the other family, a join there is
+refused and says so, and a box with an older version becomes no server where a
+site has a second address.
+
+To move a client to the other family, give it its address of that family on
+its server, which needs one of that family too: `wanderlan site address
+<client> <address>`. Or make an invitation that names it there (`wanderlan
+invite --name <site>`), reset its box (`wanderlan reset`) and join again at
+the other address. Both ways the site keeps its VLANs and mappings. A box that
+was reset is a new one for the clients of its own: these join again too.
+
+Over IPv6 a site sends its probes and tunnel packets from its own address
+(there is no NAT), not from a temporary one, and a box that joins gives its
+stable address. A server needs its addresses on the box: the other sites send
+there. `wanderlan status` warns when one is gone. A client whose address is
+gone (its provider gave it a new prefix; its address in the network is its
+server's to change) sends from the address the box has now towards its
+server, and its server finds it there as it finds a client behind NAT.
+`wanderlan status` warns about it until the address is back or its server
+changed it (`wanderlan site address <client> <address>` there).
+
+Where a port follows, an address of IPv6 stands in brackets: `wanderlan join
+[2001:db8::1]:41821 <code>`.
+
+The servers of a network move from IPv4 to IPv6 with one change of all their
+addresses at once (in the terminal UI, which applies its draft as one change,
+or in `network.toml`; one address alone would leave tunnels between the
+families). Each keeps its IPv4 address as its second one for as long as it
+has clients there.
 
 ## VLANs like a switch trunk
 

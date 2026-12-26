@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
 use unicode_width::UnicodeWidthStr as _;
 use wanderlan_core::api::{PeerStatus, Traffic};
-use wanderlan_core::config::{LocalVid, Network, Site, wireguard_port_for};
+use wanderlan_core::config::{LocalVid, Network, Site, settings, wireguard_port_for};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
 
@@ -1399,7 +1399,7 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
         ]),
         Line::from(vec![
             label("Address"),
-            Span::raw(site.address.to_string()),
+            Span::raw(site.addresses_text()),
             if site.online {
                 dim("   online")
             } else if app.may_change_quietly(site.id) {
@@ -1532,7 +1532,10 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
     let reached = app
         .draft
         .as_ref()
-        .and_then(|d| d.local.reach_set(site))
+        .and_then(|d| {
+            let home = settings::home_of(&d.network, d.local.self_id?, site);
+            d.local.reach_set(site, home)
+        })
         .filter(|_| from_here.is_some());
     if from_here.is_some() || trunk.is_some() {
         lines.push(Line::raw(""));

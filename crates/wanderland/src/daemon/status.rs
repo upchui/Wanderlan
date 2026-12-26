@@ -272,6 +272,7 @@ impl Controller {
                 state: SiteState::Unconfigured,
                 site: None,
                 address: None,
+                second_address: None,
                 online: false,
                 trunk: None,
                 bridge: self
@@ -524,8 +525,8 @@ impl Controller {
                     relay,
                     name: cfg.network.label(id),
                     address: cfg.reach(t.peer).to_string(),
-                    network_address: (cfg.reach(t.peer) != t.peer.address)
-                        .then(|| t.peer.address.to_string()),
+                    network_address: (cfg.reach(t.peer) != cfg.home_of(t.peer))
+                        .then(|| cfg.home_of(t.peer).to_string()),
                     port,
                     port_state,
                     vlans,
@@ -620,6 +621,7 @@ impl Controller {
             .map(|s| SiteSummary {
                 name: cfg.network.label(s.id),
                 address: s.address.to_string(),
+                second_address: s.second_address.map(|a| a.to_string()),
                 vlans: {
                     // Own VLANs (towards its own clients only) with a "+".
                     let own = cfg.network.own_vlans(s);
@@ -729,6 +731,7 @@ impl Controller {
             },
             site: Some(cfg.self_name().to_string()),
             address: me.map(|s| s.address.to_string()),
+            second_address: me.and_then(|s| Some(s.second_address?.to_string())),
             online: me.is_none_or(|s| s.online),
             trunk: Some(cfg.trunk().to_string()),
             bridge: cfg.local.bridge().to_string(),
@@ -1149,7 +1152,7 @@ impl Controller {
             let name = cfg.network.label(id);
             // (With the address it is reached at where that is set here.)
             let reach = cfg.reach(t.peer);
-            let at = (reach != t.peer.address).then(|| reach.to_string());
+            let at = (reach != cfg.home_of(t.peer)).then(|| reach.to_string());
             let problem = wg.problem(reachable, port_state, &name, at.as_deref());
             seen.push(crate::wg_watch::Seen {
                 peer: id,

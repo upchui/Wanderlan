@@ -136,7 +136,7 @@ pub fn revert_to(at: &Network, now: &Network) -> RevertedTo {
 
 /// True if the site `id` is the same in `a` and `b`, all its units.
 fn same_site(a: &Network, b: &Network, id: SiteId) -> bool {
-    Unit::of_site(id)
+    Unit::all_of_site(id)
         .iter()
         .all(|u| content(a, u) == content(b, u))
 }
@@ -204,7 +204,7 @@ impl Merger {
                             .push(format!("site \"{}\" (changed here, removed there)", o.name));
                     }
                 }
-                (true, true) => units.extend(Unit::of_site(o.id)),
+                (true, true) => units.extend(Unit::all_of_site(o.id)),
             }
         }
         let limits: BTreeSet<[SiteId; 2]> = base

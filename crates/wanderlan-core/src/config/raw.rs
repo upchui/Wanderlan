@@ -94,6 +94,8 @@ enum RawVlanItem {
 struct RawSite {
     name: Option<Spanned<String>>,
     address: Option<Spanned<String>>,
+    /// Its address of the other family.
+    second_address: Option<Spanned<String>>,
     id: Option<Spanned<String>>,
     vlans: Option<Spanned<RawVlans>>,
     own_vlans: Option<Spanned<RawVlans>>,
@@ -237,6 +239,8 @@ struct RawSite2 {
     /// Format 3: the name of the site (the key is its identity).
     name: Option<Spanned<String>>,
     address: Option<Spanned<String>>,
+    /// Its address of the other family.
+    second_address: Option<Spanned<String>>,
     id: Option<Spanned<String>>,
     server: Option<Spanned<String>>,
     changes: Option<Spanned<String>>,
@@ -1025,6 +1029,7 @@ fn parse_network_2(
         let site = RawSite {
             name,
             address: raw_site.address,
+            second_address: raw_site.second_address,
             id,
             vlans: raw_site.vlans,
             own_vlans: raw_site.own_vlans,
@@ -1374,6 +1379,8 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
     let name = lw.take(&name_path, s.name);
     let addr_path = FieldPath::site_field(i, "address");
     let address = lw.take(&addr_path, s.address);
+    let second_path = FieldPath::site_field(i, "second_address");
+    let second = lw.take(&second_path, s.second_address);
     let id_path = FieldPath::site_field(i, "id");
     let id_text = lw.take(&id_path, s.id);
     let vlans_path = FieldPath::site_field(i, "vlans");
@@ -1507,6 +1514,17 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             None
         }
     });
+    let second_address = match second.map(|t| (t.trim().parse::<IpAddr>(), t)) {
+        None => None,
+        Some((Ok(a), _)) => Some(a),
+        Some((Err(_), text)) => {
+            lw.error(
+                second_path,
+                format!("{label}: second_address \"{text}\" is not an IP address"),
+            );
+            None
+        }
+    };
     let name = name?;
     let refs = SiteRefs {
         uplink: uplink.map(|text| Ref {
@@ -1528,6 +1546,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             id: id?.unwrap_or_else(|| SiteId::provisional(&name)),
             name,
             address: address?,
+            second_address,
             vlans,
             own_vlans,
             online,

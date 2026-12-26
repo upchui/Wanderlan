@@ -1236,8 +1236,8 @@ impl Controller {
             return sync_net::PushAnswer::Busy;
         }
         // A change rolled back or refused here is not taken over again.
-        if let Some(network) = pushed
-            && rejects(&self.sync.rejected.active(now), &Version::of(&network))
+        if let Some(network) = &pushed
+            && rejects(&self.sync.rejected.active(now), &Version::of(network))
         {
             let reason = self.sync.refused.get(&peer).map_or_else(
                 || "it was rolled back or refused here".to_string(),
@@ -1246,6 +1246,17 @@ impl Controller {
             return sync_net::PushAnswer::Refused(reason);
         }
         let label = self.peer_label(peer);
+        // A second address that a server of this network could not read: the
+        // client learns it at once, and makes no network of it.
+        if let (Some(ours), Some(theirs)) = (&self.confirmed, &pushed)
+            && let Some(why) = self.second_unread_from(&ours.network, theirs)
+        {
+            let fingerprint = Some(Version::of(theirs).fingerprint);
+            return match self.refuse_client(peer, fingerprint, why) {
+                TakeOver::Refused(reason) => sync_net::PushAnswer::Refused(reason),
+                _ => sync_net::PushAnswer::Busy,
+            };
+        }
         self.events.emit(
             Level::Info,
             Some(&label),
@@ -2179,7 +2190,12 @@ fn trusted(
     let proved = server.fingerprint();
     match entry {
         Some(id) if id == server => Ok(()),
-        None if theirs.site(server).is_some_and(|s| s.address == at) => Ok(()),
+        None if theirs
+            .site(server)
+            .is_some_and(|s| s.addresses().any(|a| a == at)) =>
+        {
+            Ok(())
+        }
         Some(id) if id.is_provisional() => anyhow::bail!(
             "the box there answers as identity {proved}, but its network gives that site no identity of its own; not used"
         ),

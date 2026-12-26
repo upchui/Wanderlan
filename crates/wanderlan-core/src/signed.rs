@@ -113,6 +113,8 @@ pub enum Unit {
     Tunnel(SiteId),
     /// Its own VLANs.
     OwnVlans(SiteId),
+    /// Its second address, where it has one.
+    SecondAddress(SiteId),
     /// The VLANs of the tunnel between the two (the smaller identity first).
     Limit([SiteId; 2]),
     /// The tunnel between the two servers runs through WireGuard (the
@@ -123,7 +125,7 @@ pub enum Unit {
 }
 
 impl Unit {
-    /// The units of one site.
+    /// The units every site has.
     pub const fn of_site(id: SiteId) -> [Self; 5] {
         [
             Self::Site(id),
@@ -134,6 +136,21 @@ impl Unit {
         ]
     }
 
+    /// The units a site can have: also that of its second address.
+    pub const fn all_of_site(id: SiteId) -> [Self; 6] {
+        let [site, name, ports, tunnel, own] = Self::of_site(id);
+        [site, name, ports, tunnel, own, Self::SecondAddress(id)]
+    }
+
+    /// True for a unit that is there only where it is set: its removal has a
+    /// signature too (a tombstone).
+    pub const fn comes_and_goes(&self) -> bool {
+        matches!(
+            self,
+            Self::Site(_) | Self::SecondAddress(_) | Self::Limit(_) | Self::Encrypted(_)
+        )
+    }
+
     /// The site the unit belongs to (none for the network, a tunnel and an
     /// identity change).
     pub const fn site(&self) -> Option<SiteId> {
@@ -142,7 +159,8 @@ impl Unit {
             | Self::Name(id)
             | Self::Ports(id)
             | Self::Tunnel(id)
-            | Self::OwnVlans(id) => Some(id),
+            | Self::OwnVlans(id)
+            | Self::SecondAddress(id) => Some(id),
             Self::Network | Self::Limit(_) | Self::Encrypted(_) | Self::Identity(..) => None,
         }
     }
@@ -168,6 +186,7 @@ impl Unit {
             Self::Ports(id) => Self::Ports(f(id)),
             Self::Tunnel(id) => Self::Tunnel(f(id)),
             Self::OwnVlans(id) => Self::OwnVlans(f(id)),
+            Self::SecondAddress(id) => Self::SecondAddress(f(id)),
             Self::Limit([a, b]) => Self::Limit(crate::config::site_pair(f(a), f(b))),
             Self::Encrypted([a, b]) => Self::Encrypted(crate::config::site_pair(f(a), f(b))),
             Self::Identity(a, b) => Self::Identity(a, b),
@@ -186,6 +205,7 @@ impl Unit {
             "ports" => Self::Ports(id()?),
             "tunnel" => Self::Tunnel(id()?),
             "own-vlans" => Self::OwnVlans(id()?),
+            "second-address" => Self::SecondAddress(id()?),
             "limit" | "encrypted" => {
                 let (a, b) = (id()?, id()?);
                 if a >= b {
@@ -216,6 +236,7 @@ impl Unit {
                 of(id)
             ),
             Self::OwnVlans(id) => format!("the own VLANs of {}", of(id)),
+            Self::SecondAddress(id) => format!("the second address of {}", of(id)),
             Self::Limit([a, b]) => format!(
                 "the VLANs of the tunnel between \"{}\" and \"{}\"",
                 network.label(a),
@@ -240,6 +261,7 @@ impl fmt::Display for Unit {
             Self::Ports(id) => write!(f, "ports {id}"),
             Self::Tunnel(id) => write!(f, "tunnel {id}"),
             Self::OwnVlans(id) => write!(f, "own-vlans {id}"),
+            Self::SecondAddress(id) => write!(f, "second-address {id}"),
             Self::Limit([a, b]) => write!(f, "limit {a} {b}"),
             Self::Encrypted([a, b]) => write!(f, "encrypted {a} {b}"),
             Self::Identity(from, to) => write!(f, "identity {from} {to}"),
@@ -252,6 +274,7 @@ pub fn units(network: &Network) -> Vec<Unit> {
     let mut out = vec![Unit::Network];
     for site in &network.sites {
         out.extend(Unit::of_site(site.id));
+        out.extend(site.second_address.map(|_| Unit::SecondAddress(site.id)));
     }
     out.extend(network.tunnels.iter().map(|t| Unit::Limit(t.sites)));
     out.extend(network.encrypted.iter().map(|p| Unit::Encrypted(*p)));
@@ -349,6 +372,7 @@ struct SiteParts {
     ports: String,
     tunnel: String,
     own_vlans: String,
+    second_address: Option<String>,
 }
 
 /// The units of `site` in `network`. Every field of [`Site`] belongs to one
@@ -358,6 +382,7 @@ fn site_parts(network: &Network, site: &Site) -> SiteParts {
     let Site {
         name,
         address,
+        second_address,
         id,
         vlans,
         own_vlans,
@@ -397,6 +422,7 @@ fn site_parts(network: &Network, site: &Site) -> SiteParts {
             if *encrypted { " encrypted=1" } else { "" }
         ),
         own_vlans: opt(own_vlans.as_ref()),
+        second_address: second_address.map(|a| a.to_string()),
     }
 }
 
@@ -406,6 +432,7 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
     let Site {
         name,
         address,
+        second_address,
         id: _,
         vlans,
         own_vlans,
@@ -433,6 +460,7 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
             to.forward = forward;
         }
         Unit::OwnVlans(_) => to.own_vlans = own_vlans,
+        Unit::SecondAddress(_) => to.second_address = second_address,
         Unit::Network | Unit::Limit(_) | Unit::Encrypted(_) | Unit::Identity(..) => {}
     }
 }
@@ -480,6 +508,7 @@ pub fn content(network: &Network, unit: &Unit) -> Option<String> {
         Unit::Ports(id) => site(id).map(|p| p.ports),
         Unit::Tunnel(id) => site(id).map(|p| p.tunnel),
         Unit::OwnVlans(id) => site(id).map(|p| p.own_vlans),
+        Unit::SecondAddress(id) => site(id)?.second_address,
         Unit::Limit([a, b]) => network.tunnel_limit(a, b).map(ToString::to_string),
         Unit::Encrypted(pair) => network.encrypted.contains(&pair).then(|| "on".to_string()),
         // Complete in itself.
@@ -512,7 +541,8 @@ pub fn copy_unit(from: &Network, to: &mut Network, unit: &Unit) {
         | Unit::Name(id)
         | Unit::Ports(id)
         | Unit::Tunnel(id)
-        | Unit::OwnVlans(id) => {
+        | Unit::OwnVlans(id)
+        | Unit::SecondAddress(id) => {
             let (Some(source), Some(site)) = (from.site(id), to.site_mut(id)) else {
                 return;
             };
@@ -671,23 +701,22 @@ impl Record {
         self.signer.verify(&[&m], &self.signature)
     }
 
-    /// True for the record of a site, a tunnel limit or the encryption of
-    /// a tunnel that is gone.
+    /// True for the record of a site, a second address, a tunnel limit or the
+    /// encryption of a tunnel that is gone.
     pub fn is_tombstone(&self, network: &Network) -> bool {
-        matches!(
-            self.unit,
-            Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_)
-        ) && content(network, &self.unit).is_none()
+        self.unit.comes_and_goes() && content(network, &self.unit).is_none()
     }
 
     /// True if it is history of `network` that a site keeps: a tombstone of
-    /// a site, of the limit or the encryption of a tunnel between two of
+    /// a site, of the second address of one of its sites, of the limit or the
+    /// encryption of a tunnel between two of
     /// its sites (only there does its removal count, see [`check`]), or an
     /// identity change that led to one of its sites. Without checking the
     /// signature.
     fn is_history(&self, network: &Network) -> bool {
         match self.unit {
             Unit::Site(_) => self.is_tombstone(network),
+            Unit::SecondAddress(id) => network.site(id).is_some() && self.is_tombstone(network),
             Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
                 network.site(a).is_some() && network.site(b).is_some() && self.is_tombstone(network)
             }
@@ -968,10 +997,9 @@ impl Records {
             }
             let keep = match unit {
                 Unit::Identity(..) => true,
-                Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_) => {
-                    record.is_history(network) && record.verifies(network)
+                _ => {
+                    unit.comes_and_goes() && record.is_history(network) && record.verifies(network)
                 }
-                _ => false,
             };
             if keep {
                 history.push((record.seq, *unit));
@@ -1010,6 +1038,7 @@ impl Records {
                     _ if present.contains(unit) => true,
                     Unit::Identity(_, to) => view.site(*to).is_some(),
                     Unit::Site(_) => inside(record.signer),
+                    Unit::SecondAddress(id) => inside(*id),
                     Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
                         view.site(*a).is_some() && view.site(*b).is_some()
                     }
@@ -1022,11 +1051,17 @@ impl Records {
 }
 
 /// True if this site (`me`) checks `unit` of its network `network`: all
-/// but, on a client, the address, server and tunnel of its uplink (its view
+/// but, on a client, the addresses, server and tunnel of its uplink (its view
 /// of the network shows them otherwise).
 pub fn checked(network: &Network, me: SiteId, unit: &Unit) -> bool {
     let uplink = network.site(me).and_then(|s| s.uplink);
-    !matches!((unit, uplink), (Unit::Site(id) | Unit::Tunnel(id), Some(up)) if *id == up)
+    !uplink.is_some_and(|up| shown_otherwise(unit, up))
+}
+
+/// True if the view of a client of `uplink` shows `unit` otherwise than the
+/// network of `uplink` ([`crate::view::view_for`]).
+fn shown_otherwise(unit: &Unit, uplink: SiteId) -> bool {
+    matches!(*unit, Unit::Site(id) | Unit::Tunnel(id) | Unit::SecondAddress(id) if id == uplink)
 }
 
 /// True if a client (`me`, of the network or view `network`) takes the
@@ -1120,6 +1155,8 @@ pub fn changes(old: &Network, new: &Network, rekeys: &[(SiteId, SiteId)]) -> Vec
 /// valid signatures for them at once.
 pub fn carried(network: &Network, id: SiteId) -> Vec<Unit> {
     let mut out: Vec<Unit> = Unit::of_site(id).into();
+    let second = network.site(id).and_then(|s| s.second_address);
+    out.extend(second.map(|_| Unit::SecondAddress(id)));
     out.extend(
         network
             .sites
@@ -1451,8 +1488,8 @@ pub fn check(c: &Change<'_>) -> Checked {
     };
     // Its uplink's place and tunnel its view shows otherwise.
     let uplinks_own = |unit: &Unit| {
-        matches!(unit, Unit::Site(id) | Unit::Tunnel(id)
-            if Some(*id) == up_base || Some(*id) == up_new)
+        let mut up = up_base.into_iter().chain(up_new);
+        up.any(|up| shown_otherwise(unit, up))
     };
     // A client sees only its part: a site that left its view is not gone.
     let out_of_view = |id: SiteId| {

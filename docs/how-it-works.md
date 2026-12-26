@@ -27,7 +27,7 @@ once more before every start in case that could not run):
   their own (UDP 51822, the VNI of the two identities,
   no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
   to each of its clients and, on a server, to every other server. It sends
-  from any address of the box (over IPv6 from the site's address: `local
+  from any address of the box (over IPv6 from the site's IPv6 address: `local
   2001:db8::1` in `ip -d link`; it takes packets without a UDP checksum,
   `udp6zerocsumrx`, and sends none where it has no UDP checksum,
   `udp6zerocsumtx`); where to is its default FDB entry
@@ -734,6 +734,15 @@ once and logs that once a minute at most. A site that finds the
 connection closed at once says so ("… closed the connection at once (busy
 or a firewall)"), or that the peer runs an older wanderlan where its
 probes say so.
+
+A site with a [second address](concepts.md#ipv4-or-ipv6) listens there too,
+with the same ports, and answers a client from the address the client
+reaches it at. A site without one listens at its addresses of the other
+family (`[::]:51821`, for a site at an IPv6 address `0.0.0.0:51821`) while
+an invitation is open. Only a join is served there, TCP only. The first box
+that joins so gives the site its second address: the one its connection came
+in at. Where a server of the network runs a version before 1.5.4, the join
+is refused with that reason.
 
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy

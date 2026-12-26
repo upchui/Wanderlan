@@ -176,7 +176,12 @@
   router](concepts.md#a-server-behind-a-router)). "… runs an older
   wanderlan that does not join encrypted (join protocol 5); update it
   first": both boxes need 1.2 or later. "create a new invitation": the
-  code dates from before the update and starts like another open one. A
+  code dates from before the update and starts like another open one. "this
+  site has no IPv6 address in the network yet, and "dc" runs wanderlan
+  1.5.3, which cannot read a network with one": the box joins over the
+  family its server has no address of in the network; update the server named
+  there, or join at the other address. "… is a temporary address of this
+  site, it changes": join at the address the invitation shows. A
   site the inviting site took in is removed again, and the join is rolled
   back, unless it says within the commit timeout (at least 30 s) that it is
   set up. Its code works again. The log of the inviting site tells what

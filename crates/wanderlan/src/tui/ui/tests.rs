@@ -1254,7 +1254,7 @@ fn a_long_form_hint_wraps() {
     key(&mut app, KeyCode::Char('2'));
     key(&mut app, KeyCode::Char('n'));
     // Down to "Tunnel", whose hint is longer than a line.
-    for _ in 0..5 {
+    for _ in 0..6 {
         key(&mut app, KeyCode::Tab);
     }
     insta::assert_snapshot!(render(&app));

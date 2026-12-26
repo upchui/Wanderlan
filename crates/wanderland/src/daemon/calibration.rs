@@ -608,7 +608,7 @@ impl Controller {
                 .network
                 .sites
                 .iter()
-                .filter(|s| s.address.is_ipv6())
+                .filter(|s| cfg.reach(s).is_ipv6())
                 .map(|s| cfg.network.label(s.id))
                 .collect();
             input.tunnel_port = cfg.tunnel_port();

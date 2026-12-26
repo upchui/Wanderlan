@@ -3338,6 +3338,10 @@ pub struct SiteSummary {
     pub name: String,
     /// Transport address.
     pub address: String,
+    /// Its address of the other family, for its clients there; only where it
+    /// has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_address: Option<String>,
     /// Shared VLANs the site takes part in.
     #[serde(default)]
     pub vlans: String,
@@ -3374,6 +3378,10 @@ pub struct Status {
     pub site: Option<String>,
     /// Transport address of this site.
     pub address: Option<String>,
+    /// Its address of the other family, for its clients there; only where it
+    /// has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_address: Option<String>,
     /// False while this site is offline: its tunnels stay down.
     #[serde(default = "online_default")]
     pub online: bool,
@@ -3429,8 +3437,9 @@ pub struct Status {
     /// (the server's state applies again).
     #[serde(default)]
     pub sync_problem: Option<String>,
-    /// The address of this site (IPv6) is not on the box: what the site
-    /// does instead (a client sends from the address it has now).
+    /// An address of this site (its IPv6 one, or its second one) is not on
+    /// the box: what the site does instead (a client sends from the address
+    /// it has now).
     #[serde(default)]
     pub address_problem: Option<String>,
     /// All ports of the default trunk, the main port first.

@@ -26,8 +26,9 @@ use crate::{policy, topology};
 pub const CLIENT_AHEAD: u64 = 64;
 
 /// The part of `network` the site `site` knows: everything for a server; for a
-/// client itself, its uplink (without the uplink's own uplink) and the sites
-/// below it. An unknown site knows no sites at all.
+/// client itself, its uplink (without the uplink's own uplink, at the address
+/// its tunnel ends at) and the sites below it. An unknown site knows no sites
+/// at all.
 pub fn view_for(network: &Network, site: SiteId) -> Network {
     let Some(me) = network.site(site) else {
         return Network {
@@ -52,6 +53,10 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
                 // Seen from here, the uplink is a server; its breakout (as a
                 // client + server, towards its own server) is its own matter,
                 // as is the encryption of that tunnel.
+                // Of its addresses the client needs the one of its own family;
+                // a version before 1.5.4 knows no second one.
+                s.address = s.address_toward(me);
+                s.second_address = None;
                 s.uplink = None;
                 s.breakout.clear();
                 s.forward.clear();

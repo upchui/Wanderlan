@@ -100,10 +100,21 @@ key = "address"
 type = "IP address"
 meaning = """
 The unique address of the site in the transport network, IPv4 or IPv6 \
-(clients behind one NAT share it). Both ends of every tunnel have the same \
-family: a network runs over IPv4 or over IPv6. Not a link-local, \
-IPv4-mapped, multicast, loopback or unspecified address; IPv6 in the form \
-of RFC 5952 (`2001:db8::1`)."""
+(clients behind one NAT share it). The tunnels between servers run over it, \
+so all servers have one of the same family; the tunnel of a client has the \
+family of the client's address. Not a link-local, IPv4-mapped, multicast, \
+loopback or unspecified address; IPv6 in the form of RFC 5952 \
+(`2001:db8::1`)."""
+
+[[table.key]]
+key = "second_address"
+type = "IP address"
+meaning = """
+The address of the site in the other family, IPv6 for one at an IPv4 \
+address and the other way round: its clients over that family reach it \
+there. The first box that joins over that family sets it. Every server needs \
+1.5.4 or later: older versions refuse a file with it. `wanderlan site \
+second-address`."""
 
 [[table.key]]
 key = "server"

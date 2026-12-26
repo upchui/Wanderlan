@@ -284,13 +284,8 @@ fn rejoin(network: &Network, inviter: SiteId, site: SiteId) -> Option<Network> {
 /// address: the same box (maybe moved), or a new box taking over the entry
 /// of one that was reset. A client joining through another site now hangs
 /// off that site.
-fn join_again(
-    network: &Network,
-    inviter: SiteId,
-    site: SiteId,
-    id: SiteId,
-    address: IpAddr,
-) -> Admission {
+fn join_again(network: &Network, inviter: SiteId, site: SiteId, joiner: &Joiner<'_>) -> Admission {
+    let Joiner { id, address, .. } = *joiner;
     let mut new = rejoin(network, inviter, site).unwrap_or_else(|| network.clone());
     let mut took_over = None;
     if site != id {
@@ -298,9 +293,12 @@ fn join_again(
         new.rekey(site, id);
     }
     let mut name = String::new();
-    if let Some(entry) = new.site_mut(id) {
-        entry.address = address;
+    new.set_address(id, address);
+    if let Some(entry) = new.site(id) {
         name.clone_from(&entry.name);
+    }
+    if new.site(id).is_some_and(|s| s.uplink == Some(inviter)) {
+        reached_at(&mut new, inviter, joiner);
     }
     let changed = new != *network;
     new.revision = if changed {
@@ -315,6 +313,21 @@ fn join_again(
         added: false,
         changed,
         took_over,
+    }
+}
+
+/// Gives the inviting site the address the joiner reached it at as its
+/// second one, where it has none of that family: the tunnel to the joiner
+/// ends there from now on.
+fn reached_at(network: &mut Network, inviter: SiteId, joiner: &Joiner<'_>) {
+    let v6 = joiner.address.is_ipv6();
+    if let Some(at) = joiner.reached
+        && at.is_ipv6() == v6
+        && crate::config::address_error(at).is_none()
+        && let Some(site) = network.site_mut(inviter)
+        && site.address_of(v6).is_none()
+    {
+        site.second_address = Some(at);
     }
 }
 
@@ -336,6 +349,10 @@ pub struct Joiner<'a> {
     pub name_is_default: bool,
     /// Source address of its connection (an IPv4-mapped one as IPv4).
     pub address: IpAddr,
+    /// The address of the inviting site its connection came in at, one that
+    /// stays: its second address from now on, where it has none of that
+    /// family yet. `None` where it may not get one.
+    pub reached: Option<IpAddr>,
     /// Its identity.
     pub id: SiteId,
 }
@@ -358,7 +375,13 @@ pub struct Joiner<'a> {
 ///   address with other boxes, is taken over only by a box of its name. A
 ///   site without identity (of an older version, or added by hand) is taken
 ///   over the same way.
+/// * A client of the inviting site that the invitation names is taken over
+///   from any address of the other family too, if it does not answer any
+///   more: it moves to that family.
 /// * A client joining through another site now hangs off that site.
+/// * Its tunnel runs over the family it joined over. An inviting site
+///   without an address of that family gets the one the joiner reached it at
+///   ([`Joiner::reached`]).
 /// * The new site is a client of the inviting site (`uplink`); its tunnel
 ///   there runs through WireGuard unless the rules say `plain`. A site that
 ///   joins again keeps how its tunnel runs.
@@ -408,7 +431,19 @@ pub fn add_site(
                 address: existing.address,
             });
         }
-        return checked(join_again(network, inviter, existing.id, id, address));
+        return checked(join_again(network, inviter, existing.id, &joiner));
+    }
+    // The second address of a site is only its own.
+    if let Some(existing) = network
+        .sites
+        .iter()
+        .find(|s| s.second_address == Some(address))
+        && (existing.id == inviter || existing.uplink.is_none())
+    {
+        return Err(JoinError::AddressTaken {
+            address,
+            site: existing.name.clone(),
+        });
     }
     // Another box at the address of a site: the site of that name first
     // (several clients may sit behind one NAT).
@@ -416,7 +451,8 @@ pub fn add_site(
         .sites
         .iter()
         .find(|s| s.address == address && s.name == name)
-        .or_else(|| network.sites.iter().find(|s| s.address == address));
+        .or_else(|| network.sites.iter().find(|s| s.address == address))
+        .or_else(|| over_the_other_family(network, inviter, address, alive, rules));
     if let Some(existing) = at_address {
         if existing.id == inviter {
             return Err(JoinError::AddressTaken {
@@ -443,7 +479,7 @@ pub fn add_site(
                     address,
                 });
             }
-            let admission = join_again(network, inviter, existing.id, id, address);
+            let admission = join_again(network, inviter, existing.id, &joiner);
             no_twin(&admission.network, id)?;
             return checked(admission);
         }
@@ -481,6 +517,7 @@ pub fn add_site(
         uplink: Some(inviter),
         ..Site::new(&name, address)
     });
+    reached_at(&mut new, inviter, &joiner);
     if let Some(shared) = rules.native {
         new.maps.push(VlanMap {
             site: id,
@@ -517,6 +554,28 @@ pub fn add_site(
         changed: true,
         took_over: None,
     })
+}
+
+/// The client of the inviting site that the invitation names, where the box
+/// that joins comes over the other family than that client has its address
+/// in: its address says nothing against it then. The client moves to that
+/// family, as one that does not run any more (else it is another box of its
+/// name).
+fn over_the_other_family<'a>(
+    network: &'a Network,
+    inviter: SiteId,
+    address: IpAddr,
+    alive: &BTreeSet<SiteId>,
+    rules: &SiteRules,
+) -> Option<&'a Site> {
+    let name = rules.name.as_deref()?;
+    let mut named = network
+        .sites
+        .iter()
+        .filter(|s| s.name == name && s.uplink == Some(inviter));
+    let site = named.next().filter(|_| named.next().is_none())?;
+    let moves = site.address.is_ipv6() != address.is_ipv6() && !alive.contains(&site.id);
+    moves.then_some(site)
 }
 
 /// Refuses the new identity `id` of `network` if another site of it has
@@ -561,7 +620,7 @@ pub fn check_rules(network: &Network, inviter: SiteId, rules: &SiteRules) -> Res
     };
     let address = (1..=254u8)
         .map(candidate)
-        .find(|a| network.sites.iter().all(|s| s.address != *a))
+        .find(|a| network.sites.iter().all(|s| s.addresses().all(|b| b != *a)))
         .unwrap_or_else(|| candidate(255));
     // An identity no site has.
     let id = (0..=u8::MAX)
@@ -572,6 +631,7 @@ pub fn check_rules(network: &Network, inviter: SiteId, rules: &SiteRules) -> Res
         name: "new-site",
         name_is_default: true,
         address,
+        reached: None,
         id,
     };
     add_site(network, inviter, joiner, &BTreeSet::new(), rules).map(|_| ())
@@ -715,8 +775,9 @@ pub struct JoinedAt {
 /// where the site has another one in the network (a private one, behind a
 /// router that forwards its ports). The ports stay the site's own:
 /// `control` (TCP and UDP) and `tunnel_udp`, the UDP port of its tunnel
-/// (its WireGuard port for an `encrypted` tunnel). Another family than the
-/// network's cannot work (one family at both ends of a tunnel): the error.
+/// (its WireGuard port for an `encrypted` tunnel). The network of a client
+/// shows the inviting site at its address of the family the client joined
+/// over; another family cannot work (one at both ends of a tunnel): the error.
 /// An address of this box itself (127.0.0.1, a forward such as `ssh -L`)
 /// is kept nowhere: the site is reached at its address in the network.
 /// `command` starts the commands the notes name (`wanderlan`, with `--net
@@ -741,7 +802,7 @@ pub fn joined_at(
     }
     if at.is_ipv6() != home.is_ipv6() {
         return Err(format!(
-            "this box joined \"{label}\" over {} ({at}), but the network runs over {} (\"{label}\" is at {home} in it): the tunnels need one family at both ends",
+            "this box joined \"{label}\" over {} ({at}), but its tunnel runs over {} (\"{label}\" is at {home} in the network): it needs one family at both ends",
             crate::config::family_name(at),
             crate::config::family_name(home)
         ));
@@ -921,6 +982,7 @@ mod tests {
         rules: &SiteRules,
     ) -> Result<Admission, JoinError> {
         let joiner = Joiner {
+            reached: None,
             name,
             name_is_default,
             address: address.into(),
@@ -1129,6 +1191,7 @@ mod tests {
         assert_eq!(twin.network.named("site1").count(), 2);
         // Another box at the address of site1, with another name.
         let other = Joiner {
+            reached: None,
             name: "other",
             name_is_default: false,
             address: SITE1.into(),
@@ -1154,6 +1217,7 @@ mod tests {
         let alive: BTreeSet<SiteId> = [site2].into();
         let elsewhere = Ipv4Addr::new(10, 99, 0, 1);
         let at = |address: Ipv4Addr, id, name| Joiner {
+            reached: None,
             name,
             name_is_default: true,
             address: address.into(),
@@ -1252,6 +1316,7 @@ mod tests {
         let nobody = BTreeSet::new();
         let reset = SiteId::from_bytes([200; 32]);
         let at = |name, name_is_default| Joiner {
+            reached: None,
             name,
             name_is_default,
             address: site3.into(),
@@ -1347,6 +1412,7 @@ mod tests {
             ..Site::new("site2", NEW)
         });
         let joiner = Joiner {
+            reached: None,
             name: "box",
             name_is_default: true,
             address: NEW.into(),
@@ -1381,6 +1447,7 @@ mod tests {
             ..Site::new("site2", NEW)
         });
         let joiner = Joiner {
+            reached: None,
             name: "site3",
             name_is_default: false,
             address: Ipv4Addr::new(10, 13, 0, 105).into(),
@@ -1395,6 +1462,7 @@ mod tests {
     fn boxes_behind_one_nat_become_clients_of_their_own() {
         let nat: IpAddr = Ipv4Addr::new(203, 0, 113, 7).into();
         let first = Joiner {
+            reached: None,
             name: "box",
             name_is_default: true,
             address: nat,
@@ -1520,7 +1588,7 @@ mod tests {
         let e = joined("[2001:db8::7]", true).unwrap_err();
         assert_eq!(
             e,
-            "this box joined \"site1\" over IPv6 (2001:db8::7), but the network runs over IPv4 (\"site1\" is at 10.13.0.103 in it): the tunnels need one family at both ends"
+            "this box joined \"site1\" over IPv6 (2001:db8::7), but its tunnel runs over IPv4 (\"site1\" is at 10.13.0.103 in the network): it needs one family at both ends"
         );
         // Through a forward on this box (`ssh -L`, the published port of a
         // container), also of the other family: nothing kept, the address
@@ -1646,6 +1714,7 @@ mod tests {
         assert!(serde_json::from_str::<JoinRequest>(request).is_err());
         // The placeholder of a site named by hand is no identity.
         let joiner = Joiner {
+            reached: None,
             name: "evil",
             name_is_default: false,
             address: NEW.into(),
@@ -1667,6 +1736,7 @@ mod tests {
             ..Site::new("a", a)
         });
         let joiner = Joiner {
+            reached: None,
             name: "b",
             name_is_default: false,
             address: b,
@@ -1684,7 +1754,7 @@ mod tests {
         };
         assert!(matches!(
             add_site(&network, inviter, v4, &BTreeSet::new(), &none()),
-            Err(JoinError::Invalid(e)) if e.contains("same family")
+            Err(JoinError::Invalid(e)) if e.contains("has the family of its address")
         ));
     }
 

@@ -127,7 +127,16 @@ impl Controller {
     /// The connection proved that the joining box holds the code and the
     /// key of `request.id` (see [`crate::sync_net`]): its attempt does not
     /// count (also where the answer is busy, or to try again).
-    pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
+    ///
+    /// The connection came in at `at`, an address of this box. A box that
+    /// joins over the family this site has no address of gives it that one
+    /// as its second address ([`Self::reached`]).
+    pub(super) async fn admit(
+        &mut self,
+        from: IpAddr,
+        at: IpAddr,
+        request: JoinRequest,
+    ) -> JoinReply {
         let from = from.to_canonical();
         let error = |message: String| JoinReply::Error { message };
         let now = std::time::Instant::now();
@@ -173,10 +182,19 @@ impl Controller {
         // (An identity that is already a site: the box proved that it holds
         // its key in the handshake, else anyone with an invitation could
         // pose as a site that is down and get its traffic.)
+        let reached = match self.reached(&confirmed, at) {
+            Ok(reached) => reached,
+            Err(why) => {
+                self.events
+                    .warn(format!("The site at {from} cannot join: {why}"));
+                return error(why);
+            }
+        };
         let joiner = join::Joiner {
             name: &request.name,
             name_is_default: request.name_is_default,
             address: from,
+            reached,
             id,
         };
         let alive = self.running_peers();
@@ -605,7 +623,10 @@ impl Controller {
         let version = self
             .config
             .as_ref()
-            .and_then(|cfg| cfg.network.sites.iter().find(|s| s.address == target.ip()))
+            .and_then(|cfg| {
+                let mut sites = cfg.network.sites.iter();
+                sites.find(|s| s.addresses().any(|a| a == target.ip()))
+            })
             .and_then(|s| self.runtime.peer_versions.get(&s.id).cloned());
         let inputs = self.inputs.clone();
         let mut request = request;
@@ -981,7 +1002,7 @@ mod tests {
             takeover: None,
         };
         assert!(matches!(
-            ctl.admit(from, request).await,
+            ctl.admit(from, IpAddr::from([192, 0, 2, 1]), request).await,
             JoinReply::Error { .. }
         ));
         assert!(ctl.join_code(from, chars).is_ok());

@@ -1196,7 +1196,7 @@ pub fn show_lanes(network: &Network, local: &Local) -> String {
 /// Sets where this box (site `me`) reaches `site` (a name or an
 /// identity): `value` is an IP address, or `default` (its address in the
 /// network, as is that address itself: no entry). Only for a site this box
-/// sends to (its server, another server), in the family of the network.
+/// sends to (its server, another server), in the family of the tunnel there.
 /// Returns what changed, in a sentence.
 pub fn apply_tunnel_address(
     network: &Network,
@@ -1206,7 +1206,7 @@ pub fn apply_tunnel_address(
     value: &str,
 ) -> Result<String, String> {
     let peer = network.find(site)?;
-    let (id, home) = (peer.id, peer.address);
+    let (id, home) = (peer.id, home_of(network, me, peer));
     let label = network.label(id);
     let kind = topology::tunnels_for(network, me)
         .into_iter()
@@ -1262,6 +1262,13 @@ pub fn apply_tunnel_address(
     }
 }
 
+/// The address of `peer` in the network for this box (site `me`).
+pub fn home_of(network: &Network, me: SiteId, peer: &super::Site) -> std::net::IpAddr {
+    network
+        .site(me)
+        .map_or(peer.address, |me| peer.address_toward(me))
+}
+
 /// Why `address` cannot be where this box reaches `label` (at `home` in
 /// the network): no unicast address of its own, or one of another family
 /// (a tunnel needs one family at both ends). The command line and the form
@@ -1276,7 +1283,7 @@ pub fn tunnel_address_error(
     }
     (address.is_ipv6() != home.is_ipv6()).then(|| {
         format!(
-            "this box would reach \"{label}\" over {}, but the network runs over {} (\"{label}\" is at {home} in it): a tunnel needs one family at both ends",
+            "this box would reach \"{label}\" over {}, but the tunnel runs over {} (\"{label}\" is at {home} in the network): it needs one family at both ends",
             family_name(address),
             family_name(home)
         )
@@ -1300,11 +1307,13 @@ fn reach_unused(
         Some(TunnelKind::Client) => {
             Some("a client of this site, answered where its packets come from".into())
         }
-        Some(_) if local.reach_set(peer).is_none() => Some(format!(
-            "the network runs over {}",
-            family_name(peer.address)
-        )),
-        Some(_) => None,
+        Some(_) => {
+            let home = home_of(network, me, peer);
+            local
+                .reach_set(peer, home)
+                .is_none()
+                .then(|| format!("the tunnel runs over {}", family_name(home)))
+        }
     }
 }
 
@@ -1318,7 +1327,7 @@ pub fn show_tunnel_address(
     site: &str,
 ) -> Result<String, String> {
     let peer = network.find(site)?;
-    let home = peer.address;
+    let home = home_of(network, me, peer);
     let Some(set) = local.tunnel_address(peer.id) else {
         return Ok(format!("{home}  (its address in the network)"));
     };
@@ -2172,7 +2181,7 @@ mod tests {
         for (site, value, says) in [
             ("dc", "router", "is not an IP address"),
             ("dc", "127.0.0.1", "is not a usable unicast address"),
-            ("dc", "2001:db8::7", "but the network runs over IPv4"),
+            ("dc", "2001:db8::7", "but the tunnel runs over IPv4"),
             ("far", "203.0.113.21", "this site has no tunnel to \"far\""),
             ("lab", "203.0.113.22", "is a client of this site"),
         ] {

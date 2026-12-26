@@ -7,7 +7,10 @@ VLANs.
 wanderlan does not route or hand out addresses (only a local breakout
 routes, and only the public destinations of its VLANs).
 Every site is a box with an address in a \fItransport network\fR (the
-internet, a VPN or a LAN), IPv4 or IPv6; a network runs over one family.
+internet, a VPN or a LAN), IPv4 or IPv6.
+It can have a second address of the other family: the tunnel of a client runs
+over the one it joined with (\fBwanderlan join 10.8.0.1\fR or \fBwanderlan
+join 2001:db8::1\fR), those between servers over their first addresses.
 .TP
 .B Servers and clients
 The first site of a network is a \fIserver\fR.

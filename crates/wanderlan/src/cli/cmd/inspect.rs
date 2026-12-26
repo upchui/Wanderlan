@@ -31,10 +31,13 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     );
     match &st.site {
         Some(site) => println!(
-            "Site {site} ({}){}, address {}, trunk {}, VLANs {}",
+            "Site {site} ({}){}, address {}{}, trunk {}, VLANs {}",
             own_role,
             if st.online { "" } else { " (OFFLINE)" },
             st.address.as_deref().unwrap_or("?"),
+            st.second_address
+                .as_ref()
+                .map_or_else(String::new, |a| format!(" and {a}")),
             if st.trunk_ports.is_empty() {
                 st.trunk.clone().unwrap_or_else(|| "?".into())
             } else {
@@ -216,7 +219,8 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     let aw = st
         .sites
         .iter()
-        .map(|s| s.address.len())
+        .flat_map(|s| std::iter::once(&s.address).chain(&s.second_address))
+        .map(String::len)
         .chain(st.peers.iter().map(|p| p.address.len()))
         .max()
         .unwrap_or(0)
@@ -250,6 +254,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
                 s.id.as_deref().unwrap_or("-"),
                 role_text(s.uplink.as_deref(), serves(&s.name))
             );
+            if let Some(second) = &s.second_address {
+                println!("{:<12} {second}", "");
+            }
         }
     }
     if st.peers.is_empty() {

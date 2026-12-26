@@ -675,9 +675,7 @@ impl Controller {
         // What this site added itself (its uplink may set it back).
         if own && let Some(old) = previous {
             for unit in signed::units(network) {
-                if matches!(unit, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
-                    && signed::content(old, &unit).is_none()
-                {
+                if unit.comes_and_goes() && signed::content(old, &unit).is_none() {
                     self.signing.added.insert(unit);
                 }
             }
@@ -935,10 +933,7 @@ impl Controller {
             if relayed && cfg.self_site().is_some_and(|s| s.uplink.is_some()) {
                 signed::units(network)
                     .into_iter()
-                    .filter(|u| {
-                        matches!(u, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
-                            && signed::content(&cfg.network, u).is_none()
-                    })
+                    .filter(|u| u.comes_and_goes() && signed::content(&cfg.network, u).is_none())
                     .collect()
             } else {
                 BTreeSet::new()

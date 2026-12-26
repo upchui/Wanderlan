@@ -89,18 +89,16 @@
   says otherwise; until then whoever has it can join in place of the box it
   is meant for, so send it as you would send a password, and delete an
   invitation you no longer need (`wanderlan invite delete <code>`).
-* <a id="one-family-per-network"></a>**One address family per network.** A site has one
-  address in the transport network, IPv4 or IPv6, and both ends of every
-  tunnel must have the same family: the servers share one, and the
-  clients join over it. A tunnel per pair over both families would need two
-  VXLAN interfaces per peer (the kernel fixes the family of one when it
-  makes it) or a choice per packet, two sets of probes, of path MTUs and
-  of MSS values per tunnel, and a rule which family wins; a network whose
-  transport (usually a VPN) has both families works over either. Moving a
-  network from IPv4 to IPv6 is one change of every address, taken only
-  once every peer of the site that makes it says that it knows such sites
-  (older versions cannot read the file). Dual stack per tunnel stays
-  possible later.
+* <a id="one-family-per-tunnel"></a>**One address family per tunnel.** The
+  tunnel of a client runs over the family it joined with, IPv4 or IPv6, and
+  stays there. A server has at most one address of each; the tunnels between
+  servers run over their first addresses. No tunnel uses both, and nothing
+  chooses for the user: a tunnel over both families would need two VXLAN
+  interfaces per peer (the kernel fixes the family of one when it makes it)
+  or a choice per packet, two sets of probes, of path MTUs and of MSS values,
+  and a rule which family wins. The address in the join command is that
+  choice, made once and seen by who makes it. Until 1.5.3 the whole network
+  had one family.
 * **VXLAN for every tunnel.** L2 over UDP that every kernel segments and
   aggregates (GSO/GRO) and many network cards offload, through NAT as well.
   GRE inside UDP (FOU) was the first try: on kernels before October 2026

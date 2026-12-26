@@ -433,7 +433,7 @@ _arguments "${_arguments_options[@]}" : \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':name -- Its name (a-z, 0-9 and -, at most 12 characters):_default' \
-':address -- The address the other sites reach it at (IPv4 or IPv6, the family of the network):_default' \
+':address -- The address the other sites reach it at, IPv4 or IPv6 (a server\: as the other servers):_default' \
 && ret=0
 ;;
 (remove)
@@ -475,6 +475,19 @@ _arguments "${_arguments_options[@]}" : \
 ':address -- Its address in the transport network (e.g. the VPN), IPv4 or IPv6:_default' \
 && ret=0
 ;;
+(second-address)
+_arguments "${_arguments_options[@]}" : \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':name -- The site:_default' \
+':address -- Its address of the other family, or "none":_default' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_wanderlan__subcmd__site__subcmd__help_commands" \
@@ -500,6 +513,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (address)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(second-address)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -639,7 +656,7 @@ relay-share\:"How many connections the lane relay of this box carries for one pe
 relay-mac-check\:"Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked\: on, or off (a device can use the address of another one of its VLAN; for routers with a shared address that need the speed of all lanes)"
 priority\:"The class of a VLAN in the shaper of the tunnels (with shape)\: \`<vlan> voice\`, \`video\`, \`bulk\`, or \`default\` (best effort)"
 tunnel-mode\:"How this box'\''s tunnel to a site runs\: \`<site> nat\` always through NAT (one answered flow from tunnel port to tunnel port), \`<site> auto\` direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct). An encrypted tunnel is one WireGuard flow either way\: there it counts only once the tunnel is plain"
-tunnel-address\:"Where this box reaches a site instead of at its address in the network\: \`<site> <address>\` (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \`<site> default\` its address in the network again. Only for its server or another server, in the family of the network; never synced"
+tunnel-address\:"Where this box reaches a site instead of at its address in the network\: \`<site> <address>\` (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \`<site> default\` its address in the network again. Only for its server or another server, in the family of the tunnel there; never synced"
 loss-budget\:"The share of retransmitted segments the tunnel to a site may have\: \`<site> 1%\` (0.1 % to 10 %), \`<site> auto\` (1 %), \`<site> off\` (only measured). The pacer of the tunnel holds its TCP to it"
 relay-queue\:"The queue the lane relay'\''s connections to a site may keep at the narrowest point of the path, a trade of rate for round trip\: \`<site> auto\` (the box'\''s default\: \`WANDERLAN_LANE_RELAY_QUEUE_MS\`, else 10 ms; latency first\: a ping beside a transfer waits less, at a small cost in rate), \`<site> off\` (no cap, the most rate, and that ping waits\: throughput first), \`<site> 25ms\` (1 to 1000 ms\: as auto, with a queue of your own). It caps what this box sends; set it at both ends for both ways"
 split-size\:"How large the packets are into which this box cuts what does not fit the path to a site (UDP, not TCP), as IP packets on the path\: \`<site> auto\` (the default\: as large as arrives in order there, measured\: some providers cut full packets out of sight, and their parts come out of order), \`<site> off\` (as large as the path takes), \`<site> 1452\` (1280 to 1500 bytes). It is about what this box sends"
@@ -1342,6 +1359,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (address)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(second-address)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -2049,6 +2070,7 @@ _wanderlan__subcmd__help__subcmd__site_commands() {
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
+'second-address:Set the second address of a site, for its clients over the other family\: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6 address; "none"\: it has one address' \
     )
     _describe -t commands 'wanderlan help site commands' commands "$@"
 }
@@ -2066,6 +2088,11 @@ _wanderlan__subcmd__help__subcmd__site__subcmd__address_commands() {
 _wanderlan__subcmd__help__subcmd__site__subcmd__remove_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help site remove commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__site__subcmd__second-address_commands] )) ||
+_wanderlan__subcmd__help__subcmd__site__subcmd__second-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help site second-address commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__site__subcmd__vlans_commands] )) ||
 _wanderlan__subcmd__help__subcmd__site__subcmd__vlans_commands() {
@@ -2467,6 +2494,7 @@ _wanderlan__subcmd__site_commands() {
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
+'second-address:Set the second address of a site, for its clients over the other family\: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6 address; "none"\: it has one address' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wanderlan site commands' commands "$@"
@@ -2488,6 +2516,7 @@ _wanderlan__subcmd__site__subcmd__help_commands() {
 'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
+'second-address:Set the second address of a site, for its clients over the other family\: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6 address; "none"\: it has one address' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wanderlan site help commands' commands "$@"
@@ -2512,6 +2541,11 @@ _wanderlan__subcmd__site__subcmd__help__subcmd__remove_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan site help remove commands' commands "$@"
 }
+(( $+functions[_wanderlan__subcmd__site__subcmd__help__subcmd__second-address_commands] )) ||
+_wanderlan__subcmd__site__subcmd__help__subcmd__second-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan site help second-address commands' commands "$@"
+}
 (( $+functions[_wanderlan__subcmd__site__subcmd__help__subcmd__vlans_commands] )) ||
 _wanderlan__subcmd__site__subcmd__help__subcmd__vlans_commands() {
     local commands; commands=()
@@ -2521,6 +2555,11 @@ _wanderlan__subcmd__site__subcmd__help__subcmd__vlans_commands() {
 _wanderlan__subcmd__site__subcmd__remove_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan site remove commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__site__subcmd__second-address_commands] )) ||
+_wanderlan__subcmd__site__subcmd__second-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan site second-address commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__site__subcmd__vlans_commands] )) ||
 _wanderlan__subcmd__site__subcmd__vlans_commands() {

@@ -1175,3 +1175,107 @@ fn a_merge_of_two_changes_with_the_same_number_is_taken_elsewhere() {
     let found = check(&change(&by_a, &merged, &received, &here, 1));
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }
+
+/// a with a second address, c its client over that family; every unit
+/// signed by a.
+fn with_second() -> (Network, Records) {
+    let mut network = network();
+    network.sites[0].second_address = Some("2001:db8::1".parse().unwrap());
+    network.sites[2].address = "2001:db8:5::3".parse().unwrap();
+    let records = signed(&network, 10);
+    (network, records)
+}
+
+/// The second address has a signature of its own, only where there is one: a
+/// network without is signed as before.
+#[test]
+fn a_second_address_is_a_unit_of_its_own() {
+    assert!(
+        units(&network())
+            .iter()
+            .all(|u| !matches!(u, Unit::SecondAddress(_)))
+    );
+    let (old, stored) = with_second();
+    let unit = Unit::SecondAddress(id(1));
+    assert_eq!(stored.len(), 1 + 4 * 5 + 1 + 1);
+    assert_eq!(Unit::parse(&unit.to_string()), Some(unit));
+    let mut new = old.clone();
+    new.revision = 11;
+    new.sites[0].second_address = Some("2001:db8::9".parse().unwrap());
+    assert_eq!(stored.missing(&new, id(4)), vec![unit]);
+    // Itself and every other server sign it, a client of it does not.
+    for (by, taken) in [(1, true), (2, true), (3, false)] {
+        let mut received = stored.clone();
+        received.insert(sign(&new, unit, 11, by));
+        let found = check(&change(&old, &new, &received, &stored, 4));
+        assert_eq!(
+            found.problems.is_empty(),
+            taken,
+            "{by}: {:?}",
+            found.problems
+        );
+    }
+    // Without a signature, or put back to the state before: refused.
+    let found = check(&change(&old, &new, &stored, &stored, 4));
+    assert_eq!(
+        found.problems,
+        ["the second address of site \"a\" changed without a signature"]
+    );
+    let mut after = stored.clone();
+    after.insert(sign(&new, unit, 11, 1));
+    let mut back = old.clone();
+    back.revision = 12;
+    assert!(
+        !check(&change(&new, &back, &stored, &after, 4))
+            .problems
+            .is_empty()
+    );
+}
+
+/// It goes with a signature too, which the sites keep: an old copy does not
+/// bring it back.
+#[test]
+fn a_second_address_that_went_does_not_come_back() {
+    let (mut old, _) = with_second();
+    old.sites[2].address = Ipv4Addr::new(10, 0, 0, 3).into();
+    let stored = signed(&old, 10);
+    let unit = Unit::SecondAddress(id(1));
+    let mut new = old.clone();
+    new.revision = 11;
+    new.sites[0].second_address = None;
+    let unsigned = check(&change(&old, &new, &stored, &stored, 4));
+    assert_eq!(unsigned.problems.len(), 1, "{:?}", unsigned.problems);
+    let mut received = stored.clone();
+    received.insert(sign(&new, unit, 11, 1));
+    let found = check(&change(&old, &new, &received, &stored, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    received.settle(&new);
+    assert!(received.get(&unit).is_some(), "the tombstone");
+    let mut back = old.clone();
+    back.revision = 12;
+    let found = check(&change(&new, &back, &stored, &received, 4));
+    assert!(!found.problems.is_empty());
+}
+
+/// The client over the second family gets a view without it, and finds
+/// nothing wrong with its server's address there: it is shown at another one
+/// than its server signed.
+#[test]
+fn a_client_over_the_second_family_takes_its_view() {
+    let (full, records) = with_second();
+    let view = crate::view::view_for(&full, id(3));
+    let given = records.for_view(&view, id(3));
+    assert!(given.missing(&view, id(3)).is_empty());
+    let mut now = full.clone();
+    now.revision = 11;
+    now.site_mut(id(3)).unwrap().vlans = Some(VlanSet::from_range(10, 12));
+    let mut signed = records.clone();
+    signed.insert(sign(&now, Unit::Tunnel(id(3)), 11, 1));
+    let next = crate::view::view_for(&now, id(3));
+    let received = signed.for_view(&next, id(3));
+    let found = check(&Change {
+        takeback: Takeback::All,
+        ..change(&view, &next, &received, &given, 3)
+    });
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}

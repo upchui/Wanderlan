@@ -92,7 +92,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -165,6 +165,12 @@ const JOIN: &str = "WLJ5";
 /// cut).
 const MAX_REASON: usize = 512;
 
+/// How long until it tries again to listen at another address of this site.
+const OTHERS_RETRY: Duration = Duration::from_secs(5);
+/// Connections the kernel keeps until they are accepted, as
+/// `TcpListener::bind` has it.
+const LISTEN_BACKLOG: u32 = 1024;
+
 /// Bytes of a sync nonce.
 pub(crate) const NONCE_LEN: usize = 16;
 const LABEL_REQUEST: &[u8] = b"wanderlan sync request";
@@ -186,6 +192,14 @@ pub struct Offer {
     /// Former addresses (another control port before): served on until
     /// every peer uses the new one.
     pub former: Vec<SocketAddr>,
+    /// The second address of this site, with the control port: served like
+    /// the first.
+    pub second: Option<SocketAddr>,
+    /// Every address of the family this site has none of, with the control
+    /// port, while an invitation is open: only a join is served there (the
+    /// first box that joins over that family gives this site its second
+    /// address).
+    pub door: Option<SocketAddr>,
     /// This box's identity, for the channel and `SYNC`; without it nothing
     /// is served.
     pub me: Option<Me>,
@@ -218,6 +232,13 @@ pub struct Unnamed {
 }
 
 impl Offer {
+    /// The addresses served besides the first, and whether only for joins.
+    fn others(&self) -> impl Iterator<Item = (SocketAddr, bool)> {
+        let second = self.second.map(|at| (at, false));
+        let door = self.door.map(|at| (at, true));
+        second.into_iter().chain(door)
+    }
+
     /// Whether `ip` is the address of a peer: in the network, where this
     /// box reaches it, or of a site known by its name only.
     fn knows(&self, ip: IpAddr) -> bool {
@@ -340,13 +361,16 @@ pub fn spawn(offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) -> Join
 }
 
 async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
-    // The listeners of former control ports, serving on.
+    // The listeners of former control ports, serving on, and those at the
+    // other addresses.
     let mut formers = Formers::default();
+    let mut others = Others::default();
     // (One pool for every listener.)
     let slots = Arc::new(Slots::default());
     loop {
         let current = offer.borrow_and_update().clone();
         retire_formers(&mut formers, &current).await;
+        others.close_all_but(&current, &mut formers).await;
         let Some(bind) = current.bind else {
             if offer.changed().await.is_err() {
                 break;
@@ -367,10 +391,13 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
         info!("Serving the network configuration to peers on {bind} (TCP)");
         let mut gone = false;
         loop {
+            let current = offer.borrow().clone();
+            let all = others.open(&current, &slots, &offer, &inputs);
             tokio::select! {
                 accepted = listener.accept() => {
-                    accept(accepted, &slots, &offer, &inputs).await;
+                    accept(accepted, &slots, &offer, &inputs, false).await;
                 }
+                () = tokio::time::sleep(OTHERS_RETRY), if !all => {}
                 r = offer.changed() => {
                     if r.is_err() {
                         gone = true;
@@ -381,6 +408,7 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
                         break;
                     }
                     retire_formers(&mut formers, &current).await;
+                    others.close_all_but(&current, &mut formers).await;
                 }
             }
         }
@@ -391,19 +419,138 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
         // while the daemon keeps it, a peer may still fetch there.
         let next = offer.borrow().clone();
         if next.former.contains(&bind) && next.bind.is_some_and(|b| b.port() != bind.port()) {
-            let (offer, inputs, slots) = (offer.clone(), inputs.clone(), slots.clone());
-            formers.push(
-                bind,
-                tokio::spawn(async move {
-                    loop {
-                        let accepted = listener.accept().await;
-                        accept(accepted, &slots, &offer, &inputs).await;
-                    }
-                }),
+            let task = accept_all(
+                listener,
+                slots.clone(),
+                offer.clone(),
+                inputs.clone(),
+                false,
             );
+            formers.push(bind, tokio::spawn(task));
         }
     }
-    // (The listeners at the former control ports close with `formers`.)
+    // (The listeners at the former control ports close with `formers`, the
+    // others with `others`.)
+}
+
+/// Accepts connections at `listener` until its task ends (`joins`: only a
+/// join is served there).
+async fn accept_all(
+    listener: TcpListener,
+    slots: Arc<Slots>,
+    offer: watch::Receiver<Offer>,
+    inputs: mpsc::Sender<Input>,
+    joins: bool,
+) {
+    loop {
+        let accepted = listener.accept().await;
+        accept(accepted, &slots, &offer, &inputs, joins).await;
+    }
+}
+
+/// The listeners at the other addresses of the offer ([`Offer::others`]).
+#[derive(Debug, Default)]
+struct Others {
+    /// Where, whether only for joins, and the task that serves there.
+    list: Vec<(SocketAddr, bool, JoinHandle<()>)>,
+    /// Where it could not listen, as it was logged.
+    refused: Option<String>,
+}
+
+impl Others {
+    /// Closes those the offer does not have (any more), each before this
+    /// returns: its port can be bound then. One at a former control port
+    /// serves on as `formers`.
+    async fn close_all_but(&mut self, offer: &Offer, formers: &mut Formers) {
+        let mut i = 0;
+        while i < self.list.len() {
+            let (at, joins, _) = self.list[i];
+            if offer.others().any(|o| o == (at, joins)) {
+                i += 1;
+                continue;
+            }
+            let (_, _, task) = self.list.swap_remove(i);
+            if !joins && offer.former.contains(&at) {
+                formers.push(at, task);
+                continue;
+            }
+            task.abort();
+            let _ = task.await;
+            debug!("No longer serving at {at}");
+        }
+    }
+
+    /// Opens those of the offer that are missing. False where one cannot be
+    /// opened now.
+    fn open(
+        &mut self,
+        current: &Offer,
+        slots: &Arc<Slots>,
+        offer: &watch::Receiver<Offer>,
+        inputs: &mpsc::Sender<Input>,
+    ) -> bool {
+        self.list.retain(|(_, _, task)| !task.is_finished());
+        let mut refused = None;
+        for (at, joins) in current.others() {
+            if self.list.iter().any(|(a, j, _)| (*a, *j) == (at, joins)) {
+                continue;
+            }
+            match listen_one_family(at) {
+                Ok(listener) => {
+                    if joins {
+                        debug!("Boxes with an invitation can join on {at} too");
+                    } else {
+                        info!("Serving the network configuration to peers on {at} (TCP)");
+                    }
+                    let task = accept_all(
+                        listener,
+                        slots.clone(),
+                        offer.clone(),
+                        inputs.clone(),
+                        joins,
+                    );
+                    self.list.push((at, joins, tokio::spawn(task)));
+                }
+                // (A box without IPv6 has no door there.)
+                Err(e) if joins => debug!("cannot listen for joins on {at}: {e}"),
+                Err(e) => {
+                    refused = Some(format!("Cannot listen for configuration sync on {at}: {e}"))
+                }
+            }
+        }
+        if let Some(why) = &refused
+            && self.refused != refused
+        {
+            warn!("{why}; retrying in {}s", OTHERS_RETRY.as_secs());
+        }
+        self.refused = refused;
+        self.list.len() == current.others().count()
+    }
+}
+
+impl Drop for Others {
+    fn drop(&mut self) {
+        for (_, _, task) in &self.list {
+            task.abort();
+        }
+    }
+}
+
+/// Listens at `at`, for its family only: every address of IPv6 is none of
+/// IPv4 (this site listens at its IPv4 address already).
+fn listen_one_family(at: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if at.is_ipv6() {
+        let socket = TcpSocket::new_v6()?;
+        crate::sockopt::only_v6(&socket)?;
+        socket
+    } else {
+        TcpSocket::new_v4()?
+    };
+    // (As `TcpListener::bind` does it: connections that just ended keep the
+    // port otherwise.)
+    socket.set_reuseaddr(true)?;
+    socket.bind(at)?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// Closes the listeners of former ports the offer no longer keeps, and one
@@ -416,12 +563,13 @@ async fn retire_formers(formers: &mut Formers, offer: &Offer) {
     }
 }
 
-/// Serves one accepted connection, within the limits.
+/// Serves one accepted connection, within the limits (`joins`: only a join).
 async fn accept(
     accepted: std::io::Result<(TcpStream, SocketAddr)>,
     slots: &Arc<Slots>,
     offer: &watch::Receiver<Offer>,
     inputs: &mpsc::Sender<Input>,
+    joins: bool,
 ) {
     match accepted {
         Ok((stream, from)) => {
@@ -438,7 +586,7 @@ async fn accept(
                 let _slot = slot;
                 match tokio::time::timeout(
                     CONNECTION_TIMEOUT,
-                    serve(stream, from, &current, &inputs),
+                    serve(stream, from, &current, &inputs, joins),
                 )
                 .await
                 {
@@ -585,12 +733,18 @@ async fn serve(
     from: SocketAddr,
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
+    joins: bool,
 ) -> Result<()> {
     let pre_auth = tokio::time::Instant::now() + PRE_AUTH;
     // (What the peer sent behind its first line stays in the buffer.)
     let mut stream = BufReader::new(stream);
     let line = read_line(&mut stream, LINE_TIMEOUT).await?;
     let line = line.trim();
+    // This site has no address here: nobody but a box with an invitation
+    // has anything to ask.
+    if joins && line != JOIN {
+        bail!("{from} asked for something else than a join, where only that is served");
+    }
     if line == secure::CONTROL {
         let Some(me) = &offer.me else {
             bail!("{from} asked for the channel, but this site has no identity yet");
@@ -710,6 +864,9 @@ async fn serve_join(
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
+    // The address of this box it came in at (behind a router that forwards
+    // the port: the box's own, not the router's).
+    let at = crate::net::canonical(stream.get_ref().local_addr()?).ip();
     let first = tokio::time::timeout_at(
         pre_auth.min(tokio::time::Instant::now() + LINE_TIMEOUT),
         read_frame(&mut stream, SELECTOR_LEN + PAKE_MESSAGE_LEN),
@@ -788,7 +945,7 @@ async fn serve_join(
                     message: "the joining box asks with another code than the one it proved".into(),
                 }
             }
-            Ok(request) => ask_controller(from.ip(), request, inputs).await,
+            Ok(request) => ask_controller(from.ip(), at, request, inputs).await,
             Err(e) => JoinReply::Error {
                 message: format!("invalid join request: {e}"),
             },
@@ -1121,8 +1278,11 @@ pub(crate) fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The controller's answer to `request` of a box at `from` that came in at
+/// `at`, an address of this box.
 async fn ask_controller(
     from: IpAddr,
+    at: IpAddr,
     request: JoinRequest,
     inputs: &mpsc::Sender<Input>,
 ) -> JoinReply {
@@ -1133,6 +1293,7 @@ async fn ask_controller(
     if inputs
         .send(Input::JoinRequest {
             from,
+            at,
             request,
             reply,
         })
@@ -1729,8 +1890,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let b = Arc::new(b);
         let offer = Offer {
-            bind: None,
-            former: Vec::new(),
             me: Some(crate::probe::Me(b.clone())),
             keyed: Arc::new(
                 [(
@@ -1748,7 +1907,7 @@ mod tests {
                 )]
                 .into(),
             ),
-            unnamed: Arc::default(),
+            ..Offer::default()
         };
         // The controller: a push of a server is its decision (here: busy,
         // as when it fetches the network of that server).
@@ -1773,7 +1932,7 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
-                let _ = serve(stream, from, &offer, &inputs).await;
+                let _ = serve(stream, from, &offer, &inputs, false).await;
             }
         });
         let ab = a.pair(&b.id()).unwrap();
@@ -1885,7 +2044,7 @@ mod tests {
                 let task = tokio::spawn(async move {
                     loop {
                         let (stream, from) = listener.accept().await.unwrap();
-                        let _ = serve(stream, from, &offer, &inputs).await;
+                        let _ = serve(stream, from, &offer, &inputs, false).await;
                     }
                 });
                 (addr, task)
@@ -2014,7 +2173,7 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
-                let _ = serve(stream, from, &offer, &inputs).await;
+                let _ = serve(stream, from, &offer, &inputs, false).await;
             }
         });
         let request = |code: &str| JoinRequest {
@@ -2057,6 +2216,154 @@ mod tests {
         );
         server.abort();
         controller.abort();
+    }
+
+    /// True once `what` holds, within five seconds.
+    async fn soon(mut what: impl AsyncFnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if what().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Where this site has no address of a family, a box with an invitation
+    /// can join there, and nobody gets anything else; the address the box
+    /// came in at goes with its request. At the second address of the site
+    /// everything is served as at the first, also at a former port, and when
+    /// the two change places.
+    #[tokio::test]
+    async fn the_other_address_serves_only_joins_until_it_is_the_second_one() {
+        let hq = Arc::new(Identity::from_secret([1; 32]));
+        let lab = Identity::from_secret([2; 32]);
+        let code = "AB7K-MN3P-QR8T";
+        // (Two of one family here: the server only sees two addresses.)
+        let at = |last: u8, port: u16| SocketAddr::from(([127, 0, 0, last], port));
+        let free = || {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let (port, next) = (free(), free());
+        let keyed = Keyed {
+            name: "lab".into(),
+            address: IpAddr::from([127, 0, 0, 1]),
+            reached: None,
+            client: true,
+            view: Arc::from("the network\n"),
+            keys: Arc::new(hq.pair(&lab.id()).unwrap()),
+            tunnel: None,
+            underlay: None,
+        };
+        let door = Offer {
+            bind: Some(at(1, port)),
+            door: Some(at(2, port)),
+            me: Some(crate::probe::Me(hq.clone())),
+            keyed: Arc::new([(lab.id(), keyed)].into()),
+            ..Offer::default()
+        };
+        let (inputs, mut rx) = mpsc::channel(8);
+        let (came_tx, mut came) = mpsc::unbounded_channel();
+        let controller = tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                match input {
+                    Input::JoinCode { reply, .. } => {
+                        let _ = reply.send(Ok(code.to_string()));
+                    }
+                    Input::JoinRequest { at, reply, .. } => {
+                        let _ = came_tx.send(at);
+                        let _ = reply.send(JoinReply::Busy);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (offer, seen) = watch::channel(door.clone());
+        let server = spawn(seen, inputs);
+        let pair = lab.pair(&hq.id()).unwrap();
+        let fetched = async |to: SocketAddr| {
+            let text = fetch_sync(to, None, &lab, hq.id(), &pair).await;
+            text.is_ok_and(|t| t == "the network\n")
+        };
+        assert!(soon(async || fetched(at(1, port)).await).await);
+        let request = JoinRequest {
+            protocol: wanderlan_core::join::PROTOCOL,
+            code: code.into(),
+            name: "lab".into(),
+            name_is_default: false,
+            version: "test".into(),
+            id: lab.id().to_string(),
+            proof: None,
+            takeover: None,
+        };
+        for last in [1, 2] {
+            let (reply, _) = join(at(last, port), &lab, &request, None).await.unwrap();
+            assert!(matches!(reply, JoinReply::Busy));
+            assert_eq!(came.recv().await, Some(at(last, port).ip()));
+        }
+        assert!(!fetched(at(2, port)).await, "only a join is served there");
+        // It becomes the second address, of the same port: all is served.
+        let second = Offer {
+            door: None,
+            second: Some(at(2, port)),
+            ..door.clone()
+        };
+        offer.send_replace(second.clone());
+        assert!(soon(async || fetched(at(2, port)).await).await);
+        assert!(fetched(at(1, port)).await);
+        // Another control port: the former one is served on, at both.
+        let moved = Offer {
+            bind: Some(at(1, next)),
+            second: Some(at(2, next)),
+            former: vec![at(1, port), at(2, port)],
+            ..second
+        };
+        offer.send_replace(moved.clone());
+        assert!(soon(async || fetched(at(2, next)).await).await);
+        for to in [at(1, port), at(2, port), at(1, next)] {
+            assert!(fetched(to).await, "{to}");
+        }
+        // The two change places; the former port goes.
+        let turned = Offer {
+            bind: Some(at(2, next)),
+            second: Some(at(1, next)),
+            former: Vec::new(),
+            ..moved
+        };
+        offer.send_replace(turned.clone());
+        assert!(soon(async || fetched(at(1, next)).await && fetched(at(2, next)).await).await);
+        for to in [at(1, port), at(2, port)] {
+            assert!(TcpStream::connect(to).await.is_err(), "{to}");
+        }
+        // No second address any more: nobody there.
+        offer.send_replace(Offer {
+            second: None,
+            ..turned
+        });
+        assert!(soon(async || TcpStream::connect(at(1, next)).await.is_err()).await);
+        assert!(fetched(at(2, next)).await);
+        server.abort();
+        controller.abort();
+    }
+
+    /// Every address of IPv6 leaves the port free over IPv4.
+    #[tokio::test]
+    async fn a_listener_at_every_ipv6_address_takes_no_ipv4() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let every = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        let Ok(door) = listen_one_family(every) else {
+            assert!(
+                std::net::TcpListener::bind("[::]:0").is_err(),
+                "a box with IPv6"
+            );
+            return;
+        };
+        let _client = TcpStream::connect(first.local_addr().unwrap()).await;
+        let (_, from) = first.accept().await.unwrap();
+        assert!(from.is_ipv4());
+        drop(door);
     }
 
     #[test]
@@ -2116,7 +2423,7 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
-                let _ = serve(stream, from, &offer, &inputs).await;
+                let _ = serve(stream, from, &offer, &inputs, false).await;
             }
         });
         let ab = a.pair(&b.id()).unwrap();

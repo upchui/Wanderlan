@@ -382,6 +382,9 @@ _wanderlan() {
             wanderlan__subcmd__help__subcmd__site,remove)
                 cmd="wanderlan__subcmd__help__subcmd__site__subcmd__remove"
                 ;;
+            wanderlan__subcmd__help__subcmd__site,second-address)
+                cmd="wanderlan__subcmd__help__subcmd__site__subcmd__second__subcmd__address"
+                ;;
             wanderlan__subcmd__help__subcmd__site,vlans)
                 cmd="wanderlan__subcmd__help__subcmd__site__subcmd__vlans"
                 ;;
@@ -499,6 +502,9 @@ _wanderlan() {
             wanderlan__subcmd__site,remove)
                 cmd="wanderlan__subcmd__site__subcmd__remove"
                 ;;
+            wanderlan__subcmd__site,second-address)
+                cmd="wanderlan__subcmd__site__subcmd__second__subcmd__address"
+                ;;
             wanderlan__subcmd__site,vlans)
                 cmd="wanderlan__subcmd__site__subcmd__vlans"
                 ;;
@@ -513,6 +519,9 @@ _wanderlan() {
                 ;;
             wanderlan__subcmd__site__subcmd__help,remove)
                 cmd="wanderlan__subcmd__site__subcmd__help__subcmd__remove"
+                ;;
+            wanderlan__subcmd__site__subcmd__help,second-address)
+                cmd="wanderlan__subcmd__site__subcmd__help__subcmd__second__subcmd__address"
                 ;;
             wanderlan__subcmd__site__subcmd__help,vlans)
                 cmd="wanderlan__subcmd__site__subcmd__help__subcmd__vlans"
@@ -1778,7 +1787,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help__subcmd__site)
-            opts="add remove vlans address"
+            opts="add remove vlans address second-address"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1820,6 +1829,20 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help__subcmd__site__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__help__subcmd__site__subcmd__second__subcmd__address)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -3342,7 +3365,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__site)
-            opts="-h --socket --net --help add remove vlans address help"
+            opts="-h --socket --net --help add remove vlans address second-address help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3428,7 +3451,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__site__subcmd__help)
-            opts="add remove vlans address help"
+            opts="add remove vlans address second-address help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3497,6 +3520,20 @@ _wanderlan() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        wanderlan__subcmd__site__subcmd__help__subcmd__second__subcmd__address)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         wanderlan__subcmd__site__subcmd__help__subcmd__vlans)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -3513,6 +3550,32 @@ _wanderlan() {
             ;;
         wanderlan__subcmd__site__subcmd__remove)
             opts="-h --with-clients --confirm --dry-run --timeout --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__site__subcmd__second__subcmd__address)
+            opts="-h --confirm --dry-run --timeout --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
