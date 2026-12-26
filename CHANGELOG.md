@@ -7401,7 +7401,7 @@ identities, and joins need the new join protocol (2) on both sides.
   trunk. The window, like `wanderlan trunk <site> ens20,ens21`, says what
   changes elsewhere.
 - An interface the tunnels run over can be a trunk port again, marked with
-  a warning ("tunnels to marcel, site2"). Which interface that is, the
+  a warning ("tunnels to office, site2"). Which interface that is, the
   daemon asks the kernel the way the tunnel packets are routed, with the
   policy rules: behind a VPN such as Tailscale or WireGuard the default
   route's interface is no longer taken for it. `wanderlan trunk` warns
@@ -7669,14 +7669,14 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   who may change them) instead of creating an invitation without rules.
 - Sites added by hand are managed by the site that added them (field
   "Changes").
-- A site managed by itself ("only alex may change alex") is not
+- A site managed by itself ("only hq may change hq") is not
   restricted: it changes the network's VLANs and its mappings as before
   (it was shown read-only and its edits were refused).
 
 ### Servers and clients
 
 - A site that joins with an invitation is a client of the site that invited
-  it (`[[site]] uplink = "alex"`): its only tunnel leads there, so it only
+  it (`[[site]] uplink = "hq"`): its only tunnel leads there, so it only
   has to reach that site. Sites without uplink are servers, connected with
   each other as before (split horizon). Clients have no tunnel to each other;
   every tunnel carries the VLANs both ends take part in, so two clients meet
@@ -7684,9 +7684,9 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 - Configurations without `uplink`: a site with a manager (`managed_by`)
   becomes a client of it. Update all sites: older 0.2 builds refuse the new
   key.
-- Visible everywhere: column ROLE (`server`, `client of alex`) in Sites and
+- Visible everywhere: column ROLE (`server`, `client of hq`) in Sites and
   in the overview, the own role in the overview header and in Settings
-  (with its clients), `via alex` for sites without a tunnel from here, also
+  (with its clients), `via hq` for sites without a tunnel from here, also
   in `wanderlan status`. Change it in the site form ("Connected to") or with
   `wanderlan role <site> server|client <site>`.
 - A client that joins again through another site becomes a client of that
@@ -7698,7 +7698,7 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   its own clients and the network settings, checked against its rights).
   A client may only change itself and its own clients.
 - VLAN mappings (table and form) show whether a site is a server or a client:
-  `marcel (client)`.
+  `office (client)`.
 - Sync: a higher revision with the same content (e.g. a site taken offline
   and online again quickly) is adopted, so the revisions agree everywhere;
   a local change is no longer refused as outdated because a peer only has a

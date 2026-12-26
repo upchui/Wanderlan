@@ -399,18 +399,18 @@ mod tests {
         }
     }
 
-    /// alex and dc are servers; marcel and site2 are clients of alex, x is a
-    /// client of marcel, y a client of dc, w a client of x (so marcel and x
+    /// hq and dc are servers; office and site2 are clients of hq, x is a
+    /// client of office, y a client of dc, w a client of x (so office and x
     /// are client + server).
     fn full() -> Network {
         let mut network = Network::new(VlanSet::from_range(10, 50));
         network.revision = 7;
         network.sites = vec![
-            site("alex", 1, None),
+            site("hq", 1, None),
             site("dc", 2, None),
-            site("marcel", 3, Some("alex")),
-            site("site2", 4, Some("alex")),
-            site("x", 5, Some("marcel")),
+            site("office", 3, Some("hq")),
+            site("site2", 4, Some("hq")),
+            site("x", 5, Some("office")),
             site("y", 6, Some("dc")),
             site("w", 7, Some("x")),
         ];
@@ -421,7 +421,7 @@ mod tests {
                 shared: 13,
             },
             VlanMap {
-                site: id("marcel"),
+                site: id("office"),
                 local: LocalVid::Native,
                 shared: 14,
             },
@@ -437,26 +437,26 @@ mod tests {
     fn a_client_knows_its_server_and_the_sites_below_it_only() {
         let network = full();
         assert_eq!(
-            names(&view_for(&network, id("alex"))),
+            names(&view_for(&network, id("hq"))),
             names(&network),
             "a server knows all"
         );
         let site2 = view_for(&network, id("site2"));
-        assert_eq!(names(&site2), ["alex", "site2"]);
+        assert_eq!(names(&site2), ["hq", "site2"]);
         assert_eq!(site2.maps.len(), 1, "only its own mapping");
         assert_eq!(site2.revision, 7);
-        let marcel = view_for(&network, id("marcel"));
-        assert_eq!(names(&marcel), ["alex", "marcel", "x", "w"]);
+        let office = view_for(&network, id("office"));
+        assert_eq!(names(&office), ["hq", "office", "x", "w"]);
         let x = view_for(&network, id("x"));
-        assert_eq!(names(&x), ["marcel", "x", "w"]);
+        assert_eq!(names(&x), ["office", "x", "w"]);
         assert_eq!(
-            x.by_name("marcel").unwrap().uplink,
+            x.by_name("office").unwrap().uplink,
             None,
             "its uplink is its server"
         );
         assert!(view_for(&network, id("nobody")).sites.is_empty());
         // Every view is a valid configuration of its own.
-        for s in ["site2", "marcel", "x", "y", "w"] {
+        for s in ["site2", "office", "x", "y", "w"] {
             let v = view_for(&network, id(s));
             assert!(!validate(&v, None).iter().any(|d| d.is_error()), "{s}");
         }
@@ -465,16 +465,16 @@ mod tests {
     #[test]
     fn the_uplink_merges_what_the_client_is_responsible_for() {
         let network = full();
-        let mut view = view_for(&network, id("marcel"));
+        let mut view = view_for(&network, id("office"));
         view.revision = 8;
-        // marcel changes its client x and invites z.
+        // office changes its client x and invites z.
         view.sites
             .iter_mut()
             .find(|s| s.name == "x")
             .unwrap()
             .online = false;
-        view.sites.push(site("z", 9, Some("marcel")));
-        let merged = merge(&network, &view, id("marcel")).unwrap().network;
+        view.sites.push(site("z", 9, Some("office")));
+        let merged = merge(&network, &view, id("office")).unwrap().network;
         assert_eq!(merged.revision, 8);
         assert!(!merged.by_name("x").unwrap().online);
         assert!(merged.by_name("z").is_some());
@@ -483,15 +483,15 @@ mod tests {
             "the rest stays"
         );
         assert_eq!(
-            merged.by_name("alex").unwrap(),
-            network.by_name("alex").unwrap()
+            merged.by_name("hq").unwrap(),
+            network.by_name("hq").unwrap()
         );
 
         // Removing its own client.
-        let mut view = view_for(&network, id("marcel"));
+        let mut view = view_for(&network, id("office"));
         view.revision = 8;
         view.sites.retain(|s| s.name != "x");
-        let merged = merge(&network, &view, id("marcel")).unwrap().network;
+        let merged = merge(&network, &view, id("office")).unwrap().network;
         assert!(merged.by_name("x").is_none());
 
         // An older view with changes still gets a newer revision.
@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn changes_travel_up_through_every_site_on_the_way() {
         let network = full();
-        // x (a client of marcel) invites z and sets its own ports.
+        // x (a client of office) invites z and sets its own ports.
         let mut at_x = view_for(&network, id("x"));
         at_x.revision = 8;
         // z joined x with ports of its own.
@@ -546,22 +546,19 @@ mod tests {
             .unwrap()
             .ports
             .control = Some(52000);
-        // marcel takes it over from x, alex from marcel.
-        let at_marcel = merge(&view_for(&network, id("marcel")), &at_x, id("x"))
+        // office takes it over from x, hq from office.
+        let at_office = merge(&view_for(&network, id("office")), &at_x, id("x"))
             .unwrap()
             .network;
-        assert!(at_marcel.by_name("z").is_some());
-        let at_alex = merge(&network, &at_marcel, id("marcel")).unwrap().network;
-        assert_eq!(at_alex.by_name("z").unwrap().uplink, Some(id("x")));
-        assert_eq!(at_alex.control_port_of(id("x")), 52000);
-        assert_eq!(at_alex.control_port_of(id("z")), 52100);
+        assert!(at_office.by_name("z").is_some());
+        let at_hq = merge(&network, &at_office, id("office")).unwrap().network;
+        assert_eq!(at_hq.by_name("z").unwrap().uplink, Some(id("x")));
+        assert_eq!(at_hq.control_port_of(id("x")), 52000);
+        assert_eq!(at_hq.control_port_of(id("z")), 52100);
         // And down again: x knows z.
-        assert_eq!(
-            names(&view_for(&at_alex, id("x"))),
-            ["marcel", "x", "w", "z"]
-        );
-        // marcel may not set the ports of x itself, nor change its server.
-        let mut own = view_for(&network, id("marcel"));
+        assert_eq!(names(&view_for(&at_hq, id("x"))), ["office", "x", "w", "z"]);
+        // office may not set the ports of x itself, nor change its server.
+        let mut own = view_for(&network, id("office"));
         own.sites
             .iter_mut()
             .find(|s| s.name == "x")
@@ -569,30 +566,30 @@ mod tests {
             .ports
             .control = Some(52000);
         let err =
-            policy::check_edit(&view_for(&network, id("marcel")), &own, id("marcel")).unwrap_err();
+            policy::check_edit(&view_for(&network, id("office")), &own, id("office")).unwrap_err();
         assert!(err.contains("only \"x\" itself"), "{err}");
         let mut up = view_for(&network, id("x"));
         up.sites
             .iter_mut()
-            .find(|s| s.name == "marcel")
+            .find(|s| s.name == "office")
             .unwrap()
             .online = false;
-        assert!(merge(&view_for(&network, id("marcel")), &up, id("x")).is_err());
+        assert!(merge(&view_for(&network, id("office")), &up, id("x")).is_err());
     }
 
     #[test]
     fn a_site_with_tunnel_limits_is_removed_with_them() {
         let mut network = full();
-        network.set_tunnel_limit(id("marcel"), id("x"), Some(VlanSet::from_range(10, 20)));
+        network.set_tunnel_limit(id("office"), id("x"), Some(VlanSet::from_range(10, 20)));
         network.set_tunnel_limit(id("dc"), id("x"), Some(VlanSet::from_range(10, 30)));
-        // marcel removes x (and w below it).
-        let mut view = view_for(&network, id("marcel"));
+        // office removes x (and w below it).
+        let mut view = view_for(&network, id("office"));
         view.revision = 8;
         view.sites.retain(|s| s.name != "x" && s.name != "w");
         view.tunnels.retain(|t| !t.touches(id("x")));
-        let merged = merge(&network, &view, id("marcel")).unwrap().network;
+        let merged = merge(&network, &view, id("office")).unwrap().network;
         assert!(merged.by_name("x").is_none());
-        assert!(merged.tunnel_limit(id("marcel"), id("x")).is_none());
+        assert!(merged.tunnel_limit(id("office"), id("x")).is_none());
         assert!(
             merged.tunnel_limit(id("dc"), id("x")).is_none(),
             "towards a site it did not see"
@@ -603,31 +600,31 @@ mod tests {
     fn what_a_client_does_not_see_stays_as_it_is() {
         let mut network = full();
         // A limit left over towards dc (x hung off it before): x's client
-        // marcel does not see dc.
+        // office does not see dc.
         network.set_tunnel_limit(id("dc"), id("x"), Some(VlanSet::from_range(10, 20)));
-        let mut view = view_for(&network, id("marcel"));
+        let mut view = view_for(&network, id("office"));
         view.revision = 8;
         view.sites
             .iter_mut()
             .find(|s| s.name == "x")
             .unwrap()
             .online = false;
-        let merged = merge(&network, &view, id("marcel")).unwrap().network;
+        let merged = merge(&network, &view, id("office")).unwrap().network;
         assert_eq!(
             merged.tunnel_limit(id("dc"), id("x")),
             Some(&VlanSet::from_range(10, 20))
         );
-        // marcel is restricted, x released below it: the VLANs of the
-        // network still need marcel's rights.
+        // office is restricted, x released below it: the VLANs of the
+        // network still need office's rights.
         let site = |n: &mut Network, name: &str| -> usize {
             n.sites.iter().position(|s| s.name == name).unwrap()
         };
-        let m = site(&mut network, "marcel");
+        let m = site(&mut network, "office");
         network.sites[m].changes = Changes::Server;
-        let mut view = view_for(&network, id("marcel"));
+        let mut view = view_for(&network, id("office"));
         view.revision = 8;
         view.vlans = VlanSet::from_range(10, 40);
-        let err = merge(&network, &view, id("marcel")).unwrap_err();
+        let err = merge(&network, &view, id("office")).unwrap_err();
         assert!(err.contains("VLANs of the network"), "{err}");
     }
 
@@ -638,7 +635,7 @@ mod tests {
         view.revision = 8;
         view.sites
             .iter_mut()
-            .find(|s| s.name == "alex")
+            .find(|s| s.name == "hq")
             .unwrap()
             .online = false;
         let err = merge(&network, &view, id("site2")).unwrap_err();
@@ -648,15 +645,15 @@ mod tests {
         );
 
         let mut view = view_for(&network, id("site2"));
-        view.sites.push(site("marcel", 20, Some("site2")));
+        view.sites.push(site("office", 20, Some("site2")));
         let err = merge(&network, &view, id("site2")).unwrap_err();
-        assert!(err.contains("not \"marcel\""), "{err}");
+        assert!(err.contains("not \"office\""), "{err}");
 
         let mut view = view_for(&network, id("site2"));
-        view.sites.retain(|s| s.name != "alex");
+        view.sites.retain(|s| s.name != "hq");
         assert!(merge(&network, &view, id("site2")).is_err());
         assert!(
-            merge(&network, &view_for(&network, id("alex")), id("site2")).is_err(),
+            merge(&network, &view_for(&network, id("hq")), id("site2")).is_err(),
             "wrong sender"
         );
     }
@@ -664,7 +661,7 @@ mod tests {
     #[test]
     fn the_rights_of_the_client_apply() {
         let mut network = full();
-        // Only alex, its server, changes the tunnel of site2.
+        // Only hq, its server, changes the tunnel of site2.
         network
             .sites
             .iter_mut()
@@ -708,27 +705,27 @@ mod tests {
     #[test]
     fn a_client_sees_and_changes_only_its_own_tunnels() {
         let mut network = full();
-        network.set_tunnel_limit(id("alex"), id("dc"), Some(VlanSet::from_range(10, 20)));
-        network.set_tunnel_limit(id("alex"), id("marcel"), Some(VlanSet::from_range(10, 30)));
+        network.set_tunnel_limit(id("hq"), id("dc"), Some(VlanSet::from_range(10, 20)));
+        network.set_tunnel_limit(id("hq"), id("office"), Some(VlanSet::from_range(10, 30)));
         network.set_tunnel_limit(id("dc"), id("y"), Some(VlanSet::from_range(10, 40)));
-        let view = view_for(&network, id("marcel"));
+        let view = view_for(&network, id("office"));
         assert_eq!(
             view.tunnels.len(),
             1,
-            "only its tunnel to alex: {:?}",
+            "only its tunnel to hq: {:?}",
             view.tunnels
         );
         let mut changed = view.clone();
-        changed.set_tunnel_limit(id("marcel"), id("alex"), Some(VlanSet::from_range(14, 14)));
-        let merged = merge(&network, &changed, id("marcel"))
+        changed.set_tunnel_limit(id("office"), id("hq"), Some(VlanSet::from_range(14, 14)));
+        let merged = merge(&network, &changed, id("office"))
             .expect("its own tunnel")
             .network;
         assert_eq!(
-            merged.tunnel_limit(id("alex"), id("marcel")),
+            merged.tunnel_limit(id("hq"), id("office")),
             Some(&VlanSet::from_range(14, 14))
         );
         assert_eq!(
-            merged.tunnel_limit(id("alex"), id("dc")),
+            merged.tunnel_limit(id("hq"), id("dc")),
             Some(&VlanSet::from_range(10, 20)),
             "the tunnels it does not see stay"
         );
@@ -737,57 +734,57 @@ mod tests {
             Some(&VlanSet::from_range(10, 40))
         );
         let mut foreign = view.clone();
-        foreign.set_tunnel_limit(id("alex"), id("nobody"), Some(VlanSet::new()));
-        let err = merge(&network, &foreign, id("marcel")).unwrap_err();
+        foreign.set_tunnel_limit(id("hq"), id("nobody"), Some(VlanSet::new()));
+        let err = merge(&network, &foreign, id("office")).unwrap_err();
         assert!(err.contains("its own tunnels"), "{err}");
     }
 
     #[test]
     fn a_client_renames_itself_and_the_whole_network_follows() {
         let network = full();
-        let mut view = view_for(&network, id("marcel"));
-        view.rename_site(id("marcel"), "marcel2");
+        let mut view = view_for(&network, id("office"));
+        view.rename_site(id("office"), "office2");
         view.revision += 1;
-        let merged = merge(&network, &view, id("marcel")).unwrap();
-        assert_eq!(merged.rekeyed, [(id("marcel"), id("marcel2"))]);
+        let merged = merge(&network, &view, id("office")).unwrap();
+        assert_eq!(merged.rekeyed, [(id("office"), id("office2"))]);
         let n = &merged.network;
-        assert!(n.by_name("marcel").is_none());
-        assert_eq!(n.by_name("marcel2").unwrap().uplink, Some(id("alex")));
-        assert_eq!(n.by_name("x").unwrap().uplink, Some(id("marcel2")));
-        assert!(n.maps.iter().any(|m| m.site == id("marcel2")));
+        assert!(n.by_name("office").is_none());
+        assert_eq!(n.by_name("office2").unwrap().uplink, Some(id("hq")));
+        assert_eq!(n.by_name("x").unwrap().uplink, Some(id("office2")));
+        assert!(n.maps.iter().any(|m| m.site == id("office2")));
         assert_eq!(n.revision, view.revision);
         // Merged again: nothing more to do.
-        let again = merge(n, &view_for(n, id("marcel2")), id("marcel2")).unwrap();
+        let again = merge(n, &view_for(n, id("office2")), id("office2")).unwrap();
         assert!(again.rekeyed.is_empty());
         assert_eq!(&again.network, n);
     }
 
     #[test]
     fn a_client_renames_its_own_client() {
-        // x is a client of marcel: marcel is its server.
+        // x is a client of office: office is its server.
         let network = full();
-        let mut view = view_for(&network, id("marcel"));
+        let mut view = view_for(&network, id("office"));
         view.rename_site(id("x"), "x2");
         view.revision += 1;
-        let merged = merge(&network, &view, id("marcel")).unwrap();
+        let merged = merge(&network, &view, id("office")).unwrap();
         assert!(merged.network.by_name("x2").is_some());
     }
 
     #[test]
     fn a_name_of_a_site_without_identity_must_be_free_in_the_whole_network() {
         let network = full();
-        let mut view = view_for(&network, id("marcel"));
-        // y is a client of dc, not in marcel's view.
-        view.rename_site(id("marcel"), "y");
+        let mut view = view_for(&network, id("office"));
+        // y is a client of dc, not in office's view.
+        view.rename_site(id("office"), "y");
         // Its provisional identity would be the one of y.
-        assert!(merge(&network, &view, id("marcel")).is_err());
+        assert!(merge(&network, &view, id("office")).is_err());
     }
 
     #[test]
     fn with_identities_a_client_shares_a_name() {
         let real = |n: u8| SiteId::from_bytes([n; 32]);
         let mut network = full();
-        for (n, name) in [(1, "alex"), (3, "marcel"), (4, "site2"), (6, "y")] {
+        for (n, name) in [(1, "hq"), (3, "office"), (4, "site2"), (6, "y")] {
             network.rekey(id(name), real(n));
         }
         let mut view = view_for(&network, real(3));

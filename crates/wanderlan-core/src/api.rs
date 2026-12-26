@@ -190,7 +190,7 @@ pub struct ChangeEntry {
 }
 
 impl ChangeEntry {
-    /// How it came, in words: `here by alex`, `via hq`, `lab joined`,
+    /// How it came, in words: `here by admin`, `via hq`, `lab joined`,
     /// `files edited`.
     pub fn how(&self) -> String {
         match (self.source, &self.via, &self.user) {
@@ -3415,7 +3415,7 @@ pub struct SiteSummary {
     #[serde(default)]
     pub uplink: Option<String>,
     /// For sites without a tunnel from here: the neighbour traffic to it
-    /// passes ("via alex").
+    /// passes ("via hq").
     #[serde(default)]
     pub via: Option<String>,
     /// The short form of its identity, if it has one.

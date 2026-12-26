@@ -809,50 +809,44 @@ const CLIENTS: &str = r#"
 [network]
 
 [[site]]
-name = "alex"
-address = "10.13.0.103"
+name = "hq"
+address = "10.8.0.1"
 
 [[site]]
-name = "marcel"
+name = "office"
 address = "10.0.10.5"
-managed_by = "alex"
+managed_by = "hq"
 
 [[site]]
 name = "site2"
-address = "10.13.0.104"
-uplink = "alex"
+address = "10.8.0.2"
+uplink = "hq"
 "#;
 
 #[test]
 fn uplinks_make_clients_and_old_configurations_are_migrated() {
     let network = parse_network(CLIENTS).unwrap().network.unwrap();
-    // No `uplink`, but invited by alex: a client of alex.
-    assert_eq!(
-        network.by_name("marcel").unwrap().uplink,
-        Some("alex".into())
-    );
-    assert_eq!(
-        network.by_name("site2").unwrap().uplink,
-        Some("alex".into())
-    );
-    assert_eq!(network.by_name("alex").unwrap().uplink, None);
+    // No `uplink`, but invited by hq: a client of hq.
+    assert_eq!(network.by_name("office").unwrap().uplink, Some("hq".into()));
+    assert_eq!(network.by_name("site2").unwrap().uplink, Some("hq".into()));
+    assert_eq!(network.by_name("hq").unwrap().uplink, None);
     // Who changes the tunnel: before `changes`, the manager alone (its
     // server), with the site itself if released; no manager: both.
-    assert_eq!(network.by_name("marcel").unwrap().changes, Changes::Server);
+    assert_eq!(network.by_name("office").unwrap().changes, Changes::Server);
     assert_eq!(network.by_name("site2").unwrap().changes, Changes::Both);
     for (extra, changes) in [
         ("self_managed = true\n", Changes::Both),
         ("changes = \"client\"\n", Changes::Client),
     ] {
         let text = CLIENTS.replace(
-            "managed_by = \"alex\"\n",
-            &format!("managed_by = \"alex\"\n{extra}"),
+            "managed_by = \"hq\"\n",
+            &format!("managed_by = \"hq\"\n{extra}"),
         );
         let n = parse_network(&text).unwrap().network.unwrap();
-        assert_eq!(n.by_name("marcel").unwrap().changes, changes, "{extra}");
+        assert_eq!(n.by_name("office").unwrap().changes, changes, "{extra}");
     }
-    let wrong = CLIENTS.replace("uplink = \"alex\"", "uplink = \"alex\"\nchanges = \"boss\"");
-    let err = single_error(&wrong, "self = \"alex\"\ntrunk = \"ens19\"\n");
+    let wrong = CLIENTS.replace("uplink = \"hq\"", "uplink = \"hq\"\nchanges = \"boss\"");
+    let err = single_error(&wrong, "self = \"hq\"\ntrunk = \"ens19\"\n");
     assert!(
         err.message
             .contains("changes: \"boss\" is not server, client or both"),
@@ -864,10 +858,9 @@ fn uplinks_make_clients_and_old_configurations_are_migrated() {
     );
     // Written explicitly from now on; the canonical form reads back the same.
     let text = render_network(&network);
-    let alex = pid("alex");
+    let hq = pid("hq");
     assert_eq!(
-        text.matches(&format!("server = \"{alex}\"  # alex"))
-            .count(),
+        text.matches(&format!("server = \"{hq}\"  # hq")).count(),
         2,
         "{text}"
     );
@@ -880,10 +873,10 @@ fn uplinks_make_clients_and_old_configurations_are_migrated() {
     server.sites[1].uplink = None;
     server.sites[1].changes = Changes::default();
     let text = render_network(&server);
-    let marcel = pid("marcel");
+    let office = pid("office");
     assert!(
         text.contains(&format!(
-            "[site.\"{marcel}\"]  # no box has joined as this site yet\nname = \"marcel\"\naddress = \"10.0.10.5\"\n\n"
+            "[site.\"{office}\"]  # no box has joined as this site yet\nname = \"office\"\naddress = \"10.0.10.5\"\n\n"
         )),
         "{text}"
     );
@@ -893,8 +886,8 @@ fn uplinks_make_clients_and_old_configurations_are_migrated() {
 
 #[test]
 fn uplinks_must_lead_to_a_server() {
-    let local = "self = \"alex\"\ntrunk = \"ens19\"\n";
-    let unknown = CLIENTS.replace("uplink = \"alex\"", "uplink = \"nowhere\"");
+    let local = "self = \"hq\"\ntrunk = \"ens19\"\n";
+    let unknown = CLIENTS.replace("uplink = \"hq\"", "uplink = \"nowhere\"");
     let err = single_error(&unknown, local);
     assert!(
         err.message.contains("server \"nowhere\" is not a site"),
@@ -904,23 +897,23 @@ fn uplinks_must_lead_to_a_server() {
         err.line,
         Some(line_of(&unknown, "name = \"site2\"", "uplink"))
     );
-    let itself = CLIENTS.replace("uplink = \"alex\"", "uplink = \"site2\"");
+    let itself = CLIENTS.replace("uplink = \"hq\"", "uplink = \"site2\"");
     assert!(
         single_error(&itself, local)
             .message
             .contains("cannot be its own server")
     );
     let looped = CLIENTS
-        .replace("uplink = \"alex\"", "uplink = \"marcel\"")
+        .replace("uplink = \"hq\"", "uplink = \"office\"")
         .replace(
-            "managed_by = \"alex\"",
-            "managed_by = \"alex\"\nuplink = \"site2\"",
+            "managed_by = \"hq\"",
+            "managed_by = \"hq\"\nuplink = \"site2\"",
         );
     let errs = errors(&looped, local);
     assert!(
         errs.iter().any(|e| e
             .message
-            .contains("the servers form a loop: marcel -> site2 -> marcel")),
+            .contains("the servers form a loop: office -> site2 -> office")),
         "{errs:#?}"
     );
 }
@@ -1573,16 +1566,16 @@ fn the_trunk_of_a_tunnel_is_checked() {
 #[test]
 fn own_vlans_are_checked() {
     let network = CLIENTS.replace(
-        "uplink = \"alex\"",
-        "uplink = \"alex\"\nvlans = \"13\"\nown_vlans = \"native,50\"",
+        "uplink = \"hq\"",
+        "uplink = \"hq\"\nvlans = \"13\"\nown_vlans = \"native,50\"",
     ) + "\n[[map]]\nsite = \"site2\"\nlocal = \"native\"\nshared = 13\n";
-    let err = single_error(&network, "self = \"alex\"\ntrunk = \"ens19\"\n");
+    let err = single_error(&network, "self = \"hq\"\ntrunk = \"ens19\"\n");
     assert!(
         err.message.contains("own_vlans cannot contain native"),
         "{err}"
     );
     let fine = network.replace("own_vlans = \"native,50\"", "own_vlans = \"13,50\"");
-    let outcome = load(&fine, "self = \"alex\"\ntrunk = \"ens19\"\n").expect("only a warning");
+    let outcome = load(&fine, "self = \"hq\"\ntrunk = \"ens19\"\n").expect("only a warning");
     assert!(
         outcome
             .warnings
@@ -1778,7 +1771,7 @@ fn the_bridge_has_a_name_of_its_own() {
         );
     }
     // Nor is it the uplink of a breakout.
-    let network = "[network]\nvlans = \"native,10-20\"\n\n[site.alex]\naddress = \"10.13.0.103\"\n\n[site.site2]\naddress = \"10.13.0.104\"\nserver = \"alex\"\nbreakout = { 20 = { uplink = \"lan0\" } }\n";
+    let network = "[network]\nvlans = \"native,10-20\"\n\n[site.hq]\naddress = \"10.8.0.1\"\n\n[site.site2]\naddress = \"10.8.0.2\"\nserver = \"hq\"\nbreakout = { 20 = { uplink = \"lan0\" } }\n";
     let err = single_error(
         network,
         "self = \"site2\"\ntrunk = \"ens19\"\nbridge = \"lan0\"\n",
@@ -2400,12 +2393,12 @@ fn breakouts_are_read_written_and_checked() {
 [network]
 vlans = "native,10-20"
 
-[site.alex]
-address = "10.13.0.103"
+[site.hq]
+address = "10.8.0.1"
 
 [site.site2]
-address = "10.13.0.104"
-server = "alex"
+address = "10.8.0.2"
+server = "hq"
 breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", except = ["203.0.113.9/24", "2001:db8::1"] } }
 "#;
     let network = parse_network(text).unwrap().network.unwrap();
@@ -2469,16 +2462,16 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
     // A server breaks out nothing: an older network with one still loads,
     // it is ignored with a warning.
     let server = text.replace(
-        "address = \"10.13.0.103\"\n",
-        "address = \"10.13.0.103\"\nbreakout = { 10 = {} }\n",
+        "address = \"10.8.0.1\"\n",
+        "address = \"10.8.0.1\"\nbreakout = { 10 = {} }\n",
     );
-    let outcome = load(&server, "self = \"alex\"\ntrunk = \"ens19\"\n").unwrap();
+    let outcome = load(&server, "self = \"hq\"\ntrunk = \"ens19\"\n").unwrap();
     let ignored: Vec<_> = outcome
         .warnings
         .iter()
         .filter(|w| {
             w.message
-                .contains("breakout 10 is ignored: \"alex\" is a server")
+                .contains("breakout 10 is ignored: \"hq\" is a server")
         })
         .collect();
     assert_eq!(ignored.len(), 1, "{:#?}", outcome.warnings);
@@ -2486,7 +2479,7 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
     let mut network = parse_network(text).unwrap().network.unwrap();
     let mut below = network.sites[1].clone();
     below.name = "site3".into();
-    below.address = "10.13.0.105".parse().unwrap();
+    below.address = "10.8.0.3".parse().unwrap();
     below.uplink = Some("site2".into());
     below.id = "site3".into();
     below.breakout.clear();
@@ -2502,12 +2495,12 @@ fn the_breakout_check_is_read_written_and_checked() {
 [network]
 vlans = "native,10-20"
 
-[site.alex]
-address = "10.13.0.103"
+[site.hq]
+address = "10.8.0.1"
 
 [site.site2]
-address = "10.13.0.104"
-server = "alex"
+address = "10.8.0.2"
+server = "hq"
 breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000, check_gateway = ["10.20.0.1", "fe80::1"] }, 11 = { check_gateway = "02-00-5E-00-01-0A" } }
 "#;
     let network = parse_network(text).unwrap().network.unwrap();
@@ -2704,12 +2697,12 @@ fn port_forwards_are_read_written_and_checked() {
 [network]
 vlans = "native,10-20"
 
-[site.alex]
-address = "10.13.0.103"
+[site.hq]
+address = "10.8.0.1"
 
 [site.site2]
-address = "10.13.0.104"
-server = "alex"
+address = "10.8.0.2"
+server = "hq"
 breakout = { 10 = {} }
 forward = [
   { name = "web", vlan = 20, port = 443, to = "10.20.0.5:8443", from = ["198.51.100.7/24"] },
@@ -2812,15 +2805,15 @@ forward = [
     }
     // A server forwards nothing: ignored with a warning.
     let server = text.replace(
-        "address = \"10.13.0.103\"\n",
-        "address = \"10.13.0.103\"\nforward = [{ vlan = 10, port = 80, to = \"10.10.0.2\" }]\n",
+        "address = \"10.8.0.1\"\n",
+        "address = \"10.8.0.1\"\nforward = [{ vlan = 10, port = 80, to = \"10.10.0.2\" }]\n",
     );
-    let outcome = load(&server, "self = \"alex\"\ntrunk = \"ens19\"\n").unwrap();
+    let outcome = load(&server, "self = \"hq\"\ntrunk = \"ens19\"\n").unwrap();
     assert!(
         outcome
             .warnings
             .iter()
-            .any(|w| w.message.contains("is ignored: \"alex\" is a server")),
+            .any(|w| w.message.contains("is ignored: \"hq\" is a server")),
         "{:#?}",
         outcome.warnings
     );

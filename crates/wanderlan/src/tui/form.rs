@@ -447,7 +447,7 @@ impl Form {
             return true;
         };
         let current = options.get(*selected).cloned();
-        // "marcel (client)": the site is the first word.
+        // "office (client)": the site is the first word.
         options.retain(|o| site_choice(&draft.network, o).is_some_and(&keep));
         *selected = current
             .and_then(|c| options.iter().position(|o| *o == c))
@@ -468,7 +468,7 @@ impl Form {
     pub fn map(draft: &Draft, index: Option<usize>, site_hint: Option<SiteId>) -> Self {
         let network = &draft.network;
         let existing = index.and_then(|i| network.maps.get(i));
-        // "hq → marcel": the tunnels of the clients, the mapping is at
+        // "hq → office": the tunnels of the clients, the mapping is at
         // their end (a server has the VLANs of the network); the site of
         // the mapping as it is, should it be a server of an earlier version.
         let sites: Vec<String> = network
@@ -2084,7 +2084,7 @@ impl Form {
         Some(check)
     }
 
-    /// The site chosen in a breakout form ("marcel (client)" → marcel).
+    /// The site chosen in a breakout form ("office (client)" → office).
     pub fn breakout_site(&self, draft: &Draft) -> Option<SiteId> {
         site_choice(&draft.network, &self.value("site"))
     }
@@ -2281,7 +2281,7 @@ impl Form {
     }
 
     fn parse_map(&mut self, draft: &Draft) -> Option<VlanMap> {
-        // The choice reads "marcel (client)".
+        // The choice reads "office (client)".
         let site = site_choice(&draft.network, &self.value("site"));
         if site.is_none() {
             self.set_error("site", "the network has no sites");
@@ -2944,7 +2944,7 @@ fn home_of(draft: &Draft, site: &Site) -> IpAddr {
 }
 
 /// The site of a choice: its label (`c1`, `c1#Ab3dK9xQ`), maybe with its
-/// kind (`marcel (client)`), or the tunnel to it (`hq → marcel`).
+/// kind (`office (client)`), or the tunnel to it (`hq → office`).
 fn site_choice(network: &Network, value: &str) -> Option<SiteId> {
     let site = value.rsplit(" → ").next().unwrap_or_default();
     let label = site.split(" (").next().unwrap_or_default().trim();

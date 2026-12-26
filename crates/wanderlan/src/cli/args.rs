@@ -303,7 +303,7 @@ pub enum Command {
     /// client to its server. A client that moves to another server keeps
     /// how its tunnel runs (`--plain` makes it plain).
     ///
-    /// Examples: `wanderlan role marcel client alex`, `wanderlan role dc server`.
+    /// Examples: `wanderlan role office client hq`, `wanderlan role dc server`.
     Role {
         /// The site.
         site: String,

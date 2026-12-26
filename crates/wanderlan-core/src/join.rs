@@ -987,8 +987,8 @@ mod tests {
         SiteId::from_bytes([address.octets()[3]; 32])
     }
 
-    const SITE1: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 103);
-    const NEW: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 104);
+    const SITE1: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 1);
+    const NEW: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
 
     fn site1() -> SiteId {
         id_of(SITE1)
@@ -1144,7 +1144,7 @@ mod tests {
         let mut base = join(&network(), site1(), "site2", false, NEW, &none())
             .unwrap()
             .network;
-        let site3 = Ipv4Addr::new(10, 13, 0, 105);
+        let site3 = Ipv4Addr::new(10, 8, 0, 3);
         base.sites.push(server("site3", site3));
         let moved = join(&base, id_of(site3), "site2", false, NEW, &none()).unwrap();
         assert!(!moved.added && moved.changed);
@@ -1164,7 +1164,7 @@ mod tests {
 
         // Never off one of its own clients.
         let mut chain = base.clone();
-        let site4 = Ipv4Addr::new(10, 13, 0, 106);
+        let site4 = Ipv4Addr::new(10, 8, 0, 4);
         chain.sites.push(Site {
             uplink: Some(id_of(NEW)),
             ..server("site4", site4)
@@ -1186,7 +1186,7 @@ mod tests {
             site1(),
             "site1",
             true,
-            Ipv4Addr::new(10, 13, 0, 105),
+            Ipv4Addr::new(10, 8, 0, 3),
             &none(),
         )
         .unwrap();
@@ -1198,7 +1198,7 @@ mod tests {
             site1(),
             "abcdefghijkl",
             true,
-            Ipv4Addr::new(10, 1, 1, 1),
+            Ipv4Addr::new(10, 1, 1, 9),
             &none(),
         )
         .unwrap();
@@ -1331,7 +1331,7 @@ mod tests {
     #[test]
     fn only_an_invitation_that_names_a_site_lets_another_box_take_it_over() {
         // site3 is a server that does not answer any more.
-        let site3 = Ipv4Addr::new(10, 13, 0, 105);
+        let site3 = Ipv4Addr::new(10, 8, 0, 3);
         let mut base = network();
         base.sites.push(server("site3", site3));
         let nobody = BTreeSet::new();
@@ -1394,7 +1394,7 @@ mod tests {
     #[test]
     fn an_invitation_for_an_existing_site_tells_what_the_box_takes_over() {
         let mut base = network();
-        let client = Ipv4Addr::new(10, 13, 0, 105);
+        let client = Ipv4Addr::new(10, 8, 0, 3);
         base.sites.push(Site {
             uplink: Some(site1()),
             ..server("branch", client)
@@ -1471,7 +1471,7 @@ mod tests {
             reached: None,
             name: "site3",
             name_is_default: false,
-            address: Ipv4Addr::new(10, 13, 0, 105).into(),
+            address: Ipv4Addr::new(10, 8, 0, 3).into(),
             id: joining,
         };
         let err = add_site(&base, site1(), joiner, &BTreeSet::new(), &none()).unwrap_err();
@@ -1534,7 +1534,7 @@ mod tests {
         assert_eq!(again.network.sites.len(), three.network.sites.len());
         // Through another server too: it hangs off that one now.
         let mut servers = three.network.clone();
-        let site3 = Ipv4Addr::new(10, 13, 0, 105);
+        let site3 = Ipv4Addr::new(10, 8, 0, 3);
         servers.sites.push(server("site3", site3));
         let elsewhere = add_site(&servers, id_of(site3), reset, &nobody, &for_other).unwrap();
         assert!(!elsewhere.added);
@@ -1585,13 +1585,13 @@ mod tests {
                 "wanderlan",
             )
         };
-        assert_eq!(joined("10.13.0.103", true), Ok(JoinedAt::default()));
+        assert_eq!(joined("10.8.0.1", true), Ok(JoinedAt::default()));
         let kept = joined("203.0.113.20", true).unwrap();
         assert_eq!(kept.keep, Some(IpAddr::from([203, 0, 113, 20])));
         assert_eq!(
             kept.notes,
             [
-                "This box reaches \"site1\" at 203.0.113.20, where it joined, not at its address in the network (10.13.0.103); `wanderlan settings tunnel-address site1` changes that."
+                "This box reaches \"site1\" at 203.0.113.20, where it joined, not at its address in the network (10.8.0.1); `wanderlan settings tunnel-address site1` changes that."
             ]
         );
         let port = joined("203.0.113.20:40001", true).unwrap();
@@ -1600,7 +1600,7 @@ mod tests {
             port.notes[1],
             "Joined at port 40001, but \"site1\" uses its own ports: this box reaches it at 203.0.113.20 on TCP and UDP 51821 and UDP 51823 (WireGuard), so those must lead to it with the same numbers."
         );
-        let plain = joined("10.13.0.103:40001", false).unwrap();
+        let plain = joined("10.8.0.1:40001", false).unwrap();
         assert_eq!(plain.keep, None);
         assert!(
             plain.notes[0].contains("UDP 51822 (the tunnel)"),
@@ -1609,7 +1609,7 @@ mod tests {
         let e = joined("[2001:db8::7]", true).unwrap_err();
         assert_eq!(
             e,
-            "this box joined \"site1\" over IPv6 (2001:db8::7), but its tunnel runs over IPv4 (\"site1\" is at 10.13.0.103 in the network): it needs one family at both ends"
+            "this box joined \"site1\" over IPv6 (2001:db8::7), but its tunnel runs over IPv4 (\"site1\" is at 10.8.0.1 in the network): it needs one family at both ends"
         );
         // Through a forward on this box (`ssh -L`, the published port of a
         // container), also of the other family: nothing kept, the address
@@ -1620,7 +1620,7 @@ mod tests {
             assert_eq!(through.notes.len(), 1, "{local}: {through:?}");
             assert!(
                 through.notes[0].ends_with(
-                    "an address of this box itself (a forward, say): it reaches \"site1\" at its address in the network (10.13.0.103)."
+                    "an address of this box itself (a forward, say): it reaches \"site1\" at its address in the network (10.8.0.1)."
                 ),
                 "{through:?}"
             );
@@ -1658,14 +1658,14 @@ mod tests {
             "{other}"
         );
         // Joined through a forward on this box: not "there".
-        let home = IpAddr::from([10, 13, 0, 103]);
+        let home = IpAddr::from([10, 8, 0, 1]);
         let forward = parse_target("127.0.0.1:40001", 51821).unwrap();
         assert_eq!(
             silent_note("site1", home, forward, 51821, 51823, true),
-            "\"site1\" does not answer at 10.13.0.103: this box's probes to UDP 51821 get no answer there (it joined through 127.0.0.1:40001). TCP and UDP 51821 and UDP 51823 (WireGuard) must lead to it, and the firewalls on the way must let them through."
+            "\"site1\" does not answer at 10.8.0.1: this box's probes to UDP 51821 get no answer there (it joined through 127.0.0.1:40001). TCP and UDP 51821 and UDP 51823 (WireGuard) must lead to it, and the firewalls on the way must let them through."
         );
         for (address, private) in [
-            ("10.13.0.103", true),
+            ("10.8.0.1", true),
             ("172.16.0.1", true),
             ("192.168.1.5", true),
             ("100.64.0.7", true),
@@ -1681,7 +1681,7 @@ mod tests {
         assert_eq!(invitation_note(at, 51821, 51822), None);
         let note = invitation_note(home, 52821, 52833).unwrap();
         assert!(
-            note.starts_with("10.13.0.103 is a private address: ")
+            note.starts_with("10.8.0.1 is a private address: ")
                 && note.contains("forwards TCP and UDP 52821, UDP 52833 and 52834 to this site"),
             "{note}"
         );
@@ -1694,13 +1694,10 @@ mod tests {
     #[test]
     fn targets_with_and_without_port() {
         let v4 = |a, b, c, d, port| SocketAddr::new(Ipv4Addr::new(a, b, c, d).into(), port);
+        assert_eq!(parse_target("10.8.0.1", 51821), Ok(v4(10, 8, 0, 1, 51821)));
         assert_eq!(
-            parse_target("10.13.0.103", 51821),
-            Ok(v4(10, 13, 0, 103, 51821))
-        );
-        assert_eq!(
-            parse_target(" 10.13.0.103:4000 ", 51821),
-            Ok(v4(10, 13, 0, 103, 4000))
+            parse_target(" 10.8.0.1:4000 ", 51821),
+            Ok(v4(10, 8, 0, 1, 4000))
         );
         assert!(parse_target("host", 1).is_err());
         assert!(parse_target("10.0.0.1:x", 1).is_err());

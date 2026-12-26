@@ -639,10 +639,10 @@ mod tests {
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Target);
         assert_eq!(w.number(), Some(1));
-        type_text(&mut w, "10.13.0.");
+        type_text(&mut w, "10.8.0.");
         press(&mut w, KeyCode::Enter);
         assert!(w.error.is_some(), "incomplete address");
-        type_text(&mut w, "103");
+        type_text(&mut w, "1");
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Code);
         type_text(&mut w, "k7f3q");
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(press(&mut w, KeyCode::Enter), Some(Action::Join));
         assert_eq!(w.step, Step::Joining);
         let params = w.join_params(&fixtures::interfaces()).unwrap();
-        assert_eq!(params.target, "10.13.0.103");
+        assert_eq!(params.target, "10.8.0.1");
         assert_eq!(params.code, "k7f3q-9qx2m");
         assert_eq!(params.name, "wanderlan");
         assert!(params.name_is_default);
@@ -673,12 +673,12 @@ mod tests {
         let mut w = Wizard::new();
         w.mode = Mode::Join;
         w.step = Step::Target;
-        type_text(&mut w, "wanderlan join 10.13.0.103 K7F3Q-9QX2M");
+        type_text(&mut w, "wanderlan join 10.8.0.1 K7F3Q-9QX2M");
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Trunk, "{:?}", w.error);
         assert_eq!(
             (w.target.value(), w.code.value()),
-            ("10.13.0.103", "K7F3Q-9QX2M")
+            ("10.8.0.1", "K7F3Q-9QX2M")
         );
         // That of another network, with sudo.
         assert_eq!(
@@ -694,7 +694,7 @@ mod tests {
         w.mode = Mode::Join;
         w.step = Step::Name;
         type_text(&mut w, "2");
-        w.target = TextInput::new("10.13.0.103");
+        w.target = TextInput::new("10.8.0.1");
         w.code = TextInput::new("K7F3Q-9QX2M");
         let params = w.join_params(&fixtures::interfaces()).unwrap();
         assert_eq!(params.name, "wanderlan2");

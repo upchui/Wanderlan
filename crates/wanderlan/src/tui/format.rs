@@ -199,7 +199,7 @@ pub fn kind(uplink: Option<&str>) -> &'static str {
     if uplink.is_some() { "client" } else { "server" }
 }
 
-/// A site name with its kind: `marcel (client)`.
+/// A site name with its kind: `office (client)`.
 pub fn site_with_kind(
     network: &wanderlan_core::config::Network,
     site: &wanderlan_core::config::Site,
@@ -208,7 +208,7 @@ pub fn site_with_kind(
     format!("{} ({})", network.label(site.id), kind(uplink.as_deref()))
 }
 
-/// The tunnel of a client, from its server: `hq → marcel`; its VLAN
+/// The tunnel of a client, from its server: `hq → office`; its VLAN
 /// mappings and breakouts are at its end. A server has no such tunnel:
 /// `home (server)`.
 pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String {
@@ -476,7 +476,7 @@ pub fn vlan_id(vid: u16) -> String {
     }
 }
 
-/// What a VLAN mapping does: `source VLAN 30 = VLAN 130 at marcel`.
+/// What a VLAN mapping does: `source VLAN 30 = VLAN 130 at office`.
 pub fn map_meaning(
     network: &wanderlan_core::config::Network,
     map: &wanderlan_core::config::VlanMap,
