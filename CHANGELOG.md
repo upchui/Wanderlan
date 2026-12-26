@@ -121,6 +121,9 @@ as rare cases and known limitations, are gone but for one:
   could keep the first of the two. The server needs 1.5.4 for this.
 - A change made at a client is not lost where the daemon of the client starts
   again within seconds of it. The client needs 1.5.4 for this.
+- Of several changes made at a client one after another, each has its 15 s to
+  reach the server. Until now the time ran on from the first one, and the last
+  could be put aside. The client needs 1.5.4 for this.
 - A client that changed something and took it back brings its settings to a
   server that was put back from an older backup. The server refused them. The
   client needs 1.5.4 for this.
