@@ -3,9 +3,9 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::Request;
 use wanderlan_core::config::{render_local, render_network};
+use wanderlan_core::hostinfo;
 
 use super::*;
-use crate::hostinfo;
 use crate::tui::diff;
 use crate::tui::wizard::{self, Mode, Step};
 

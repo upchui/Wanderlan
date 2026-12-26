@@ -215,7 +215,7 @@ pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<Exit
             ),
         );
     }
-    let label = label(site.as_deref(), &crate::hostinfo::hostname());
+    let label = label(site.as_deref(), &wanderlan_core::hostinfo::hostname());
     let stem = format!("wanderlan-support-{label}-{}", date(SystemTime::now()));
     let path = output.map_or_else(
         || PathBuf::from(format!("{stem}.tar.gz")),

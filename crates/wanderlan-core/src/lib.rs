@@ -15,6 +15,7 @@ pub mod desired;
 pub mod forward;
 pub mod forwarding;
 pub mod fwcheck;
+pub mod hostinfo;
 pub mod identity;
 pub mod join;
 pub mod kernel;

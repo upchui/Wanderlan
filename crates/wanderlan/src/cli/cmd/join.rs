@@ -11,13 +11,12 @@ use wanderlan_core::api::{
     self, ConfigTexts, Interface, JoinParams, Joined, Request, SiteState, Status,
 };
 use wanderlan_core::config;
-use wanderlan_core::{join, policy};
+use wanderlan_core::{hostinfo, join, policy};
 
 use crate::cli::args::ChangeArgs;
 use crate::cli::edit::{running_config, send_edit};
 use crate::cli::{connect, wl};
 use crate::client::Client;
-use crate::hostinfo;
 
 pub(crate) async fn join_network(
     socket: &Path,

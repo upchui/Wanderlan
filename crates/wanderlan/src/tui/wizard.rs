@@ -126,7 +126,7 @@ pub struct Wizard {
     /// Transport address of this site.
     pub address: TextInput,
     /// The addresses of this host, the suggested one first.
-    pub addresses: Vec<crate::hostinfo::HostAddress>,
+    pub addresses: Vec<wanderlan_core::hostinfo::HostAddress>,
     /// VLANs of the network.
     pub vlans: TextInput,
     /// Address of the inviting site.
@@ -170,7 +170,11 @@ impl Wizard {
     /// Fills in suggestions: the name from the host name, the address of
     /// this host (`addresses`: a VPN's first). Fields the user already
     /// filled are kept.
-    pub fn prefill(&mut self, hostname: &str, addresses: Vec<crate::hostinfo::HostAddress>) {
+    pub fn prefill(
+        &mut self,
+        hostname: &str,
+        addresses: Vec<wanderlan_core::hostinfo::HostAddress>,
+    ) {
         if self.name.value().is_empty() && !hostname.is_empty() {
             self.default_name = join::site_name_from_hostname(hostname);
             self.name = TextInput::new(self.default_name.clone());
@@ -186,7 +190,7 @@ impl Wizard {
     /// Why the address typed may be a poor choice.
     pub fn address_warning(&self) -> Option<String> {
         let address: IpAddr = self.address.value().trim().parse().ok()?;
-        crate::hostinfo::address_warning(address, &self.addresses)
+        wanderlan_core::hostinfo::address_warning(address, &self.addresses)
     }
 
     /// Position in "step n of 5", if numbered.
@@ -583,7 +587,7 @@ mod tests {
         let mut w = Wizard::new();
         w.prefill(
             "hq.example.org",
-            vec![crate::hostinfo::HostAddress {
+            vec![wanderlan_core::hostinfo::HostAddress {
                 interface: "wg0".into(),
                 address: std::net::Ipv4Addr::new(10, 8, 0, 1).into(),
                 vpn: true,

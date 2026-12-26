@@ -7,7 +7,6 @@ mod terminal;
 mod backup;
 mod cli;
 mod client;
-mod hostinfo;
 mod problems;
 mod report;
 mod service;

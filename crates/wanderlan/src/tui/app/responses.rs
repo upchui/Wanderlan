@@ -6,12 +6,12 @@ use wanderlan_core::api::{
     ApiError, Applied, ChangeSource, ConfigTexts, Confirmed, Interface, Invitation, Joined,
     Request, ResetReport, SiteState, Status, TrafficPoint, VlanTraffic, VlanTrafficParams,
 };
+use wanderlan_core::hostinfo;
 use wanderlan_core::policy;
 
 use super::types::VLAN_HISTORY_MAX;
 use super::*;
 use crate::client::ClientError;
-use crate::hostinfo;
 use crate::tui::draft::{Draft, Rebased, Running, same_network};
 use crate::tui::traffic;
 use crate::tui::wizard::{Step, Wizard};
