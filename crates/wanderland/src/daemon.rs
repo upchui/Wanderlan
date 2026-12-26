@@ -2145,8 +2145,9 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the cleanup may take for the device of the hold of the ACKs.
 const HOLD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the stop of the lane relay may take (the cleanup after the
-/// service does the rest).
-const RELAY_STOP: Duration = Duration::from_secs(3);
+/// service does the rest, no faster). A kernel with 250 ticks a second
+/// waits up to 40 ms for the programs of each of its 64 veth pairs.
+const RELAY_STOP: Duration = Duration::from_secs(6);
 
 /// How often the MAC table is read for the names of the devices
 /// (`names.json`) where nobody asks for it.

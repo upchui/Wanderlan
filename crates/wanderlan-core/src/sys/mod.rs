@@ -37,6 +37,7 @@ pub mod neigh;
 pub mod netlink;
 mod netlink_box;
 mod netlink_breakout;
+mod netlink_group;
 pub mod netlink_mptcp;
 mod netlink_observe;
 mod netlink_relay;

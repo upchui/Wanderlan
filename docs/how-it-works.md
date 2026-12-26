@@ -2846,7 +2846,10 @@ and `relay.json` (what it added to the path manager, for the cleanup) in
 `/var/lib/wanderlan`. Once no network has tunnels with lanes and no leg
 is left (a reset, the last tunnel gone), all of it goes, the limits and
 the two settings back; the stop removes it all, and `wanderland
---cleanup` what a killed run left. The relay's pipes count for root's
+--cleanup` what a killed run left. Both remove the veths in one step, as
+an interface group: its number is drawn for this one step, none that an
+interface has, and only once nothing but the relay's veths is in it does
+the group go (else they go one by one). The relay's pipes count for root's
 pipe pages, its descriptors (up to 6 per split, 2 while it idles) for
 the daemon's limit, which it raises up to the unit's 524288; within 256
 of that limit, or for 10 s after an accept that ran out of descriptors,

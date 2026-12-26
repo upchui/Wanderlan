@@ -644,7 +644,10 @@ check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 wait_for 15 "the kernel has the program of the filter" split_loaded
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
+cursor=$(journal_cursor beta)
 x beta "systemctl stop wanderland"
+check "beta stopped: the lane relay stopped in its time" \
+  eval '! journal_since beta "$cursor" | grep -F "did not stop in time" >/dev/null'
 check "beta stopped: its reassembly as before, the record gone" \
   eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_max_dist" | xargs)" = "30 64" ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
 check "beta stopped: no tunnel left, its program released" \

@@ -149,6 +149,14 @@ as rare cases and known limitations, are gone but for one:
   the tunnel runs direct, and the server took it for one through NAT. Each time
   the tunnel was gone for about 0.2 s. The client needs 1.5.4 for this.
 
+### Stop and restart
+
+- The daemon removes the veth pairs of the [lane
+  relay](docs/how-it-works.md#the-lane-relay) in one step instead of one by
+  one, and has more time for it: with many VLANs a stop on Linux 6.12 took
+  longer than the relay had, and each one said `The lane relay did not stop in
+  time; the cleanup removes the rest`.
+
 ### Terminal UI
 
 - The firewall view (`F`) names all lanes a firewall on the box has to let in,

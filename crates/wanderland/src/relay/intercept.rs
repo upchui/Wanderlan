@@ -979,11 +979,24 @@ impl Intercept {
         }
         let _ = self.maps.sweep_past(u64::MAX);
         self.forget_flows(|_| true);
-        let veths = std::mem::take(&mut self.veths);
-        for (key, pair) in veths {
-            self.remove(net, key, pair).await;
+        self.shared
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for ((net, vlan), pair) in std::mem::take(&mut self.veths) {
+            let _ = self.maps.remove_veth(VethKey { net, vlan });
+            // The programs of the pair: the kernel waits for each. (The
+            // limit of the stop ends it between two pairs.)
+            drop(pair);
+            tokio::task::yield_now().await;
         }
-        relay_net::remove_all(net).await;
+        // The pairs in one step; the rules and routes in the relay's
+        // namespace go with it, at the end of the process.
+        let n = relay_net::remove_all(net).await;
+        if n > 0 {
+            log_change!("Lane relay: {n} veths removed");
+        }
         relay_hook::remove_pins(&relay_hook::pin_dir());
     }
 }
