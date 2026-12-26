@@ -9,16 +9,28 @@
 //! program, as it ends every other one.
 
 use std::io::{ErrorKind, Write as _, stderr, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How the shell sees a program that a pipe without a reader ends (SIGPIPE,
 /// which Rust programs ignore).
 const PIPE_CLOSED: i32 = 128 + 13;
 
+/// Set once what a script may wait for is printed ([`rest_may_go`]).
+static REST_MAY_GO: AtomicBool = AtomicBool::new(false);
+
+/// From here on a reader that has what it wanted is no error: the rest comes
+/// after a wait, during which a script that takes one line of it
+/// (`wanderlan invite | awk '...; exit'`) is long gone.
+pub fn rest_may_go() {
+    REST_MAY_GO.store(true, Ordering::Relaxed);
+}
+
 /// Prints `text` as it is.
 pub fn out(text: &str) {
     if let Err(e) = stdout().write_all(text.as_bytes()) {
         if e.kind() == ErrorKind::BrokenPipe {
-            std::process::exit(PIPE_CLOSED);
+            let done = REST_MAY_GO.load(Ordering::Relaxed);
+            std::process::exit(if done { 0 } else { PIPE_CLOSED });
         }
         err(&format!("wanderlan: cannot print: {e}\n"));
         std::process::exit(1);

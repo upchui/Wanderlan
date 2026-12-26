@@ -256,13 +256,17 @@ your own: in those of wanderlan they are removed.
 **Before upgrading to 1.5.4**, nothing has to be done: a network keeps its
 addresses and tunnels. For a [second address](concepts.md#ipv4-or-ipv6),
 update every server first, and every client that has clients of its own below
-it with one.
+it with one. While an invitation is shown, the box asks two services on the
+internet for its public address; `ask_public_address = "off"` in `local.toml`
+[prevents that](configuration.md#the-public-address).
 
 **Back to 1.5.3 or older**. Before downgrading, take the second addresses
 away: move the clients that use one to the other family first (`wanderlan site
 address <client> <address> --confirm`), then `wanderlan site second-address
-<site> none --confirm` for each site that has one. Older versions reject the
-key. A backup with one restores only on 1.5.4 or later.
+<site> none --confirm` for each site that has one. Take
+`ask_public_address` out of `local.toml` on each box that has it. Older
+versions reject both keys. A backup with one of them restores only on 1.5.4
+or later.
 
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and

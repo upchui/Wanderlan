@@ -332,6 +332,7 @@ impl Draft {
                 pmtu_guard: local_setting!(pmtu_guard),
                 relay_share: local_setting!(relay_share),
                 relay_mac_check: local_setting!(relay_mac_check),
+                ask_public_address: local_setting!(ask_public_address),
                 priority: local_setting!(priority),
                 interfaces: local_setting!(interfaces),
                 tunnel_interfaces: local_setting!(tunnel_interfaces),
@@ -517,6 +518,7 @@ impl Draft {
                 + usize::from(l.pmtu_guard != self.local.pmtu_guard)
                 + usize::from(l.relay_share != self.local.relay_share)
                 + usize::from(l.relay_mac_check != self.local.relay_mac_check)
+                + usize::from(l.ask_public_address != self.local.ask_public_address)
                 + usize::from(l.priority != self.local.priority)
                 + usize::from(l.box_lanes != self.local.box_lanes)
                 + LaneKey::ALL

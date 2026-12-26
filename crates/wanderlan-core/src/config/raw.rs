@@ -31,7 +31,9 @@ use toml::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
-use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard};
+use super::guards::{
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+};
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -299,6 +301,7 @@ struct RawLocal {
     pmtu_guard: Option<Spanned<String>>,
     relay_share: Option<Spanned<RawLimit>>,
     relay_mac_check: Option<Spanned<String>>,
+    ask_public_address: Option<Spanned<String>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
@@ -2375,6 +2378,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         })
         .unwrap_or_default();
     let relay_mac_check: RelayMacCheck = choice(&mut lw, "relay_mac_check", raw.relay_mac_check);
+    let ask_public_address: AskPublicAddress =
+        choice(&mut lw, "ask_public_address", raw.ask_public_address);
     // The classes of VLANs in the shaper.
     let mut priority = std::collections::BTreeMap::new();
     if let Some(table) = raw.priority {
@@ -2463,6 +2468,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         pmtu_guard,
         relay_share,
         relay_mac_check,
+        ask_public_address,
         priority,
         interfaces,
         tunnel_interfaces,

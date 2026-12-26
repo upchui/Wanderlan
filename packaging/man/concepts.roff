@@ -22,8 +22,9 @@ A client that invites sites is their server (\fIclient + server\fR).
 Servers know the whole network; a client knows only itself, its server and
 the sites below it.
 A server behind a router keeps its LAN address in the network; a box
-elsewhere joins at the router's public address, which forwards the
-server's ports with the same numbers, and keeps it as
+elsewhere joins at the router's public address (the invitation shows it where
+the server finds it out), which forwards the server's ports with the same
+numbers, and keeps it as
 \fB[tunnels."<identity>"] address\fR (\fBwanderlan settings
 tunnel\-address\fR).
 .TP

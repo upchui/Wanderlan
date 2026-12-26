@@ -678,6 +678,17 @@ some bonded network cards) goes past the relay, at the speed of one lane. \
 trusted. `wanderlan settings relay-mac-check`."""
 
 [[table.key]]
+key = "ask_public_address"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+Whether this box asks two services on the internet (stun.cloudflare.com and \
+stun.l.google.com, one UDP packet each) for its public address while an \
+invitation is shown, so that the invitation can name it. They see that \
+address and the time, nothing about the network. `"off"`: never. Only in \
+this file; versions before 1.5.4 refuse it."""
+
+[[table.key]]
 key = "priority"
 type = "table: VLAN = \"voice\", \"video\" or \"bulk\""
 meaning = """

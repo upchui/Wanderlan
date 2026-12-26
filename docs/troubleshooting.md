@@ -170,8 +170,9 @@
   TCP on the control port
   of the inviting site is not reachable. "… is a private address: from
   outside its LAN or VPN, join at the public address of the router in
-  front of it": the invitation shows the server's LAN address; from
-  elsewhere join at the router's public address, which forwards TCP 51821
+  front of it": you took an internal line of the invitation; from
+  elsewhere join at the router's public address (a line of its own in the
+  invitation, where the site finds it out), which forwards TCP 51821
   and UDP 51821 to 51823 to it (see [A server behind a
   router](concepts.md#a-server-behind-a-router)). "… runs an older
   wanderlan that does not join encrypted (join protocol 5); update it

@@ -1,7 +1,6 @@
 //! What the guards of this box do on their own, and how far (`loop_guard`,
 //! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`,
-//! `relay_mac_check`, only in
-//! `local.toml`).
+//! `relay_mac_check`, `ask_public_address`, only in `local.toml`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -193,6 +192,40 @@ impl FromStr for UserGuard {
         Self::ALL
             .into_iter()
             .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not on or off"))
+    }
+}
+
+/// Whether this box asks two services on the internet for its public address
+/// while an invitation is shown (`ask_public_address`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AskPublicAddress {
+    /// It does, where the address is not one of its own.
+    #[default]
+    On,
+    /// Never: an invitation shows only the addresses the box has.
+    Off,
+}
+
+impl AskPublicAddress {
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl FromStr for AskPublicAddress {
+    type Err = String;
+
+    /// `on` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        [Self::On, Self::Off]
+            .into_iter()
+            .find(|m| m.as_str() == text)
             .ok_or_else(|| format!("\"{text}\" is not on or off"))
     }
 }

@@ -2012,6 +2012,9 @@ pub struct Local {
     pub relay_share: super::RelayShare,
     /// Whether the lane relay looks at the MAC a server here answers to.
     pub relay_mac_check: super::RelayMacCheck,
+    /// Whether this box asks for its public address while an invitation is
+    /// shown.
+    pub ask_public_address: super::AskPublicAddress,
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,

@@ -98,8 +98,8 @@ fn render_roundtrip_is_identical() {
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     use crate::config::{
-        ConntrackSkip, LoopLimit, LoopReturn, PathGuard, Priority, RelayMacCheck, RelayShare,
-        RpsMode, Shape, Storm, UserGuard,
+        AskPublicAddress, ConntrackSkip, LoopLimit, LoopReturn, PathGuard, Priority, RelayMacCheck,
+        RelayShare, RpsMode, Shape, Storm, UserGuard,
     };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
@@ -116,6 +116,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "pmtu_guard",
         "relay_share",
         "relay_mac_check",
+        "ask_public_address",
     ] {
         assert!(!text.contains(key), "{key} in {text}");
     }
@@ -143,6 +144,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.pmtu_guard = PathGuard::Off;
     local.relay_share = RelayShare::Count(4000);
     local.relay_mac_check = RelayMacCheck::Off;
+    local.ask_public_address = AskPublicAddress::Off;
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
@@ -159,6 +161,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "pmtu_guard = \"off\"\n",
         "relay_share = 4000\n",
         "relay_mac_check = \"off\"\n",
+        "ask_public_address = \"off\"\n",
         "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
@@ -220,6 +223,10 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         (
             "relay_mac_check = \"auto\"",
             "relay_mac_check: \"auto\" is not on or off",
+        ),
+        (
+            "ask_public_address = \"never\"",
+            "ask_public_address: \"never\" is not on or off",
         ),
         ("storm = 0", "storm must be between 1 and 100000000, got 0"),
         (

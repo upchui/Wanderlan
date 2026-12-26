@@ -200,6 +200,7 @@ was not restarted in between.
 | `pmtu_guard` (local) | `"on"` | Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. `"on"`: they are, so a forged one cannot slow the tunnels down; where one is dropped, the paths are measured again (at most once in 5 minutes). `"off"`: every such message counts, for a path whose MTU often changes. Messages about other traffic of the box (IPsec, GRE, 6in4, TCP) are affected only where it goes to the address of a peer. |
 | `relay_share` (local) | `"auto"` | How many connections the [lane relay](how-it-works.md#the-lane-relay) of this box carries for one peer at once at most. `"auto"`: what the open files of the daemon leave room for (6 per connection; `LimitNOFILE` of the unit allows 524288 of them), shared alike among the peers, at least 64. A number (`16` to `1000000`): that many for each peer. The lower number of the two boxes counts. New connections beyond it go through the tunnel unsplit, on one lane, and `wanderlan status` says so. |
 | `relay_mac_check` (local) | `"on"` | Whether the [lane relay](how-it-works.md#the-lane-relay) opens a connection to a server at this site only where the server answers to the MAC of the device that asked. `"on"`: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. `"off"`: every answer counts, as before 1.5.2, only where every device of the VLANs is trusted. |
+| `ask_public_address` (local) | `"on"` | Whether this box asks two services on the internet for its public address while an invitation is shown (see [The public address](#the-public-address)). `"off"`: never. Only in this file, not on the Settings page. Versions before 1.5.4 refuse a file with it. |
 | `[priority]` (local) | none | The class of VLANs in the shaper of the tunnels (only with `shape`): `<VLAN> = "voice"`, `"video"` or `"bulk"`, e.g. `20 = "voice"`; every other VLAN is best effort. `wanderlan settings priority <vlan> <voice\|video\|bulk\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). See [Performance](performance.md). |
 | `[interfaces.<VLAN>]` (local) | none | An address of this box itself in a VLAN of the network (its ID, or `native`): a [box interface](box-interfaces.md), one table per VLAN with the keys below, e.g. `[interfaces.10]` with `ipv4 = "dhcp"`. `wanderlan interface add\|set\|remove`, or `b` in the VLANs of the terminal UI. Older versions refuse a `local.toml` with it: remove the interfaces before a downgrade. |
 | `[tunnels."<identity>".interfaces.<VLAN>]` (local) | none | The same in a VLAN of the trunk of its own of the tunnel to that site (only with `trunk` above). |
@@ -234,6 +235,33 @@ old form (`[[site]]`) a site with `managed_by` but without `uplink` is a
 client of its manager. `managed_by` and `self_managed` (before `changes`)
 become `changes`: a manager alone `server`, with `self_managed` `both`, the
 site itself `client`, none `both`.
+
+## The public address
+
+A box behind a router does not know the address the internet sees it at. While
+an invitation is shown, it asks for that address, so that the invitation can
+name it too: `wanderlan invite` and `wanderlan invite list`, and the window
+"Open invitations" of the terminal UI. It asks again after a minute at the
+earliest.
+
+It asks two services, each with one UDP packet (STUN, RFC 8489):
+
+| Service | Provider |
+|---------|----------|
+| `stun.cloudflare.com`, UDP 3478 | Cloudflare |
+| `stun.l.google.com`, UDP 19302 | Google |
+
+They see the public address of the box, the port of its router and the time,
+as every server does that a packet reaches. The packet contains a random number
+and nothing about wanderlan, the network or the invitation. The names are
+looked up with the DNS server of the box. The address counts only if both say
+the same one and it is an address of the internet; after two seconds the box
+gives up. Without an answer the invitation shows the internal addresses only.
+
+Nothing is asked where the box has a public address itself or does not reach
+the internet by the interface of its address in the network, nor by
+`wanderlan invite list --json`. `ask_public_address = "off"` in `local.toml`
+ends it for good.
 
 ## Broadcast storms
 

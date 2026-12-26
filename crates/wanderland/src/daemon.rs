@@ -20,6 +20,7 @@ mod signing;
 mod status;
 mod sync;
 mod taken;
+mod ways;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -34,8 +35,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use wanderlan_core::api::{
-    self, ApiError, ChangeSource, ConfigInput, Done, Interface, Invitation, JoinParams, Level,
-    MacEntry, Request, ResetReport, VlanPortTraffic, VlanTraffic,
+    self, ApiError, ChangeSource, ConfigInput, Done, Interface, JoinParams, Level, MacEntry,
+    Request, ResetReport, VlanPortTraffic, VlanTraffic,
 };
 use wanderlan_core::config::{
     self, Config, ConfigFile, Loaded, Network, render_local, render_network,
@@ -69,7 +70,7 @@ use crate::fdb_guard::{self, LoopReport, PortMap};
 use crate::files::{Layout, Paths};
 use crate::history::{self, History, SharedHistory};
 use crate::host::Host;
-use crate::invites::{Invite, Invites};
+use crate::invites::Invites;
 use crate::keepalive;
 use crate::logging::log_change;
 use crate::probe::{self, PeerKeys, ProbeConfig, ProbeEvent, ProbeTable};
@@ -218,6 +219,14 @@ pub enum Input {
         request: JoinRequest,
         /// Where to send the answer.
         reply: oneshot::Sender<JoinReply>,
+    },
+    /// What two services on the internet said of the public address of this
+    /// box, or that it cannot be told (IPv4, IPv6).
+    PublicAddresses {
+        /// The addresses of the box they were asked from.
+        from: [Option<IpAddr>; 2],
+        /// The public ones.
+        seen: [Option<IpAddr>; 2],
     },
     /// A box that joins with an invitation of this site begins: the
     /// invitation its first characters choose, before any curve math
@@ -845,6 +854,8 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
+    /// The public addresses its invitations show.
+    public: ways::Public,
     /// The join attempts that did not prove their code, by the network
     /// they came from ([`join::attempts`]).
     join_attempts: crate::rate::SourceLimits,
@@ -1653,6 +1664,7 @@ impl Controller {
             reload_wanted: false,
             generation: 0,
             invites,
+            public: ways::Public::default(),
             join_attempts: join::attempts(),
             join_exchanges: join::exchanges(),
             join_refused: (None, 0),
@@ -3851,6 +3863,12 @@ impl Controller {
                 ..
             } => self.start_join(params, reply),
             Input::Api {
+                request: Request::InvitesPublic,
+                reply,
+                ..
+            } => self.start_public(reply),
+            Input::PublicAddresses { from, seen } => self.public_found(from, seen),
+            Input::Api {
                 request: Request::Speedtest(params),
                 reply,
                 ..
@@ -4979,15 +4997,7 @@ impl Controller {
                 ));
                 to_value(&invitation)
             }
-            Request::Invites => {
-                let list: Vec<Invitation> = self
-                    .invites
-                    .list()
-                    .iter()
-                    .map(|i| self.invitation(i))
-                    .collect();
-                to_value(&list)
-            }
+            Request::Invites => to_value(&self.invitations()),
             Request::DeleteInvite(params) => {
                 match self.invites.remove(&params.code).map_err(api_err)? {
                     Some(code) => {
@@ -5002,6 +5012,7 @@ impl Controller {
                 }
             }
             Request::Join(_)
+            | Request::InvitesPublic
             | Request::Speedtest(_)
             | Request::Perf(_)
             | Request::Tune(_)
@@ -5022,53 +5033,6 @@ impl Controller {
             Request::RevisionText(p) => {
                 to_value(&self.revisions.text(p.revision).map_err(ApiError::new)?)
             }
-        }
-    }
-
-    /// An invitation as shown to the user.
-    fn invitation(&self, invite: &Invite) -> Invitation {
-        let command = self
-            .confirmed
-            .as_ref()
-            .and_then(|c| c.self_site().map(|s| (s.address, c.control_port())))
-            .map(|(address, port)| {
-                // The same name on the new box is a good guess.
-                let net = if self.network == api::DEFAULT_NETWORK {
-                    String::new()
-                } else {
-                    format!("--net {} ", self.network)
-                };
-                // An address of IPv6 with a port in brackets.
-                let target =
-                    wanderlan_core::join::target_text(address, port, config::DEFAULT_CONTROL_PORT);
-                format!("wanderlan {net}join {target} {}", invite.code)
-            })
-            .unwrap_or_default();
-        // An existing site it names: that the box takes it over. A private
-        // address: where a box outside the LAN or VPN joins.
-        let note = self.confirmed.as_ref().and_then(|c| {
-            let own = c.self_site()?;
-            let notes: Vec<String> = [
-                wanderlan_core::join::takeover_note(&c.network, &invite.rules),
-                wanderlan_core::join::invitation_note(
-                    own.address,
-                    c.control_port(),
-                    c.tunnel_port(),
-                ),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            (!notes.is_empty()).then(|| notes.join(" "))
-        });
-        Invitation {
-            code: invite.code.clone(),
-            command,
-            note,
-            created_secs: invite.created_secs,
-            in_use: self.invites.is_reserved(&invite.code),
-            rules: invite.rules.clone(),
-            expires_secs: invite.expires_secs(),
         }
     }
 

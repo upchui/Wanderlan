@@ -35,6 +35,7 @@ mod offload;
 mod pacer;
 mod perf;
 mod probe;
+mod public;
 mod random;
 mod rate;
 mod rawframe;

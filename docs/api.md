@@ -130,8 +130,9 @@ Parameters marked `?` are optional. The results are the types of
 | `perf` | `seconds?` | `Perf`: what limits the throughput of this box, watched for that long (default 3 s, at most 30) |
 | `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways (`runs`; for TCP with `congestion`, the congestion control of the sending box, where it told it); for a plain tunnel `mode`, how this box sends into it (`direct` or `nat`; between servers, `between_servers`, the other end sends as set there), and `port`, the UDP port of the peer for the tunnel (its WireGuard port where `encrypted`) |
 | `tune` | `site`, `detach?` | `Tune`: whether RPS helps with that peer, and what was kept; with `detach`, `Done` as soon as it measures |
-| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site, and `note`: for an invitation that names an existing site, that the box that joins with it from that site's address takes it over (with the role of a server where it is one; such an invitation carries no other rules), and for a site at a private address, that a box outside its LAN or VPN joins at the public address of the router in front of it, which forwards its ports |
+| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code, the command to run on the new site with the address of this site in the network, `ways` (one per address a new site can join at, each with `address`, `public` and its `command`: the internal IPv4 and IPv6 address, then the public ones; a public one behind a router only while it is known from `invites_public`), `router` (with a public address: which ports a router in front must forward), and `note`: for an invitation that names an existing site, that the box that joins with it from that site's address takes it over (with the role of a server where it is one; such an invitation carries no other rules), and for a site at a private address without a known public one, that a box outside its LAN or VPN joins at the public address of the router in front of it, which forwards its ports. `ways` and `router` are missing where empty, and from a daemon before 1.5.4 |
 | `invites` | | `[Invitation]`: the open invitations of this site |
+| `invites_public` | | `[Invitation]`: the same with the public addresses of this site, which the daemon asks [two services on the internet](configuration.md#the-public-address) for (at most two seconds, again after a minute at the earliest; never with `ask_public_address = "off"`). Whatever goes wrong, the answer is that of `invites`. For who shows an invitation to a user; a daemon before 1.5.4 does not know it |
 | `delete_invite` | `code` | `Done` |
 | `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites, the revision and `notes` (where this box reaches that site, if it joined at another address than the site's in the network; a join at another port than its control port). Only on an unconfigured site |
 | `reset` | | `ResetReport`: what was removed, and what could not be |
@@ -169,20 +170,21 @@ An example request of each:
 {"id":17,"method":"tune","params":{"site":"office"}}
 {"id":18,"method":"invite","params":{"name":"lab","vlans":"20,30","valid_secs":7200}}
 {"id":19,"method":"invites"}
-{"id":20,"method":"delete_invite","params":{"code":"K7F3Q-9QX2M"}}
-{"id":21,"method":"join","params":{"target":"10.8.0.1","code":"K7F3Q-9QX2M","name":"lab","trunk":"ens19"}}
-{"id":22,"method":"reset"}
-{"id":23,"method":"networks"}
-{"id":24,"method":"add_network","params":{"name":"lab"}}
-{"id":25,"method":"remove_network","params":{"name":"lab"}}
-{"id":26,"method":"upnp_close","params":{"router":"wlbo44","device":"10.44.0.3"}}
-{"id":27,"method":"changes"}
-{"id":28,"method":"change_diff","params":{"revision":42}}
-{"id":29,"method":"revision_text","params":{"revision":42}}
-{"id":30,"method":"backup"}
-{"id":31,"method":"restore","params":{"identity":"…","network":"[network]\nrevision = 3\n","local":"","trunk":"ens19"}}
-{"id":32,"method":"renew_box_interface","params":{"name":"wlh10"}}
-{"id":33,"method":"breakout_forget","params":{"vlans":[20],"cut":false}}
+{"id":20,"method":"invites_public"}
+{"id":21,"method":"delete_invite","params":{"code":"K7F3Q-9QX2M"}}
+{"id":22,"method":"join","params":{"target":"10.8.0.1","code":"K7F3Q-9QX2M","name":"lab","trunk":"ens19"}}
+{"id":23,"method":"reset"}
+{"id":24,"method":"networks"}
+{"id":25,"method":"add_network","params":{"name":"lab"}}
+{"id":26,"method":"remove_network","params":{"name":"lab"}}
+{"id":27,"method":"upnp_close","params":{"router":"wlbo44","device":"10.44.0.3"}}
+{"id":28,"method":"changes"}
+{"id":29,"method":"change_diff","params":{"revision":42}}
+{"id":30,"method":"revision_text","params":{"revision":42}}
+{"id":31,"method":"backup"}
+{"id":32,"method":"restore","params":{"identity":"…","network":"[network]\nrevision = 3\n","local":"","trunk":"ens19"}}
+{"id":33,"method":"renew_box_interface","params":{"name":"wlh10"}}
+{"id":34,"method":"breakout_forget","params":{"vlans":[20],"cut":false}}
 ```
 
 ## IPv6 routers of a breakout

@@ -885,15 +885,30 @@ pub fn invitation_note(address: IpAddr, control: u16, tunnel: u16) -> Option<Str
     if !is_private(address) {
         return None;
     }
-    let wireguard = crate::config::wireguard_port_for(tunnel);
-    let ports = if tunnel == control.saturating_add(1) {
-        format!("TCP {control} and UDP {control} to {wireguard}")
-    } else {
-        format!("TCP and UDP {control}, UDP {tunnel} and {wireguard}")
-    };
+    let ports = ports_text(control, tunnel);
     Some(format!(
         "{address} is a private address: a new site outside the LAN or VPN of this site joins at the public address of the router in front of it instead, which forwards {ports} to this site with the same numbers."
     ))
+}
+
+/// The ports of a site with the ports `control` and `tunnel` that a new site
+/// needs, for a sentence.
+fn ports_text(control: u16, tunnel: u16) -> String {
+    let wireguard = crate::config::wireguard_port_for(tunnel);
+    if tunnel == control.saturating_add(1) {
+        format!("TCP {control} and UDP {control} to {wireguard}")
+    } else {
+        format!("TCP and UDP {control}, UDP {tunnel} and {wireguard}")
+    }
+}
+
+/// What stands beside the public addresses of an invitation: whether a new
+/// site gets through there is up to the router.
+pub fn router_note(control: u16, tunnel: u16) -> String {
+    format!(
+        "a router in front must forward {} to this site",
+        ports_text(control, tunnel)
+    )
 }
 
 /// How a target is written for `wanderlan join`: `<address>` with the
@@ -941,6 +956,12 @@ mod tests {
             trunk: "ens19".into(),
         };
         let invitation = crate::api::Invitation {
+            ways: vec![crate::api::JoinWay {
+                address: "203.0.113.20".parse().unwrap(),
+                public: true,
+                command: "wanderlan join 203.0.113.20 K7F3Q-9QX2M".into(),
+            }],
+            router: None,
             code: "K7F3Q-9QX2M".into(),
             command: "wanderlan join 192.0.2.1 K7F3Q-9QX2M".into(),
             note: None,
@@ -1663,6 +1684,10 @@ mod tests {
             note.starts_with("10.13.0.103 is a private address: ")
                 && note.contains("forwards TCP and UDP 52821, UDP 52833 and 52834 to this site"),
             "{note}"
+        );
+        assert_eq!(
+            router_note(51821, 51822),
+            "a router in front must forward TCP 51821 and UDP 51821 to 51823 to this site"
         );
     }
 

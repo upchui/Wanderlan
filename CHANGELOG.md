@@ -36,8 +36,15 @@ All notable changes to wanderlan are documented in this file.
 - **While an invitation is open, a site also listens on TCP port 51821 at its
   addresses of the other family**, where only a join is served. A firewall that
   is open for IPv4 only stays in charge.
-- **Before you go back to 1.5.3**, take the second addresses
-  away: that version refuses files and backups with them
+- **While an invitation is shown, the box asks two services on the internet**
+  (Cloudflare and Google, STUN) for its public address. `ask_public_address =
+  "off"` in `local.toml` prevents that (see [The public
+  address](docs/configuration.md#the-public-address)).
+- **`wanderlan invite` can print more than one `wanderlan join` command** and
+  takes up to 2 s longer to end. Each command works on its own and has the same
+  code. `wanderlan invite list --json` keeps its fields and asks nobody.
+- **Before you go back to 1.5.3**, take the second addresses and
+  `ask_public_address` away: that version refuses files and backups with them
   (see [Versions and updates](docs/installation.md#versions-and-updates)).
 
 ### IPv4 and IPv6
@@ -55,6 +62,18 @@ All notable changes to wanderlan are documented in this file.
 - A client moves to the other family with `wanderlan site address <client>
   <address>` on its server, or with an invitation that names it, once its box
   was reset and joins at the other address. It keeps its VLANs and mappings.
+
+### Invitations
+
+- **An invitation shows every address a new site can join at**, in the terminal
+  UI and in `wanderlan invite`: the internal IPv4 and IPv6 address, then the
+  public IPv4 and IPv6 address, with a command for each. A line is there only
+  if joins are served at that address. The public lines name the ports that
+  the router must forward.
+- Behind a router the site asks for its public address, only while an
+  invitation is shown. The internal lines are there at once, the public ones
+  follow within 2 s. If the address cannot be told, only the internal lines are
+  shown.
 
 ### Joining
 

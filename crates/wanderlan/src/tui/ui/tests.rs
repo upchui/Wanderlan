@@ -388,6 +388,8 @@ fn invitations() {
     let invitation = |code: &str, rules: SiteRules| Invitation {
         code: code.into(),
         command: format!("wanderlan join 10.8.0.1 {code}"),
+        ways: Vec::new(),
+        router: None,
         // (A private address: where a box outside its LAN or VPN joins.)
         note: wanderlan_core::join::invitation_note([10, 8, 0, 1].into(), 51821, 51822),
         created_secs: 1_795_514_400,
@@ -420,6 +422,56 @@ fn invitations() {
     );
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
+}
+
+/// Up to four commands, one per address; what does not fit in a line goes on
+/// in the next.
+#[test]
+fn an_invitation_with_every_address() {
+    let mut app = connected();
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Char('I'));
+    let code = "K7F3Q-9QX2M";
+    let way = |address: &str, public: bool| {
+        let address = address.parse().unwrap();
+        let target = wanderlan_core::join::target_text(address, 41821, 51821);
+        wanderlan_core::api::JoinWay {
+            address,
+            public,
+            command: format!("wanderlan --net office join {target} {code}"),
+        }
+    };
+    let invitation = Invitation {
+        code: code.into(),
+        command: format!("wanderlan --net office join 10.8.0.1:41821 {code}"),
+        ways: vec![
+            way("10.8.0.1", false),
+            way("fd00:8::1", false),
+            way("203.0.113.20", true),
+            way("2001:db8:1234:5678:9abc:def0:1234:5678", true),
+        ],
+        router: Some(wanderlan_core::join::router_note(41821, 41822)),
+        note: None,
+        created_secs: 1_795_514_400,
+        in_use: false,
+        rules: SiteRules::default(),
+        expires_secs: None,
+    };
+    reply(
+        &mut app,
+        Request::InvitesPublic,
+        Reply::Invites(vec![invitation.clone()]),
+    );
+    insta::assert_snapshot!("invitation_with_every_address", render(&app));
+    // The overview has room for one, and says that there are more.
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('1'));
+    app.invitation = Some(invitation);
+    let screen = render_size(&app, 120, 30);
+    assert!(
+        screen.contains("join 10.8.0.1:41821 K7F3Q-9QX2M  or at 3 more address(es)"),
+        "{screen}"
+    );
 }
 
 #[test]

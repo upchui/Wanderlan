@@ -69,7 +69,14 @@ it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 In `93-two-families` they are one network over both families: v6s1 has an
 IPv4 and an IPv6 address, v6c joins it over IPv4 (fw6 masquerades it there)
-and v6s2 over IPv6.
+and v6s2 over IPv6. In `93-invitation` v6c invites from behind fw6, which is
+the internet as well.
+
+No test asks a service on the internet. The names of the two that tell a box
+its public address lead to the container itself in every container
+(`extra_hosts` in `compose.yml`), where nobody answers. In `93-invitation`
+they lead to `wl-stun` on fw6, which answers right, late, wrong or not at
+all, as the case tells it.
 
 Options: `KEEP=1` keeps the containers running (those of the last chain),
 `CASES="10 20"` runs only some cases, `PART=1/3` only those of one part of

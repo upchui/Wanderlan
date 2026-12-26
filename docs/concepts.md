@@ -162,9 +162,10 @@ private (a LAN, a VPN).
 A server with a private address (its LAN address, say 10.8.0.1) behind a
 router whose public address forwards its ports to it keeps that LAN
 address in the network: its LAN and VPN neighbours reach it there. A box
-elsewhere cannot; it joins at the router's public address instead of the
-address the invitation shows (`wanderlan join 203.0.113.20 <code>`; the
-invitation says so for a private address) and keeps that address as where
+elsewhere cannot; it joins at the router's public address
+(`wanderlan join 203.0.113.20 <code>`; [an
+invitation](everyday-tasks.md#the-addresses-of-an-invitation) shows it where
+the server finds it out) and keeps that address as where
 it reaches the server: `[tunnels."<identity>"] address` in its
 `local.toml`. Its probes, the sync, its tunnel and WireGuard go there, on
 the server's own ports, so the router forwards them with the same numbers

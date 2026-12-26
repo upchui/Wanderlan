@@ -8,6 +8,10 @@ x-host: &host
   privileged: true
   cgroup: private
   tmpfs: [/run, /run/lock, /tmp]
+  # (No test asks a service on the internet for the address of a box.)
+  extra_hosts:
+    - "stun.cloudflare.com:127.0.0.1"
+    - "stun.l.google.com:127.0.0.1"
   sysctls:
     net.ipv6.conf.all.disable_ipv6: "1"
     net.ipv6.conf.default.disable_ipv6: "1"

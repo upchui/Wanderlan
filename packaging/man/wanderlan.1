@@ -1552,6 +1552,9 @@ How many connections the lane relay of this box carries for one peer at once at 
 \fBrelay_mac_check\fR = \fI"on" or "off"\fR
 Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: \fB"on"\fR: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. \fB"off"\fR: every answer counts, only where every device of the VLANs is trusted. \fBwanderlan settings relay\-mac\-check\fR. Default: \fBon\fR.
 .TP
+\fBask_public_address\fR = \fI"on" or "off"\fR
+Whether this box asks two services on the internet (stun.cloudflare.com and stun.l.google.com, one UDP packet each) for its public address while an invitation is shown, so that the invitation can name it. They see that address and the time, nothing about the network. \fB"off"\fR: never. Only in this file; versions before 1.5.4 refuse it. Default: \fBon\fR.
+.TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.
 .TP
@@ -1764,8 +1767,9 @@ A client that invites sites is their server (\fIclient + server\fR).
 Servers know the whole network; a client knows only itself, its server and
 the sites below it.
 A server behind a router keeps its LAN address in the network; a box
-elsewhere joins at the router's public address, which forwards the
-server's ports with the same numbers, and keeps it as
+elsewhere joins at the router's public address (the invitation shows it where
+the server finds it out), which forwards the server's ports with the same
+numbers, and keeps it as
 \fB[tunnels."<identity>"] address\fR (\fBwanderlan settings
 tunnel\-address\fR).
 .TP

@@ -99,6 +99,14 @@
   and a rule which family wins. The address in the join command is that
   choice, made once and seen by who makes it. Until 1.5.3 the whole network
   had one family.
+* <a id="public-address"></a>**The public address is asked for, only while an
+  invitation is shown.** A box behind a router does not know the address it has
+  on the internet, but whoever invites a site from outside needs it. So
+  wanderlan asks two independent STUN services and shows the address only if
+  both say the same. STUN needs one packet each way without content of the
+  user, and no library. Nothing is asked at any other time, and
+  [`ask_public_address = "off"`](configuration.md#the-public-address) ends it.
+  A service of its own would have to run for as long as any box does.
 * **VXLAN for every tunnel.** L2 over UDP that every kernel segments and
   aggregates (GSO/GRO) and many network cards offload, through NAT as well.
   GRE inside UDP (FOU) was the first try: on kernels before October 2026

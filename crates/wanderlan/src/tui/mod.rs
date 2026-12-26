@@ -336,7 +336,9 @@ async fn event_loop(
 /// or waits for another site).
 fn long_running(request: &Request) -> bool {
     match request {
-        Request::Speedtest(_) | Request::Perf(_) | Request::Join(_) => true,
+        Request::Speedtest(_) | Request::Perf(_) | Request::Join(_) | Request::InvitesPublic => {
+            true
+        }
         Request::Tune(p) => !p.detach,
         _ => false,
     }
@@ -361,7 +363,7 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
         r @ Request::Invite(_) => Reply::Invitation(client.call(r).await?),
         r @ Request::Join(_) => Reply::Joined(client.call(r).await?),
         r @ Request::Reset => Reply::Reset(client.call(r).await?),
-        r @ Request::Invites => Reply::Invites(client.call(r).await?),
+        r @ (Request::Invites | Request::InvitesPublic) => Reply::Invites(client.call(r).await?),
         r @ Request::Networks => Reply::Networks(client.call(r).await?),
         r @ Request::AddNetwork(_) => {
             let _: api::NetworkInfo = client.call(r).await?;

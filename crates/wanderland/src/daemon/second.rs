@@ -223,7 +223,7 @@ pub(super) mod tests {
 
     /// Boxes can come in over the other family while an invitation is open.
     /// Where a server of the network is too old to read a second address, they
-    /// learn that there.
+    /// learn that there, and the invitation names no address of that family.
     #[tokio::test]
     async fn the_other_family_is_open_while_an_invitation_is() {
         let (mut ctl, dc) = hq("door", "");
@@ -242,6 +242,7 @@ pub(super) mod tests {
         ctl.follow_door();
         assert_eq!(ctl.offer.borrow().door, Some(every));
         assert!(ctl.no_second(&network).is_some());
+        assert!(ctl.over_v6().is_empty());
         ctl.runtime
             .peer_versions
             .insert(dc, "1.5.4 (abc1234)".into());

@@ -349,13 +349,22 @@ fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
     }
     match (&app.invitation, status.invites) {
         (_, 0) => {}
-        (Some(inv), _) => lines.push((
-            Weight::Info,
-            Line::from(vec![
+        (Some(inv), _) => {
+            let mut commands = inv.commands(false);
+            commands.extend(inv.commands(true));
+            let mut line = vec![
                 Span::styled(" Invitation: ", theme::warn()),
-                Span::styled(inv.command.clone(), theme::bold()),
-            ]),
-        )),
+                Span::styled(
+                    commands.first().copied().unwrap_or_default().to_string(),
+                    theme::bold(),
+                ),
+            ];
+            if let more @ 1.. = commands.len().saturating_sub(1) {
+                let more = format!("  or at {more} more address(es) (Sites: I)");
+                line.push(Span::styled(more, theme::dim()));
+            }
+            lines.push((Weight::Info, Line::from(line)));
+        }
         (None, n) => lines.push((
             Weight::Info,
             Line::from(vec![
