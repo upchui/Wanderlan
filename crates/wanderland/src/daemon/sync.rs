@@ -1393,6 +1393,8 @@ impl Controller {
                 });
                 self.sync.push_taken = announced.map(|fp| (fp, Instant::now()));
                 self.sync.push_ok_at = Some(std::time::Instant::now());
+                // It answers: the next change has its time to go first anew.
+                self.sync.push_first_since = None;
                 self.sync.push_busy = BusyPush::default();
                 // Not sent unasked after a start: the uplink may have taken
                 // it back by then.

@@ -857,6 +857,40 @@ async fn a_change_not_sent_yet_outlasts_two_of_the_server() {
     assert_eq!(both.vlans, "10,20,30".parse().unwrap());
 }
 
+/// The client sends its change before it takes a newer network of its server,
+/// for a while. In a series of changes at both ends each one has that time,
+/// not only the first.
+#[tokio::test]
+async fn each_change_of_a_series_has_its_time_to_go_first() {
+    let (s, c, network) = boxes("series");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    client.changes(offline(c.id));
+    server.changes(network_vlans(20));
+    server.changes(network_vlans(30));
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    let since = client.ctl.sync.push_first_since.as_mut().unwrap();
+    *since = since.checked_sub(RESYNC_AFTER).unwrap();
+    let text = client.starts_to_send();
+    server.takes(&c, &text);
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.hears_that_it_took_it(s.id);
+    client.pushed_long_ago();
+    server.ctl.confirm(false).unwrap();
+    assert!(!server.network().site(c.id).unwrap().online);
+    server.changes(network_vlans(40));
+    server.changes(network_vlans(50));
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    let both = server.network();
+    assert!(both.site(c.id).unwrap().online);
+    assert_eq!(both.vlans, "10-50".parse().unwrap());
+}
+
 /// A client counts its revision on for signatures it made while its server
 /// changes the network: both have the same revision then (or the client the
 /// higher one), each with another content. The client sends what it has,
