@@ -4,6 +4,13 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.5.4] - not released yet
 
+A network can have sites over IPv4 and over IPv6: the address a box joins at
+decides over what its tunnel runs, and an invitation shows every address to
+join at. A join that fails leaves nothing behind. Changes made at several sites
+at once come together again also where 1.5.3 still named a known limitation, and
+a new connection after a pause starts faster. **wanderlan needs Linux 6.12 or
+later from now on.**
+
 ### Before you upgrade from 1.5.3
 
 - **wanderlan needs Linux 6.12 or later**; what counts is the kernel that runs
@@ -43,6 +50,8 @@ All notable changes to wanderlan are documented in this file.
 - **`wanderlan invite` can print more than one `wanderlan join` command** and
   takes up to 2 s longer to end. Each command works on its own and has the same
   code. `wanderlan invite list --json` keeps its fields and asks nobody.
+- **A filter for spans or fields in `RUST_LOG`** of the daemon is not read any
+  more; levels and modules are, as documented (see Crates).
 - **Before you go back to 1.5.3**, take the second addresses and
   `ask_public_address` away: that version refuses files and backups with them
   (see [Versions and updates](docs/installation.md#versions-and-updates)).
@@ -88,6 +97,58 @@ All notable changes to wanderlan are documented in this file.
 - The inviting site takes no other change until the new site is set up:
   1 to 3 s, up to 7 s where the new site runs 1.5.3 or older.
 
+### Changes made at several sites
+
+The cases in which sites could stay with different settings, which 1.5.3 named
+as rare cases and known limitations, are gone but for one:
+
+- **Sites no longer stay apart after a change of a role.** Where one server made
+  a site a client (or a client a server) while another one changed the VLANs of
+  that site, as after a broken line or a crash, both refused each other's
+  network from then on (`changed without a signature` or `goes back to an older
+  signed state` in the log). Now the server that hears of the other's network
+  puts both changes together and signs the result. Where it may not, it leaves
+  that to a server that may; the log names it. A change that the site may not
+  make in its new role gives way to the role and is put aside in
+  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this.
+- A change made at a server within seconds after one at its client reaches that
+  client by itself, mostly within seconds. The client could keep the earlier
+  settings until the next change at the server. The server needs 1.5.4 for this.
+- A setting of a client that is switched twice within about 10 s, while
+  something is changed at its server too, is the same at both sides. The server
+  could keep the first of the two. The server needs 1.5.4 for this.
+- A change made at a client is not lost where the daemon of the client starts
+  again within seconds of it. The client needs 1.5.4 for this.
+- A client that changed something and took it back brings its settings to a
+  server that was put back from an older backup. The server refused them. The
+  client needs 1.5.4 for this.
+- Known limitation: where a server starts again within seconds after a change
+  of its client, while something was changed at both, the last change of the
+  client can still give way. The client says so and puts it aside in
+  `network.toml.lost-<revision>`.
+
+### Lane relay and tunnels
+
+- A new connection after a pause of 10 s or more starts as fast as one right
+  after another. The lane relay keeps connections to the other end ready. The
+  kernel no longer trusted what it had measured on one that had waited that
+  long, and in about two of three cases sent slowly on one lane for the first
+  200 ms or more. In the lab (100 Mbit/s, 40 ms) the first half second of the
+  first download 17 to 29 s after a start of the daemon ran at 53 instead of
+  42 Mbit/s, its first 4 s at 91.0 instead of 89.3. It is the version of the end
+  that sends that counts: for a download that of the site the data comes from.
+  A connection that stays open and pauses itself starts as before.
+- A plain tunnel (one without encryption) that runs direct is no longer made
+  anew twice while its client already runs a newer version than its server, as
+  during an update. The client asked such a server something without saying that
+  the tunnel runs direct, and the server took it for one through NAT. Each time
+  the tunnel was gone for about 0.2 s. The client needs 1.5.4 for this.
+
+### Terminal UI
+
+- The firewall view (`F`) names all lanes a firewall on the box has to let in,
+  `wlgx1` to `wlgx15`; it still stopped at `wlgx3`.
+
 ### Kernels
 
 - The refusal of an update, and of a daemon that starts on a kernel too old
@@ -102,11 +163,6 @@ All notable changes to wanderlan are documented in this file.
   documentation. Nothing changes on 6.12 and later: the BPF programs loaded
   there are byte for byte those of 1.5.3.
 
-### Terminal UI
-
-- The firewall view (`F`) names all lanes a firewall on the box has to let in,
-  `wlgx1` to `wlgx15`; it still stopped at `wlgx3`.
-
 ### Crates
 
 - `humantime`, which is no longer maintained (RUSTSEC-2026-0542), is gone:
@@ -115,8 +171,9 @@ All notable changes to wanderlan are documented in this file.
   reason why something is no duration has other words.
 - `RUST_LOG` of the daemon takes a level and levels of modules, as documented
   (`info,wanderland::relay=debug`). It took filters for spans and fields too,
-  which needed the crates for regular expressions; those are gone. Fewer
-  parts of `ratatui` are built in as well (no calendar).
+  which needed the crates for regular expressions; those are gone, and the
+  daemon logs at `info` where it finds such a filter. Fewer parts of `ratatui`
+  are built in as well (no calendar).
 - The other crates are at their newest compatible versions, among them `mio`
   and `socket2` (the sockets of the daemon). Nothing changes for a network.
 
