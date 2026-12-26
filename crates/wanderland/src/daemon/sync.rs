@@ -6,7 +6,7 @@
 use wanderlan_core::config::{Diagnostic, render_network};
 use wanderlan_core::merge3::{self, SentChange};
 use wanderlan_core::policy;
-use wanderlan_core::signed::{Records, Takeback};
+use wanderlan_core::signed::{Records, Takeback, Unit, together};
 use wanderlan_core::sync;
 
 use super::signing::some_of;
@@ -69,6 +69,9 @@ const NUDGE_AFTER: Duration = Duration::from_secs(30);
 /// for a push of a client that changed nothing, before it does so again for
 /// that client (about as often as it could confirm a change of it).
 const COUNT_PAST_PAUSE: Duration = Duration::from_secs(5);
+/// Networks this site left to another one to put together, at most (then
+/// left to it again).
+const LEFT: usize = 16;
 
 /// Why the last change of a client was refused here, and when.
 #[derive(Debug, Clone)]
@@ -149,6 +152,17 @@ enum TakeOver {
     Refused(String),
     /// Could not be applied now; tried again later.
     Failed(String),
+}
+
+/// The network of this site and a newer one put together (see
+/// [`Controller::concurrent`]).
+#[derive(Debug)]
+struct Together {
+    merge: merge3::Merge3,
+    /// The parts this site signed anew for that.
+    made: Records,
+    /// The server that has to do it instead.
+    left_to: Option<SiteId>,
 }
 
 /// What the configuration sync knows: what this site keeps from its peers,
@@ -274,6 +288,9 @@ pub(super) struct SyncState {
     /// that changed nothing here, by client (see
     /// [`Controller::counts_for_client`]).
     counted_past: BTreeMap<SiteId, Instant>,
+    /// The networks this site left to another one to put together with its own
+    /// (see [`Controller::leave_together`]), [`LEFT`] at most.
+    left: BTreeSet<String>,
 }
 
 impl SyncState {
@@ -382,6 +399,7 @@ impl SyncState {
             not_waited: BTreeMap::new(),
             ahead: BTreeMap::new(),
             counted_past: BTreeMap::new(),
+            left: BTreeSet::new(),
         }
     }
 }
@@ -1483,17 +1501,23 @@ impl Controller {
         }
     }
 
-    /// A newer network of a server (`theirs`, made from `ancestry`) and a
-    /// change of this site it lacks: put together (`Some`), or why not
+    /// A newer network of the server `from` (`theirs`, made from `ancestry`)
+    /// and a change of this site it lacks: put together (`Some`), or why not
     /// (`Err`: this site's change is lost). `None`: nothing of this site is
     /// lost. A client takes what its uplink has (it sent its changes first).
+    ///
+    /// So too a change that this site only took over, where the newer network
+    /// would set it back: this site would refuse that, and both would stay
+    /// apart until the site that made the change does it. As before where
+    /// they cannot be put together.
     fn concurrent(
         &self,
+        from: SiteId,
         theirs: &Network,
         ancestry: &Ancestry,
         local: &config::Local,
         received: &Records,
-    ) -> Result<Option<merge3::Merge3>, String> {
+    ) -> Result<Option<Together>, String> {
         let Some(ours) = &self.confirmed else {
             return Ok(None);
         };
@@ -1502,6 +1526,35 @@ impl Controller {
         }
         let ours_fp = config::fingerprint(&ours.network);
         let own = self.sync.own(&ours_fp);
+        let found = self.found_in(theirs, received, Takeback::None, false);
+        let found = found.unwrap_or_default();
+        // (Signatures that lack the name of the network this site vouches
+        // for in no case.)
+        let settles = found.unnamed.is_empty();
+        let refused = self.signing.enforced && !found.problems.is_empty();
+        let made_from_ours = || ancestry.holds(&ours_fp, &self.sync.ancestry);
+        let theirs = (from, theirs, ancestry, received);
+        if own == Own::Nothing && refused && settles && !made_from_ours() {
+            let both = self.together(theirs, local, Own::Unshared, settles);
+            return Ok(both.ok().flatten());
+        }
+        self.together(theirs, local, own, settles)
+    }
+
+    /// [`Self::concurrent`], where `own` tells whether this network holds a
+    /// change of its own, and `settles` whether this site may sign what is
+    /// put together.
+    fn together(
+        &self,
+        (from, theirs, ancestry, received): (SiteId, &Network, &Ancestry, &Records),
+        local: &config::Local,
+        own: Own,
+        settles: bool,
+    ) -> Result<Option<Together>, String> {
+        let Some(ours) = &self.confirmed else {
+            return Ok(None);
+        };
+        let ours_fp = config::fingerprint(&ours.network);
         // Where both changed a unit, the newer signature wins.
         let ours_wins = |unit: &wanderlan_core::signed::Unit| {
             self.signing
@@ -1528,7 +1581,11 @@ impl Controller {
             merge3::Replace::Conflicts(what) => {
                 Err(format!("both changed the same: {}", some_of(&what, ", ")))
             }
-            merge3::Replace::Merged(m) => {
+            merge3::Replace::Merged(mut m) => {
+                let (made, left_to) = match settles {
+                    true => self.settle_together(&mut m, from, theirs, received),
+                    false => (Records::default(), None),
+                };
                 // The change of this site (with what it took over from the
                 // sites below it) must be one they may make in theirs too
                 // (where only signed changes count, its signatures say so),
@@ -1543,9 +1600,68 @@ impl Controller {
                 {
                     return Err(format!("together they are not valid: {}", e.message));
                 }
-                Ok(Some(*m))
+                Ok(Some(Together {
+                    merge: *m,
+                    made,
+                    left_to,
+                }))
             }
         }
+    }
+
+    /// Settles `m`, this network and `theirs` (of the server `from`, with the
+    /// signatures `received`) put together, so that the sites that have one or
+    /// the other take it
+    /// ([`together::settle`]): the parts signed anew here, and the server this
+    /// is left to where this site may not sign them all. That once only for
+    /// the same network: one that does not do it (an older version) is not
+    /// asked again and again.
+    fn settle_together(
+        &self,
+        m: &mut merge3::Merge3,
+        from: SiteId,
+        theirs: &Network,
+        received: &Records,
+    ) -> (Records, Option<SiteId>) {
+        let (Some(ours), Some(me)) = (&self.confirmed, self.own_id()) else {
+            return (Records::default(), None);
+        };
+        let ours = (&ours.network, &self.signing.records);
+        let revision = m.network.revision;
+        // Where changes count without a signature too, only what nobody can
+        // have signed.
+        if !self.signing.enforced {
+            let units = together::mixed(&m.network, ours, (theirs, received), me);
+            return (self.sign_units(&m.network, units, |_| revision), None);
+        }
+        let alone = self.sync.left.contains(&config::fingerprint(theirs));
+        let theirs = (theirs, received);
+        let settled = together::settle(&mut m.network, ours, theirs, (me, from), alone);
+        let made = self.sign_units(&m.network, settled.sign, |_| revision);
+        m.kept_ours.extend(settled.kept_ours);
+        m.conflicts.extend(settled.kept_theirs);
+        (made, settled.left_to.filter(|_| !alone))
+    }
+
+    /// This network and the one of `peer` (`theirs`, at the revision
+    /// `announced`) can be put together only by the server `by`: this site
+    /// counts its revision on past that one, so that `by` gets this network
+    /// and does it.
+    fn leave_together(&mut self, peer: SiteId, by: SiteId, theirs: String, announced: u64) {
+        let (label, who) = (self.peer_label(peer), self.peer_label(by));
+        self.events.emit(
+            Level::Info,
+            Some(&label),
+            format!(
+                "\"{label}\" and this site changed the network at the same time, parts that this site may not sign: \"{who}\" puts both together"
+            ),
+        );
+        if self.sync.left.len() >= LEFT {
+            self.sync.left.clear();
+        }
+        self.sync.left.insert(theirs);
+        let ours = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
+        self.adopt_revision(peer, config::next_revision(ours.max(announced)));
     }
 
     /// The newer network `theirs` of the uplink `peer` (with the signatures
@@ -1724,11 +1840,13 @@ impl Controller {
             }
             return self.fetched_ahead(id, ours, announced);
         }
-        let received = Records::parse(&text);
+        let mut received = Records::parse(&text);
         let mut lineage = None;
         // This site's change (or a part of it) was lost: what it signed may
         // go back.
         let mut lost = false;
+        // What this site signed anew to put both networks together.
+        let mut signed_here: BTreeSet<Unit> = BTreeSet::new();
         // The client gets another view back than the one it sent.
         let mut other_view = false;
         let sent = (mode == FetchMode::Merge).then(|| network.clone());
@@ -1878,9 +1996,19 @@ impl Controller {
                 });
                 // Another server changed it while this site did: both
                 // changes, else this site's is kept aside.
-                match self.concurrent(&network, &theirs, &local, &received) {
+                match self.concurrent(id, &network, &theirs, &local, &received) {
                     Ok(None) => network,
-                    Ok(Some(m)) => {
+                    Ok(Some(Together {
+                        left_to: Some(by), ..
+                    })) => {
+                        self.leave_together(id, by, fingerprint, announced);
+                        return TakeOver::Applied;
+                    }
+                    Ok(Some(Together { merge: m, made, .. })) => {
+                        for record in made.iter() {
+                            signed_here.insert(record.unit);
+                            received.insert(record.clone());
+                        }
                         // It is never in effect here, but the next network
                         // of that server may be made from it.
                         self.sync.known.remember(&fingerprint, &network);
@@ -1914,7 +2042,15 @@ impl Controller {
                                 some_of(&m.kept_ours, ", ")
                             ));
                         }
-                        self.events.emit(Level::Warn, Some(&peer), text);
+                        // Nothing of the change of this site is left (what
+                        // is there may be signed anew): kept aside.
+                        let left = config::fingerprint(&m.network) != config::fingerprint(&network);
+                        if left || self.sync.own(&ours_fp) == Own::Nothing {
+                            self.events.emit(Level::Warn, Some(&peer), text);
+                        } else {
+                            let what = some_of(&m.conflicts, ", ");
+                            self.keep_lost(&peer, &format!("both changed the same: {what}"));
+                        }
                         m.network
                     }
                     Err(why) => {
@@ -1968,7 +2104,13 @@ impl Controller {
         };
         let incoming =
             match self.check_signed(id, &network, &received, takeback, mode == FetchMode::Merge) {
-                Ok(incoming) => incoming,
+                Ok(mut incoming) => {
+                    // (Also of parts that are as they were here.)
+                    if let Some(checked) = &mut incoming.checked {
+                        checked.extend(signed_here);
+                    }
+                    incoming
+                }
                 Err(why) if mode == FetchMode::Merge => {
                     return self.refuse_client(id, Some(fingerprint), why);
                 }
@@ -2294,6 +2436,9 @@ mod lost_tests;
 
 #[cfg(test)]
 mod signed_tests;
+
+#[cfg(test)]
+mod together_tests;
 
 #[cfg(test)]
 mod tests {

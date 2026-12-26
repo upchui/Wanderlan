@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 
 use super::*;
-use crate::config::{LocalVid, Site, VlanMap, VlanSet};
+use crate::config::{Changes, LocalVid, Site, VlanMap, VlanSet};
 use crate::identity::SiteId;
 
 fn real(n: u8) -> SiteId {
@@ -514,6 +514,51 @@ fn a_view_as_it_was_here_is_no_change() {
     let undone = Ancestry::new(8).child("b", 9);
     assert!(rebase_view(&history, None, &now, real(3), &pushed, &undone).is_none());
 }
+
+/// Between two servers: one made b a client, the other changed its VLANs on
+/// what was before. Both are kept, with what goes with the role; and to the
+/// server that did the one, the result holds its change (it is not told that
+/// it is lost).
+#[test]
+fn a_new_role_goes_with_vlans_changed_on_the_old_one() {
+    let base = base();
+    let first = Ancestry::new(base.revision);
+    let mut history = Known::default();
+    history.remember(&fp(&base), &base);
+    let mut role = base.clone();
+    role.make_client(real(3), real(1), true);
+    role.site_mut(real(3)).unwrap().changes = Changes::Client;
+    role.revision += 1;
+    let mut ranges = base.clone();
+    ranges.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    ranges.revision += 2;
+    let (of_role, of_ranges) = (
+        first.child(&fp(&base), role.revision),
+        first.child(&fp(&base), ranges.revision),
+    );
+    let sides = [(&role, &of_role), (&ranges, &of_ranges)];
+    for (ours, theirs) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+        let Replace::Merged(m) = on_replace(ours, Own::Unshared, &history, theirs) else {
+            panic!("put together");
+        };
+        assert!(m.conflicts.is_empty() && m.kept_ours.is_empty(), "{m:?}");
+        let b = m.network.site(real(3)).unwrap();
+        assert_eq!((b.uplink, b.encrypted), (Some(real(1)), true));
+        assert_eq!(b.changes, Changes::Client);
+        assert_eq!(b.vlans, Some(vlans("10")));
+        // Each of both holds its change in that.
+        let anc = Ancestry::joined(
+            (&fp(theirs.0), theirs.1),
+            (&fp(ours.0), ours.1),
+            m.network.revision,
+        );
+        for side in sides {
+            let taken = on_replace(side, Own::Unshared, &history, (&m.network, &anc));
+            assert_eq!(taken, Replace::Take);
+        }
+    }
+}
+
 /// `wanderlan revert`: one change taken back, a later one kept; a unit a
 /// later change changed again refuses it (`--to` takes the whole network
 /// back: the sites added since go, those removed since come back).

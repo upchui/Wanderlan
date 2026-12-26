@@ -874,10 +874,20 @@ fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);
 where both changed the same (or one removed a site the other changed), the
 newer one's is kept (with the signatures: the newer signature), and the log
-names it. If nothing of the change made here is left then, or where both
-started is not known any more (e.g. many changes ago), the newer network
-applies and the change made here is kept in `network.toml.lost-<revision>`
-with a warning. A change that one of them took back meanwhile stays taken
+names it. The option who changes a tunnel and its encryption go with the
+role of a site: where one server made a site a client while another took
+new VLANs of that site, both are kept, and the client has the option and the
+encryption it was given. That is a part nobody signed as it is now, so the
+server that puts both together signs it, where both networks let it do
+that. Where one does not, it leaves the two to a server that may (the log
+says to which: the server of that client). A change that its site may not
+make as the other network has it is not kept, nor a part older than the one
+here that the server it comes from may not change itself. A server that made
+neither change but only took one of them over does the same where the newer
+network would set that back. If nothing of the change made here is left
+then, or where both started is not known any more (e.g. many changes ago),
+the newer network applies and the change made here is kept in
+`network.toml.lost-<revision>` with a warning. A change that one of them took back meanwhile stays taken
 back. (It can return where two servers made the same change, neither
 knowing the other's, and only one took it back, or where servers put the
 same changes together in another order.) What a network was made from is the

@@ -50,6 +50,7 @@ impl TestBox {
             &self.shared,
         );
         ctl.startup();
+        let ctl = Box::new(ctl);
         Daemon { ctl }
     }
 
@@ -68,7 +69,7 @@ impl TestBox {
     }
 
     /// The networks kept aside.
-    fn aside(&self) -> Vec<Network> {
+    pub(super) fn aside(&self) -> Vec<Network> {
         let files = std::fs::read_dir(self.dir.join("etc")).unwrap();
         files
             .map(|f| f.unwrap().path())
@@ -82,7 +83,8 @@ impl TestBox {
 /// The daemon of a box; gone with it (a stop, a crash) is what it has in
 /// memory only.
 pub(super) struct Daemon {
-    pub(super) ctl: Controller,
+    // (Boxed: several in one test are too much for its stack.)
+    pub(super) ctl: Box<Controller>,
 }
 
 impl Daemon {
@@ -198,15 +200,22 @@ impl Daemon {
 
     /// It fetched the newer network `text` from `from`, put a change of its
     /// own together with it, if it has one, and confirmed that.
-    async fn takes_over(&mut self, from: &TestBox, text: String) {
+    pub(super) async fn takes_over(&mut self, from: &TestBox, text: String) {
         let theirs = config::parse_network(&text).unwrap().network.unwrap();
-        let (received, ancestry) = (Records::parse(&text), ancestry_of(&text));
+        let (mut received, ancestry) = (Records::parse(&text), ancestry_of(&text));
         self.fetches(from, text).await;
         let ours = self.ctl.confirmed.clone().unwrap();
         let merged = self
             .ctl
-            .concurrent(&theirs, &ancestry, &ours.local, &received)
-            .unwrap();
+            .concurrent(from.id, &theirs, &ancestry, &ours.local, &received)
+            .unwrap_or_else(|e| panic!("{e}: {}", self.said()));
+        let mut signed_here = BTreeSet::new();
+        for record in merged.iter().flat_map(|t| t.made.iter()) {
+            signed_here.insert(record.unit);
+            received.insert(record.clone());
+        }
+        let merged = merged.map(|t| t.merge);
+        let lost = merged.as_ref().is_some_and(|m| !m.conflicts.is_empty());
         let fp = |n| config::fingerprint(n);
         let lineage = Lineage {
             source: fp(merged.as_ref().map_or(&theirs, |m| &m.network)),
@@ -220,18 +229,24 @@ impl Daemon {
             own: merged.is_some(),
         };
         let network = merged.map_or(theirs, |m| m.network);
-        // (As in `take_over`: the uplink has the last word.)
-        let takeback = match self.ctl.has_uplink() {
-            true => Takeback::All,
-            false => Takeback::None,
+        // (As in `take_over`: the uplink has the last word, a server only
+        // where this site's change goes.)
+        let takeback = match (self.ctl.has_uplink(), lost) {
+            (true, _) => Takeback::All,
+            (_, true) => Takeback::Changed,
+            _ => Takeback::None,
         };
         let incoming = self
             .ctl
             .check_signed(from.id, &network, &received, takeback, false);
+        let mut incoming = incoming.unwrap_or_else(|e| panic!("{e}: {}", self.said()));
+        if let Some(checked) = &mut incoming.checked {
+            checked.extend(signed_here);
+        }
         let source = ChangeSource::Sync {
             peer: from.name.into(),
         };
-        self.pending(network, source, Some((incoming.unwrap(), Some(lineage))));
+        self.pending(network, source, Some((incoming, Some(lineage))));
         self.ctl.confirm(false).unwrap();
     }
 

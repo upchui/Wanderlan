@@ -66,6 +66,7 @@ use crate::xeddsa::{RANDOM_LEN, SIGNATURE_LEN, Signature};
 use crate::{policy, topology};
 
 pub mod names;
+pub mod together;
 
 pub use names::{Name, Names};
 
@@ -468,6 +469,14 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
 /// The content of the tunnel unit of `site` in `network`.
 pub fn tunnel_content(network: &Network, site: &Site) -> String {
     site_parts(network, site).tunnel
+}
+
+/// What the tunnel unit of the site `id` says besides what goes with its role:
+/// the option `changes` and the encryption, which only a client has.
+pub(crate) fn tunnel_besides_role(network: &Network, id: SiteId) -> Option<String> {
+    let mut site = network.site(id)?.clone();
+    (site.uplink, site.encrypted) = (None, false);
+    Some(tunnel_content(network, &site))
 }
 
 /// The content of the network unit. Every field of [`Network`] is placed

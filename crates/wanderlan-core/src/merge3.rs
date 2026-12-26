@@ -12,18 +12,23 @@
 //! changed the same unit differently, `theirs` wins and the unit is named
 //! in [`Merge3::conflicts`] (unless the caller keeps ours: a newer
 //! signature); the same for a site removed here that `theirs` changed.
+//! Between two servers ([`on_replace_with`]) what goes with the role of a
+//! site (the option `changes` and the encryption of a client) stays with it:
+//! where one side made it a client, or a server, and the other changed its
+//! VLANs, both are in the result, a tunnel unit that neither side had (the
+//! caller settles it, see [`crate::signed::together`]).
 //! Sites that got another identity on one side (a claim, a box
 //! that joined again) are followed on the other first.
 //!
 //! The result is not validated: two changes that are fine on their own can
 //! contradict each other (the same mapped VLAN twice); the caller checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Network;
 use crate::identity::SiteId;
 use crate::rename::rekeyed;
-use crate::signed::{Records, Unit, content, copy_unit};
+use crate::signed::{Records, Unit, content, copy_unit, tunnel_besides_role};
 
 /// What [`merge3`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,18 @@ pub fn merge3_with(
     theirs: &Network,
     ours_wins: impl Fn(&Unit) -> bool,
 ) -> Merge3 {
+    merge3_by(base, ours, theirs, false, ours_wins)
+}
+
+/// [`merge3_with`], where `roles` tells whether what goes with the role of a
+/// site is put together on its own (see the module doc).
+fn merge3_by(
+    base: &Network,
+    ours: &Network,
+    theirs: &Network,
+    roles: bool,
+    ours_wins: impl Fn(&Unit) -> bool,
+) -> Merge3 {
     // The identities of both sides.
     let (base, theirs_rekeys) = rekeyed(base, theirs);
     let mut ours = ours.clone();
@@ -64,6 +81,8 @@ pub fn merge3_with(
         out.rekey(*from, *to);
     }
     let mut m = Merger {
+        roles,
+        moved: BTreeMap::new(),
         conflicts: Vec::new(),
         kept_ours: Vec::new(),
         took: !ours_rekeys.is_empty(),
@@ -142,6 +161,12 @@ fn same_site(a: &Network, b: &Network, id: SiteId) -> bool {
 }
 
 struct Merger {
+    /// Whether what goes with a role is put together on its own.
+    roles: bool,
+    /// The sites that are a client in one of the networks and a server in
+    /// another. Where that differs between both sides: whether the result has
+    /// the role they have in ours.
+    moved: BTreeMap<SiteId, Option<bool>>,
     conflicts: Vec<String>,
     kept_ours: Vec<String>,
     took: bool,
@@ -227,6 +252,83 @@ impl Merger {
     /// One unit: `out` holds theirs; ours where only ours changed it (or
     /// where `ours_wins`).
     fn unit(
+        &mut self,
+        base: &Network,
+        ours: &Network,
+        out: &mut Network,
+        unit: &Unit,
+        ours_wins: impl Fn(&Unit) -> bool,
+    ) {
+        let client = |n: &Network, id: SiteId| n.site(id).is_some_and(|s| s.uplink.is_some());
+        match *unit {
+            // (The first unit of its site.)
+            Unit::Site(id) if self.roles => {
+                let [b, o, t] = [client(base, id), client(ours, id), client(out, id)];
+                self.plain(base, ours, out, unit, ours_wins);
+                if b != o || o != t {
+                    let of_ours = (o != t).then(|| client(out, id) == o);
+                    self.moved.insert(id, of_ours);
+                }
+            }
+            Unit::Tunnel(id) if self.moved.contains_key(&id) => {
+                self.tunnel_of_moved(base, ours, out, id, ours_wins);
+            }
+            _ => self.plain(base, ours, out, unit, ours_wins),
+        }
+    }
+
+    /// The tunnel of the site `id`, which is a client in one of the networks
+    /// and a server in another: what goes with the role comes from the side
+    /// the result has the role from, the rest is put together like a unit of
+    /// its own. (Else one side's VLANs would go with the other's new role, as
+    /// both changed the same unit; and what both have would look like a
+    /// change of the same, where one has the other's change already.)
+    fn tunnel_of_moved(
+        &mut self,
+        base: &Network,
+        ours: &Network,
+        out: &mut Network,
+        id: SiteId,
+        ours_wins: impl Fn(&Unit) -> bool,
+    ) {
+        let unit = Unit::Tunnel(id);
+        // Of (the base, ours, theirs): whether ours is taken, and whether both
+        // changed it.
+        let decide = |changed: bool, same: bool, theirs_changed: bool| {
+            let both = changed && !same && theirs_changed;
+            (changed && !same && (!both || ours_wins(&unit)), both)
+        };
+        let rest = |n: &Network| tunnel_besides_role(n, id);
+        let role = |n: &Network| {
+            let client = n.site(id).filter(|s| s.uplink.is_some());
+            client.map(|s| (s.changes, s.encrypted))
+        };
+        let (b, o, t) = (rest(base), rest(ours), rest(out));
+        let (takes, both) = decide(o != b, o == t, t != b);
+        let (b, o, t) = (role(base), role(ours), role(out));
+        let (takes_role, both_role) = match self.moved.get(&id) {
+            Some(Some(of_ours)) => (*of_ours, false),
+            _ => decide(o != b, o == t, t != b),
+        };
+        let what = unit.describe(out);
+        if both && !takes || both_role && !takes_role {
+            self.conflicts.push(what);
+        } else if both || both_role {
+            self.kept_ours.push(what);
+        }
+        self.took |= takes || takes_role;
+        let entry = |n: &Network| n.site(id).map(|s| (s.changes, s.encrypted));
+        let with = entry(if takes_role { ours } else { out });
+        if takes {
+            copy_unit(ours, out, &unit);
+        }
+        if let (Some(site), Some((changes, encrypted))) = (out.site_mut(id), with) {
+            (site.changes, site.encrypted) = (changes, encrypted);
+        }
+    }
+
+    /// One unit, taken as a whole.
+    fn plain(
         &mut self,
         base: &Network,
         ours: &Network,
@@ -590,7 +692,7 @@ pub fn on_replace_with(
     else {
         return Replace::Loses;
     };
-    let mut m = merge3_with(base, ours.0, theirs.0, ours_wins);
+    let mut m = merge3_by(base, ours.0, theirs.0, true, ours_wins);
     if !m.took_ours {
         return if m.conflicts.is_empty() {
             Replace::Take
