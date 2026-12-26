@@ -264,9 +264,10 @@ internet for its public address; `ask_public_address = "off"` in `local.toml`
 away: move the clients that use one to the other family first (`wanderlan site
 address <client> <address> --confirm`), then `wanderlan site second-address
 <site> none --confirm` for each site that has one. Take
-`ask_public_address` out of `local.toml` on each box that has it. Older
-versions reject both keys. A backup with one of them restores only on 1.5.4
-or later.
+`ask_public_address` out of `local.toml` on each box that has it, and reset
+`fast_stop` where it is set: `wanderlan settings fast-stop default --confirm`.
+Older versions reject these keys. A backup with one of them restores only on
+1.5.4 or later.
 
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and

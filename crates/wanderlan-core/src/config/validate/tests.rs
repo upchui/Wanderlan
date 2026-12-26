@@ -98,8 +98,8 @@ fn render_roundtrip_is_identical() {
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     use crate::config::{
-        AskPublicAddress, ConntrackSkip, LoopLimit, LoopReturn, PathGuard, Priority, RelayMacCheck,
-        RelayShare, RpsMode, Shape, Storm, UserGuard,
+        AskPublicAddress, ConntrackSkip, FastStop, LoopLimit, LoopReturn, PathGuard, Priority,
+        RelayMacCheck, RelayShare, RpsMode, Shape, Storm, UserGuard,
     };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
@@ -111,6 +111,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "rps_",
         "skip_conntrack",
         "shape",
+        "fast_stop",
         "loop_guard",
         "user_guard",
         "pmtu_guard",
@@ -140,6 +141,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
     local.loop_guard = LoopLimit::Rate(300);
     local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
+    local.fast_stop = FastStop::Off;
     local.user_guard = UserGuard::Off;
     local.pmtu_guard = PathGuard::Off;
     local.relay_share = RelayShare::Count(4000);
@@ -157,6 +159,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "[storm_vlans]\n20 = 5000\n40 = \"off\"\n",
         "loop_guard = 300\n",
         "loop_guard_return = \"1h30m\"\n",
+        "fast_stop = \"off\"\n",
         "user_guard = \"off\"\n",
         "pmtu_guard = \"off\"\n",
         "relay_share = 4000\n",
@@ -208,6 +211,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
             "loop_guard_return = \"1s\"",
             "loop_guard_return: \"1s\" is not auto, never or a time",
         ),
+        ("fast_stop = \"on\"", "fast_stop: \"on\" is not auto or off"),
         (
             "user_guard = \"auto\"",
             "user_guard: \"auto\" is not on or off",

@@ -1337,7 +1337,7 @@ pub async fn run(args: Args) -> Result<()> {
         stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
     // From here on interfaces and programs go, until the end of the stop.
-    let hurry = crate::hurry::begin();
+    let hurry = crate::hurry::begin(layout_of(&args).fast_stop());
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
     if let Some(r) = &shared.relay {
@@ -2136,13 +2136,16 @@ const NO_PAUSE: &str = "/run/wanderlan/no-pause";
 /// How long the connections of the breakouts outlive this stop or cleanup
 /// (`--keep-connections`, [`Layout::breakout_keep`]).
 fn pause_of(args: &Args) -> Option<u32> {
-    let layout = Layout {
+    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
+        .then(|| layout_of(args).breakout_keep())
+        .flatten()
+}
+
+fn layout_of(args: &Args) -> Layout {
+    Layout {
         config_dir: args.config_dir.clone(),
         state_dir: args.state_dir.clone(),
-    };
-    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
-        .then(|| layout.breakout_keep())
-        .flatten()
+    }
 }
 
 /// How long `wanderland --cleanup` may take.
@@ -2167,7 +2170,9 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
     crate::tuning::set_state_dir(&args.state_dir);
     crate::hurry::restore_recorded();
-    let hurry = something_left(&sys.net).await.then(crate::hurry::begin);
+    let hurry = something_left(&sys.net)
+        .await
+        .then(|| crate::hurry::begin(layout_of(args).fast_stop()));
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
     let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {

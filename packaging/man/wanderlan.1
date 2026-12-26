@@ -772,6 +772,9 @@ How long after its last test a target the firewall allowed still counts while th
 \fBbreakout\-keep\fR
 How long the connections of the local breakouts of this box outlive a stop of wanderlan, so that a restart or an update does not end them: seconds, 0 to 60 (60), or off. Until the next start nothing of them passes; after that time nothing of them is left.
 .TP
+\fBfast\-stop\fR
+Whether the kernel hurries while wanderlan stops and removes what it made: auto (/sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before) or off (it is left alone, and a stop takes longer; with several networks off in one of them is enough).
+.TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
 .TP
@@ -1524,6 +1527,9 @@ The longest \fBcheck_outage\fR of the strict breakout checks on this box: the sh
 .TP
 \fBbreakout_keep\fR = \fIinteger, 0 to 60 (seconds), or "off"\fR
 How long the connections of the local breakouts and port forwards of this box outlive a stop of wanderlan, so that a restart or an update does not end them. Until the next start nothing of them passes; after that time nothing of them is left. \fB0\fR or \fB"off"\fR: they end with the stop. Default: \fB60\fR.
+.TP
+\fBfast_stop\fR = \fI"auto" or "off"\fR
+Whether the kernel hurries while wanderlan stops and removes its interfaces and programs: \fB"auto"\fR /sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before, also after a crash (a box that has it on already keeps it); \fB"off"\fR: wanderlan leaves it alone, and a stop takes longer. With several networks \fB"off"\fR in one of them is enough. Older versions refuse a local.toml with it. \fBwanderlan settings fast\-stop\fR. Default: \fBauto\fR.
 .TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.

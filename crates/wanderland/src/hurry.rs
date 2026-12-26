@@ -10,13 +10,15 @@
 //! something to take down (a second or two), and never where it does not
 //! belong to wanderlan: one that is on already stays on. The value before
 //! comes back at the end, and after a crash or a kill from its record
-//! (`wanderland --cleanup`, the start). A kernel that has the grace periods
+//! (`wanderland --cleanup`, the start). `fast_stop = "off"` leaves it alone
+//! altogether, but for that. A kernel that has the grace periods
 //! as they are for good (`rcu_normal`, as real-time kernels do) goes by that
 //! and the stop takes as long as without it.
 
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
+use wanderlan_core::config::FastStop;
 
 use crate::logging::log_change;
 
@@ -39,12 +41,15 @@ pub struct Hurry {
 }
 
 /// From now on, until the value is dropped. (Nothing changes where it cannot
-/// be set: an older unit, a container.)
-pub fn begin() -> Hurry {
-    begin_at(Path::new(KNOB), &crate::tuning::state_file(RECORD))
+/// be set: an older unit, a container; nor where the box does not want it.)
+pub fn begin(fast: FastStop) -> Hurry {
+    begin_at(Path::new(KNOB), &crate::tuning::state_file(RECORD), fast)
 }
 
-fn begin_at(knob: &Path, record: &Path) -> Hurry {
+fn begin_at(knob: &Path, record: &Path, fast: FastStop) -> Hurry {
+    if fast == FastStop::Off {
+        return Hurry { ours: None };
+    }
     let ours = match set(knob, record) {
         Ok(true) => {
             log_change!(
@@ -139,7 +144,7 @@ mod tests {
     #[test]
     fn the_kernel_hurries_only_for_the_time_of_the_stop() {
         let (knob, record) = box_with("stop", "0");
-        let hurry = begin_at(&knob, &record);
+        let hurry = begin_at(&knob, &record, FastStop::Auto);
         assert_eq!(read(&knob).unwrap(), "1");
         assert!(record.exists(), "a kill now is put right by the cleanup");
         drop(hurry);
@@ -150,13 +155,13 @@ mod tests {
     #[test]
     fn a_setting_of_someone_else_stays() {
         let (knob, record) = box_with("own", "1");
-        let hurry = begin_at(&knob, &record);
+        let hurry = begin_at(&knob, &record, FastStop::Auto);
         assert!(!record.exists(), "not wanderlan's");
         drop(hurry);
         assert_eq!(read(&knob).unwrap(), "1");
         // Changed by someone meanwhile: theirs.
         let (knob, record) = box_with("meanwhile", "0");
-        let hurry = begin_at(&knob, &record);
+        let hurry = begin_at(&knob, &record, FastStop::Auto);
         std::fs::write(&knob, "2\n").unwrap();
         drop(hurry);
         assert_eq!(read(&knob).unwrap(), "2");
@@ -166,7 +171,7 @@ mod tests {
     #[test]
     fn a_killed_stop_is_put_right_from_its_record() {
         let (knob, record) = box_with("killed", "0");
-        std::mem::forget(begin_at(&knob, &record));
+        std::mem::forget(begin_at(&knob, &record, FastStop::Auto));
         assert_eq!(read(&knob).unwrap(), "1");
         restore_from(&knob, &record);
         assert_eq!(read(&knob).unwrap(), "0");
@@ -185,15 +190,34 @@ mod tests {
     }
 
     #[test]
+    fn switched_off_it_is_left_alone_but_for_what_a_killed_run_left() {
+        for value in ["0", "1"] {
+            let (knob, record) = box_with("off", value);
+            let hurry = begin_at(&knob, &record, FastStop::Off);
+            assert_eq!(read(&knob).unwrap(), value);
+            assert!(!record.exists());
+            drop(hurry);
+            assert_eq!(read(&knob).unwrap(), value);
+        }
+        // Set by a run that was killed, switched off since: the cleanup.
+        let (knob, record) = box_with("off-killed", "0");
+        std::mem::forget(begin_at(&knob, &record, FastStop::Auto));
+        restore_from(&knob, &record);
+        drop(begin_at(&knob, &record, FastStop::Off));
+        assert_eq!(read(&knob).unwrap(), "0");
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn a_box_that_does_not_let_it_is_left_alone() {
         let (knob, record) = box_with("none", "0");
         std::fs::remove_file(&knob).unwrap();
-        drop(begin_at(&knob, &record));
+        drop(begin_at(&knob, &record, FastStop::Auto));
         assert!(!knob.exists() && !record.exists());
         // Nor without a place for the record: nobody would put it back.
         let (knob, _) = box_with("no-record", "0");
         let nowhere = knob.join("record");
-        drop(begin_at(&knob, &nowhere));
+        drop(begin_at(&knob, &nowhere, FastStop::Auto));
         assert_eq!(read(&knob).unwrap(), "0");
     }
 }

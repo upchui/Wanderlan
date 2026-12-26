@@ -278,6 +278,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::BreakoutCheckMode => Setting::BreakoutCheckMode,
         SettingName::BreakoutCheckOutage => Setting::BreakoutCheckOutage,
         SettingName::BreakoutKeep => Setting::BreakoutKeep,
+        SettingName::FastStop => Setting::FastStop,
         SettingName::TcpCongestion => Setting::TcpCongestion,
         SettingName::Bridge => Setting::Bridge,
         SettingName::Storm => Setting::Storm,

@@ -1992,6 +1992,8 @@ pub struct Local {
     pub breakout_check_outage: super::OwnOutage,
     /// How long the connections of the local breakouts outlive a stop.
     pub breakout_keep: super::BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops.
+    pub fast_stop: super::FastStop,
     /// The TCP congestion control of the box.
     pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,

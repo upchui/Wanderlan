@@ -730,7 +730,11 @@ wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded und
 # after a stop is gone, and the unit that waits for its end too.
 pause_over() { x "$1" "! nft list table inet wanderlan-pause 2>/dev/null && [ \"\$(systemctl show -p ActiveState --value wanderland-pause)\" = inactive ]"; }
 check "beta: the connections of its breakouts outlive a stop for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
+check "beta: the kernel takes its time in a stop" x beta "wanderlan settings fast-stop off --confirm"
+cursor=$(journal_cursor beta)
 x beta "systemctl stop wanderland"
+check "beta stopped: $hurry was left alone" \
+  eval '! journal_since beta "$cursor" | grep -F "$hurry" >/dev/null && [ "$(x beta "cat $hurry" 2>/dev/null || true)" = "$hurry_before" ]'
 check "beta: a table that drops the packets of its connections takes the place of the breakout's" \
   x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
 wait_for 15 "beta: and goes, with the unit that waited for it" pause_over beta
@@ -744,7 +748,8 @@ wait_for 30 "beta: the breakout is back after the start" \
 x beta "systemctl restart wanderland"
 wait_for 30 "beta: and after a restart, which ended the pause itself" \
   x beta "wanderlan status --json | jq -e '.breakout[0].ready' && ! nft list table inet wanderlan-pause 2>/dev/null"
-check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
+check "beta: the defaults again" \
+  x beta "wanderlan settings breakout-keep default --confirm && wanderlan settings fast-stop default --confirm"
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
 wait_for 30 "beta: forwarding on $uplink is off again" eval '[ "$(forwarding)" = 0 ]'
 x beta "ip route del default via 10.8.0.254"
@@ -1189,7 +1194,7 @@ prev_strict=no
 if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard|fast_stop' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
@@ -1272,7 +1277,8 @@ fi
 # no network. (For a later version: a setting that came after it.)
 newer=""
 if [ "$prev_strict" = yes ]; then
-  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"; fi
+  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"
+  elif prev_is lt 1.5.4~; then newer="fast-stop off"; fi
 fi
 if [ -n "$newer" ]; then
   newer_key=${newer% *}

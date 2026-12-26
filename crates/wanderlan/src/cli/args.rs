@@ -1380,6 +1380,12 @@ pub enum SettingName {
     /// them: seconds, 0 to 60 (60), or off. Until the next start nothing of
     /// them passes; after that time nothing of them is left.
     BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops and removes what it
+    /// made: auto (/sys/kernel/rcu_expedited, a setting of the whole box, is
+    /// 1 for that second, then as before) or off (it is left alone, and a
+    /// stop takes longer; with several networks off in one of them is
+    /// enough).
+    FastStop,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).

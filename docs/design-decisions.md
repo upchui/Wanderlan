@@ -304,6 +304,8 @@
   the second of a stop or a cleanup, and stays as it is on a box that has it
   on already. The value before comes back at the end, after a kill from its
   record. A real-time kernel goes by its own `rcu_normal` and does not hurry.
+  A box where even that disturbs something sets [`fast_stop =
+  "off"`](configuration.md).
 * <a id="cap-sys-admin"></a>**`CAP_SYS_ADMIN` for the first moment of the daemon only, for the
   lane relay's namespace.** The [lane relay](how-it-works.md#the-lane-relay)
   ends the devices' TCP connections on the box and opens the onward ones

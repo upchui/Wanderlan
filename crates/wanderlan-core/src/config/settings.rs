@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    BreakoutKeep, ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings,
-    Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace,
-    PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape,
-    SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN,
-    address_error, family_name, format_rate,
+    BreakoutKeep, ConntrackSkip, FastStop, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey,
+    LaneSettings, Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
+    OwnPace, PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode,
+    SHAPE_AUTO_PERCENT, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard,
+    VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::times;
@@ -55,6 +55,8 @@ pub enum Setting {
     BreakoutCheckOutage,
     /// How long the connections of the breakouts outlive a stop.
     BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops.
+    FastStop,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -86,7 +88,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -102,6 +104,7 @@ impl Setting {
         Self::BreakoutCheckMode,
         Self::BreakoutCheckOutage,
         Self::BreakoutKeep,
+        Self::FastStop,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -140,6 +143,7 @@ impl Setting {
             Self::BreakoutCheckMode => "breakout_check_mode",
             Self::BreakoutCheckOutage => "breakout_check_outage",
             Self::BreakoutKeep => "breakout_keep",
+            Self::FastStop => "fast_stop",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -172,6 +176,7 @@ impl Setting {
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::FastStop => FastStop::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
@@ -217,6 +222,8 @@ pub enum Value {
     BreakoutCheckOutage(OwnOutage),
     /// [`Setting::BreakoutKeep`].
     BreakoutKeep(BreakoutKeep),
+    /// [`Setting::FastStop`].
+    FastStop(FastStop),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -284,6 +291,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::BreakoutCheckMode => Value::BreakoutCheckMode(choice(text, default)?),
         Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
         Setting::BreakoutKeep => Value::BreakoutKeep(choice(text, default)?),
+        Setting::FastStop => Value::FastStop(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -487,6 +495,13 @@ pub fn apply(
                 None => {
                     "The connections of the local breakouts end when wanderlan stops".to_string()
                 }
+            }
+        }
+        Value::FastStop(stop) => {
+            local.fast_stop = stop;
+            match stop {
+                FastStop::Auto => "The kernel hurries while wanderlan stops (/sys/kernel/rcu_expedited is 1 meanwhile, then as before)".to_string(),
+                FastStop::Off => "wanderlan leaves /sys/kernel/rcu_expedited alone while it stops: a stop takes longer".to_string(),
             }
         }
         Value::TcpCongestion(congestion) => {
@@ -1470,6 +1485,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
                 .secs()
                 .map_or_else(|| "off".into(), |secs| format!("{secs} s after a stop")),
             local.breakout_keep == BreakoutKeep::default(),
+        ),
+        Setting::FastStop => marked(
+            local.fast_stop.label(),
+            local.fast_stop == FastStop::default(),
         ),
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),

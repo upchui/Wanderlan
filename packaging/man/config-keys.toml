@@ -578,6 +578,18 @@ end them. Until the next start nothing of them passes; after that time \
 nothing of them is left. `0` or `"off"`: they end with the stop."""
 
 [[table.key]]
+key = "fast_stop"
+type = "\"auto\" or \"off\""
+default = "auto"
+meaning = """
+Whether the kernel hurries while wanderlan stops and removes its interfaces \
+and programs: `"auto"` /sys/kernel/rcu_expedited, a setting of the whole \
+box, is 1 for that second, then as before, also after a crash (a box that \
+has it on already keeps it); `"off"`: wanderlan leaves it alone, and a stop \
+takes longer. With several networks `"off"` in one of them is enough. Older \
+versions refuse a local.toml with it. `wanderlan settings fast-stop`."""
+
+[[table.key]]
 key = "tcp_congestion"
 type = "\"bbr\" or \"system\""
 default = "bbr"

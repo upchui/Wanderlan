@@ -15,6 +15,7 @@ mod model;
 mod raw;
 mod render;
 pub mod settings;
+mod stop;
 mod strict;
 mod validate;
 mod vlan;
@@ -36,6 +37,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
+pub use stop::FastStop;
 pub use strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,

@@ -3284,7 +3284,8 @@ a second or two: for each interface and each program that goes, the kernel
 waits until no CPU uses it any more. While the daemon stops, and while the
 cleanup removes what a run left, `/sys/kernel/rcu_expedited` is 1, so that
 the kernel asks the CPUs instead of waiting for their ticks (see [Project
-decisions](design-decisions.md#rcu-expedited)). systemd restarts
+decisions](design-decisions.md#rcu-expedited));
+[`fast_stop = "off"`](configuration.md) leaves it alone. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. (Such a stop or cleanup leaves one table behind for a minute at

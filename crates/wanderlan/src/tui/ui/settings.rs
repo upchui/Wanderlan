@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 35] = [
+pub const ROWS: [SettingRow; 36] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -137,6 +137,12 @@ pub const ROWS: [SettingRow; 35] = [
         label: "Breakout keep",
         scope: Scope::Local,
         help: "How long the connections of the local breakouts of this box outlive a stop of wanderlan, in seconds (0 to 60, default 60), so that a restart or an update does not end them. Until the next start nothing of them passes: what the far end sends meanwhile is dropped without a word, and it sends it again. After that time nothing of them is left on the box. 0: they end with the stop.",
+    },
+    SettingRow {
+        key: "fast_stop",
+        label: "Fast stop",
+        scope: Scope::Local,
+        help: "Whether the kernel hurries while wanderlan stops and removes its interfaces and programs. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer. With several networks off in one of them is enough.",
     },
     SettingRow {
         key: "tcp_congestion",

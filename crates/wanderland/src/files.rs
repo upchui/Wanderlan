@@ -29,7 +29,7 @@ const OLD_NAME: &str = "mesh";
 
 use anyhow::{Context as _, Result};
 use wanderlan_core::api::NetworkFiles;
-use wanderlan_core::config::{Config, render_local, render_network};
+use wanderlan_core::config::{Config, FastStop, Local, render_local, render_network};
 use wanderlan_core::identity::Identity;
 
 /// The directory of the other networks of the box, in the configuration and
@@ -225,16 +225,32 @@ impl Layout {
     /// `None`: not at all): the shortest `breakout_keep` of the networks of
     /// the box, the default where none can be read.
     pub fn breakout_keep(&self) -> Option<u32> {
+        self.locals()
+            .map(|local| local.breakout_keep)
+            .min_by_key(|keep| keep.0)
+            .unwrap_or_default()
+            .secs()
+    }
+
+    /// Whether the kernel hurries while wanderlan stops: not where one of
+    /// the networks of the box has `fast_stop = "off"`.
+    pub fn fast_stop(&self) -> FastStop {
+        if self.locals().any(|local| local.fast_stop == FastStop::Off) {
+            FastStop::Off
+        } else {
+            FastStop::Auto
+        }
+    }
+
+    /// The `local.toml` of every network of the box that can be read.
+    fn locals(&self) -> impl Iterator<Item = Local> {
         let networks = std::fs::read_dir(self.config_dir.join(NETWORKS_DIR));
         let others = networks.into_iter().flatten().flatten().map(|e| e.path());
         std::iter::once(self.config_dir.clone())
             .chain(others)
             .filter_map(|dir| read_optional(&dir.join("local.toml")).ok())
             .filter_map(|text| wanderlan_core::config::parse_local(&text, None).ok())
-            .map(|parsed| parsed.local.breakout_keep)
-            .min_by_key(|keep| keep.0)
-            .unwrap_or_default()
-            .secs()
+            .map(|parsed| parsed.local)
     }
 
     /// The highest number of a network of the box.
@@ -1205,6 +1221,26 @@ mod tests {
         std::fs::create_dir_all(&other.config_dir).unwrap();
         std::fs::write(other.local(), local("breakout_keep = \"off\"\n")).unwrap();
         assert_eq!(layout.breakout_keep(), None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn one_network_with_fast_stop_off_is_enough() {
+        let (base, paths) = temp_paths("fast-stop");
+        let layout = Layout {
+            config_dir: paths.config_dir.clone(),
+            state_dir: paths.state_dir.clone(),
+        };
+        let local = |extra: &str| format!("self = \"lab\"\ntrunk = \"ens19\"\n{extra}");
+        assert_eq!(layout.fast_stop(), FastStop::Auto, "no configuration");
+        std::fs::write(paths.local(), local("")).unwrap();
+        assert_eq!(layout.fast_stop(), FastStop::Auto);
+        let other = layout.paths("guests");
+        std::fs::create_dir_all(&other.config_dir).unwrap();
+        std::fs::write(other.local(), local("fast_stop = \"off\"\n")).unwrap();
+        assert_eq!(layout.fast_stop(), FastStop::Off);
+        std::fs::write(other.local(), local("fast_stop = \"auto\"\n")).unwrap();
+        assert_eq!(layout.fast_stop(), FastStop::Auto);
         std::fs::remove_dir_all(base).unwrap();
     }
 

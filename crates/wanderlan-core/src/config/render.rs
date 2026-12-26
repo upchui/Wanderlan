@@ -19,6 +19,7 @@ use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
+use super::stop::FastStop;
 use super::strict::{BreakoutKeep, OwnPace};
 use crate::identity::SiteId;
 use crate::times;
@@ -483,6 +484,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     }
     if local.breakout_keep != BreakoutKeep::default() {
         let _ = writeln!(out, "breakout_keep = {}", local.breakout_keep);
+    }
+    if local.fast_stop != FastStop::default() {
+        let _ = writeln!(out, "fast_stop = \"{}\"", local.fast_stop.as_str());
     }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(

@@ -1044,6 +1044,12 @@ impl Form {
                 l.breakout_keep.to_string(),
             ),
             setting_choice(
+                Setting::FastStop,
+                "Fast stop",
+                "auto: the kernel hurries while wanderlan stops (rcu_expedited, whole box); off: left alone, slower",
+                l.fast_stop.as_str(),
+            ),
+            setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
                 "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
@@ -3912,6 +3918,7 @@ mod tests {
                 "breakout_check_mode",
                 "breakout_check_outage",
                 "breakout_keep",
+                "fast_stop",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

@@ -52,9 +52,10 @@ later from now on.**
   code. `wanderlan invite list --json` keeps its fields and asks nobody.
 - **A filter for spans or fields in `RUST_LOG`** of the daemon is not read any
   more; levels and modules are, as documented (see Crates).
-- **Before you go back to 1.5.3**, take the second addresses and
-  `ask_public_address` away: that version refuses files and backups with them
-  (see [Versions and updates](docs/installation.md#versions-and-updates)).
+- **Before you go back to 1.5.3**, take the second addresses,
+  `ask_public_address` and `fast_stop` away where you set them: that version
+  refuses files and backups with them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
 
 ### IPv4 and IPv6
 
@@ -163,6 +164,9 @@ as rare cases and known limitations, are gone but for one:
   (`/sys/kernel/rcu_expedited` is 1 for that second, then as before; a box
   that has it on already keeps it). See [Project
   decisions](docs/design-decisions.md#rcu-expedited).
+- `fast_stop = "off"` in `local.toml` (`wanderlan settings fast-stop off`, or
+  Settings `8`) leaves that setting of the kernel alone; a stop then takes
+  longer. The default is `"auto"`.
 
 ### Terminal UI
 
