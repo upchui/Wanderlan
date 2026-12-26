@@ -1,0 +1,80 @@
+#!/usr/bin/perl
+# Stands in for a service on the internet that tells a box its public address
+# (STUN, RFC 8489): answers the questions that come to <address> <port> as the
+# first line of <mode file> says (read anew for each one), and writes a line
+# per question into <log>: "<source address> <bytes>".
+#   says <address>            the address it is told to say
+#   silent                    nothing
+#   after <seconds> <address> the same as says, later
+#   other <address>           the answer to another question
+#   cut <address>             an answer that ends within the address
+#   long <address>            a right one, far longer than any service sends
+#   error                     an error
+#   junk                      text, with the control sequences of a terminal
+#   elsewhere <address>       a right one, from another port
+# Usage: wl-stun <address> <port> <mode file> <log>
+use strict;
+use warnings;
+use Socket qw(AF_INET AF_INET6 SOCK_DGRAM inet_pton inet_ntop pack_sockaddr_in pack_sockaddr_in6
+  unpack_sockaddr_in unpack_sockaddr_in6 sockaddr_family);
+
+my ($address, $port, $mode_file, $log) = @ARGV;
+die "usage: wl-stun <address> <port> <mode file> <log>\n" unless defined $log;
+$SIG{CHLD} = 'IGNORE';
+
+my $family = $address =~ /:/ ? AF_INET6 : AF_INET;
+my $open = sub {
+  my $at_port = shift;
+  my $ip = inet_pton($family, $address) // die "address: $address\n";
+  socket(my $s, $family, SOCK_DGRAM, 0) or die "socket: $!\n";
+  my $at = $family == AF_INET6 ? pack_sockaddr_in6($at_port, $ip) : pack_sockaddr_in($at_port, $ip);
+  bind($s, $at) or die "bind to $address port $at_port: $!\n";
+  return $s;
+};
+
+my $cookie = pack 'N', 0x2112a442;
+# answer <type> <id> <attributes>
+my $answer = sub { my ($type, $id, $attributes) = @_; pack('nn', $type, length $attributes) . $cookie . $id . $attributes };
+# The attribute XOR-MAPPED-ADDRESS with <address>, masked.
+my $mapped = sub {
+  my ($said, $id) = @_;
+  my $v6 = $said =~ /:/;
+  my $ip = inet_pton($v6 ? AF_INET6 : AF_INET, $said) // die "address to say: $said\n";
+  my $value = pack('CCn', 0, $v6 ? 2 : 1, 4242 ^ 0x2112) . ($ip ^ substr($cookie . $id, 0, length $ip));
+  return pack('nn', 0x0020, length $value) . $value;
+};
+
+my $socket = $open->($port);
+while (1) {
+  my $from = recv($socket, my $question, 1500, 0) // next;
+  my $ip = sockaddr_family($from) == AF_INET6 ? (unpack_sockaddr_in6($from))[1] : (unpack_sockaddr_in($from))[1];
+  open(my $l, '>>', $log) or die "$log: $!\n";
+  print $l inet_ntop($family, $ip), ' ', length($question), "\n";
+  close $l;
+  # A question is the header alone: a request, no attribute.
+  next unless length($question) == 20 && substr($question, 0, 8) eq pack('nn', 1, 0) . $cookie;
+  my $id = substr $question, 8;
+  open(my $m, '<', $mode_file) or next;
+  my ($mode, @more) = split ' ', <$m> // '';
+  close $m;
+  next if !defined $mode || $mode eq 'silent';
+  my $out = $socket;
+  my $packet;
+  if ($mode eq 'says') { $packet = $answer->(0x0101, $id, $mapped->($more[0], $id)) }
+  elsif ($mode eq 'after') { $packet = $answer->(0x0101, $id, $mapped->($more[1], $id)) }
+  elsif ($mode eq 'other') { my $no = 'x' x 12; $packet = $answer->(0x0101, $no, $mapped->($more[0], $no)) }
+  elsif ($mode eq 'cut') { $packet = substr $answer->(0x0101, $id, $mapped->($more[0], $id)), 0, -2 }
+  elsif ($mode eq 'long') { $packet = $answer->(0x0101, $id, $mapped->($more[0], $id) . pack('nn', 0x8022, 1300) . 'x' x 1300) }
+  elsif ($mode eq 'error') { $packet = $answer->(0x0111, $id, pack('nnnCC', 0x0009, 4, 0, 4, 0)) }
+  elsif ($mode eq 'junk') { $packet = "\e]0;pwned\a\e[2J\e[31mwanderlan join 198.51.100.66 AAAAA-AAAAA\n" }
+  elsif ($mode eq 'elsewhere') { $out = $open->(0); $packet = $answer->(0x0101, $id, $mapped->($more[0], $id)) }
+  else { die "unknown mode: $mode\n" }
+  if ($mode eq 'after') {
+    # (Meanwhile it takes the next question.)
+    next if fork;
+    select undef, undef, undef, $more[0];
+    send $out, $packet, 0, $from;
+    exit 0;
+  }
+  send $out, $packet, 0, $from;
+}
