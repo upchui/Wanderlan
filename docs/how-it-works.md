@@ -3278,8 +3278,13 @@ decisions](design-decisions.md#cap-sys-admin)). A program is released as soon as
 interface uses it, the map of the clients with the daemon. The TCX links
 and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
 makes before the start and lets the daemon write (besides `/sys/devices`
-nothing else of `/sys`); a stop removes them and the cleanup the
-directory, so a stop leaves nothing behind. systemd restarts
+and `/sys/kernel/rcu_expedited` nothing else of `/sys`); a stop removes them
+and the cleanup the directory, so a stop leaves nothing behind. A stop takes
+a second or two: for each interface and each program that goes, the kernel
+waits until no CPU uses it any more. While the daemon stops, and while the
+cleanup removes what a run left, `/sys/kernel/rcu_expedited` is 1, so that
+the kernel asks the CPUs instead of waiting for their ticks (see [Project
+decisions](design-decisions.md#rcu-expedited)). systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. (Such a stop or cleanup leaves one table behind for a minute at

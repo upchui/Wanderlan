@@ -1151,6 +1151,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
     crate::reserved::restore_recorded();
+    crate::hurry::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1335,6 +1336,8 @@ pub async fn run(args: Args) -> Result<()> {
     for network in &mut networks {
         stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
+    // From here on interfaces and programs go, until the end of the stop.
+    let hurry = crate::hurry::begin();
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
     if let Some(r) = &shared.relay {
@@ -1376,6 +1379,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::congestion::restore_all();
         crate::reasm::restore_all();
         crate::reserved::restore_all();
+        drop(hurry);
         if let Some(task) = connection {
             task.abort();
         }
@@ -1400,6 +1404,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::congestion::restore_all();
     crate::reasm::restore_all();
     crate::reserved::restore_all();
+    drop(hurry);
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -2160,6 +2165,9 @@ const NAMES_EVERY: Duration = Duration::from_secs(300);
 pub async fn cleanup(args: &Args) -> Result<()> {
     let pause = pause_of(args);
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
+    crate::tuning::set_state_dir(&args.state_dir);
+    crate::hurry::restore_recorded();
+    let hurry = something_left(&sys.net).await.then(crate::hurry::begin);
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
     let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {
@@ -2284,14 +2292,23 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     }
     // RPS and the TCP congestion control as they were before (the daemon
     // puts them back itself when it can).
-    crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
     crate::reserved::restore_recorded();
+    drop(hurry);
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result.and(boxes)
+}
+
+/// True if an interface of wanderlan or of its lane relay is there.
+async fn something_left(net: &impl wanderlan_core::sys::NetOps) -> bool {
+    let links = net.links().await.unwrap_or_default();
+    links.iter().any(|l| {
+        let alias = l.alias.as_deref();
+        desired::is_owner_alias(alias) || alias == Some(wanderlan_core::relay::VETH_ALIAS)
+    })
 }
 
 /// A warning if br_netfilter sends bridged frames through iptables (Docker

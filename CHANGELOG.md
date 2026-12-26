@@ -156,6 +156,13 @@ as rare cases and known limitations, are gone but for one:
   one, and has more time for it: with many VLANs a stop on Linux 6.12 took
   longer than the relay had, and each one said `The lane relay did not stop in
   time; the cleanup removes the rest`.
+- A stop is faster: with 64 VLANs about 1 s on Linux 6.12 (it took more than
+  5) and 0.9 s on 7.3 (2.3). While the daemon takes down what it made, and
+  while the cleanup does after a crash, the kernel does not wait for the ticks
+  of its CPUs before it frees an interface or a program
+  (`/sys/kernel/rcu_expedited` is 1 for that second, then as before; a box
+  that has it on already keeps it). See [Project
+  decisions](docs/design-decisions.md#rcu-expedited).
 
 ### Terminal UI
 

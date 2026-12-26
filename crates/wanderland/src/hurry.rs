@@ -1,0 +1,199 @@
+//! The kernel hurries while wanderlan takes down what it made. Whenever an
+//! interface or a program goes, the kernel waits until no CPU can be using
+//! it any more (an RCU grace period), and a stop removes hundreds of them,
+//! one after the other: with 250 ticks a second each takes about 20 ms, 2.5 s
+//! for the veth pairs of the lane relay alone. With `rcu_expedited` the
+//! kernel asks the CPUs instead of waiting for their next tick, which takes
+//! well below a millisecond.
+//!
+//! The setting is one of the whole box, so it is on only while there is
+//! something to take down (a second or two), and never where it does not
+//! belong to wanderlan: one that is on already stays on. The value before
+//! comes back at the end, and after a crash or a kill from its record
+//! (`wanderland --cleanup`, the start). A kernel that has the grace periods
+//! as they are for good (`rcu_normal`, as real-time kernels do) goes by that
+//! and the stop takes as long as without it.
+
+use std::path::{Path, PathBuf};
+
+use tracing::debug;
+
+use crate::logging::log_change;
+
+const KNOB: &str = "/sys/kernel/rcu_expedited";
+/// Says that the setting is wanderlan's, in the state directory.
+const RECORD: &str = "rcu-expedited-before";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Record {
+    boot_id: String,
+    before: String,
+}
+
+/// The kernel hurries as long as this is there.
+#[derive(Debug)]
+#[must_use = "the kernel hurries only as long as this is there"]
+pub struct Hurry {
+    /// The setting and its record, where it is wanderlan's.
+    ours: Option<(PathBuf, PathBuf)>,
+}
+
+/// From now on, until the value is dropped. (Nothing changes where it cannot
+/// be set: an older unit, a container.)
+pub fn begin() -> Hurry {
+    begin_at(Path::new(KNOB), &crate::tuning::state_file(RECORD))
+}
+
+fn begin_at(knob: &Path, record: &Path) -> Hurry {
+    let ours = match set(knob, record) {
+        Ok(true) => {
+            log_change!(
+                "The kernel does not wait for its ticks until everything is removed ({} 1, 0 before)",
+                knob.display()
+            );
+            Some((knob.to_path_buf(), record.to_path_buf()))
+        }
+        Ok(false) => None,
+        Err(e) => {
+            debug!("{}: {e}; the kernel takes its time", knob.display());
+            None
+        }
+    };
+    Hurry { ours }
+}
+
+/// Sets it where it is off, once the record says so: true if it did.
+fn set(knob: &Path, record: &Path) -> std::io::Result<bool> {
+    if read(knob)? != "0" {
+        return Ok(false);
+    }
+    let text = serde_json::to_string_pretty(&Record {
+        boot_id: crate::tuning::boot_id(),
+        before: "0".into(),
+    })?;
+    wanderlan_core::sys::record::write(record, text.as_bytes())?;
+    if let Err(e) = std::fs::write(knob, "1\n") {
+        let _ = wanderlan_core::sys::record::remove(record);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+impl Drop for Hurry {
+    fn drop(&mut self) {
+        if let Some((knob, record)) = self.ours.take() {
+            put_back(&knob);
+            let _ = wanderlan_core::sys::record::remove(&record);
+        }
+    }
+}
+
+/// Puts back what an earlier run could not (a crash, a kill): the cleanup
+/// and the start.
+pub fn restore_recorded() {
+    restore_from(Path::new(KNOB), &crate::tuning::state_file(RECORD));
+}
+
+fn restore_from(knob: &Path, record: &Path) {
+    let Ok(text) = std::fs::read_to_string(record) else {
+        return;
+    };
+    match serde_json::from_str::<Record>(&text) {
+        Ok(r) if r.before == "0" && r.boot_id == crate::tuning::boot_id() => {
+            put_back(knob);
+            log_change!("{} back to 0 (left by an earlier run)", knob.display());
+        }
+        Ok(_) => {}
+        Err(e) => debug!("{}: {e}", record.display()),
+    }
+    let _ = wanderlan_core::sys::record::remove(record);
+}
+
+/// Off again, where it still is as wanderlan set it.
+fn put_back(knob: &Path) {
+    if read(knob).is_ok_and(|now| now == "1")
+        && let Err(e) = std::fs::write(knob, "0\n")
+    {
+        debug!("Cannot put back {}: {e}", knob.display());
+    }
+}
+
+fn read(knob: &Path) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(knob)?.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A setting with the value `value` and the place of its record.
+    fn box_with(name: &str, value: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wl-hurry-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (knob, record) = (dir.join("knob"), dir.join("record"));
+        std::fs::write(&knob, format!("{value}\n")).unwrap();
+        let _ = std::fs::remove_file(&record);
+        (knob, record)
+    }
+
+    #[test]
+    fn the_kernel_hurries_only_for_the_time_of_the_stop() {
+        let (knob, record) = box_with("stop", "0");
+        let hurry = begin_at(&knob, &record);
+        assert_eq!(read(&knob).unwrap(), "1");
+        assert!(record.exists(), "a kill now is put right by the cleanup");
+        drop(hurry);
+        assert_eq!(read(&knob).unwrap(), "0");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_setting_of_someone_else_stays() {
+        let (knob, record) = box_with("own", "1");
+        let hurry = begin_at(&knob, &record);
+        assert!(!record.exists(), "not wanderlan's");
+        drop(hurry);
+        assert_eq!(read(&knob).unwrap(), "1");
+        // Changed by someone meanwhile: theirs.
+        let (knob, record) = box_with("meanwhile", "0");
+        let hurry = begin_at(&knob, &record);
+        std::fs::write(&knob, "2\n").unwrap();
+        drop(hurry);
+        assert_eq!(read(&knob).unwrap(), "2");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_killed_stop_is_put_right_from_its_record() {
+        let (knob, record) = box_with("killed", "0");
+        std::mem::forget(begin_at(&knob, &record));
+        assert_eq!(read(&knob).unwrap(), "1");
+        restore_from(&knob, &record);
+        assert_eq!(read(&knob).unwrap(), "0");
+        assert!(!record.exists());
+        // Without a record it is not wanderlan's.
+        std::fs::write(&knob, "1\n").unwrap();
+        restore_from(&knob, &record);
+        assert_eq!(read(&knob).unwrap(), "1");
+        // One of another boot, or none at all: the box has its own since.
+        for text in [r#"{"boot_id": "other", "before": "0"}"#, "{}", ""] {
+            std::fs::write(&record, text).unwrap();
+            restore_from(&knob, &record);
+            assert_eq!(read(&knob).unwrap(), "1", "{text:?}");
+            assert!(!record.exists());
+        }
+    }
+
+    #[test]
+    fn a_box_that_does_not_let_it_is_left_alone() {
+        let (knob, record) = box_with("none", "0");
+        std::fs::remove_file(&knob).unwrap();
+        drop(begin_at(&knob, &record));
+        assert!(!knob.exists() && !record.exists());
+        // Nor without a place for the record: nobody would put it back.
+        let (knob, _) = box_with("no-record", "0");
+        let nowhere = knob.join("record");
+        drop(begin_at(&knob, &nowhere));
+        assert_eq!(read(&knob).unwrap(), "0");
+    }
+}

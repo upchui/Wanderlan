@@ -287,6 +287,23 @@
   such frame, against a few ns saved per frame it writes; the helper
   copies only a frame it writes. Both variants are checked on every kernel
   of `scripts/pi-kernels.sh`, with and without `CAP_PERFMON`.
+* <a id="rcu-expedited"></a>**The kernel hurries during a stop.** Before the
+  kernel gives an interface or a BPF program free it waits until no CPU can
+  be using it any more (an RCU grace period), about 20 ms where it has 250
+  ticks a second. The [lane relay](how-it-works.md#the-lane-relay) has up to
+  64 veth pairs with two programs each: a stop took more than 5 s on Linux
+  6.12, during which the site has no network. The pairs now go in one step
+  (an interface group with a number drawn for it; the daemon first checks
+  that nothing else has it, and removes them one by one if so), which leaves
+  one of the three waits per pair. The other two are for its programs, and
+  the kernel makes them one after the other whatever removes them. So the
+  daemon sets `/sys/kernel/rcu_expedited` to 1 for as long as it takes
+  things down: the kernel then asks the CPUs at once instead of waiting for
+  their ticks. It is a setting of the whole box, and each such question
+  interrupts the CPUs for some microseconds. That is why it is on only for
+  the second of a stop or a cleanup, and stays as it is on a box that has it
+  on already. The value before comes back at the end, after a kill from its
+  record. A real-time kernel goes by its own `rcu_normal` and does not hurry.
 * <a id="cap-sys-admin"></a>**`CAP_SYS_ADMIN` for the first moment of the daemon only, for the
   lane relay's namespace.** The [lane relay](how-it-works.md#the-lane-relay)
   ends the devices' TCP connections on the box and opens the onward ones

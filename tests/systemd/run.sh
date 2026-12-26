@@ -644,8 +644,19 @@ check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 wait_for 15 "the kernel has the program of the filter" split_loaded
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
+hurry=/sys/kernel/rcu_expedited
+hurry_before=$(x beta "cat $hurry" 2>/dev/null || true)
 cursor=$(journal_cursor beta)
 x beta "systemctl stop wanderland"
+# (One setting for all containers: only this stop changes it now.)
+if [ "$hurry_before" = 0 ]; then
+  check "beta stopped: the kernel did not wait for its ticks meanwhile (ReadWritePaths)" \
+    eval 'journal_since beta "$cursor" | grep -F "until everything is removed ($hurry 1, 0 before)" >/dev/null'
+  check "beta stopped: it does again, the record gone" \
+    eval '[ "$(x beta "cat $hurry")" = 0 ] && x beta "[ ! -e /var/lib/wanderlan/rcu-expedited-before ]"'
+else
+  echo "  info  $hurry is ${hurry_before:-not there}: left alone"
+fi
 check "beta stopped: the lane relay stopped in its time" \
   eval '! journal_since beta "$cursor" | grep -F "did not stop in time" >/dev/null'
 check "beta stopped: its reassembly as before, the record gone" \

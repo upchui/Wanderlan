@@ -25,6 +25,7 @@ mod fwcheck;
 mod guard;
 mod history;
 mod host;
+mod hurry;
 mod invites;
 mod keepalive;
 mod lanes;
