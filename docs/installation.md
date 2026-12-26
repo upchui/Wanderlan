@@ -267,7 +267,9 @@ address <client> <address> --confirm`), then `wanderlan site second-address
 `ask_public_address` out of `local.toml` on each box that has it, and reset
 `fast_stop` where it is set: `wanderlan settings fast-stop default --confirm`.
 Older versions reject these keys. A backup with one of them restores only on
-1.5.4 or later.
+1.5.4 or later. After a crash or a kill, start the service once and stop it
+normally before you downgrade (`sudo systemctl start wanderland`, then `sudo
+systemctl stop wanderland`): a stop takes everything of this version with it.
 
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and

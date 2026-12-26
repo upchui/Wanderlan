@@ -55,7 +55,8 @@ later from now on.**
 - **Before you go back to 1.5.3**, take the second addresses,
   `ask_public_address` and `fast_stop` away where you set them: that version
   refuses files and backups with them (see [Versions and
-  updates](docs/installation.md#versions-and-updates)).
+  updates](docs/installation.md#versions-and-updates)). After a crash or a kill
+  of the daemon, also start the service once and stop it normally before.
 
 ### IPv4 and IPv6
 
@@ -167,6 +168,9 @@ as rare cases and known limitations, are gone but for one:
 - `fast_stop = "off"` in `local.toml` (`wanderlan settings fast-stop off`, or
   Settings `8`) leaves that setting of the kernel alone; a stop then takes
   longer. The default is `"auto"`.
+- The programs that keep other users of the box from the tunnels
+  (`user_guard`) are pinned in `/sys/fs/bpf/wanderlan`, as those of the tunnels
+  are, and go after the tunnels.
 
 ### Terminal UI
 

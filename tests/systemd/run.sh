@@ -164,6 +164,8 @@ legs_short() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] |
 # other than at boot, its record, its veths, its pins). (wlr1 and so on are
 # its veths; wlrest is that of the bundling, there while the daemon runs.)
 relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr[0-9]|pin relay|file /var/lib/wanderlan/relay)'; }
+# guard_pins <box>: the calls the pinned programs of its guard hang on.
+guard_pins() { x "$1" wl-state | sed -n 's/^pin guard-//p' | xargs; }
 # lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
 lanes_four() {
   [ "$(x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.lanes.agreed // 1')" = 4 ]
@@ -468,6 +470,7 @@ check "alpha is unconfigured" test "$(state alpha)" = unconfigured
 check "no bridge and no tunnels are left" \
   x alpha "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx'"
 check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/dev/null"
+check "no pin of the guard is left" eval '[ -z "$(guard_pins alpha)" ]'
 # (The lane relay takes its record and the rest out 5 s after its last
 # network with lanes, and up to 30 s after it while sockets of its legs may
 # still send. The network itself counts as gone a moment later.)
@@ -1469,6 +1472,30 @@ check "beta: the default again" x beta "wanderlan settings breakout-keep default
 # alpha is checked.
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
 x beta "ip route del default via 10.8.0.254"
+wait_for 30 "VLAN 20 works" ping_ok
+healthy
+
+begin "The pins of the guard: there with the tunnels, and gone after them"
+guarded="bind4 bind6 connect4 connect6 sendmsg4 sendmsg6"
+# guard_holds <box>: another user gets EPERM for an inner address.
+guard_holds() { x "$1" "setpriv --reuid nobody --clear-groups bash -c ': >/dev/udp/240.0.0.9/9' 2>&1 | grep -q 'not permitted'"; }
+check "beta: they are there" test "$(guard_pins beta)" = "$guarded"
+check "beta: the guard holds" guard_holds beta
+# A run without the cleanup before and after it.
+x beta "mkdir -p $dropin && printf '[Service]\nRestart=no\nExecStopPost=\nExecStartPre=\nExecStartPre=-+/bin/mkdir -p -m 0700 /sys/fs/bpf/wanderlan\n' > $dropin/no-cleanup.conf && systemctl daemon-reload"
+x beta "kill -KILL \$(systemctl show -p MainPID --value wanderland)"
+wait_for 10 "beta: the daemon is dead" x beta "systemctl is-failed -q wanderland"
+check "beta: its tunnels and the guard are there" \
+  eval '[ -n "$(x beta "ip -o link show type vxlan")" ] && [ "$(guard_pins beta)" = "$guarded" ] && guard_holds beta'
+x beta "systemctl start wanderland"
+wait_for 30 "beta: the next daemon is up on what is there" ping_ok
+check "beta: its guard took the place of the one before" \
+  eval '[ "$(guard_pins beta)" = "$guarded" ] && guard_holds beta'
+expect_none "beta: and nothing is left of that one in the kernel" bpf_orphans alpha beta
+x beta "rm -r $dropin && systemctl daemon-reload && systemctl stop wanderland"
+wait_for 70 "beta: the pause of its breakout is over" pause_over beta
+nothing_left "beta stopped: nothing of wanderlan left" beta alpha
+x beta "systemctl start wanderland"
 wait_for 30 "VLAN 20 works" ping_ok
 healthy
 

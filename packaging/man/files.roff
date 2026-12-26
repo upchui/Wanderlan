@@ -53,8 +53,9 @@ before every start).
 .TP
 .B /sys/fs/bpf/wanderlan
 The pins of the BPF programs and their TCX links,
-so that they stay while the daemon restarts, and under \fBrelay/\fR those
-of the lane relay; the cleanup removes them.
+so that they stay while the daemon restarts, \fBguard\-\fR... those that keep
+other users of the box from the tunnels, and under \fBrelay/\fR those of the
+lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.

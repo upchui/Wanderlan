@@ -2117,16 +2117,20 @@ const STOP_LIMIT: Duration = Duration::from_secs(28);
 
 /// Removes everything wanderlan made on the box within `limit` all told:
 /// also the wait for the host's lock, which a controller that did not
-/// stop in time may hold.
+/// stop in time may hold. Then the pins of the guard.
 async fn teardown(host: &Host, limit: Duration, pause: Option<u32>) -> anyhow::Result<Vec<Change>> {
-    tokio::time::timeout(limit, host.teardown(limit, pause))
+    let removed = tokio::time::timeout(limit, host.teardown(limit, pause))
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
                 "did not finish within {} s",
                 limit.as_secs()
             ))
-        })
+        });
+    if removed.is_ok() {
+        crate::guard::unpin();
+    }
+    removed
 }
 
 /// Made by the package before an older version comes, which would not end the
@@ -2288,6 +2292,10 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     .is_err()
     {
         warn!("Cleanup: the lane relay's rest not removed in time");
+    }
+    // The guard of the tunnels, once they are gone.
+    if result.is_ok() && crate::guard::cleanup() {
+        log_change!("Cleanup: removed the pins of the guard");
     }
     // The pins of TCX links left (those of interfaces that are gone went
     // with the teardown), the names of their programs and the directory of

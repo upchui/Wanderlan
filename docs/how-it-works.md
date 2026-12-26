@@ -57,7 +57,10 @@ once more before every start in case that could not run):
   of the box from the tunnels, as from the peers of
   plain tunnels at their tunnel port. Where the kernel cannot run them
   (no cgroup v2, a kernel without the programs), nothing keeps other users
-  of the box from the tunnels, and `wanderlan status` warns. The programs
+  of the box from the tunnels, and `wanderlan status` warns. While the box
+  has tunnels the programs are pinned next to those of the tunnels
+  (`/sys/fs/bpf/wanderlan/guard-…`), and a stop, a reset and the cleanup
+  remove the pins after the tunnels. The programs
   see the destination a program names, not the tunnel packets: what a
   program sends to another site from an [address of the box in a
   VLAN](box-interfaces.md) passes, whoever runs it. The chains `wl-forward`
