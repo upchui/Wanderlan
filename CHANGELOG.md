@@ -102,19 +102,22 @@ later from now on.**
 ### Changes made at several sites
 
 The cases in which sites could stay with different settings, which 1.5.3 named
-as rare cases and known limitations, are gone but for one:
+as rare cases and known limitations, are gone but for two, named at the end of
+this list:
 
-- **Sites no longer stay apart after a change of a role.** Where one server made
-  a site a client (or a client a server) while another one changed the VLANs of
-  that site, as after a broken line or a crash, both refused each other's
-  network from then on (`changed without a signature` or `goes back to an older
-  signed state` in the log). Now the server that hears of the other's network
-  puts both changes together and signs the result. Where it may not, it leaves
-  that to a server that may; the log names it. A change that the site may not
-  make in its new role gives way to the role and is put aside in
-  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this. Servers that
-  went apart with an earlier version come together again once both run 1.5.4, in
-  some cases with the next change of the network.
+- **Sites no longer stay apart after a change of a role.** Where one server
+  made a site a client (or a client a server) while another one changed the
+  VLANs of that site, as after a broken line or a crash, both refused each
+  other's network from then on (`changed without a signature` or `goes back to
+  an older signed state` in the log). Now the server that hears of the other's
+  network puts both changes together and signs the result. Where it may not, it
+  leaves that to a server that may; the log names it. A change that the site
+  may not make in its new role gives way to the role and is put aside in
+  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this. Servers
+  that went apart with an earlier version come together again once both run
+  1.5.4. Where the server that had put them together still took unsigned
+  changes then (`Signed changes: stage 1`), make the same change of the role
+  once more, at the server that took the VLANs.
 - A change made at a server within seconds after one at its client reaches that
   client by itself, mostly within seconds. The client could keep the earlier
   settings until the next change at the server. The server needs 1.5.4 for this.
@@ -129,6 +132,9 @@ as rare cases and known limitations, are gone but for one:
 - A client that changed something and took it back brings its settings to a
   server that was put back from an older backup. The server refused them. The
   client needs 1.5.4 for this.
+- Known limitation, as in 1.5.3: where a site that has clients of its own is
+  made a server within seconds after one of these clients changed its VLANs, it
+  can keep its earlier role, while the other servers take it for a server.
 - Known limitation: where a server starts again within seconds after a change
   of its client, while something was changed at both, the last change of the
   client can still give way. The client says so and puts it aside in
