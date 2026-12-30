@@ -883,9 +883,12 @@ new VLANs of that site, both are kept, and the client has the option and the
 encryption it was given. That is a part nobody signed as it is now, so the
 server that puts both together signs it, where both networks let it do
 that. Where one does not, it leaves the two to a server that may (the log
-says to which: the server of that client). A change that its site may not
+says to which: the server of that client) and waits up to 30 s for what that
+one makes of them. A change that its site may not
 make as the other network has it is not kept, nor a part older than the one
-here that the server it comes from may not change itself. A server that made
+here that the server it comes from may not change itself. Where a server took
+back something it may not change, the server that may change it brings it
+back. A server that made
 neither change but only took one of them over does the same where the newer
 network would set that back. If nothing of the change made here is left
 then, or where both started is not known any more (e.g. many changes ago),

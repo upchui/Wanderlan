@@ -1149,6 +1149,45 @@ fn an_old_copy_put_back_takes_the_network_with_its_settings() {
     assert!(!passed_on.problems.is_empty());
 }
 
+/// The same number is no older state where this site may not change the part
+/// (any more): it signed that when it put two networks together, or before it
+/// became a client.
+#[test]
+fn a_part_this_site_may_not_change_is_taken_with_the_same_number() {
+    // b signed the tunnel of a's client c; a made c a server meanwhile.
+    let old = network();
+    let mut here = signed(&old, 10);
+    here.insert(sign(&old, Unit::Tunnel(id(3)), 11, 2));
+    let mut new = old.clone();
+    new.revision = 12;
+    let c = new.site_mut(id(3)).unwrap();
+    (c.uplink, c.online) = (None, false);
+    let mut received = here.clone();
+    for unit in [Unit::Site(id(3)), Unit::Tunnel(id(3))] {
+        received.insert(sign(&new, unit, 11, 1));
+    }
+    let found = check(&change(&old, &new, &received, &here, 2));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // d changed its VLANs; a made it a client that may not do that.
+    let mut old = network();
+    old.site_mut(id(4)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
+    let mut here = signed(&old, 10);
+    here.insert(sign(&old, Unit::Tunnel(id(4)), 11, 4));
+    for changes in [Changes::Server, Changes::Both] {
+        let mut new = network();
+        new.revision = 12;
+        let d = new.site_mut(id(4)).unwrap();
+        (d.uplink, d.changes) = (Some(id(1)), changes);
+        let mut received = here.clone();
+        for unit in [Unit::Site(id(4)), Unit::Tunnel(id(4))] {
+            received.insert(sign(&new, unit, 11, 1));
+        }
+        let found = check(&change(&old, &new, &received, &here, 4));
+        let refused = usize::from(changes == Changes::Both);
+        assert_eq!(found.problems.len(), refused, "{:?}", found.problems);
+    }
+}
+
 /// Two servers change one part from the same revision and sign it with the
 /// same number; the one that merges both keeps the other's. A third server
 /// that took the first takes the merged network: the same number, signed

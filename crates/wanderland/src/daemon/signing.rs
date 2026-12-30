@@ -802,12 +802,12 @@ impl Controller {
                 .is_some_and(|r| r.fingerprint.as_deref() == Some(fingerprint))
     }
 
-    /// Remembers a network refused for its signatures.
-    pub(super) fn refused_for_signatures(&mut self, fingerprint: String) {
+    /// Remembers a network refused for its signatures. True if it is news.
+    pub(super) fn refused_for_signatures(&mut self, fingerprint: String) -> bool {
         if self.signing.refused.len() >= REFUSED {
             self.signing.refused.clear();
         }
-        self.signing.refused.insert(fingerprint);
+        self.signing.refused.insert(fingerprint)
     }
 
     /// Counts the parts of the network in effect that this site checks and

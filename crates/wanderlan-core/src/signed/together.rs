@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Record, Records, Unit, changes, content, copy_unit, rekeyed, rekeys};
+use super::{Record, Records, Unit, changes, checked, content, copy_unit, rekeyed, rekeys};
 use crate::config::Network;
 use crate::identity::SiteId;
 use crate::{policy, topology};
@@ -39,9 +39,10 @@ pub struct Settled {
 
 /// One of the two networks, with the identities of the result.
 struct Side<'a> {
-    /// The site it comes from, and whether that is this one.
+    /// The site it comes from, and whether that is this one, which says that
+    /// its own change goes.
     by: SiteId,
-    here: bool,
+    gives_way: bool,
     network: Network,
     rekeys: Vec<(SiteId, SiteId)>,
     records: &'a Records,
@@ -57,7 +58,7 @@ impl<'a> Side<'a> {
         let rekeys = rekeys(network, merged, &all);
         Self {
             by,
-            here: by == me,
+            gives_way: by == me,
             network: rekeyed(network, &rekeys),
             rekeys,
             records,
@@ -95,11 +96,12 @@ impl<'a> Side<'a> {
 
     /// True if the site this side comes from (or one below it) signed another
     /// state of `unit` with the number of `record`: it takes that for no newer
-    /// one. (This site does, where it says that its own change goes.)
+    /// one, unless it gives way.
     fn signed_as_new(&self, unit: &Unit, record: &Record) -> bool {
         let mine = |id: SiteId| id == self.by || topology::is_below(&self.network, id, self.by);
         let had = self.records.get(unit).filter(|r| r.seq == record.seq);
-        !self.here && had.is_some_and(|r| !r.same(record) && mine(r.signer))
+        let own = |r: &Record| mine(r.signer) && self.lets(&self.network, unit, r.signer);
+        !self.gives_way && had.is_some_and(|r| !r.same(record) && own(r))
     }
 
     /// True if this side may not take what `other` made of `unit`, whoever
@@ -134,6 +136,44 @@ pub fn settle(
         Side::new(ours, (me, me), merged, all),
         Side::new(theirs, (from, me), merged, all),
     ];
+    settle_sides(merged, sides, all, me, alone)
+}
+
+/// `network` is the one of the server `from`, which this site refuses (it has
+/// `ours`): a part of it is no newer than here, or a site changed it that may
+/// not. The latter stay as they are here; the rest this site signs anew as
+/// `from` has it, if it may change that. `None` if it refuses it all the same.
+pub fn correct(
+    network: &mut Network,
+    ours: (&Network, &Records),
+    records: &Records,
+    (me, from): (SiteId, SiteId),
+) -> Option<Settled> {
+    let theirs = network.clone();
+    let all = [ours.1, records];
+    let sides = [
+        Side {
+            gives_way: false,
+            ..Side::new(ours, (me, me), network, all)
+        },
+        Side::new((&theirs, records), (from, me), network, all),
+    ];
+    let mut out = settle_sides(network, sides, all, me, true);
+    let ours = Side::new(ours, (me, me), network, all);
+    let given_way = out.sign.iter().filter(|u| ours.sees(network, u));
+    out.kept_theirs = given_way.map(|u| u.describe(network)).collect();
+    let nothing = out.sign.is_empty() && out.kept_ours.is_empty();
+    (out.open.is_empty() && !nothing).then_some(out)
+}
+
+/// [`settle`] for the `sides`, ours and theirs, with their records `all`.
+fn settle_sides(
+    merged: &mut Network,
+    sides: [Side<'_>; 2],
+    all: [&Records; 2],
+    me: SiteId,
+    alone: bool,
+) -> Settled {
     let [ours, theirs] = &sides;
     let taken = |merged: &Network, unit: &Unit| sides.iter().all(|s| s.takes(merged, unit, all));
     let may = |merged: &Network, unit: &Unit, site: SiteId| {
@@ -146,6 +186,7 @@ pub fn settle(
     for side in &sides {
         units.extend(changes(&side.network, merged, &[]));
     }
+    units.retain(|unit| in_view(merged, me, unit));
     let mut out = Settled::default();
     for unit in units {
         if taken(merged, &unit) {
@@ -170,8 +211,7 @@ pub fn settle(
     }
     if !alone {
         let can = |site: SiteId| out.open.iter().all(|u| may(merged, u, site));
-        let mut servers = merged.sites.iter().filter(|s| s.uplink.is_none());
-        out.left_to = servers.find(|s| s.id != me && can(s.id)).map(|s| s.id);
+        out.left_to = server_that(merged, me, can);
         if out.left_to.is_some() {
             return out;
         }
@@ -203,22 +243,54 @@ pub fn settle(
     out
 }
 
-/// The parts of `merged` that neither side has as they are there (nobody can
-/// have signed them), as far as `me` may sign them.
+/// Settles only the parts of `merged` that neither side has as they are there
+/// (nobody can have signed them), where `me` takes changes without a
+/// signature too: it signs those, or leaves all to a server that may.
 pub fn mixed(
     merged: &Network,
     ours: (&Network, &Records),
     theirs: (&Network, &Records),
     me: SiteId,
-) -> Vec<Unit> {
+) -> Settled {
     let all = [ours.1, theirs.1];
     let sides = [ours, theirs].map(|side| Side::new(side, (me, me), merged, all));
+    let may = |site: SiteId, unit: &Unit| sides.iter().all(|s| s.lets(merged, unit, site));
     let mut units = changes(&sides[0].network, merged, &[]);
-    units.retain(|unit| {
-        let mut sides = sides.iter();
-        sides.all(|s| s.sees(merged, unit) && s.lets(merged, unit, me))
-    });
-    units
+    units.retain(|unit| sides.iter().all(|s| s.sees(merged, unit)));
+    let (sign, open): (Vec<Unit>, Vec<Unit>) = units.into_iter().partition(|u| may(me, u));
+    let mut out = Settled {
+        sign,
+        open,
+        ..Default::default()
+    };
+    if !out.open.is_empty() {
+        out.left_to = server_that(merged, me, |site| out.open.iter().all(|u| may(site, u)));
+    }
+    out
+}
+
+/// True if `network` tells the site `me` what `unit` is. To a client it is a
+/// view: a site that is not there is not gone, and its server shows its own
+/// place otherwise.
+fn in_view(network: &Network, me: SiteId, unit: &Unit) -> bool {
+    if network.site(me).is_none_or(|s| s.uplink.is_none()) {
+        return true;
+    }
+    if !checked(network, me, unit) {
+        return false;
+    }
+    let mut others = network.sites.iter().filter(|s| unit.touches(s.id));
+    match *unit {
+        Unit::Network | Unit::Identity(..) => true,
+        Unit::Limit(_) | Unit::Encrypted(_) => others.count() == 2,
+        _ => others.next().is_some(),
+    }
+}
+
+/// The first server of `network` besides `me` that `can`.
+fn server_that(network: &Network, me: SiteId, can: impl Fn(SiteId) -> bool) -> Option<SiteId> {
+    let mut servers = network.sites.iter().filter(|s| s.uplink.is_none());
+    servers.find(|s| s.id != me && can(s.id)).map(|s| s.id)
 }
 
 /// `unit` is in `merged` as `side` has it, if that can be (a site that only

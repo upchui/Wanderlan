@@ -1472,11 +1472,12 @@ pub fn check(c: &Change<'_>) -> Checked {
             .iter()
             .fold(*unit, |u, (from, to)| u.rekeyed(*to, *from))
     };
+    let now = |id: SiteId| {
+        let rekey = rekeys.iter().find(|(from, _)| *from == id);
+        rekey.map_or(id, |(_, to)| *to)
+    };
     let mine = |signer: SiteId| {
-        let signer = rekeys
-            .iter()
-            .find(|(from, _)| *from == signer)
-            .map_or(signer, |(_, to)| *to);
+        let signer = now(signer);
         signer == c.me || topology::is_below(&base, signer, c.me)
     };
     let me_now = rekeys
@@ -1584,11 +1585,18 @@ pub fn check(c: &Change<'_>) -> Checked {
         // every site), no later than the history it let go for a part added
         // anew (its records before it was removed): not newer. Two changes
         // of other sites with the same number are no such state: a merge
-        // keeps one of them.
+        // keeps one of them. Nor is what this site signed when it put two
+        // networks together, where it may not change that part (any more),
+        // here or in the new network.
         let same_number = floor.is_none()
             && have > 0
             && record.seq == have
-            && stored.is_some_and(|r| !r.same(record) && mine(r.signer));
+            && stored.is_some_and(|r| {
+                !r.same(record)
+                    && mine(r.signer)
+                    && policy::authorized(&base, &base, &unit, now(r.signer))
+                    && (after.is_none() || policy::authorized(new, new, &unit, now(r.signer)))
+            });
         let let_go =
             up_base.is_none() && stored.is_none() && before.is_none() && record.seq <= c.pruned;
         if same_number || let_go {

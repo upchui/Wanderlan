@@ -72,6 +72,13 @@ const COUNT_PAST_PAUSE: Duration = Duration::from_secs(5);
 /// Networks this site left to another one to put together, at most (then
 /// left to it again).
 const LEFT: usize = 16;
+/// How long that one has to do it (it hears of it, fetches it, confirms what
+/// it put together) before this site decides itself: a site with an older
+/// version does not do it.
+const LEFT_FOR: Duration = Duration::from_secs(30);
+/// How long a peer that announces such a network meanwhile is not asked for
+/// it again. (Nor one that was made a client for its view.)
+const LEFT_PAUSE: Duration = Duration::from_secs(5);
 
 /// Why the last change of a client was refused here, and when.
 #[derive(Debug, Clone)]
@@ -152,6 +159,23 @@ enum TakeOver {
     Refused(String),
     /// Could not be applied now; tried again later.
     Failed(String),
+}
+
+/// Why the change of this site and a newer network cannot be put together.
+#[derive(Debug)]
+enum Lost {
+    /// Both changed these parts since the network both were made from.
+    Conflicts(Vec<String>),
+    Why(String),
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflicts(what) => write!(f, "both changed the same: {}", some_of(what, ", ")),
+            Self::Why(why) => f.write_str(why),
+        }
+    }
 }
 
 /// The network of this site and a newer one put together (see
@@ -288,9 +312,9 @@ pub(super) struct SyncState {
     /// that changed nothing here, by client (see
     /// [`Controller::counts_for_client`]).
     counted_past: BTreeMap<SiteId, Instant>,
-    /// The networks this site left to another one to put together with its own
-    /// (see [`Controller::leave_together`]), [`LEFT`] at most.
-    left: BTreeSet<String>,
+    /// The networks this site left to another one to put together with its own,
+    /// and since when (see [`Controller::leave_together`]), [`LEFT`] at most.
+    left: BTreeMap<String, Instant>,
 }
 
 impl SyncState {
@@ -399,7 +423,7 @@ impl SyncState {
             not_waited: BTreeMap::new(),
             ahead: BTreeMap::new(),
             counted_past: BTreeMap::new(),
-            left: BTreeSet::new(),
+            left: BTreeMap::new(),
         }
     }
 }
@@ -1534,13 +1558,62 @@ impl Controller {
         // for in no case.)
         let settles = found.unnamed.is_empty();
         let refused = self.signing.enforced && !found.problems.is_empty();
-        let made_from_ours = || ancestry.holds(&ours_fp, &self.sync.ancestry);
-        let theirs = (from, theirs, ancestry, received);
-        if own == Own::Nothing && refused && settles && !made_from_ours() {
-            let both = self.together(theirs, local, Own::Unshared, settles);
-            return Ok(both.ok().flatten());
+        let made_from_ours = ancestry.holds(&ours_fp, &self.sync.ancestry);
+        let sent = (from, theirs, ancestry, received);
+        let taken_over = own == Own::Nothing && refused && settles && !made_from_ours;
+        let own = if taken_over { Own::Unshared } else { own };
+        let why = match self.together(sent, local, own, settles) {
+            Ok(Some(both)) => return Ok(Some(both)),
+            Ok(None) => None,
+            Err(why) => Some(why),
+        };
+        let known = why.as_ref().is_none_or(|w| matches!(w, Lost::Conflicts(_)));
+        if refused && settles && known {
+            let both = self.corrected(from, theirs, received, local);
+            let both = both.filter(|b| !made_from_ours || b.merge.kept_ours.is_empty());
+            if both.is_some() {
+                return Ok(both);
+            }
         }
-        self.together(theirs, local, own, settles)
+        match why {
+            Some(why) if !taken_over => Err(why.to_string()),
+            _ => Ok(None),
+        }
+    }
+
+    /// A newer network of the server `from` that lacks nothing of this site
+    /// but has parts this site refuses ([`together::correct`]), where it can
+    /// settle all of them (`None`: refused).
+    fn corrected(
+        &self,
+        from: SiteId,
+        theirs: &Network,
+        received: &Records,
+        local: &config::Local,
+    ) -> Option<Together> {
+        let ours = &self.confirmed.as_ref()?.network;
+        let mut network = theirs.clone();
+        network.revision = config::next_revision(ours.revision.max(theirs.revision));
+        let (revision, sites) = (network.revision, (self.own_id()?, from));
+        let records = &self.signing.records;
+        let settled = together::correct(&mut network, (ours, records), received, sites)?;
+        // (No higher than it takes: who may change the part for good may sign
+        // it at the same time.)
+        let above = |unit: &Unit| records.seq(unit).max(received.seq(unit)) + 1;
+        let made = self.sign_units(&network, settled.sign, |u| above(u).min(revision));
+        self.limits().check(&network).ok()?;
+        let found = config::validate(&network, Some(local));
+        let merge = merge3::Merge3 {
+            network,
+            conflicts: settled.kept_theirs,
+            kept_ours: settled.kept_ours,
+            took_ours: true,
+        };
+        (!found.iter().any(Diagnostic::is_error)).then_some(Together {
+            merge,
+            made,
+            left_to: None,
+        })
     }
 
     /// [`Self::concurrent`], where `own` tells whether this network holds a
@@ -1552,7 +1625,7 @@ impl Controller {
         local: &config::Local,
         own: Own,
         settles: bool,
-    ) -> Result<Option<Together>, String> {
+    ) -> Result<Option<Together>, Lost> {
         let Some(ours) = &self.confirmed else {
             return Ok(None);
         };
@@ -1572,17 +1645,17 @@ impl Controller {
             ours_wins,
         ) {
             merge3::Replace::Take => Ok(None),
-            merge3::Replace::Loses => Err(if ancestry.is_empty() {
-                "it does not tell what it was made from".to_string()
-            } else if ancestry.holds(&ours_fp, &self.sync.ancestry) {
-                "it says it was made from this change, which no other site got from here"
-                    .to_string()
-            } else {
-                "where both started from is not known here (any more)".to_string()
-            }),
-            merge3::Replace::Conflicts(what) => {
-                Err(format!("both changed the same: {}", some_of(&what, ", ")))
-            }
+            merge3::Replace::Loses => Err(Lost::Why(
+                if ancestry.is_empty() {
+                    "it does not tell what it was made from"
+                } else if ancestry.holds(&ours_fp, &self.sync.ancestry) {
+                    "it says it was made from this change, which no other site got from here"
+                } else {
+                    "where both started from is not known here (any more)"
+                }
+                .to_string(),
+            )),
+            merge3::Replace::Conflicts(what) => Err(Lost::Conflicts(what)),
             merge3::Replace::Merged(mut m) => {
                 let (made, left_to) = match settles {
                     true => self.settle_together(&mut m, from, theirs, received),
@@ -1592,15 +1665,17 @@ impl Controller {
                 // sites below it) must be one they may make in theirs too
                 // (where only signed changes count, its signatures say so),
                 // and both together must make a network.
-                self.limits().check(&m.network)?;
+                self.limits().check(&m.network).map_err(Lost::Why)?;
                 if !self.signing.enforced {
-                    policy::check_relayed(theirs, &m.network, ours.self_id())?;
+                    let relayed = policy::check_relayed(theirs, &m.network, ours.self_id());
+                    relayed.map_err(Lost::Why)?;
                 }
                 if let Some(e) = config::validate(&m.network, Some(local))
                     .into_iter()
                     .find(Diagnostic::is_error)
                 {
-                    return Err(format!("together they are not valid: {}", e.message));
+                    let why = format!("together they are not valid: {}", e.message);
+                    return Err(Lost::Why(why));
                 }
                 Ok(Some(Together {
                     merge: *m,
@@ -1615,9 +1690,9 @@ impl Controller {
     /// signatures `received`) put together, so that the sites that have one or
     /// the other take it
     /// ([`together::settle`]): the parts signed anew here, and the server this
-    /// is left to where this site may not sign them all. That once only for
-    /// the same network: one that does not do it (an older version) is not
-    /// asked again and again.
+    /// is left to where this site may not sign them all. That for
+    /// [`LEFT_FOR`] only for the same network: one that does not do it (an
+    /// older version) is not waited for longer.
     fn settle_together(
         &self,
         m: &mut merge3::Merge3,
@@ -1630,15 +1705,16 @@ impl Controller {
         };
         let ours = (&ours.network, &self.signing.records);
         let revision = m.network.revision;
+        let left = self.sync.left.get(&config::fingerprint(theirs));
+        let alone = left.is_some_and(|since| since.elapsed() >= LEFT_FOR);
+        let theirs = (theirs, received);
         // Where changes count without a signature too, only what nobody can
         // have signed.
-        if !self.signing.enforced {
-            let units = together::mixed(&m.network, ours, (theirs, received), me);
-            return (self.sign_units(&m.network, units, |_| revision), None);
-        }
-        let alone = self.sync.left.contains(&config::fingerprint(theirs));
-        let theirs = (theirs, received);
-        let settled = together::settle(&mut m.network, ours, theirs, (me, from), alone);
+        let settled = if self.signing.enforced {
+            together::settle(&mut m.network, ours, theirs, (me, from), alone)
+        } else {
+            together::mixed(&m.network, ours, theirs, me)
+        };
         let made = self.sign_units(&m.network, settled.sign, |_| revision);
         m.kept_ours.extend(settled.kept_ours);
         m.conflicts.extend(settled.kept_theirs);
@@ -1648,20 +1724,29 @@ impl Controller {
     /// This network and the one of `peer` (`theirs`, at the revision
     /// `announced`) can be put together only by the server `by`: this site
     /// counts its revision on past that one, so that `by` gets this network
-    /// and does it.
+    /// and does it. Once, and where `by` itself announces the other one: two
+    /// sites that both wait for `by` would count on past each other.
     fn leave_together(&mut self, peer: SiteId, by: SiteId, theirs: String, announced: u64) {
-        let (label, who) = (self.peer_label(peer), self.peer_label(by));
-        self.events.emit(
-            Level::Info,
-            Some(&label),
-            format!(
-                "\"{label}\" and this site changed the network at the same time, parts that this site may not sign: \"{who}\" puts both together"
-            ),
-        );
-        if self.sync.left.len() >= LEFT {
-            self.sync.left.clear();
+        let now = Instant::now();
+        let waits = self.sync.left.contains_key(&theirs);
+        if waits && peer != by {
+            self.sync.fetch_backoff.insert(peer, now + LEFT_PAUSE);
+            return;
         }
-        self.sync.left.insert(theirs);
+        if !waits {
+            let (label, who) = (self.peer_label(peer), self.peer_label(by));
+            self.events.emit(
+                Level::Info,
+                Some(&label),
+                format!(
+                    "\"{label}\" and this site changed the network at the same time, parts that this site may not sign: \"{who}\" puts both together"
+                ),
+            );
+            if self.sync.left.len() >= LEFT {
+                self.sync.left.clear();
+            }
+            self.sync.left.insert(theirs, now);
+        }
         let ours = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
         self.adopt_revision(peer, config::next_revision(ours.max(announced)));
     }
@@ -2117,15 +2202,29 @@ impl Controller {
                     return self.refuse_client(id, Some(fingerprint), why);
                 }
                 Err(why) => {
-                    self.refused_for_signatures(fingerprint.clone());
-                    self.sync
-                        .rejected
-                        .insert_up_to(fingerprint, announced, Instant::now(), true);
-                    self.events.emit(
-                        Level::Warn,
-                        Some(&peer),
-                        format!("Not using the configuration from \"{peer}\": {why}"),
-                    );
+                    let now = Instant::now();
+                    let news = self.refused_for_signatures(fingerprint.clone());
+                    // A server here that another one made a client has only
+                    // its view. It may be the client of this site, which
+                    // does not know yet: then it sends the same as that.
+                    // (Not one this site made a server since: that hears
+                    // that it is refused, and asks for its new network.)
+                    let role = Unit::Site(id);
+                    let view = network.site(id).is_some_and(|s| s.uplink.is_some())
+                        && received.seq(&role) > self.signing.records.seq(&role);
+                    if view {
+                        self.sync.fetch_backoff.insert(id, now + LEFT_PAUSE);
+                    } else {
+                        self.sync
+                            .rejected
+                            .insert_up_to(fingerprint, announced, now, true);
+                    }
+                    let text = format!("Not using the configuration from \"{peer}\": {why}");
+                    if view && !news {
+                        debug!("{text}");
+                    } else {
+                        self.events.emit(Level::Warn, Some(&peer), text);
+                    }
                     return TakeOver::Failed(why);
                 }
             };

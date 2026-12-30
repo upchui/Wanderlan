@@ -563,7 +563,8 @@ fn same(
 
 /// A view the client `client` changed from an older view than the one it
 /// gets from `full` now: its changes put onto the current view (where both
-/// changed the same, the current view's). `None` if it was made from the
+/// changed the same, the current view's, but for its tunnel where only it may
+/// change that). `None` if it was made from the
 /// current view (the network it was made from has its content: not one
 /// before that, A, B, A, where the current view went back to an older
 /// content meanwhile), or from one not known here (the networks confirmed
@@ -612,7 +613,14 @@ pub fn rebase_view(
     if fingerprint(base) == current_fp {
         return None;
     }
-    let mut m = merge3(base, pushed, &current);
+    // (What only the client may change is as it says.)
+    let only_client = |unit: &Unit| match unit {
+        Unit::Tunnel(id) => full
+            .site(*id)
+            .is_some_and(|s| *id == client && !s.changes.server()),
+        _ => false,
+    };
+    let mut m = merge3_with(base, pushed, &current, only_client);
     // (The caller counts on past the client, see `view::Merged::count_past`.)
     m.network.revision = m.network.revision.max(pushed.revision);
     Some(m)
