@@ -1864,8 +1864,11 @@ its own for it.
   number is set, as the program that spreads the flows, and shortens, bundles
   and limits what goes out, has to fit into the kernel: 16 up to 50 tunnels of
   a network, 8 up to 85, four up to 140, two up to 190, then one. `wanderlan
-  status` says so. (From about 120 tunnels on there is no room for all of the
-  rest, whatever the lanes.)
+  status` says so. (From about 120 tunnels on Linux 6.12 has no room for all of
+  the rest, whatever the lanes, and on ARM Linux 6.18 and 7.0 have none either.
+  There the daemon leaves out one after the other until the kernel takes the
+  program: the short headers, the bundling, the send limits, the compression.
+  On x86 Linux 6.18 and later have room for all of it.)
 
 `wanderlan status` has a line `lanes = auto:` with the number, why and since
 when, what the next test waits for, the cores, and the settings that are not

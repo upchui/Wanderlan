@@ -4048,10 +4048,24 @@ mod tests {
         /// tunnels as a box has 16 and 8 lanes for
         /// ([`crate::lanes::most_for`]) the kernel takes the steering and all
         /// that goes out with it in one program. With as many as have 4 and 2
-        /// lanes too, but for the verifier of kernels before 6.18, which gives
-        /// up after a million instructions: that is a refusal the daemon goes by
-        /// (no failure that passes), and the kernel takes the lanes with what
-        /// the daemon leaves then ([`crate::datapath::hooks`]).
+        /// lanes too, but for kernels whose verifier needs more than its million
+        /// instructions for that: that is a refusal the daemon goes by (no
+        /// failure that passes), and the kernel takes the lanes with what the
+        /// daemon leaves then ([`crate::datapath::hooks`]).
+        ///
+        /// The most tunnels with all of it, by the lanes of each; with one more
+        /// the daemon leaves something out (measured on 2026-12-30, tried up to
+        /// 200, the same programs on every kernel and in 1.5.3):
+        ///
+        /// | Kernel               | 16 lanes | 8 lanes | 4 lanes | 2 lanes |
+        /// |----------------------|----------|---------|---------|---------|
+        /// | 6.12, x86_64         | 67       | 102     | 118     | 126     |
+        /// | 6.12, arm64          | 67       | 102     | 118     | 126     |
+        /// | 6.18, arm64          | 67       | 102     | 118     | 126     |
+        /// | 7.0 (Ubuntu), arm64  | 67       | 102     | 118     | 126     |
+        /// | 6.18, x86_64         | 128      | 200     | 200     | 200     |
+        /// | 7.0 (Ubuntu), x86_64 | 128      | 200     | 200     | 200     |
+        /// | 7.3, x86_64          | 130      | 200     | 200     | 200     |
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_everything_beside_the_lanes_of_many_tunnels() {
@@ -4076,7 +4090,9 @@ mod tests {
                 ("the send limits", |s| s.limit = None),
                 ("the compression", |s| s.compress = None),
             ];
-            let old = crate::kernel::running() < Some((6, 18));
+            // (By the table above: no kernel tried on arm64 so far has room for
+            // all of it, on x86_64 those from 6.18 on.)
+            let short = cfg!(target_arch = "aarch64") || crate::kernel::running() < Some((6, 18));
             restricted(|| {
                 let maps = DaemonMaps::new();
                 for n in MOST_TUNNELS {
@@ -4087,7 +4103,7 @@ mod tests {
                     let access = loop {
                         match takes(&maps, &spec) {
                             Ok(access) => break access,
-                            Err(e) if old && most_for(n) <= 4 && e.refused() => {
+                            Err(e) if short && most_for(n) <= 4 && e.refused() => {
                                 let Some((block, leave)) = left.next() else {
                                     panic!("{what}: not even the lanes alone: {e}");
                                 };
