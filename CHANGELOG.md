@@ -134,13 +134,22 @@ this list:
   client needs 1.5.4 for this.
 - Known limitation, as in 1.5.3: where a site that has clients of its own is
   made a server within seconds after one of these clients changed its VLANs, it
-  can keep its earlier role, while the other servers take it for a server.
+  can keep its earlier role, while the other servers take it for a server. What
+  usually helps: take the change of the VLANs back at that client, make any
+  change at one of the servers, then set the VLANs at the client again.
 - Known limitation, as in 1.5.2 and 1.5.3: where a site leaves the network that
   a box knows and comes back within a few minutes, as with two changes of a role
   within seconds, the encrypted tunnel to it can stay down. `wanderlan status`
   on that box then shows its port as `down` and says that it waits for the
   WireGuard key of that site. Restart the daemon on that box (`sudo systemctl
   restart wanderland`): the site tells its key again.
+- Known limitation, as in 1.5.3: where a server is cut off from the others while
+  two roles change, first that of another server, which becomes a client, and
+  then its own, which becomes a client of that one, it can stay away once the
+  line is back, if their tunnel was encrypted. Its log says `Not using the
+  configuration from …: the encryption of the tunnel between … changed without a
+  signature`. Make any change at one of the servers: with the next revision it
+  asks again. Should it still stay away, make one more.
 - Known limitation: where a server starts again within seconds after a change
   of its client, while something was changed at both, the last change of the
   client can still give way. The client says so and puts it aside in
