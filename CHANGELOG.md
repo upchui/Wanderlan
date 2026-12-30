@@ -145,11 +145,12 @@ this list:
   restart wanderland`): the site tells its key again.
 - Known limitation, as in 1.5.3: where a server is cut off from the others while
   two roles change, first that of another server, which becomes a client, and
-  then its own, which becomes a client of that one, it can stay away once the
-  line is back, if their tunnel was encrypted. Its log says `Not using the
-  configuration from …: the encryption of the tunnel between … changed without a
-  signature`. Make any change at one of the servers: with the next revision it
-  asks again. Should it still stay away, make one more.
+  then its own, which becomes a client of that one, it can keep the network it
+  had before once the line is back, if their tunnel was encrypted. It still
+  takes itself for a server then, and its log says `Not using the configuration
+  from …: the encryption of the tunnel between … changed without a signature`.
+  Make any change at one of the servers: with the next revision it asks again.
+  Should it still keep the old one, make one more.
 - Known limitation: where a server starts again within seconds after a change
   of its client, while something was changed at both, the last change of the
   client can still give way. The client says so and puts it aside in
