@@ -139,7 +139,8 @@ this list:
   a box knows and comes back within a few minutes, as with two changes of a role
   within seconds, the encrypted tunnel to it can stay down. `wanderlan status`
   on that box then shows its port as `down` and says that it waits for the
-  WireGuard key of that site.
+  WireGuard key of that site. Restart the daemon on that box (`sudo systemctl
+  restart wanderland`): the site tells its key again.
 - Known limitation: where a server starts again within seconds after a change
   of its client, while something was changed at both, the last change of the
   client can still give way. The client says so and puts it aside in
