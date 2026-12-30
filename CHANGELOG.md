@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.5.4] - not released yet
+## [1.5.4] - 2026-12-31
 
 A network can have sites over IPv4 and over IPv6: the address a box joins at
 decides over what its tunnel runs, and an invitation shows every address to
