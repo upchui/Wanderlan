@@ -132,9 +132,13 @@ this list:
 - A client that changed something and took it back brings its settings to a
   server that was put back from an older backup. The server refused them. The
   client needs 1.5.4 for this.
-- Known limitation, as in 1.5.3: where a site that has clients of its own is
-  made a server within seconds after one of these clients changed its VLANs, it
-  can keep its earlier role, while the other servers take it for a server.
+- Known limitation, as in 1.5.3: a site that has clients of its own and is made
+  a server within seconds after one of these clients changed its VLANs can keep
+  its earlier role, while the other servers take it for a server. Where
+  `wanderlan status` at that site still shows it as a client after a minute,
+  make it a client of the same server again and then a server once more
+  (`wanderlan role <site> client <server>`, then `wanderlan role <site>
+  server`, both at that server).
 - Known limitation: where a server starts again within seconds after a change
   of its client, while something was changed at both, the last change of the
   client can still give way. The client says so and puts it aside in
