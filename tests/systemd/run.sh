@@ -343,7 +343,9 @@ for word in 'wanderlan breakout' --uplink --natpmp 'wanderland --cleanup' commit
 done
 check "man wanderland shows it too" \
   x alpha "MANWIDTH=80 man wanderland 2>/dev/null | grep -q '^WANDERLAN(1)'"
-warnings=$(x alpha "MANWIDTH=80 man --warnings wanderlan 2>&1 >/dev/null")
+# (The file itself: of a page by its name man may show the one it formatted
+# above and kept, without a warning.)
+warnings=$(x alpha "MANWIDTH=80 man --warnings -l \"\$(man -w wanderlan)\" 2>&1 >/dev/null")
 check "groff gives no warnings for it (man --warnings)" test -z "$warnings"
 [ -z "$warnings" ] || head -n 5 <<<"$warnings" | sed 's/^/          /'
 check "whatis finds both (man-db indexed them)" \
