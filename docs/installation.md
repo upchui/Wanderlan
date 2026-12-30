@@ -253,12 +253,15 @@ with one, such as `010.1.0.0/16`, where you wrote it into a file by hand (the
 configuration with it any more. Put nftables rules of your own into a table of
 your own: in those of wanderlan they are removed.
 
-**Before upgrading to 1.5.4**, nothing has to be done: a network keeps its
-addresses and tunnels. For a [second address](concepts.md#ipv4-or-ipv6),
-update every server first, and every client that has clients of its own below
-it with one. While an invitation is shown, the box asks two services on the
-internet for its public address; `ask_public_address = "off"` in `local.toml`
-[prevents that](configuration.md#the-public-address).
+**Before upgrading to 1.5.4**, look at the kernel that runs (`uname -r`): it has
+to be Linux 6.12 or later, on an older one the update is refused (see [Older
+kernels](#older-kernels)). Update the servers first, then their clients. A
+network keeps its addresses and tunnels. Set a [second
+address](concepts.md#ipv4-or-ipv6) only once every server runs 1.5.4, and every
+client that has clients of its own below it with one. While an invitation is
+shown, the box asks two services on the internet for its public address;
+`ask_public_address = "off"` in `local.toml` [prevents
+that](configuration.md#the-public-address).
 
 **Back to 1.5.3 or older**. Before downgrading, take the second addresses away:
 move the clients that use one to the other family first (`wanderlan site

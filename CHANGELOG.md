@@ -29,12 +29,14 @@ later from now on.**
   kernel: `sudo apt install wanderlan=1.5.3`, then `sudo apt-mark hold
   wanderlan`, so that updates leave it alone (see [Older
   kernels](docs/installation.md#older-kernels)).
+- **Update the servers first, then their clients.** Boxes with 1.5.3 and 1.5.4
+  work together meanwhile, so they need not change at the same time. Several of
+  the fixes below count from the server on.
 - **A network stays as it is.** Nothing changes for a network without a second
-  address. Boxes with 1.5.3 and 1.5.4 work together in it, so they need not
-  change at the same time.
-- **A second address needs 1.5.4 on every server** of the network, and on a
-  client that has clients of its own below it with one. While a neighbour with
-  an older version could not read it, wanderlan refuses it: the command, the
+  address.
+- **Set a second address only once every server of the network runs 1.5.4**, and
+  every client that has clients of its own below it with one. While a neighbour
+  with an older version could not read it, wanderlan refuses it: the command, the
   terminal UI and a join over the other family say which site to update. The
   same holds for making such a box a server where a site has one already. A
   server that is off at that time cannot be checked; it takes no more changes
@@ -102,8 +104,8 @@ later from now on.**
 ### Changes made at several sites
 
 The cases in which sites could stay with different settings, which 1.5.3 named
-as rare cases and known limitations, are gone but for two, named at the end of
-this list:
+as rare cases and known limitations, are gone. Four others are left, named at
+the end of this list:
 
 - **Sites no longer stay apart after a change of a role.** Where one server
   made a site a client (or a client a server) while another one changed the
