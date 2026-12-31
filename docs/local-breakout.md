@@ -317,7 +317,13 @@ device go to the first gateway named there, and only those named answer. An
 address is enough (the client asks for its MAC address through the tunnel,
 every 30 seconds); a MAC address needs no question. A gateway counts as gone
 after three questions in a row without an answer, unless it answered a test
-in the meantime. Two firewalls that share an
+in the meantime. The box has no address of its own in the VLAN, and some
+gateways answer only their own subnet (Linux with `rp_filter = 1`, for one).
+Such a gateway is asked in the name of a device of the VLAN too, as that
+device asks for it itself, and never counts as gone while no device is there
+to ask for. The questions claim no address: a gateway that starts again
+meanwhile keeps its own (up to 1.5.4 one that checks for address conflicts
+could give it up). Two firewalls that share an
 address (CARP, VRRP) answer with the addresses of their own: name the shared one
 first, then both, e.g. `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. One address
 serves IPv4 and IPv6. The status shows the MAC address of each; while none

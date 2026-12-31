@@ -4,17 +4,21 @@
 //!
 //! The box has no address in the VLAN. By IPv6 it asks from the link-local
 //! address that goes with the MAC address it asks from: every stack answers
-//! that, and the answer goes there. By IPv4 it asks for a gateway as one that
-//! has no address yet does, with an ARP probe (the sender's address 0.0.0.0,
-//! RFC 5227): a gateway with strict reverse path filtering answers that, but
-//! maybe no address it has no way to.
+//! that, and the answer goes there. By IPv4 it asks from [`NOBODY`]. A
+//! gateway that filters by the way back (`rp_filter = 1`), or answers only
+//! who is in its own subnet (`arp_ignore = 2`, some routers always), keeps
+//! silent then: it is asked in the name of a [`Device`] of the VLAN too, as
+//! that asks for its gateway itself.
 //!
-//! A probe also says that the box is about to take that address, and so does a
-//! solicitation from `::` (RFC 4862). A device that is just checking whether
-//! its own is free gives it up then: a DHCP client gets another one, and every
-//! system checks its IPv6 addresses when it starts. A device behind a tunnel
-//! does so right when it is asked: it is a box that started again, say. So
-//! that is asked by IPv4 from [`NOBODY`].
+//! Never with an ARP probe (the sender's address 0.0.0.0, RFC 5227), which
+//! every gateway answers, nor with a solicitation from `::` (RFC 4862): they
+//! say that the box is about to take that address. A device that is just
+//! checking whether its own is free gives it up then: a DHCP client gets
+//! another one, a system with a fixed one goes without, and every system
+//! checks its IPv6 addresses when it starts. A gateway that starts again does
+//! so right while the box asks for it all the time (1.5.4 and older asked
+//! with a probe), and so does a device behind a tunnel: it is a box that
+//! started again, say.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -28,8 +32,8 @@ const ETH_VLAN: u16 = 0x8100;
 /// Ethernet and IPv4 in ARP, how the first bytes behind the Ethernet type
 /// of a frame of it read.
 pub const ARP_START: [u8; 4] = [0, 1, 8, 0];
-/// Whom a question to one device comes from in ARP ([`question_to`]): an
-/// address that no node anywhere has (RFC 8880: only the name `ipv4only.arpa`
+/// Whom a question of the box comes from in ARP: an address that no node
+/// anywhere has (RFC 8880: only the name `ipv4only.arpa`
 /// has it), so what the device notes of it does no harm. Not that of the router of
 /// the breakouts ([`crate::breakout::ROUTER_ADDRESS`]): a box with a breakout
 /// has that itself and answers nobody who asks from it, and the devices there
@@ -39,11 +43,36 @@ pub const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 170);
 const SOLICIT: u8 = 135;
 pub const ADVERT: u8 = 136;
 
+/// A device of the VLAN behind this box, in whose name a gateway is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Device {
+    /// Its MAC address,
+    pub mac: [u8; 6],
+    /// and its own IPv4 address.
+    pub address: Ipv4Addr,
+}
+
+impl Device {
+    /// The device with these, where a question may come from it: an address
+    /// that one device has and that is no other's by its kind (none, a
+    /// group, everyone, the link-local ones, which each takes by itself).
+    pub fn new(mac: [u8; 6], address: Ipv4Addr) -> Option<Self> {
+        let one = mac[0] & 1 == 0 && mac != [0; 6];
+        let [first, ..] = address.octets();
+        let usable = !matches!(first, 0 | 127 | 224..)
+            && !address.is_link_local()
+            && address != NOBODY
+            && address != crate::breakout::ROUTER_ADDRESS;
+        (one && usable).then_some(Self { mac, address })
+    }
+}
+
 /// The question for the MAC address of `address`: from `source` (a MAC
-/// address of this box only), tagged with VLAN `vid`.
+/// address of this box only), tagged with VLAN `vid`. By IPv4 from
+/// [`NOBODY`].
 pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
     match address {
-        IpAddr::V4(v4) => arp([0xff; 6], (source, Ipv4Addr::UNSPECIFIED), v4, vid),
+        IpAddr::V4(v4) => arp([0xff; 6], source, (source, NOBODY), v4, vid),
         IpAddr::V6(v6) => {
             // To the group of the address, and its MAC address.
             let [.., x, y, z] = v6.octets();
@@ -54,13 +83,21 @@ pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
     }
 }
 
+/// The question for `address` in the name of `device`, as that asks itself:
+/// the answer goes to it, through the tunnel of this box. (The frame is from
+/// `source` all the same: a bridge on the way learns no other place of the
+/// device from it.)
+pub fn question_as(address: Ipv4Addr, device: Device, source: [u8; 6], vid: u16) -> Vec<u8> {
+    let sender = (device.mac, device.address);
+    arp([0xff; 6], source, sender, address, vid)
+}
+
 /// The question for `address` to the device with the MAC address `mac` alone,
-/// which had it lately: only its own answer says where it is now. Never a
-/// probe (see the module doc): it comes from [`NOBODY`], or from the
-/// link-local address that goes with `source`.
+/// which had it lately: only its own answer says where it is now. From
+/// [`NOBODY`], or from the link-local address that goes with `source`.
 pub fn question_to(address: IpAddr, mac: [u8; 6], source: [u8; 6], vid: u16) -> Vec<u8> {
     match address {
-        IpAddr::V4(v4) => arp(mac, (source, NOBODY), v4, vid),
+        IpAddr::V4(v4) => arp(mac, source, (source, NOBODY), v4, vid),
         IpAddr::V6(v6) => solicitation((mac, v6), (source, link_local(source)), v6, vid),
     }
 }
@@ -76,13 +113,19 @@ fn ethernet(to: [u8; 6], from: [u8; 6], vid: u16, kind: u16) -> Vec<u8> {
     f
 }
 
-/// The ARP request for `address` to the MAC address `to`.
-fn arp(to: [u8; 6], from: ([u8; 6], Ipv4Addr), address: Ipv4Addr, vid: u16) -> Vec<u8> {
-    let (source, sender) = from;
+/// The ARP request for `address` to the MAC address `to`, in a frame from
+/// `source`: who asks, by its MAC and its own address.
+fn arp(
+    to: [u8; 6],
+    source: [u8; 6],
+    (asks, sender): ([u8; 6], Ipv4Addr),
+    address: Ipv4Addr,
+    vid: u16,
+) -> Vec<u8> {
     let mut f = ethernet(to, source, vid, ETH_ARP);
     f.extend_from_slice(&ARP_START);
     f.extend_from_slice(&[6, 4, 0, 1]);
-    f.extend_from_slice(&source);
+    f.extend_from_slice(&asks);
     f.extend_from_slice(&sender.octets());
     f.extend_from_slice(&[0; 6]);
     f.extend_from_slice(&address.octets());
@@ -161,12 +204,23 @@ pub fn answer(frame: &[u8]) -> Option<(IpAddr, [u8; 6])> {
     }
 }
 
+/// Who asked, where `frame` is an answer in ARP ([`answer`]): its MAC
+/// address.
+pub fn asked_by(frame: &[u8]) -> Option<[u8; 6]> {
+    let arp = frame.get(12..14)? == ETH_ARP.to_be_bytes();
+    (arp).then(|| frame.get(32..38)?.try_into().ok()).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const BOX: [u8; 6] = [2, 0, 0, 0, 0, 9];
     const GATEWAY: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const DEVICE: Device = Device {
+        mac: [2, 0, 0, 0, 0, 5],
+        address: Ipv4Addr::new(10, 44, 0, 5),
+    };
 
     /// A frame as a packet socket gives it: its tag is in its metadata.
     fn untagged(frame: &[u8]) -> Vec<u8> {
@@ -189,9 +243,6 @@ mod tests {
         assert_eq!((arp.mac, arp.from, arp.about), (BOX, NOBODY, address));
         assert_eq!(check.taken(&arp), None);
         assert_ne!(arp.from, crate::breakout::ROUTER_ADDRESS);
-        // (The question for a gateway is a probe.)
-        let probe = untagged(&question(address.into(), BOX, 44));
-        assert_eq!(check.taken(&Arp::parse(&probe).unwrap()), Some(BOX));
 
         // IPv6: from an address, to the device's own, with the MAC address
         // for the answer.
@@ -210,6 +261,56 @@ mod tests {
         assert_eq!(answer(&one), None, "a question");
     }
 
+    /// A gateway that starts again checks whether its address is free, right
+    /// while the box asks for it: no question says that it is not, whoever
+    /// it comes from (up to 1.5.4 it was a probe, and the gateway gave its
+    /// address up). By IPv6 neither: from an address, not from `::`.
+    #[test]
+    fn a_gateway_that_starts_keeps_its_address() {
+        use crate::boxif::arp::{Arp, Check};
+        let address = Ipv4Addr::new(10, 44, 0, 1);
+        let check = Check::new(address, GATEWAY, std::time::Instant::now());
+        for (one, mac, from) in [
+            (question(address.into(), BOX, 44), BOX, NOBODY),
+            (
+                question_as(address, DEVICE, BOX, 44),
+                DEVICE.mac,
+                DEVICE.address,
+            ),
+        ] {
+            let one = untagged(&one);
+            let arp = Arp::parse(&one).unwrap();
+            assert_eq!(check.taken(&arp), None);
+            assert_eq!((arp.mac, arp.from, arp.about), (mac, from, address));
+            // The frame is this box's, to all.
+            assert_eq!(one[..12], [[0xff; 6], BOX].concat());
+        }
+        let v6 = untagged(&question("fe80::1".parse().unwrap(), BOX, 44));
+        assert_ne!(v6[22..38], [0; 16]);
+    }
+
+    /// In whose name a gateway is asked: a device with an address of its
+    /// own, not everyone's.
+    #[test]
+    fn a_device_that_asks_has_an_address_of_its_own() {
+        let mac = DEVICE.mac;
+        assert_eq!(Device::new(mac, DEVICE.address), Some(DEVICE));
+        for address in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::LOCALHOST,
+            NOBODY,
+            crate::breakout::ROUTER_ADDRESS,
+            [169, 254, 1, 2].into(),
+            [224, 0, 0, 1].into(),
+        ] {
+            assert_eq!(Device::new(mac, address), None, "{address}");
+        }
+        for mac in [[0; 6], [0xff; 6], [1, 0, 0x5e, 0, 0, 1]] {
+            assert_eq!(Device::new(mac, DEVICE.address), None, "{mac:?}");
+        }
+    }
+
     #[test]
     fn arp_asks_without_an_address_of_its_own() {
         let f = question("10.44.0.1".parse().unwrap(), BOX, 44);
@@ -221,7 +322,8 @@ mod tests {
         );
         assert_eq!(&f[14..22], &[0, 1, 8, 0, 6, 4, 0, 1]);
         assert_eq!(&f[22..28], &BOX);
-        assert_eq!(&f[28..38], &[0; 10]);
+        assert_eq!(&f[28..32], &NOBODY.octets());
+        assert_eq!(&f[32..38], &[0; 6]);
         assert_eq!(&f[38..42], &[10, 44, 0, 1]);
         // A question is no answer.
         assert_eq!(answer(&f), None);
@@ -230,6 +332,9 @@ mod tests {
         reply[21] = 2;
         reply[22..28].copy_from_slice(&GATEWAY);
         reply[28..32].copy_from_slice(&[10, 44, 0, 1]);
+        reply[32..38].copy_from_slice(&DEVICE.mac);
+        assert_eq!(asked_by(&reply), Some(DEVICE.mac));
+        assert_eq!(asked_by(&reply[..34]), None);
         assert_eq!(
             answer(&reply),
             Some(("10.44.0.1".parse().unwrap(), GATEWAY))

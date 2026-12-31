@@ -42,7 +42,6 @@
 //! stay so: it is tested once a test says something again ([`open`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +59,8 @@ use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::fwcheck::{Conn, Logged, Nflog};
 use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::neigh::Neighbour;
+use wanderlan_core::sys::tc::TcOps as _;
 use wanderlan_core::sys::{SysResult, WgKey};
 
 use crate::logging::log_change;
@@ -567,11 +568,15 @@ fn came_from(peers: &[(WgKey, u64, u64)], key: &WgKey) -> bool {
 
 /// Who answered for the gateways of a breakout (its router, the setting
 /// they are from): by address; `None`: they could not be asked.
-type Found = (
-    String,
-    CheckGateway,
-    Option<BTreeMap<IpAddr, BTreeSet<[u8; 6]>>>,
-);
+type Found = (String, CheckGateway, Option<gateway::Answers>);
+
+/// What the programs heard of the devices, to ask for a gateway in the name
+/// of one of them (blocking: thousands of entries, a system call each).
+fn devices_heard(sys: &LinuxSystem) -> Vec<Neighbour> {
+    sys.devices()
+        .inspect_err(|e| debug!("breakout check: the devices' addresses are not read: {e}"))
+        .map_or_else(|_| Vec::new(), |devices| devices.neighbours)
+}
 
 /// The NFLOG thread.
 struct Reader {
@@ -1146,15 +1151,16 @@ impl Check {
             if g.next(now).is_none_or(|at| at > now) {
                 continue;
             }
-            let addresses = g.ask();
+            let questions = g.ask(now);
             let Some(way) = t.way.clone().filter(|_| there) else {
                 g.heard(None, now);
                 continue;
             };
             let (router, setting, found) = (t.router.clone(), g.setting(), self.found.clone());
-            let (vid, source) = (t.vid, t.source);
+            let (vid, source, sys) = (t.vid, t.source, self.sys.clone());
             tokio::task::spawn_blocking(move || {
-                let heard = gateway::ask_for(&way.tunnel, vid, source, &addresses)
+                let devices = || devices_heard(&sys);
+                let heard = gateway::ask_for(&way.tunnel, vid, source, &questions, devices)
                     .inspect_err(|e| debug!("breakout check: the gateways of {router}: {e}"))
                     .ok();
                 let _ = found.send((router, setting, heard));
@@ -1217,6 +1223,9 @@ impl Check {
             }
             return;
         };
+        if let (Some(g), Some(mac)) = (self.gateways.get_mut(&router), logged.hwaddr) {
+            g.seen(mac, flow.key.device, Instant::now());
+        }
         let vk = flow.verdict_key();
         let conn = conn_of(&flow);
         // A test of the same destination waits: this one waits with it. But
@@ -2260,15 +2269,14 @@ mod tests {
         assert!(test.answered(&answer, &mut known), "any without it");
         let setting = CheckGateway::parse("10.20.0.1").unwrap();
         let mut g = gateway::Gateways::new(setting);
-        let address: IpAddr = "10.20.0.1".parse().unwrap();
-        let heard = BTreeMap::from([(address, BTreeSet::from([answer.mac]))]);
-        g.ask();
-        g.heard(Some(&heard), now);
+        let address: std::net::IpAddr = "10.20.0.1".parse().unwrap();
+        g.ask(now);
+        g.heard(Some(&gateway::Answers::of(&[(address, answer.mac)])), now);
         known.insert(test.router.clone(), g);
         let lost = |known: &mut HashMap<String, gateway::Gateways>| {
             let g = known.get_mut(&test.router).unwrap();
-            g.ask();
-            g.heard(Some(&BTreeMap::new()), now);
+            g.ask(now);
+            g.heard(Some(&gateway::Answers::default()), now);
             g.missing().is_none()
         };
         for _ in 0..9 {

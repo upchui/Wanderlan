@@ -368,12 +368,60 @@ wait_for 12 "a connection begun during an outage of 2 s opens after it" \
   x c-site3 "grep -q open /tmp/late.txt"
 check "check_wait 1000, check_remember 60 again" \
   change --check-wait 1000 --check-remember 60 --check-outage default
+# The gateway goes and starts again: like any device it checks whether its
+# address is free then, so no question of the box for it may say that the box
+# takes it (an ARP probe does, from 0.0.0.0: up to 1.5.4 a gateway could give
+# its address up). By IPv6 the kernel of c-site2 checks that itself. Then the
+# gateway answers only the devices of its subnet (as with rp_filter = 1): it
+# is asked in the name of c-site3.
+asked44() { x c-site2 "nft -j list table inet asked44; nft -j list table arp asked44" | jq -s "[.[].nftables[].rule? | select(.comment == \"$1\") | .expr[] | .counter? | select(.) | .packets] | add // 0"; }
+check "the gateway by IPv6 too" change --check-gateway 10.44.0.1,2001:db8:44::1
+x c-site2 "nft -f - <<'NFT'
+table arp asked44 {
+  chain in {
+    type filter hook input priority 0
+    arp operation request arp saddr ip 0.0.0.0 arp daddr ip 10.44.0.1 counter comment \"probe\"
+    arp operation request arp saddr ip 192.0.0.170 arp daddr ip 10.44.0.1 counter comment \"nobody\"
+  }
+}
+table inet asked44 {
+  chain in {
+    type filter hook input priority 0
+    iifname \"trunk0.44\" icmpv6 type nd-neighbor-solicit counter comment \"six\"
+  }
+  chain out {
+    type filter hook output priority 0
+    oifname \"trunk0.44\" icmpv6 type nd-neighbor-advert drop
+  }
+}
+NFT
+ip addr del 10.44.0.1/24 dev trunk0.44"
+tcp 8097 3 >/dev/null
+wait_eq 60 "the gateway goes: closed" "no_gateway" ck '.closed.reason // "open"'
+# (It answers nobody meanwhile, so that site3 goes on asking.)
+six=$(asked44 six)
+check "its IPv6 address is there again each of 8 times, though site3 asks for it" \
+  x c-site2 "for i in {1..8}; do
+      ip -6 addr add 2001:db8:44::1/64 dev trunk0.44; sleep 2.3
+      ip -6 addr show dev trunk0.44 | grep 2001:db8:44::1 | grep -vE 'tentative|dadfailed' || { ip -6 addr show dev trunk0.44; exit 1; }
+      ip -6 addr del 2001:db8:44::1/64 dev trunk0.44
+    done"
+check "it did ask meanwhile ($(($(asked44 six) - six)) times)" test "$(asked44 six)" -gt $((six + 8))
+check "closed all the time" test "$(ck '.closed.reason // "open"')" = no_gateway
+check "it asks for the IPv4 address all the time ($(asked44 nobody) times), and never as one that takes it" \
+  eval '[ "$(asked44 nobody)" -gt 5 ] && [ "$(asked44 probe)" = 0 ]'
+x c-site2 "nft add rule arp asked44 in arp saddr ip 192.0.0.170 counter drop
+  ip addr add 10.44.0.1/24 dev trunk0.44; ip route replace 203.0.113.0/24 via 10.44.0.254 dev trunk0.44"
+wait_for 30 "it is back and answers only the devices of its subnet: open again" strict_is open
+wait_for 10 "TCP 8080 passes" opens 8080
+check "it still was never asked as by one that takes its address" test "$(asked44 probe)" = 0
 # The gateway set answers no more, the server does.
 check "a gateway nobody has" change --check-gateway 10.44.0.77
 wait_eq 30 "closed, as none of them answers" "no_gateway" ck '.closed.reason // "open"'
 check "nothing new leaves" refused_at 8080
 check "the gateway again" change --check-gateway 10.44.0.1
 wait_for 30 "open again" strict_is open
+x c-site2 "nft delete table arp asked44; nft delete table inet asked44"
 echo "    site3 closed and opened:"
 x site3 "grep -E '(closed|open) for new connections' /var/log/wanderland.log | tail -n 20" | sed 's/^/      /' || true
 
