@@ -6,18 +6,32 @@ All notable changes to wanderlan are documented in this file.
 
 After a restart of a box, new connections use the lane relay and all lanes
 again after two to six seconds; before, most of them did not for half a minute.
-And a transfer that starts on a disturbed line no longer waits for seconds on
-one lane that the kernel keeps slow.
+A transfer that starts on a disturbed line no longer waits for seconds on one
+lane that the kernel keeps slow. An encrypted tunnel no longer stays down after
+a join, one without encryption works again within seconds after its client moved
+behind a NAT, and large packets of devices without a VLAN tag arrive where the
+box runs Docker.
 
 ### Before you upgrade from 1.5.4
 
-- **There is nothing to prepare.** Boxes with 1.5.4 and 1.5.5 work together,
-  in any order. After a restart both ends have a part in how soon the relay
-  carries new connections: all of it counts once both run 1.5.5.
-- **To go back to 1.5.4**, reset the new setting `relay_fresh_start` first
-  where it is set (`wanderlan settings relay-fresh-start default --confirm`):
-  1.5.4 refuses a file with it.
-- `fast_stop = "off"` also holds for the start of the daemon now (see below).
+- **There is nothing to prepare.** Boxes with 1.5.4 and 1.5.5 work together, so
+  update them in any order; the files of a network stay as they are. Each fix
+  works from the update of the box that its entry names, or of the box itself
+  where it names none. After a restart both ends have a part in how soon the
+  relay carries new connections: all of it counts once both run 1.5.5.
+- **Until all boxes run 1.5.5**, `wanderlan macs` on one with an older version
+  can show the IP address of a device at a wrong MAC address, that of the box
+  that asked in the name of the device, until the device says its address again.
+  The traffic of the devices is not affected.
+- **`fast_stop` also holds for the start of the daemon now** (see Connections
+  right after a start). `relay_fresh_start` is new (see Transfers on disturbed
+  lines).
+- **Before you go back to 1.5.4**, reset `relay_fresh_start` on each box where
+  you set it: `wanderlan settings relay-fresh-start default --confirm`. 1.5.4
+  refuses files and backups with it (see [Versions and
+  updates](docs/installation.md#versions-and-updates)). Nothing else is needed:
+  the new file `relay-devices.json` in the state directory can stay, 1.5.4 does
+  not read it.
 
 ### Connections right after a start
 
@@ -35,9 +49,7 @@ one lane that the kernel keeps slow.
 - **Silent devices are no longer left out.** A device that does not answer the
   relay's own address, such as one with `rp_filter` 2 and no default route, is
   asked again in the name of a neighbour at the same site. Where the box knows
-  no such neighbour, the first connection to it still passes unsplit. (Boxes
-  with 1.5.4 and older note the neighbour's address with the MAC of the box that
-  asks, until the neighbour says it again.)
+  no such neighbour, the first connection to it still passes unsplit.
 - **A box that restarted gets connections over the relay at once.** The other
   end sent it none for 30 s when three of them had failed meanwhile. A box that
   runs and refuses connections gets none for 30 s, as before.
@@ -59,10 +71,11 @@ one lane that the kernel keeps slow.
 - **A transfer over the relay holds its own beside an upload past the tunnel
   that keeps a long queue on the line.** With 1.5.4 it was slower than with
   1.5.3: in the lab 17 Mbit/s instead of 53 beside a queue of 170 ms. A
-  connection of the relay that waited for 9 s or more took the shortest round
-  trip of the last minutes for that of now when its transfer came. It does so
-  only where the line has no such queue now, and gets 51 Mbit/s there; without a
-  queue the first transfer starts as fast as with 1.5.4.
+  connection that the relay had kept ready for 9 s or more took the shortest
+  round trip of the last minutes for that of now when its transfer came, and
+  sent too little. Now it does so only where no such queue stands on the line:
+  beside the queue it gets 51 Mbit/s, and without one the first transfer starts
+  as fast as with 1.5.4.
 
 ### Transfers on disturbed lines
 
@@ -111,6 +124,10 @@ one lane that the kernel keeps slow.
   changes again.** It took each of them for another program's, wrote its rules
   again at every sync and reported an error when a network was removed. Changes
   of other programs are noticed as before.
+
+### Crates
+
+- `tokio` 1.55.1 and `curve25519-dalek` 5.1.1. Nothing changes for a network.
 
 ## [1.5.4] - 2026-12-31
 
