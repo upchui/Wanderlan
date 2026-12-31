@@ -67,6 +67,9 @@
 //!   ([`super::breakout_hook`]): as the prerouting hook of the bridge
 //!   saw a frame after tc ingress, with the VLAN the rules translated it to
 //!   (a frame they drop never gets there);
+//! * the tag for untagged fragments, incoming on a trunk port
+//!   ([`super::breakout_hook::emit_fragments`]): after the VLAN rules, which
+//!   take a frame with a tag for one that came with it;
 //! * learning the IP addresses and DHCP names of the devices, incoming on a
 //!   trunk port and a tunnel ([`super::neigh`]): with the VLAN of the
 //!   network; it never changes or drops a frame;
@@ -358,6 +361,14 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let next = a.label();
     breakout_hook::emit_ingress(&mut a, spec.access, &spec.breakout, next);
     a.bind(next);
+    if let Some(vid) = spec
+        .tag_fragments
+        .filter(|_| spec.direction == Direction::Ingress)
+    {
+        let next = a.label();
+        breakout_hook::emit_fragments(&mut a, spec.access, vid, next);
+        a.bind(next);
+    }
     if let Some(n) = &spec.neigh {
         let next = a.label();
         neigh::emit(&mut a, spec.access, n, spec.count, next);
@@ -1666,6 +1677,21 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // The tag for untagged fragments: alone, and with all a trunk port
+        // has.
+        out.push(HookSpec {
+            tag_fragments: Some(30),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+            breakout: trunk_in(2),
+            neigh: Some(Neigh {
+                untagged_vid: Some(30),
+            }),
+            tag_fragments: Some(30),
+            ..HookSpec::new(Direction::Ingress)
+        });
         // Learning the devices: alone (a trunk port without a PVID, a
         // tunnel), after the VLAN rules and the breakouts of a trunk port
         // (its PVID 30), after the MSS and the routers of a tunnel.
@@ -2109,8 +2135,8 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression, no bundling, no detour and no send limit, with their
-    /// number and that of their instructions.
+    /// compression, no bundling, no detour, no send limit and no tag for
+    /// fragments, with their number and that of their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -2132,6 +2158,7 @@ mod tests {
                         || t == "detour"
                         || t.starts_with("hdr=")
                         || t.starts_with("limit=")
+                        || t.starts_with("fragtag=")
                 })
             })
             .collect();

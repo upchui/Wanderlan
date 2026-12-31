@@ -38,6 +38,36 @@ client_native c-site5 10.20.0.13/24
 expect_ping c-site5 10.20.0.1 "untagged client at site5 reaches VLAN 20 at site1"
 expect_ping c-site3 10.20.0.13 "VLAN 20 at site3 reaches the untagged client at site5"
 
+# As with Docker on the box: br_netfilter hands the untagged frames of the
+# trunk to netfilter, and a rule there tracks connections, so the kernel puts
+# fragments together on the bridge. They get their tag before (1.5.4: every
+# large packet was lost). Whole packets still meet the rules of the box. (A
+# container has the switch on by itself where the host has the module.)
+if [ "$(x site5 "cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null")" = 1 ]; then
+  x site5 "nft -f - <<'NFT'
+table ip docker40 {
+  chain prerouting {
+    type filter hook prerouting priority 0
+    ct state new counter
+    ip saddr 10.20.0.13 udp dport 5140 counter drop
+  }
+}
+NFT"
+  wait_for 40 "site5: untagged fragments get the tag of VLAN 20 (br_netfilter)" \
+    x site5 "wl-hooks trunk0 ingress | grep -qE '^wl i.* fragtag=20( |\$)'"
+  check "large packets of the untagged client all arrive, and the answers" \
+    x c-site5 "ping -c 50 -i 0.02 -W 2 -s 3000 -M dont 10.20.0.1 | grep -q ' 50 received'"
+  x c-site1 "(timeout 20 iperf3 -s -1 -p 5240 >/dev/null 2>&1 &); sleep 1"
+  check "large UDP datagrams of it too" \
+    x c-site5 "timeout 15 iperf3 -c 10.20.0.1 -p 5240 -u -l 4000 -b 20M -t 2 -J | jq -e '$UDP_ARRIVED' >/dev/null"
+  xq c-site5 "echo x | nc -u -w 1 10.20.0.1 5140"
+  check "a rule of the box still drops what it is to drop" \
+    x site5 "nft list table ip docker40 | grep -qE 'dport 5140 counter packets [1-9]'"
+  x site5 "nft delete table ip docker40"
+else
+  info "no br_netfilter on this host: large untagged packets not checked with it"
+fi
+
 # Mapping: source VLAN 30 is mapped VLAN 130 at site5.
 client_vlan c-site5 130 10.30.0.13/24
 client_vlan c-site1 30 10.30.0.1/24

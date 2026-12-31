@@ -10,11 +10,9 @@ once more before every start in case that could not run):
 
 * `br0` (another name where `bridge` in `local.toml` gives one, see
   [Configuration](configuration.md)): a bridge with VLAN filtering, STP
-  off, no default VLAN and no netfilter calls of its own (if
-  `br_netfilter` is loaded, e.g. by Docker,
-  with `net.bridge.bridge-nf-call-iptables = 1`, untagged frames still pass
-  iptables; the daemon warns about it, and the downloads of a local breakout
-  are kept out of it, see below), counting the traffic per VLAN and port
+  off, no default VLAN and no netfilter calls of its own (but see
+  [the box's own rules](#the-boxs-own-rules-for-bridged-frames)), counting
+  the traffic per VLAN and port
   (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
   counters only from a new bridge, so a bridge of an older version is built
   anew once (a short interruption); on a kernel without them the bridge
@@ -511,6 +509,32 @@ It checks all of it every 30 s, and a second after an interface of
 someone else or an address of the box changes (a PPP or WireGuard
 interface made anew is an uplink with its program at once); not after
 what it changes itself, and not for its own interfaces.
+
+### The box's own rules for bridged frames
+
+wanderlan's bridges hand nothing to iptables or nftables' IP families by
+themselves. Where `br_netfilter` is loaded with
+`net.bridge.bridge-nf-call-iptables = 1` (Docker sets it), the kernel takes
+every frame that comes into a bridge **without a VLAN tag** through
+`PREROUTING` and connection tracking of the box, whatever wanderlan sets, and
+through `FORWARD` and `POSTROUTING` where it leaves by a port without a tag
+again. The daemon warns about it, since it costs throughput. A firewall rule
+of the box for those packets counts, with these exceptions, which get the tag
+of their VLAN before the bridge looks (from the programs `fragtag=` of a trunk
+port and `botag=` of a port of the box, there only while the switch is on):
+
+* **fragments** of large packets, IPv4 and IPv6, that devices send without a
+  tag. Connection tracking would put them together, the bridge does not cut
+  the whole again for a tunnel, and it would be dropped as too large (up to
+  1.5.4 it was: UDP packets of more than 1472 bytes never arrived);
+* the downloads of a [local breakout](local-breakout.md);
+* the frames of the box itself from a [box
+  interface](box-interfaces.md) (`OUTPUT` and `POSTROUTING` see them before
+  they get to the bridge).
+
+Frames with a VLAN tag never pass these rules. To filter bridged traffic
+without exceptions, use the family `bridge` of nftables: it sees every
+frame, with and without a tag.
 
 ## Tunnel modes and flows
 

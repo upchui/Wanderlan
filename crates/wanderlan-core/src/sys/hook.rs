@@ -134,6 +134,13 @@ pub struct HookSpec {
     /// Learning the IP addresses and the DHCP names of the devices
     /// (incoming frames of a trunk port or a tunnel, [`super::neigh`]).
     pub neigh: Option<Neigh>,
+    /// The untagged fragments of IPv4 and IPv6 packets get the tag of this
+    /// VLAN here, the PVID of the port (incoming frames of a trunk port,
+    /// [`super::breakout_hook::emit_fragments`]). Only where the bridge
+    /// hands its untagged frames to netfilter
+    /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]): that would
+    /// put them together again.
+    pub tag_fragments: Option<u16>,
     /// The pacer of the tunnels: the TCP connections through a tunnel,
     /// their data as it leaves ([`super::pace`]: counted, given departure
     /// times) and their ACKs as they come back ([`super::win`]: counted,
@@ -924,6 +931,7 @@ impl HookSpec {
             count: false,
             access: Access::Helper,
             neigh: None,
+            tag_fragments: None,
             pacer: false,
             pacer_lanes: None,
             pacer_hold: None,
@@ -969,6 +977,7 @@ impl HookSpec {
             && !self.hops
             && self.prio.is_empty()
             && self.neigh.is_none()
+            && self.tag_fragments.is_none()
             && !self.pacer
             && self.steer.as_ref().is_none_or(|s| s.peers.is_empty())
             && self.to_base.is_none()
@@ -1150,6 +1159,9 @@ impl HookSpec {
         }
         if self.neigh.is_some() {
             rest.push("neigh".into());
+        }
+        if let Some(vid) = self.tag_fragments {
+            rest.push(format!("fragtag={vid}"));
         }
         if let Some(steer) = &self.steer {
             let lanes: Vec<String> = steer
@@ -1470,6 +1482,11 @@ impl HookSpec {
         }
         if self.neigh.is_some() {
             parts.push("the IP addresses and DHCP names of the devices are learned".into());
+        }
+        if let Some(vid) = self.tag_fragments {
+            parts.push(format!(
+                "untagged fragments get the tag of VLAN {vid} (the bridge hands untagged frames to netfilter, which would put them together)"
+            ));
         }
         if let Some(steer) = self.steer.as_ref().filter(|s| !s.peers.is_empty()) {
             let peers: Vec<String> = steer.peers.iter().map(|p| p.inner.to_string()).collect();

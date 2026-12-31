@@ -45,6 +45,10 @@
 //!   ([`Desired::learn_devices`]): on its ingress, the IP addresses and DHCP
 //!   names of the devices are learned for the MAC table
 //!   ([`crate::sys::neigh`]); untagged frames of a trunk port in its PVID.
+//! * Every trunk port with an untagged VLAN, while the bridge hands untagged
+//!   frames to netfilter ([`Actual::bridge_netfilter`]): on its ingress,
+//!   untagged fragments get the tag of that VLAN
+//!   ([`crate::sys::hook::HookSpec::tag_fragments`]).
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one. Every program
@@ -856,16 +860,33 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     }
     // The devices are learned as their frames come in, through a trunk port
     // (untagged ones in its PVID) or a tunnel (every frame tagged).
-    let trunks = desired.trunks.iter().map(|t| {
-        let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
-        (t.name.as_str(), pvid)
-    });
+    let trunks: Vec<(&str, Option<u16>)> = desired
+        .trunks
+        .iter()
+        .map(|t| {
+            let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
+            (t.name.as_str(), pvid)
+        })
+        .collect();
     let tunnels = desired.tunnels.iter().map(|t| (t.name.as_str(), None));
-    for (name, untagged_vid) in trunks.chain(tunnels) {
+    for (name, untagged_vid) in trunks.iter().copied().chain(tunnels) {
         if desired.learn_devices && actual.links.contains_key(name) {
             out.entry((name.to_string(), Direction::Ingress))
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
                 .neigh = Some(Neigh { untagged_vid });
+        }
+    }
+    // The untagged fragments of the devices get their tag before the bridge
+    // hands them to netfilter, where it does: put together there, they are
+    // too large for every tunnel. (The other untagged frames of a trunk go
+    // that way as before.)
+    if actual.bridge_netfilter {
+        for (name, pvid) in trunks {
+            if pvid.is_some() && actual.links.contains_key(name) {
+                out.entry((name.to_string(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                    .tag_fragments = pvid;
+            }
         }
     }
     out.retain(|_, spec| !spec.is_empty());
@@ -2621,7 +2642,7 @@ mod tests {
 
     /// The frames of the routers get their tag at their ports only where the
     /// bridge hands untagged ones to netfilter, and only at the ports there
-    /// are; nothing else changes with it.
+    /// are; nothing else of the breakouts changes with it.
     #[test]
     fn the_frames_of_a_router_are_tagged_where_the_bridge_calls_netfilter() {
         let (d, there) = breakouts();
@@ -2640,6 +2661,10 @@ mod tests {
             assert_eq!(spec.breakout, tag);
             assert!(spec.name().ends_with(&format!(" botag={vid}")));
         }
+        // (And the untagged fragments that come in on the trunk port.)
+        let trunk = ("ens19".to_string(), Direction::Ingress);
+        let tag = with.get_mut(&trunk).unwrap().tag_fragments.take();
+        assert_eq!(tag, Some(20));
         assert_eq!(with, without);
     }
 
@@ -3787,6 +3812,32 @@ mod tests {
         assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
         there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
+    }
+
+    /// The untagged fragments of the devices get their tag at the trunk port
+    /// only where the bridge hands untagged frames to netfilter, and only
+    /// where the port has an untagged VLAN; nothing else changes with it.
+    #[test]
+    fn untagged_fragments_are_tagged_where_the_bridge_calls_netfilter() {
+        let trunk = ("ens19".to_string(), Direction::Ingress);
+        for learn_devices in [false, true] {
+            let mut d = desired("haus3");
+            d.learn_devices = learn_devices;
+            let there = actual(&d, &[]);
+            let without = hooks(&d, &there);
+            assert_eq!(without[&trunk].tag_fragments, None);
+            let mut called = there.clone();
+            called.bridge_netfilter = true;
+            let mut with = hooks(&d, &called);
+            let place = with.get_mut(&trunk).unwrap();
+            assert_eq!(place.tag_fragments.take(), Some(20), "its PVID");
+            assert_eq!(with, without);
+        }
+        // heim has no untagged VLAN: no program for it.
+        let d = desired("heim");
+        let mut there = actual(&d, &[]);
+        there.bridge_netfilter = true;
+        assert!(!hooks(&d, &there).contains_key(&trunk));
     }
 
     #[test]

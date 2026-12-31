@@ -66,14 +66,17 @@
   it there (see [NetworkManager, systemd-networkd and
   dhcpcd](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
 * **On a box with Docker, large UDP packets do not arrive** (more than 1472
-  bytes) that a device sends to another site without a VLAN tag: Docker loads
-  `br_netfilter`, and with `net.bridge.bridge-nf-call-iptables = 1` the kernel
-  puts their fragments together on the bridge and drops the result as too
-  large. Set the value to 0, if nothing on the box needs it:
+  bytes) that a device sends to another site without a VLAN tag: up to 1.5.4.
+  Docker loads `br_netfilter`, and with
+  `net.bridge.bridge-nf-call-iptables = 1` the kernel put their fragments
+  together on the bridge and dropped the result as too large. Now wanderlan
+  keeps fragments out of that, and so out of iptables rules of the box for
+  bridged frames (see [The box's own
+  rules](how-it-works.md#the-boxs-own-rules-for-bridged-frames)). On an
+  older version set the value
+  to 0, if nothing on the box needs it:
   `sysctl -w net.bridge.bridge-nf-call-iptables=0` (and in `/etc/sysctl.d`, to
-  keep it). Devices in tagged VLANs do not have this, nor does the box itself
-  with its [box interfaces](box-interfaces.md); up to 1.5.2 its large packets
-  were lost too.
+  keep it).
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the

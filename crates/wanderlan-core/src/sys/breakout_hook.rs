@@ -124,6 +124,14 @@
 //! box together there, and the bridge cuts a packet that has a tag by then
 //! no more (`br_nf_post_routing`), so it was too large for every port.
 //!
+//! Incoming, on a trunk port ([`super::hook::HookSpec::tag_fragments`],
+//! also without any breakout): the same for the untagged fragments of the
+//! devices ([`emit_fragments`]), again only where the bridge hands untagged
+//! frames to netfilter. Connection tracking puts them together there, the
+//! bridge gives the whole the tag of the PVID, and `br_nf_post_routing`
+//! cuts only untagged frames again: too large for every port, lost. The
+//! other untagged frames of the devices go through netfilter as before.
+//!
 //! Where it differs, harmless: the map holds
 //! [`super::hook::ROUTERS6_MAP_SIZE`] routers of all VLANs, the oldest go
 //! when it is full (the sets held 64 per VLAN, and took no more), and a
@@ -740,6 +748,48 @@ fn tree128(a: &mut Asm, ranges: &[(u128, u128)], inside: Label, outside: Label) 
     }
 }
 
+/// The tag of 802.1Q with the VLAN `vid` (no priority) for the frame, r6
+/// the skb, as the bridge gives it by the PVID a moment later; on to `next`.
+/// (Where it fails the frame has no tag, and the bridge gives it the same
+/// one.)
+fn push_tag(a: &mut Asm, vid: u16, next: Label) {
+    a.mov(R1, R6);
+    a.movi(R2, be16(ETH_P_8021Q));
+    a.movi(R3, i32::from(vid));
+    a.call(SKB_VLAN_PUSH);
+    a.ja(next);
+}
+
+/// The untagged fragments that come in on a trunk port get the tag of its
+/// PVID `vid` (see the module doc), r6 the skb: on to `next`, always. IPv4:
+/// more fragments or an offset. IPv6: the fragment header right after the
+/// fixed one (no sender puts another in front of it but hop-by-hop options,
+/// which no fragmented packet needs). Nothing is left in the registers.
+pub(super) fn emit_fragments(a: &mut Asm, access: Access, vid: u16, next: Label) {
+    if !(1..=0x0fff).contains(&vid) {
+        return;
+    }
+    let v6 = a.label();
+    let tag = a.label();
+    a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
+    a.jmpi(JNE, R2, 0, next);
+    // Flags and offset of IPv4; the next header of IPv6 is the first byte
+    // at the same place.
+    let h = read(a, access, (ETH + 6, 2), S_HDR, R8, next);
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(ETH_P_IPV6), v6);
+    a.jmpi(JNE, R2, be16(ETH_P_IP), next);
+    h.ldx(a, Size::H, R2, 0);
+    a.alui(AND, R2, be16(0x3fff));
+    a.jmpi(JNE, R2, 0, tag);
+    a.ja(next);
+    a.bind(v6);
+    h.ldx(a, Size::B, R2, 0);
+    a.jmpi(JNE, R2, FRAGMENT, next);
+    a.bind(tag);
+    push_tag(a, vid, next);
+}
+
 /// The incoming part of the breakouts of `bo` (learning the IPv6 routers,
 /// the frames that go to a router), r6 the skb: on to `next` with the frame
 /// (rewritten or as it was). It never drops a frame. Nothing is left in the
@@ -749,13 +799,7 @@ pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next:
         // (Such a port has nothing else to do for its frames.)
         a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
         a.jmpi(JNE, R2, 0, next);
-        a.mov(R1, R6);
-        a.movi(R2, be16(ETH_P_8021Q));
-        a.movi(R3, i32::from(vid));
-        // (Where it fails the frame has no tag, and the bridge gives it the
-        // same one.)
-        a.call(SKB_VLAN_PUSH);
-        a.ja(next);
+        push_tag(a, vid, next);
         return;
     }
     // The VLANs that learn, with their numbers (the first of a VLAN).
@@ -2600,6 +2644,73 @@ mod tests {
         }
     }
 
+    /// An untagged fragment that comes in on a trunk port gets the tag of
+    /// its PVID (netfilter would put it together with the others, too large
+    /// for every tunnel by then), of either IP version and every part of the
+    /// packet. Any other frame stays as it was: a whole packet (the rules of
+    /// the box see it as before), one with a tag, one that is no IP.
+    #[test]
+    fn untagged_fragments_get_the_tag_of_the_port() {
+        let spec = HookSpec {
+            tag_fragments: Some(30),
+            ..HookSpec::new(Direction::Ingress)
+        };
+        let insns = hookgen::program(&spec);
+        let ip4 = |frag| v4(GATEWAY, [10, 30, 0, 9], 17, &[], frag, &udp(5000, 5000));
+        let ip6 = |ext: &[(u8, Vec<u8>)]| v6(GATEWAY, DEVICE, PUBLIC6, ext, 17, &udp(5000, 5000));
+        let part = |offset: u8, more: u8| (44, vec![0, 0, offset, more, 0, 0, 0, 1]);
+        let options = (60, vec![0, 0, 1, 4, 0, 0, 0, 0]);
+        let tag = Some((0x8100, 30));
+        let cases = [
+            ("the first of IPv4", ip4(0x2000), None, tag),
+            ("one between", ip4(0x20b9), None, tag),
+            ("the last", ip4(0x0172), None, tag),
+            ("one far behind", ip4(0x1f00), None, tag),
+            ("whole", ip4(0), None, None),
+            ("whole, not to be cut", ip4(0x4000), None, None),
+            ("the first of IPv6", ip6(&[part(0, 1)]), None, tag),
+            ("the last of IPv6", ip6(&[part(5, 0xa8)]), None, tag),
+            ("IPv6, whole", ip6(&[]), None, None),
+            ("IPv6 with options, whole", ip6(&[options]), None, None),
+            (
+                "ARP",
+                [eth([0xff; 6], DEVICE, 0x0806), vec![44; 28]].concat(),
+                None,
+                None,
+            ),
+            ("too short", eth(GATEWAY, DEVICE, 0x0800), None, None),
+        ];
+        let tagged = [
+            ("tagged", ip4(0x2000), Some((0x8100, 0x6028)), 0x6028),
+            ("tagged, IPv6", ip6(&[part(0, 1)]), Some((0x8100, 40)), 40),
+        ]
+        .map(|(what, frame, tag, tci)| (what, frame, tag, Some((0x8100, tci))));
+        for (what, frame, tag, want) in cases.into_iter().chain(tagged) {
+            let skb = Skb {
+                came_in_on: 4,
+                tag,
+                frame,
+            };
+            let ran = run(&insns, &skb, &mut BTreeMap::new(), 0);
+            assert_eq!((ran.ret, ran.tag), (TC_ACT_UNSPEC, want), "{what}");
+            assert_eq!(ran.frame, skb.frame, "{what}: as it was");
+        }
+        // It knows itself by its name, and does nothing on the way out or
+        // for a VLAN no bridge has.
+        assert!(spec.name().ends_with(" fragtag=30"), "{}", spec.name());
+        for (vid, direction) in [
+            (30, Direction::Egress),
+            (0, Direction::Ingress),
+            (0x1000, Direction::Ingress),
+        ] {
+            let none = HookSpec {
+                tag_fragments: Some(vid),
+                ..HookSpec::new(direction)
+            };
+            assert_eq!(hookgen::program(&none).len(), 3);
+        }
+    }
+
     /// The breakout check learns the gateway of a device where its frames
     /// go to the router for the breakout (not for UPnP, not kept in the
     /// network), per family: once, another one besides it, and one in the
@@ -2975,7 +3086,7 @@ mod tests {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
         use super::*;
-        use crate::sys::bpf::{Map, restricted, test_run_from};
+        use crate::sys::bpf::{Map, restricted, restricted_async, test_run_from};
         use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO, ROUTERS6_MAP, ROUTERS6_MAP_SIZE};
         use crate::sys::netlink::Netlink;
         use crate::sys::tc::TcOps as _;
@@ -3676,6 +3787,155 @@ mod tests {
             up(net, a).await;
             up(net, b).await;
             (a, b)
+        }
+
+        /// Runs nft with `rules` (with the rights of the test process).
+        fn nft(rules: &str) {
+            let out = std::process::Command::new("nft").arg(rules).output();
+            let out = out.expect("nft runs");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "nft {rules}: {error}");
+        }
+
+        /// A UDP datagram of 2800 bytes (from port 5000) as two frames of
+        /// DEVICE to `to`, its fragments: IPv4 (to 10.30.0.9) or IPv6. The
+        /// `id` tells it apart from the one before.
+        fn parts(to: [u8; 6], six: bool, id: u8) -> [Vec<u8>; 2] {
+            let mut whole = udp(5000, 5000)[..8].to_vec();
+            whole[4..6].copy_from_slice(&2808u16.to_be_bytes());
+            whole.resize(2808, 0x55);
+            if six {
+                let part = |offset: u16, more: u16, data: &[u8]| {
+                    let [high, low] = (offset | more).to_be_bytes();
+                    let header = vec![0, 0, high, low, 0, 0, 0, id];
+                    v6(to, DEVICE, PUBLIC6, &[(44, header)], 17, data)
+                };
+                return [part(0, 1, &whole[..1448]), part(1448, 0, &whole[1448..])];
+            }
+            [(0x2000, &whole[..1480]), (185, &whole[1480..])].map(|(frag, data)| {
+                let mut f = v4(to, [10, 30, 0, 9], 17, &[], frag, data);
+                f[19] = id;
+                let sum: u32 = (f[14..34].chunks(2))
+                    .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                    .sum();
+                let sum = (sum & 0xffff) + (sum >> 16);
+                f[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                f
+            })
+        }
+
+        /// The IP frames of DEVICE to `to` that arrive within the timeout,
+        /// without their tags.
+        fn arrived(fd: &OwnedFd, to: [u8; 6]) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            loop {
+                let mut buf = vec![0u8; 4096];
+                // SAFETY: `buf` lives for the call, with its length.
+                let n =
+                    unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                let Ok(n) = usize::try_from(n) else { break };
+                if n >= 34 && buf[..6] == to && buf[6..12] == DEVICE {
+                    buf.truncate(n);
+                    out.push(buf);
+                }
+            }
+            out
+        }
+
+        /// A trunk port T with an untagged VLAN and a tunnel U (tagged) on a
+        /// bridge that hands its untagged frames to netfilter, with
+        /// connection tracking, as on a box with Docker: a large datagram
+        /// from T, IPv4 and IPv6, is lost; with the tag for untagged
+        /// fragments it reaches U in the parts it came in. The rules of the
+        /// box still see the untagged frames that are whole.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF, nft and br_netfilter"]
+        fn untagged_fragments_pass_the_bridge_netfilter() {
+            if crate::sys::bridge_netfilter().len() < 2 {
+                eprintln!("no br_netfilter here (modprobe br_netfilter): nothing tested");
+                return;
+            }
+            for family in ["ip", "ip6"] {
+                nft(&format!(
+                    "add table {family} wlkt; \
+                     add chain {family} wlkt c {{ type filter hook prerouting priority 0; }}; \
+                     add rule {family} wlkt c ct state new counter; \
+                     add rule {family} wlkt c udp sport 77 drop"
+                ));
+            }
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let (t0, t) = pair(&net, "wlkt0", "wlkt", [2, 0, 0, 0, 0xc1, 1]).await;
+                let (u0, u) = pair(&net, "wlku0", "wlku", [2, 0, 0, 0, 0xc1, 2]).await;
+                let options = BridgeOptions {
+                    vlan_filtering: true,
+                    stp: false,
+                    default_pvid: 0,
+                    nf_call: false,
+                    vlan_stats: false,
+                };
+                net.create_bridge("wlkbr", &options).await.unwrap();
+                let bridge = index(&net, "wlkbr").await;
+                for (port, flags) in [(t, VlanFlags::NATIVE), (u, VlanFlags::TAGGED)] {
+                    let update = LinkUpdate {
+                        master: Some(Some(bridge)),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(port, &update).await.unwrap();
+                    net.add_vlans(port, false, &[(30, flags)]).await.unwrap();
+                }
+                up(&net, bridge).await;
+                net.add_clsact(t).await.unwrap();
+                let (at_t, at_u) = (socket(t0), socket(u0));
+                let somewhere = [2, 0, 0, 0, 0xee, 1];
+                // As soon as the ports forward.
+                let reaches = |mark| {
+                    send(&at_t, &marked(somewhere, DEVICE, [10, 30, 0, 9], mark));
+                    marks(&at_u).contains(&(mark, somewhere))
+                };
+                assert!((0..10).any(|_| reaches(7)), "the ports forward");
+                let mut id = 0;
+                let mut large = |what: &str, want: bool| {
+                    for six in [false, true] {
+                        id += 1;
+                        let sent = parts(somewhere, six, id);
+                        for part in &sent {
+                            send(&at_t, part);
+                        }
+                        let got = arrived(&at_u, somewhere);
+                        let want: &[Vec<u8>] = if want { &sent } else { &[] };
+                        assert_eq!(got, want, "{what}, IPv6: {six}");
+                    }
+                };
+                large("without the program", false);
+                for access in [Access::Helper, Access::Direct] {
+                    let spec = HookSpec {
+                        tag_fragments: Some(30),
+                        access,
+                        ..HookSpec::new(Direction::Ingress)
+                    };
+                    let prog = hookgen::load(&spec, hookgen::Maps::default()).unwrap();
+                    net.set_bpf(
+                        "put the program in place",
+                        t,
+                        Direction::Ingress,
+                        (HOOK_PRIO, HOOK_HANDLE),
+                        u32::try_from(prog.as_raw_fd()).unwrap(),
+                        spec.name(),
+                    )
+                    .await
+                    .unwrap();
+                    large(&format!("with it ({access:?})"), true);
+                    assert!(reaches(8), "a whole frame arrives as before");
+                    assert!(!reaches(77), "the box's own rule drops this one");
+                }
+                for link in [t0, u0, bridge] {
+                    net.delete_link(link).await.unwrap();
+                }
+            });
+            for family in ["ip", "ip6"] {
+                nft(&format!("delete table {family} wlkt"));
+            }
         }
 
         /// Through a bridge with VLAN filtering, a trunk port T and a tunnel
