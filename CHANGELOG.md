@@ -10,7 +10,8 @@ A transfer that starts on a disturbed line no longer waits for seconds on one
 lane that the kernel keeps slow. An encrypted tunnel no longer stays down after
 a join, one without encryption works again within seconds after its client moved
 behind a NAT, and large packets of devices without a VLAN tag arrive where the
-box runs Docker.
+box runs Docker. A restart of a box no longer makes a switch at another site
+shut its port for some seconds.
 
 ### Before you upgrade from 1.5.4
 
@@ -25,13 +26,14 @@ box runs Docker.
   The traffic of the devices is not affected.
 - **`fast_stop` also holds for the start of the daemon now** (see Connections
   right after a start). `relay_fresh_start` is new (see Transfers on disturbed
-  lines).
-- **Before you go back to 1.5.4**, reset `relay_fresh_start` on each box where
-  you set it: `wanderlan settings relay-fresh-start default --confirm`. 1.5.4
-  refuses files and backups with it (see [Versions and
-  updates](docs/installation.md#versions-and-updates)). Nothing else is needed:
-  the new file `relay-devices.json` in the state directory can stay, 1.5.4 does
-  not read it.
+  lines), and so is `spanning_tree` (see The spanning tree of the switches).
+- **Before you go back to 1.5.4**, reset `relay_fresh_start` and
+  `spanning_tree` on each box where you set them: `wanderlan settings
+  relay-fresh-start default --confirm`, `wanderlan settings spanning-tree
+  default --confirm`. 1.5.4 refuses files and backups with them (see [Versions
+  and updates](docs/installation.md#versions-and-updates)). Nothing else is
+  needed: the new files `relay-devices.json` and `spanning-tree.json` in the
+  state directory can stay, 1.5.4 does not read them.
 
 ### Connections right after a start
 
@@ -124,6 +126,23 @@ box runs Docker.
   changes again.** It took each of them for another program's, wrote its rules
   again at every sync and reported an error when a network was removed. Changes
   of other programs are noticed as before.
+
+### The spanning tree of the switches
+
+- **A restart of a box no longer makes a switch shut its port for some
+  seconds.** The tunnels pass the spanning tree messages of the switches on. A
+  switch that missed them during a restart took itself for the root, and the
+  RSTP switch at the other site then shut the port towards the box for 3 to
+  4 s, with the uplink of the box behind it. Now such a message waits until its
+  switch has heard the better one again, for 10 s at most. All other messages
+  pass at once as before, and a second path between two sites is still blocked
+  (see [The spanning tree of the
+  switches](docs/how-it-works.md#the-spanning-tree-of-the-switches)). The
+  version of the box at the site of the root counts. `spanning_tree = "pass"`
+  in `local.toml` (`wanderlan settings spanning-tree pass`, Settings `8`) lets
+  everything pass as before. Known limitation: with switches at three sites or
+  more, the port at a site without the root can still be shut for some seconds
+  when the box at the root's site restarts.
 
 ### Crates
 
