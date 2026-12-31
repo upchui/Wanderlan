@@ -1994,6 +1994,9 @@ pub struct Local {
     pub breakout_keep: super::BreakoutKeep,
     /// Whether the kernel hurries while wanderlan stops.
     pub fast_stop: super::FastStop,
+    /// Whether the spanning tree messages of the switches are compared
+    /// (`spanning_tree`; [`crate::sys::spantree`]).
+    pub spanning_tree: super::SpanningTree,
     /// The TCP congestion control of the box.
     pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,

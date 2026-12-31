@@ -161,6 +161,9 @@ struct Uses {
     storm: bool,
     /// Those of the devices ([`NEIGH_MAP`] and the others).
     neigh: bool,
+    /// The claims of the spanning trees
+    /// ([`super::spantree::claim_map`]).
+    claims: bool,
     /// Those of the pacer ([`super::pacer::CONN_MAP`] and the others).
     pacer: bool,
     /// Those of the WireGuard lanes ([`super::lanes::kernel_maps`]).
@@ -193,6 +196,7 @@ impl Uses {
             count: hookgen::counts(spec),
             storm: spec.storm.is_some(),
             neigh: spec.neigh.is_some(),
+            claims: hookgen::uses_claims(spec),
             pacer: spec.pacer,
             lanes: hookgen::uses_lanes(spec),
             reseq: hookgen::uses_reseq(spec),
@@ -211,6 +215,7 @@ impl Uses {
         self.learn
             || self.routers6
             || self.neigh
+            || self.claims
             || self.pacer
             || self.lanes
             || self.reseq
@@ -391,6 +396,11 @@ impl Programs {
                 Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1)?,
             ]);
         }
+        let claims = if uses.claims {
+            Some(super::spantree::claim_map()?)
+        } else {
+            None
+        };
         let pacer = if uses.pacer {
             Some(super::pacer::kernel_maps()?)
         } else {
@@ -453,6 +463,7 @@ impl Programs {
                         scratch: s.fd(),
                     }
                 }),
+                claims: claims.as_ref().map(|m| m.fd()),
                 pacer: pacer.as_ref().map(|m| m.fds()),
                 lanes: lane_maps.as_ref().map(|m| m.fds()),
                 reseq: reseq_maps.as_ref().map(|m| m.fds()),
@@ -1854,6 +1865,7 @@ mod tests {
             count: true,
             storm: true,
             neigh: true,
+            claims: false,
             pacer: true,
             lanes: true,
             reseq: true,

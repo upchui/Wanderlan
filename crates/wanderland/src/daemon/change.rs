@@ -336,6 +336,8 @@ impl Controller {
         self.last_trunk_warning = None;
         self.save_measured();
         self.forget_names();
+        self.roots.clear();
+        self.save_roots();
         self.keep_direct();
         self.clear_upnp(true);
         self.applied_key = None;

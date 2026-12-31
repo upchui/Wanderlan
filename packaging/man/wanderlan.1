@@ -775,6 +775,9 @@ How long the connections of the local breakouts of this box outlive a stop of wa
 \fBfast\-stop\fR
 Whether the kernel hurries while wanderlan stops and removes what it made: auto (/sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before) or off (it is left alone, and a stop takes longer; with several networks off in one of them is enough).
 .TP
+\fBspanning\-tree\fR
+The spanning tree messages of the switches that the tunnels pass on: auto (a switch that names a worse root than one on another port, as after a restart of a box, waits until it heard the better one, at most 10 s, so that no switch blocks its port for that) or pass (every message goes through at once).
+.TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
 .TP
@@ -1534,6 +1537,9 @@ How long the connections of the local breakouts and port forwards of this box ou
 \fBfast_stop\fR = \fI"auto" or "off"\fR
 Whether the kernel hurries while wanderlan stops and removes its interfaces and programs: \fB"auto"\fR /sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before, also after a crash (a box that has it on already keeps it); \fB"off"\fR: wanderlan leaves it alone, and a stop takes longer. With several networks \fB"off"\fR in one of them is enough. Older versions refuse a local.toml with it. \fBwanderlan settings fast\-stop\fR. Default: \fBauto\fR.
 .TP
+\fBspanning_tree\fR = \fI"auto" or "pass"\fR
+The spanning tree messages of the switches, which the tunnels pass on (the switches of all sites make one tree): \fB"auto"\fR a switch that names a worse root than one on another port, as after a restart of a box, waits until it heard the better one, at most 10 s, so that no switch blocks its port for that; all else goes through at once. \fB"pass"\fR: every message goes through at once. Older versions refuse a local.toml with it. \fBwanderlan settings spanning\-tree\fR. Default: \fBauto\fR.
+.TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.
 .TP
@@ -2181,7 +2187,8 @@ sync merges from, \fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR,
 \fBrelay\-caps.json\fR, the window of the lane relay's last transfer to each
 peer and what its connections kept on the way,
 \fBrelay\-devices.json\fR, the devices behind each tunnel that the lane relay
-asks for after a start, and
+asks for after a start,
+\fBspanning\-tree.json\fR, the root the switches agreed on, and
 \fBnames.json\fR, the names of the devices from their DHCP requests).
 A reset removes them.
 What belongs to the box stays over a reset of the default network, among

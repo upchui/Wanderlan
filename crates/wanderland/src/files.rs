@@ -446,6 +446,12 @@ impl Paths {
         self.state_dir.join("names.json")
     }
 
+    /// The roots the switches agreed on (see `crate::roots`), for the next
+    /// start.
+    pub fn roots(&self) -> PathBuf {
+        self.state_dir.join("spanning-tree.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }

@@ -1,0 +1,64 @@
+#!/usr/bin/perl
+# The spanning tree messages of a switch, made by hand, and those that come
+# in on an interface (a packet socket: no bridge of this host takes part).
+# Usage: wl-bpdu send <interface> <key>=<value>...
+#   root          the root it names: <priority>.<MAC>, 8000.0200005e0001
+#   role          designated (default: a claim), root, alternate; config: a
+#                 message of 802.1D
+#   cost          the cost to the root (default 0)
+#   count, every  how often (default 1), and the seconds between them (2)
+#        wl-bpdu listen <interface> <seconds>
+#   a line for each that comes in: the time (as /proc/uptime), the role,
+#   the root
+use strict;
+use warnings;
+use Socket qw(SOCK_RAW);
+
+$| = 1;
+sub now { open my $u, '<', '/proc/uptime' or die "/proc/uptime: $!\n"; return (split ' ', <$u>)[0] }
+my ($do, $dev) = (shift // '', shift // '');
+die "usage: wl-bpdu send|listen <interface> ...\n" unless $do =~ /^(send|listen)$/ && $dev;
+my ($AF_PACKET, $ETH_P_ALL, $ETH_P_802_2) = (17, 3, 4);
+open my $i, '<', "/sys/class/net/$dev/ifindex" or die "$dev: $!\n";
+chomp(my $index = <$i>);
+open my $a, '<', "/sys/class/net/$dev/address" or die "$dev: $!\n";
+chomp(my $own = <$a>);
+my %flags = (designated => 0x3c, root => 0x38, alternate => 0x34);
+
+if ($do eq 'send') {
+  my %o = (role => 'designated', cost => 0, count => 1, every => 2);
+  for (@ARGV) {
+    /^(\w+)=(.*)$/ or die "not <key>=<value>: $_\n";
+    $o{$1} = $2;
+  }
+  ($o{root} // '') =~ /^([0-9a-f]{4})\.([0-9a-f]{12})$/ or die "root=<priority>.<MAC> is missing\n";
+  my $root = pack 'H4H12', $1, $2;
+  my $head = $o{role} eq 'config' ? pack('nCCC', 0, 0, 0, 0)
+    : pack('nCCC', 0, 2, 2, $flags{ $o{role} } // die "role $o{role}\n");
+  my $bpdu = $head . $root . pack('N', $o{cost}) . $root . pack('nnnnn', 0x8001, 0, 20 << 8, 2 << 8, 15 << 8);
+  $bpdu .= "\0" unless $o{role} eq 'config';
+  my $frame = pack('H12H12n', '0180c2000000', $own =~ s/://gr, 3 + length $bpdu) . "\x42\x42\x03" . $bpdu;
+  $frame .= "\0" x (60 - length $frame);
+  socket my $s, $AF_PACKET, SOCK_RAW, 0 or die "socket: $!\n";
+  my $to = pack 'Snissa8', $AF_PACKET, 0, $index, 0, 0, '';
+  for my $n (1 .. $o{count}) {
+    select undef, undef, undef, $o{every} if $n > 1;
+    defined send $s, $frame, 0, $to or warn "send: $!\n";
+  }
+} else {
+  socket my $s, $AF_PACKET, SOCK_RAW, unpack('S', pack 'n', $ETH_P_ALL) or die "socket: $!\n";
+  bind $s, pack 'Snissa8', $AF_PACKET, $ETH_P_ALL, $index, 0, 0, '' or die "bind: $!\n";
+  my $end = now() + ($ARGV[0] // 10);
+  while ((my $left = $end - now()) > 0) {
+    my $in = '';
+    vec($in, fileno $s, 1) = 1;
+    last unless select $in, undef, undef, $left;
+    my $from = recv $s, my $frame, 2048, 0;
+    # (Not what goes out here: PACKET_OUTGOING.)
+    next if !defined $from || (unpack 'SnlSCC', $from)[4] == 4;
+    next unless length $frame >= 30 && substr($frame, 0, 6) eq "\x01\x80\xc2\0\0\0" && substr($frame, 14, 5) eq "\x42\x42\x03\0\0";
+    my ($type, $f) = unpack 'x20CC', $frame;
+    my $role = $type == 0 ? 'config' : $type != 2 ? 'other' : { 0x0c => 'designated', 0x08 => 'root', 0x04 => 'alternate' }->{ $f & 0x0c } // 'unknown';
+    printf "%.2f %s %s\n", now(), $role, join '.', unpack 'x22H4H12', $frame;
+  }
+}

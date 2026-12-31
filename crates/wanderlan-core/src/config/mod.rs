@@ -15,6 +15,7 @@ mod model;
 mod raw;
 mod render;
 pub mod settings;
+mod spantree;
 mod stop;
 mod strict;
 mod validate;
@@ -38,6 +39,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
+pub use spantree::SpanningTree;
 pub use stop::FastStop;
 pub use strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 pub use validate::{

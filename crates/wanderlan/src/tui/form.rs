@@ -1050,6 +1050,12 @@ impl Form {
                 l.fast_stop.as_str(),
             ),
             setting_choice(
+                Setting::SpanningTree,
+                "Spanning tree",
+                "auto: a switch with a worse root waits for the better one, at most 10 s; pass: every message at once",
+                l.spanning_tree.as_str(),
+            ),
+            setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
                 "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
@@ -3925,6 +3931,7 @@ mod tests {
                 "breakout_check_outage",
                 "breakout_keep",
                 "fast_stop",
+                "spanning_tree",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

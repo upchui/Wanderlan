@@ -36,6 +36,9 @@
 //! options loaded straight into it (as many bytes as the frame has, up to
 //! the most).
 //!
+//! On the way it hands the frames of 802.2 to the block of the spanning
+//! tree ([`super::spantree`]), where the port has one ([`Neigh::claims`]).
+//!
 //! What it costs: a frame of another protocol, a unicast IPv4 or IPv6
 //! frame, an IPv4 multicast frame leave after 4 to 6 instructions, from the
 //! metadata. Only ARP, IPv6 to a group and IPv4 broadcasts read the frame
@@ -57,6 +60,7 @@ use std::time::Duration;
 
 use super::bpf::*;
 use super::hook::{Count, DHCP_OPTIONS_MAX, NEIGH_REFRESH_SECS, Neigh};
+use super::spantree;
 use crate::fwcheck::ask::{IN_ITS_NAME, NOBODY};
 
 const ETH_P_IP: u16 = 0x0800;
@@ -98,9 +102,17 @@ const S_DKEY: i16 = -296;
 const S_ZERO: i16 = -304;
 
 /// The block, r6 the skb: on to `next` with the frame as it was, always.
-/// With `count` the broadcast and multicast frames are counted first.
-/// Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next: Label) {
+/// (A spanning tree message that waits, on to `drop`.) With `count` the
+/// broadcast and multicast frames are counted first. Nothing is left in the
+/// registers.
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    neigh: &Neigh,
+    count: bool,
+    next: Label,
+    drop: Label,
+) {
     if count {
         let counted = a.label();
         a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
@@ -119,7 +131,13 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JEQ, R2, be16(ETH_P_ARP), arp);
     a.jmpi(JEQ, R2, be16(ETH_P_IPV6), nd);
-    a.jmpi(JNE, R2, be16(ETH_P_IP), next);
+    let other = neigh.claims.map(|claims| (claims, a.label()));
+    a.jmpi(
+        JNE,
+        R2,
+        be16(ETH_P_IP),
+        other.map_or(next, |(_, other)| other),
+    );
     // IPv4: a DHCP request to everyone.
     a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
     a.jmpi(JNE, R2, PACKET_BROADCAST, next);
@@ -185,6 +203,15 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
 
     a.bind(learn);
     learn_address(a, next);
+
+    // None of these: a message of the spanning tree?
+    if let Some((claims, other)) = other {
+        a.bind(other);
+        a.jmpi(JNE, R2, be16(spantree::ETH_P_802_2), next);
+        vlan(a, untagged, next);
+        let h = read(a, access, (0, spantree::READ), S_HDR, R8, next);
+        spantree::emit(a, h, claims, next, drop);
+    }
 }
 
 /// r7 = the VLAN of the frame in the bridge (see the module doc), from its
@@ -634,6 +661,7 @@ mod tests {
             let spec = HookSpec {
                 neigh: Some(Neigh {
                     untagged_vid: Some(30),
+                    claims: None,
                 }),
                 access,
                 ..HookSpec::new(Direction::Ingress)
@@ -820,6 +848,7 @@ mod tests {
                 let spec = HookSpec {
                     neigh: Some(Neigh {
                         untagged_vid: Some(30),
+                        claims: None,
                     }),
                     count,
                     access,

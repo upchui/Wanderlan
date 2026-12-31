@@ -15,8 +15,8 @@ use super::{
     BreakoutKeep, ConntrackSkip, FastStop, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey,
     LaneSettings, Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
     OwnPace, PathGuard, Priority, RelayFreshStart, RelayMacCheck, RelayQueue, RelayShare, RpsMode,
-    SHAPE_AUTO_PERCENT, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard,
-    VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    SHAPE_AUTO_PERCENT, Shape, SitePorts, SpanningTree, SplitSize, Storm, TcpCongestion, TunnelPin,
+    UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::times;
@@ -57,6 +57,7 @@ pub enum Setting {
     BreakoutKeep,
     /// Whether the kernel hurries while wanderlan stops.
     FastStop,
+    SpanningTree,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -91,7 +92,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -108,6 +109,7 @@ impl Setting {
         Self::BreakoutCheckOutage,
         Self::BreakoutKeep,
         Self::FastStop,
+        Self::SpanningTree,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -148,6 +150,7 @@ impl Setting {
             Self::BreakoutCheckOutage => "breakout_check_outage",
             Self::BreakoutKeep => "breakout_keep",
             Self::FastStop => "fast_stop",
+            Self::SpanningTree => "spanning_tree",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -182,6 +185,7 @@ impl Setting {
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::FastStop => FastStop::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::SpanningTree => SpanningTree::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
@@ -230,6 +234,8 @@ pub enum Value {
     BreakoutKeep(BreakoutKeep),
     /// [`Setting::FastStop`].
     FastStop(FastStop),
+    /// [`Setting::SpanningTree`].
+    SpanningTree(SpanningTree),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -300,6 +306,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
         Setting::BreakoutKeep => Value::BreakoutKeep(choice(text, default)?),
         Setting::FastStop => Value::FastStop(choice(text, default)?),
+        Setting::SpanningTree => Value::SpanningTree(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -511,6 +518,13 @@ pub fn apply(
             match stop {
                 FastStop::Auto => "The kernel hurries while wanderlan stops (/sys/kernel/rcu_expedited is 1 meanwhile, then as before)".to_string(),
                 FastStop::Off => "wanderlan leaves /sys/kernel/rcu_expedited alone while it stops: a stop takes longer".to_string(),
+            }
+        }
+        Value::SpanningTree(tree) => {
+            local.spanning_tree = tree;
+            match tree {
+                SpanningTree::Auto => "A switch that names a worse spanning tree root than one on another port waits until it heard the better one, at most 10 s".to_string(),
+                SpanningTree::Pass => "Every spanning tree message of the switches goes through at once".to_string(),
             }
         }
         Value::TcpCongestion(congestion) => {
@@ -1510,6 +1524,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::FastStop => marked(
             local.fast_stop.label(),
             local.fast_stop == FastStop::default(),
+        ),
+        Setting::SpanningTree => marked(
+            local.spanning_tree.label(),
+            local.spanning_tree == SpanningTree::default(),
         ),
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),

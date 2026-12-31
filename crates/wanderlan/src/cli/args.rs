@@ -1386,6 +1386,12 @@ pub enum SettingName {
     /// stop takes longer; with several networks off in one of them is
     /// enough).
     FastStop,
+    /// The spanning tree messages of the switches that the tunnels pass on:
+    /// auto (a switch that names a worse root than one on another port, as
+    /// after a restart of a box, waits until it heard the better one, at
+    /// most 10 s, so that no switch blocks its port for that) or pass
+    /// (every message goes through at once).
+    SpanningTree,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).

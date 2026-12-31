@@ -44,6 +44,7 @@ use super::model::{
     RpsMode, STORM_MAX, Shape, Site, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin,
     TunnelVlans, VlanMap, site_pair,
 };
+use super::spantree::SpanningTree;
 use super::stop::FastStop;
 use super::strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
@@ -294,6 +295,7 @@ struct RawLocal {
     breakout_check_outage: Option<Spanned<RawLimit>>,
     breakout_keep: Option<Spanned<RawLimit>>,
     fast_stop: Option<Spanned<String>>,
+    spanning_tree: Option<Spanned<String>>,
     tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
@@ -2367,6 +2369,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .unwrap_or_default();
     let loop_guard_return: LoopReturn = choice(&mut lw, "loop_guard_return", raw.loop_guard_return);
     let fast_stop: FastStop = choice(&mut lw, "fast_stop", raw.fast_stop);
+    let spanning_tree: SpanningTree = choice(&mut lw, "spanning_tree", raw.spanning_tree);
     let user_guard: UserGuard = choice(&mut lw, "user_guard", raw.user_guard);
     let pmtu_guard: PathGuard = choice(&mut lw, "pmtu_guard", raw.pmtu_guard);
     let path = FieldPath::local("relay_share");
@@ -2467,6 +2470,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         breakout_check_outage,
         breakout_keep,
         fast_stop,
+        spanning_tree,
         tcp_congestion,
         storm,
         storm_vlans,

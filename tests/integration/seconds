@@ -9,6 +9,7 @@
 30-restart 18
 40-vlan-mapping 27
 45-shared-switch 125
+46-spanning-tree 49
 47-storm 9
 48-priority 3
 50-mtu 81

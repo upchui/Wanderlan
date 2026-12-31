@@ -829,6 +829,13 @@ struct Controller {
     /// was read for them last ([`Self::mac_table`]).
     names: crate::devices::Names,
     names_at: Instant,
+    /// The roots of the spanning trees the switches agreed on
+    /// (`spanning-tree.json`, [`crate::roots`]), the claims that waited and
+    /// are in the log, and when the map was read last.
+    roots: crate::roots::Roots,
+    roots_told: BTreeMap<wanderlan_core::sys::spantree::Best, u64>,
+    roots_at: Instant,
+    roots_quiet: Option<Instant>,
     /// The entries of the MAC table at its last answer, where it held only
     /// the newest of them.
     mac_table_total: Option<usize>,
@@ -1598,6 +1605,7 @@ impl Controller {
         let revisions = Revisions::load(&paths.state_dir);
         let upnp_saved = crate::upnp::load(&paths.upnp());
         let names = crate::devices::load(&paths.names());
+        let roots = crate::roots::load(&paths.roots());
         // What was measured before the restart: `shape = "auto"` has its
         // rate at once, and `split_size = "auto"` its size.
         let runtime = Runtime {
@@ -1674,6 +1682,10 @@ impl Controller {
             fdb_cache: std::sync::Mutex::new(None),
             names,
             names_at: Instant::now(),
+            roots,
+            roots_told: BTreeMap::new(),
+            roots_at: Instant::now(),
+            roots_quiet: None,
             mac_table_total: None,
             config_id: 0,
             derived: std::sync::Mutex::new(None),
@@ -1798,6 +1810,15 @@ impl Controller {
             && !NETFILTER_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             self.events.warn(warning);
+        }
+        // Before the first program: its own switch says hello every 2 s, and
+        // the wrong claim of another may be there sooner.
+        if self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.local.spanning_tree == config::SpanningTree::Auto)
+        {
+            crate::roots::remember(&self.roots);
         }
         for warning in check_kernel(self.has_encrypted()) {
             self.events.warn(warning);
@@ -4892,6 +4913,7 @@ impl Controller {
         if self.names_at.elapsed() >= NAMES_EVERY {
             let _ = self.mac_table().await;
         }
+        self.follow_roots().await;
         self.retire_former_binds();
         self.maybe_enforce();
         if let Some(p) = &self.pending
@@ -6149,6 +6171,79 @@ impl Controller {
                 "Cannot keep the UPnP ports for the next start in {}: {e:#}",
                 path.display()
             )),
+        }
+    }
+
+    /// Reads what the programs know of the spanning trees
+    /// ([`crate::roots`]): a new root goes to `spanning-tree.json`, a claim
+    /// that waited into the log.
+    async fn follow_roots(&mut self) {
+        use wanderlan_core::sys::spantree::Seen;
+        if self.roots_at.elapsed() < crate::roots::EVERY {
+            return;
+        }
+        self.roots_at = Instant::now();
+        // (No map: no program compares them.)
+        let Some(map) = wanderlan_core::sys::spantree::made_claim_map() else {
+            return;
+        };
+        let now = wanderlan_core::sys::pacer::monotonic_ns();
+        let Seen { best, held } = match wanderlan_core::sys::spantree::read(&map, now) {
+            Ok(read) => read,
+            Err(e) => {
+                debug!("The claims of the spanning trees cannot be read: {e}");
+                return;
+            }
+        };
+        if best.is_empty() && held.is_empty() {
+            return;
+        }
+        let Ok(links) = self.links(KERNEL_TTL).await else {
+            return;
+        };
+        let bridges: BTreeSet<String> = self
+            .own_bridges(&links)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let port = |index: u32| {
+            links
+                .iter()
+                .find(|l| l.index == index)
+                .map_or_else(|| format!("#{index}"), |l| l.name.clone())
+        };
+        // (A few lines a minute: anyone in a VLAN can name roots.)
+        if self
+            .roots_quiet
+            .is_none_or(|at| at.elapsed() >= crate::roots::QUIET)
+        {
+            let lines = crate::roots::lines(&held, &mut self.roots_told, &bridges, now, port);
+            if !lines.is_empty() {
+                self.roots_quiet = Some(Instant::now());
+            }
+            for line in lines {
+                self.events.info(line);
+            }
+        }
+        // (Without a bridge of its own the network is not built now.)
+        if bridges.is_empty() {
+            return;
+        }
+        let roots = crate::roots::updated(&self.roots, &best, &bridges);
+        if roots != self.roots {
+            self.roots = roots;
+            self.save_roots();
+        }
+    }
+
+    /// Keeps the roots for the next start (none: the file goes).
+    fn save_roots(&mut self) {
+        let path = self.paths.roots();
+        if let Err(e) = crate::roots::save(&path, &self.roots) {
+            self.error_once(format!(
+                "Cannot keep the spanning tree roots for the next start in {}: {e:#}",
+                path.display()
+            ));
         }
     }
 

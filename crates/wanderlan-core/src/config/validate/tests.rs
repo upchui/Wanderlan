@@ -112,6 +112,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "skip_conntrack",
         "shape",
         "fast_stop",
+        "spanning_tree",
         "loop_guard",
         "user_guard",
         "pmtu_guard",
@@ -143,6 +144,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.loop_guard = LoopLimit::Rate(300);
     local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
     local.fast_stop = FastStop::Off;
+    local.spanning_tree = crate::config::SpanningTree::Pass;
     local.user_guard = UserGuard::Off;
     local.pmtu_guard = PathGuard::Off;
     local.relay_share = RelayShare::Count(4000);
@@ -162,6 +164,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "loop_guard = 300\n",
         "loop_guard_return = \"1h30m\"\n",
         "fast_stop = \"off\"\n",
+        "spanning_tree = \"pass\"\n",
         "user_guard = \"off\"\n",
         "pmtu_guard = \"off\"\n",
         "relay_share = 4000\n",
@@ -215,6 +218,10 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
             "loop_guard_return: \"1s\" is not auto, never or a time",
         ),
         ("fast_stop = \"on\"", "fast_stop: \"on\" is not auto or off"),
+        (
+            "spanning_tree = \"drop\"",
+            "spanning_tree: \"drop\" is not auto or pass",
+        ),
         (
             "user_guard = \"auto\"",
             "user_guard: \"auto\" is not on or off",

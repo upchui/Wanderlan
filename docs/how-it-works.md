@@ -9,8 +9,10 @@ an update, a crash or a kill: systemd then runs `wanderland --cleanup`, and
 once more before every start in case that could not run):
 
 * `br0` (another name where `bridge` in `local.toml` gives one, see
-  [Configuration](configuration.md)): a bridge with VLAN filtering, STP
-  off, no default VLAN and no netfilter calls of its own (but see
+  [Configuration](configuration.md)): a bridge with VLAN filtering, no
+  spanning tree of its own (it passes the messages of the switches on, see
+  [The spanning tree of the switches](#the-spanning-tree-of-the-switches)),
+  no default VLAN and no netfilter calls of its own (but see
   [the box's own rules](#the-boxs-own-rules-for-bridged-frames)), counting
   the traffic per VLAN and port
   (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
@@ -3334,7 +3336,8 @@ DHCP rewrite there), which the log and `wanderlan status` say. The programs know
 its interface index, so while a tunnel of such a site is new (or built
 anew), the other tunnels of its groups get their VLANs only once the
 programs know it, one round of the reconcile later.
-The LANs of two sites may still be connected by another path.
+The LANs of two sites may still be connected by another path: where their
+switches run a spanning tree, they block it (see below).
 The loop guard watches the forwarding database of every bridge for MAC
 addresses that move between the trunk and a tunnel, between two tunnels or
 between two trunk ports. One address that moves 20 times within 10 s while
@@ -3363,6 +3366,64 @@ there the guard shuts it down again. It logs it with the command that takes the 
 again at once and shows it in the TUI ("vx-lab, again in 4m (3rd)") until
 then, `wanderlan unblock <site|port>` (`u` on the peer in the TUI; a
 blocked trunk port: `U`) or a confirmed change.
+
+### The spanning tree of the switches
+
+The bridges of wanderlan run no spanning tree, but they pass its messages on
+(BPDUs of STP, RSTP and MSTP, frames to `01:80:c2:00:00:00`), like every other
+frame of the VLAN they come in with: untagged ones in the VLAN of the
+untagged frames of the trunk, tagged ones in theirs. So the switches of all
+sites that share that VLAN make one tree with one root, and where their LANs
+are connected by another path too, they block a port of it. A site whose
+trunk has no VLAN for untagged frames, or whose tunnel does not carry it,
+keeps a tree of its own. (The messages of Cisco's PVST+ go to another address
+and pass as ordinary multicast.)
+
+A restart of a box interrupts these messages for some seconds. The switches
+that hear the root through its tunnel then take themselves for the root (after
+three missed hellos of 2 s) and say so. The switch at the other site knows
+better, but one with RSTP answers such a message with care: it takes its port
+out of forwarding until the other one has agreed. Behind that port is the
+box, and often its uplink: then the answer cannot arrive, and the port stays
+shut for 3 to 4 s. So the box compares what the switches say, per bridge and
+VLAN, as they do (the root with the lowest identifier is the best one):
+
+* The best claim is the lowest root a designated port named within the last
+  6 s, whichever trunk port or tunnel it came in on.
+* While the best claim is from a switch of its own site (a trunk port), a
+  claim of a worse root from another port waits: the box drops it until
+  that switch has heard the better one and names the same root, usually after
+  one hello, and for 10 s at most. Then it passes, whatever the reason. The
+  other boxes on the way pass it at once, so these 10 s do not add up.
+* Everything else passes at once: the better claim, every claim of the same
+  root, the answers of root and alternate ports, topology changes, and a new
+  root at the site whose old root failed.
+
+The switches of two sites with another path between them agree on one root
+over that path, so their claims pass and one of them blocks a port as before.
+That holds also where the box knows of a better root that is gone by then: a
+claim passes at once when a second port names the same root.
+
+The first hello of the box's own switch can come later than the wrong claim
+through the tunnel. So the daemon keeps the root its own switches name, per
+bridge and VLAN, in `spanning-tree.json` in its state directory (it looks
+every 10 s), and a start begins with it: for 2.5 s from the first worse claim
+on, unless its own switch speaks before. The box never sends a message of its
+own. The log says once that a claim waited, with its port, VLAN and root.
+
+It is the version of the box at the site of the root that counts, whichever
+box restarts. Ordinary frames cost nothing more: the program of every trunk
+port and tunnel looks at the protocol of each frame anyway, and only what is
+neither IPv4, IPv6 nor ARP goes on to the comparison.
+[`spanning_tree = "pass"`](configuration.md) lets every message through at
+once, as versions before 1.5.5 do.
+
+Known limitation, with switches at three sites or more: while the root is
+away, the switches of the other sites agree on one of their own. Once it is
+back, one of them can name itself for a moment longer than another one, which
+has heard the root already. The box of that one passes the message, since the
+root is not at its site. Some switches remember it and take the port out of
+forwarding for some seconds at the next interruption.
 
 ## Operation
 

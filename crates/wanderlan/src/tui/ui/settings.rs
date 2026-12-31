@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 37] = [
+pub const ROWS: [SettingRow; 38] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -143,6 +143,12 @@ pub const ROWS: [SettingRow; 37] = [
         label: "Fast stop",
         scope: Scope::Local,
         help: "Whether the kernel hurries while wanderlan starts and makes its interfaces and programs, and while it stops and removes them. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer, and after a start new connections use all lanes up to 3 s later. With several networks off in one of them is enough.",
+    },
+    SettingRow {
+        key: "spanning_tree",
+        label: "Spanning tree",
+        scope: Scope::Local,
+        help: "The spanning tree messages of the switches: the tunnels pass them on, so the switches of all sites make one tree and block a second way between the sites. auto: a switch that names a worse root than one on another port waits until it heard the better one, at most 10 s. That happens after a restart of a box: a switch that missed the messages for some seconds takes itself for the root, and the switch at the other site would block its port for about 4 s, with the uplink of the box behind it. All else goes through at once. pass: every message goes through at once, as before 1.5.5.",
     },
     SettingRow {
         key: "tcp_congestion",

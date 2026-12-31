@@ -45,6 +45,8 @@
 //!   ([`Desired::learn_devices`]): on its ingress, the IP addresses and DHCP
 //!   names of the devices are learned for the MAC table
 //!   ([`crate::sys::neigh`]); untagged frames of a trunk port in its PVID.
+//!   The same block compares the spanning tree messages of the switches
+//!   ([`Desired::spanning_tree`], [`crate::sys::spantree`]).
 //! * Every trunk port with an untagged VLAN, while the bridge hands untagged
 //!   frames to netfilter ([`Actual::bridge_netfilter`]): on its ingress,
 //!   untagged fragments get the tag of that VLAN
@@ -62,6 +64,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::breakout::is_breakout_name;
+use crate::config::SpanningTree;
 use crate::desired::{Desired, TrunkSpec, TunnelSpec};
 
 /// True for a trunk port that carries tagged VLANs beside an untagged one:
@@ -74,13 +77,13 @@ use crate::reconcile::{Actual, is_owned};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
-    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, LanePeer, LaneServe, LaneWire, Learn,
-    Mss, Neigh, SplitFrom, Steer, SteerPeer, ToPort, TunnelPackets, UplinkLanes,
+    BreakoutHook, BreakoutVlan, Claims, DhcpFrom, Divert, HookSpec, LanePeer, LaneServe, LaneWire,
+    Learn, Mss, Neigh, SplitFrom, Steer, SteerPeer, ToPort, TunnelPackets, UplinkLanes,
 };
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::nft_ip::FixedRule;
 use crate::sys::tc::Direction;
-use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, VlanFlags, vlan};
+use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, VlanFlags, spantree, vlan};
 use crate::topology::is_tunnel_name;
 
 /// The programs the desired state asks for, by interface and direction;
@@ -860,20 +863,34 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     }
     // The devices are learned as their frames come in, through a trunk port
     // (untagged ones in its PVID) or a tunnel (every frame tagged).
-    let trunks: Vec<(&str, Option<u16>)> = desired
+    let trunks: Vec<(&str, &str, Option<u16>)> = desired
         .trunks
         .iter()
         .map(|t| {
             let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
-            (t.name.as_str(), pvid)
+            (t.name.as_str(), t.bridge.as_str(), pvid)
         })
         .collect();
-    let tunnels = desired.tunnels.iter().map(|t| (t.name.as_str(), None));
-    for (name, untagged_vid) in trunks.iter().copied().chain(tunnels) {
+    let ports = trunks
+        .iter()
+        .map(|(name, bridge, pvid)| (*name, *bridge, true, *pvid));
+    let tunnels = desired
+        .tunnels
+        .iter()
+        .map(|t| (t.name.as_str(), t.bridge.as_str(), false, None));
+    for (name, bridge, trunk, untagged_vid) in ports.chain(tunnels) {
+        // (The spanning tree messages of the switches, compared per bridge.)
+        let claims = (desired.spanning_tree == SpanningTree::Auto).then(|| Claims {
+            bridge: spantree::bridge_id(bridge),
+            trunk,
+        });
         if desired.learn_devices && actual.links.contains_key(name) {
             out.entry((name.to_string(), Direction::Ingress))
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
-                .neigh = Some(Neigh { untagged_vid });
+                .neigh = Some(Neigh {
+                untagged_vid,
+                claims,
+            });
         }
     }
     // The untagged fragments of the devices get their tag before the bridge
@@ -881,7 +898,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     // too large for every tunnel. (The other untagged frames of a trunk go
     // that way as before.)
     if actual.bridge_netfilter {
-        for (name, pvid) in trunks {
+        for (name, _, pvid) in trunks {
             if pvid.is_some() && actual.links.contains_key(name) {
                 out.entry((name.to_string(), Direction::Ingress))
                     .or_insert_with(|| HookSpec::new(Direction::Ingress))
@@ -3789,9 +3806,22 @@ mod tests {
         let trunk = ("ens19".to_string(), Direction::Ingress);
         let tunnel = (d.tunnels[0].name.clone(), Direction::Ingress);
         // Untagged frames of the trunk are in VLAN 20 (mapped native).
-        let untagged_vid = Some(20);
-        assert_eq!(all[&trunk].neigh, Some(Neigh { untagged_vid }));
-        assert_eq!(all[&tunnel].neigh, Some(Neigh { untagged_vid: None }));
+        let neigh = |untagged_vid, trunk| {
+            let bridge = spantree::bridge_id("br0");
+            Some(Neigh {
+                untagged_vid,
+                claims: Some(Claims { bridge, trunk }),
+            })
+        };
+        assert_eq!(all[&trunk].neigh, neigh(Some(20), true));
+        assert_eq!(all[&tunnel].neigh, neigh(None, false));
+        // Every message of the switches goes through at once.
+        let mut pass = d.clone();
+        pass.spanning_tree = SpanningTree::Pass;
+        let passing = hooks(&pass, &there);
+        for port in [&trunk, &tunnel] {
+            assert_eq!(passing[port].neigh.unwrap().claims, None);
+        }
         assert!(reduced_notes(&d, &there).is_empty());
         // The kernel refused the program of the trunk: it goes without.
         let mut refused = there.clone();
@@ -3809,7 +3839,7 @@ mod tests {
         d.learn_devices = true;
         let mut there = actual(&d, &[]);
         let trunk = &hooks(&d, &there)[&("ens19".to_string(), Direction::Ingress)];
-        assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
+        assert_eq!(trunk.neigh, neigh(None, true));
         there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
     }
