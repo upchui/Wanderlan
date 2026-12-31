@@ -34,7 +34,14 @@
 //! ones, so the wait is bounded ([`ENOUGH`]), but only as long as BBR goes by
 //! the round trip it began with ([`KEEPS`]), that of the free line. Later it
 //! may be one with the queue of others, and the phases as long.
+//!
+//! A look takes a system call that goes through all the subflows. With
+//! hundreds of connections at once they would add up to a tenth of what the
+//! relay takes, and each connection has little of the line then: from
+//! [`MANY`] on the legs share the looks of so many ([`Looked`]).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long the legs of a new connection are looked at.
@@ -45,6 +52,9 @@ const KEEPS: Duration = Duration::from_secs(10);
 const STARTS: u32 = 3;
 /// How often a leg that sends is looked at.
 pub const LOOK: Duration = Duration::from_millis(200);
+/// Where the relay looks at more legs than so many, it does more rarely, by
+/// as much: it never takes more looks a second than for these (160).
+const MANY: u32 = 32;
 /// A rate is a fixed one from so many round trips on, and from so long on.
 /// Within [`KEEPS`] it is one from so long on already, unless even the
 /// shortest round trips it had take longer.
@@ -132,9 +142,46 @@ struct Same {
     calm: u64,
 }
 
+/// How many legs the workers of the relay look at now: those in their first
+/// seconds that send.
+#[derive(Debug, Clone, Default)]
+pub struct Looked(Arc<AtomicU32>);
+
+impl Looked {
+    /// How often each of them is looked at.
+    fn every(&self) -> Duration {
+        LOOK * self.0.load(Ordering::Relaxed).max(MANY) / MANY
+    }
+}
+
+/// A leg, and whether it counts among them.
+#[derive(Debug)]
+struct Among {
+    all: Looked,
+    counts: bool,
+}
+
+impl Among {
+    fn set(&mut self, counts: bool) {
+        match (self.counts, counts) {
+            (false, true) => self.all.0.fetch_add(1, Ordering::Relaxed),
+            (true, false) => self.all.0.fetch_sub(1, Ordering::Relaxed),
+            _ => return,
+        };
+        self.counts = counts;
+    }
+}
+
+impl Drop for Among {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// What a leg's looks found.
 #[derive(Debug)]
 pub struct Held {
+    among: Among,
     /// Until when it is looked at, and until when BBR goes by the round trip
     /// it began with.
     until: Instant,
@@ -150,9 +197,13 @@ pub struct Held {
 
 impl Held {
     /// For the leg of a connection that is new at `now`; its congestion
-    /// control began at `measured`.
-    pub fn new(now: Instant, measured: Instant) -> Self {
+    /// control began at `measured`. `all`: those that are looked at.
+    pub fn new(now: Instant, measured: Instant, all: &Looked) -> Self {
         Self {
+            among: Among {
+                all: all.clone(),
+                counts: false,
+            },
             until: now + FIRST,
             keeps: measured + KEEPS,
             same: Vec::new(),
@@ -163,14 +214,22 @@ impl Held {
         }
     }
 
-    /// Whether it is to be looked at now.
-    pub fn due(&mut self, now: Instant) -> bool {
+    /// Whether it is to be looked at now. `sent`: something since the last
+    /// look. (A leg that did not, and had nothing on its way then, has no
+    /// subflow that waits for one.)
+    pub fn due(&mut self, now: Instant, sent: bool) -> bool {
         if now >= self.until || self.starts >= STARTS {
             self.sends = false;
+            self.among.set(false);
             return false;
         }
-        self.looked
-            .is_none_or(|at| now.saturating_duration_since(at) >= LOOK)
+        let every = self.among.all.every();
+        if (self.looked).is_some_and(|at| now.saturating_duration_since(at) < every) {
+            return false;
+        }
+        let due = sent || self.sends;
+        self.among.set(due);
+        due
     }
 
     /// Whether the leg sent at the last look, and is looked at yet.
@@ -273,18 +332,18 @@ mod tests {
     fn starts_of(age: u64, secs: u64, mut at: impl FnMut(u32) -> Vec<Pace>) -> Vec<f64> {
         let made = Instant::now();
         let begin = made + Duration::from_secs(age);
-        let mut held = Held::new(begin, made);
+        let mut held = Held::new(begin, made, &Looked::default());
         let mut out = Vec::new();
         for i in 0..u32::try_from(secs * 5).unwrap() {
             let now = begin + LOOK * i;
-            if !held.due(now) {
+            if !held.due(now, true) {
                 assert!(!held.sends());
                 continue;
             }
             if held.see(now, &at(i)).is_some() {
                 out.push((now - begin).as_secs_f64());
             }
-            assert!(!held.due(now + LOOK / 2));
+            assert!(!held.due(now + LOOK / 2, true));
         }
         out
     }
@@ -439,5 +498,79 @@ mod tests {
         };
         assert_eq!(starts(60, from(8)).len(), 2);
         assert_eq!(starts(60, from(10)), [0.0; 0]);
+    }
+
+    /// Up to [`MANY`] legs each is looked at every 200 ms. More take no more
+    /// looks than so many together, each its share, and one that is held is
+    /// found yet. Those that rest, that are past their first seconds or that
+    /// ended do not count.
+    #[test]
+    fn many_legs_share_the_looks_of_a_few() {
+        const PASS: Duration = Duration::from_millis(100);
+        let begin = Instant::now();
+        let all = Looked::default();
+        let legs = |n: u32| -> Vec<Held> {
+            let leg = |_| Held::new(begin, begin, &all);
+            (0..n).map(leg).collect()
+        };
+        // How often each was looked at in its first 10 s, the last one held.
+        let looks = |legs: &mut [Held]| {
+            let (mut looks, mut anew) = (vec![0u32; legs.len()], None);
+            let last = legs.len() - 1;
+            for i in 0..100 {
+                let (now, n) = (begin + PASS * i, u64::from(i));
+                for (at, leg) in legs.iter_mut().enumerate() {
+                    if leg.due(now, true) {
+                        looks[at] += 1;
+                        let rate = if at == last { 40_000 } else { 40_000 + n };
+                        let found = leg.see(now, &[pace(1, rate, n * 4_000)]);
+                        assert!(found.is_none() || at == last);
+                        anew = anew.or(found.map(|_| PASS * i));
+                    }
+                }
+            }
+            (looks, anew.expect("the held one is found"))
+        };
+        let mut few = legs(MANY);
+        let (each, anew) = looks(&mut few);
+        assert!(each[..31].iter().all(|n| *n == 50), "{each:?}");
+        assert!(anew <= Duration::from_secs(1), "{anew:?}");
+        drop(few);
+        for n in [MANY + 8, 100, 300] {
+            let mut many = legs(n);
+            let (each, anew) = looks(&mut many);
+            // (Beside the first one of each.)
+            let most = 50 * MANY;
+            assert!(each.iter().sum::<u32>() <= n + most, "{n}: {each:?}");
+            // (The held one is done after three new starts.)
+            let others = &each[..each.len() - 1];
+            let (least, more) = (others.iter().min(), others.iter().max());
+            assert!(*least.unwrap() >= 5, "{n}: {each:?}");
+            assert_eq!(least, more, "{n}: {each:?}");
+            assert!(anew <= Duration::from_secs(6), "{n}: {anew:?}");
+            assert!(all.every() > LOOK);
+            // Past their first seconds.
+            for leg in &mut many {
+                assert!(!leg.due(begin + FIRST, true));
+            }
+            assert_eq!(all.every(), LOOK);
+        }
+        // At rest after a look, and ended.
+        let mut many = legs(300);
+        let quiet = Pace {
+            sends: false,
+            ..pace(1, 40_000, 5_000)
+        };
+        for leg in &mut many {
+            assert!(leg.due(begin, true));
+            leg.see(begin, &[quiet]);
+        }
+        assert!(all.every() > LOOK * 9);
+        for leg in &mut many[..150] {
+            assert!(!leg.due(begin + LOOK * 10, false));
+        }
+        assert!(all.every() < LOOK * 5);
+        drop(many);
+        assert_eq!(all.every(), LOOK);
     }
 }

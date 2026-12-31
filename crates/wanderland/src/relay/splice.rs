@@ -297,15 +297,16 @@ impl Engine {
         ended: Ended,
     ) -> io::Result<Self> {
         let mut out = Vec::new();
+        let looked = super::held::Looked::default();
         for i in 0..workers.max(1) {
             let wake = eventfd()?;
             let theirs = wake.try_clone()?;
             let (tx, rx) = mpsc::channel();
-            let (memory, ended) = (memory.clone(), ended.clone());
+            let (memory, looked, ended) = (memory.clone(), looked.clone(), ended.clone());
             std::thread::Builder::new()
                 .name(format!("relay-splice-{i}"))
                 .spawn(move || {
-                    if let Err(e) = Loop::new(pipe, bound_leg, memory, ended)
+                    if let Err(e) = Loop::new(pipe, bound_leg, memory, looked, ended)
                         .and_then(|mut l| l.run(&rx, &theirs))
                     {
                         warn!("Lane relay: a splice worker failed: {e}");
@@ -1089,15 +1090,11 @@ impl Split {
     }
 
     /// Where BBR holds a subflow of the leg at a fixed rate in its first
-    /// seconds, its congestion control begins anew ([`super::held`]; a leg
-    /// that sent nothing since the last look has none that waits for one).
+    /// seconds, its congestion control begins anew ([`super::held`]).
     fn unhold(&mut self, now: Instant) {
-        if self.wait.is_some()
-            || !self.held.due(now)
-            || self.counts.left.load(Ordering::Relaxed)
-            || relay::leg_cc() != "bbr"
-            || !self.held.sends() && self.out.bytes == self.looked
-        {
+        let looks = !self.counts.left.load(Ordering::Relaxed) && relay::leg_cc() == "bbr";
+        let sent = looks && self.out.bytes != self.looked;
+        if self.wait.is_some() || !self.held.due(now, sent) || !looks {
             return;
         }
         self.looked = self.out.bytes;
@@ -1505,6 +1502,8 @@ struct Loop {
     /// A splice from a leg asks for what the leg holds ([`leg_bounded`]).
     bound_leg: bool,
     memory: Memory,
+    /// The legs all workers look at ([`Split::unhold`]).
+    looked: super::held::Looked,
     /// When it last looked ([`Self::share`]), and whether the memory was
     /// short ([`TcpMemory::short`]).
     shared: Instant,
@@ -1523,7 +1522,13 @@ static OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 static SHORT: AtomicBool = AtomicBool::new(false);
 
 impl Loop {
-    fn new(pipe: usize, bound_leg: bool, memory: Memory, ended: Ended) -> io::Result<Self> {
+    fn new(
+        pipe: usize,
+        bound_leg: bool,
+        memory: Memory,
+        looked: super::held::Looked,
+        ended: Ended,
+    ) -> io::Result<Self> {
         Ok(Self {
             ep: epoll()?,
             slots: Vec::new(),
@@ -1532,6 +1537,7 @@ impl Loop {
             pipes: Pipes::new(pipe),
             bound_leg,
             memory,
+            looked,
             shared: Instant::now(),
             short: false,
             cut: false,
@@ -1683,7 +1689,7 @@ impl Loop {
             window_before: 0,
             told: (job.send, Instant::now()),
             wake: memory::wake_send_of(job.send),
-            held: super::held::Held::new(Instant::now(), job.measured),
+            held: super::held::Held::new(Instant::now(), job.measured, &self.looked),
             looked: 0,
         };
         self.slots[slot] = Some(split);

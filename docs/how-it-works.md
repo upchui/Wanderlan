@@ -3033,6 +3033,11 @@ where others keep a queue on the line, a lane that begins anew has too small a
 window for 10 seconds, as BBR takes the shortest round trip of the last minutes
 for that of now.
 
+Where more than 32 connections send in their first 10 seconds at once, the relay
+looks at each more rarely, by as much: 300 it looks at every 1.9 s. So the looks
+never take more than those at 32 do, and a held lane is found a few seconds
+later there.
+
 The setting is about what this box sends, and about these lanes alone. The relay
 also lets a leg begin anew that waited for its connection for 9 seconds or more,
 before it sends the first byte, and those of a peer whose send cap goes away.
