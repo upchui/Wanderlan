@@ -2276,6 +2276,14 @@ fn sync_probers(
         let Some(current) = target(name) else {
             continue;
         };
+        // Back after it left: until now it was answered as one that is gone,
+        // and what it said of itself then (its ports, its WireGuard key) was
+        // told to a daemon that keeps nothing of such a site. It is noted
+        // as told all the same: forgotten, so that it is told again with
+        // its next request.
+        if let Ok(mut t) = table.write() {
+            t.remove(name);
+        }
         let (shared, table, events) = (shared.clone(), table.clone(), events.clone());
         let task = match current {
             Target::Probe(..) => tokio::spawn(probe_peer(shared, *name, *addr, table, events)),
@@ -6121,6 +6129,76 @@ mod tests {
             })
             .collect();
         assert_eq!(told, ["lanes", "key"]);
+    }
+
+    /// A peer that left the network is still answered for a while, and says
+    /// what it always says (its ports, its version, its lanes, its key). The
+    /// daemon keeps nothing of a site that is gone: back in the network, the
+    /// peer is heard anew, also where nothing tidied up in between.
+    #[tokio::test]
+    async fn a_peer_that_comes_back_tells_everything_again() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, ..) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.ports = Some(wire::Ports {
+                control: 51818,
+                tunnel: 51819,
+            });
+            c.lanes.insert(OTHER, LaneOffer::new(None, 4));
+        })
+        .await
+        .unwrap();
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let there = ProbeConfig {
+            bind: Some(at),
+            peers: [(OTHER, port(&sa))].into(),
+            me: Some(Me(b.clone())),
+            keys: [(OTHER, keys_to(&b, a.id()))].into(),
+            ..ProbeConfig::default()
+        };
+        let gone = ProbeConfig {
+            peers: BTreeMap::new(),
+            responders: [(OTHER, at.ip())].into(),
+            ..there.clone()
+        };
+        let (tx, rx) = watch::channel(there.clone());
+        let (events, mut heard) = mpsc::channel(64);
+        let table = ProbeTable::default();
+        let (_asker, asks) = asker();
+        let tells = teller(None).1;
+        let service = spawn(rx, table.clone(), events, Arc::default(), asks, tells);
+        // What b hears of the next requests of a, until it is everything.
+        // (Those of a run it does not know yet count once a answered a
+        // challenge, of which there is one a second.)
+        let mut told = async || {
+            let mut told = BTreeSet::new();
+            for _ in 0..40 {
+                let wait = Duration::from_millis(100);
+                probe_once(&sa, OTHER, at, RTT_SIZE, wait).await;
+                tokio::time::sleep(wait).await;
+                told.extend(drain(&mut heard).iter().filter_map(|e| match e {
+                    ProbeEvent::Ports { .. } => Some("ports"),
+                    ProbeEvent::Version { .. } => Some("version"),
+                    ProbeEvent::Lanes { offer: Some(_), .. } => Some("lanes"),
+                    ProbeEvent::WireguardKey { .. } => Some("key"),
+                    _ => None,
+                }));
+                if told.len() == 4 {
+                    break;
+                }
+            }
+            told
+        };
+        let everything = BTreeSet::from(["ports", "version", "lanes", "key"]);
+        assert_eq!(told().await, everything, "at first");
+        tx.send_replace(gone);
+        assert!(soon(|| !table.read().unwrap().contains_key(&OTHER)).await);
+        assert_eq!(told().await, everything, "as one that is gone");
+        tx.send_replace(there);
+        assert_eq!(told().await, everything, "back");
+        service.abort();
     }
 
     #[tokio::test]
