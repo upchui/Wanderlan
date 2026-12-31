@@ -1949,7 +1949,7 @@ fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Re
         }
     };
     #[cfg(test)]
-    tests::waited(from, ms, came.as_ref().is_ok_and(|n| *n == 0));
+    tests::waited(from, ms, came.as_ref().ok());
     came
 }
 
@@ -2784,8 +2784,12 @@ mod tests {
         static DIARY: std::cell::RefCell<Option<Diary>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// A worker's wait ended ([`epoll_wait`]).
-    pub(super) fn waited(from: Instant, ms: i32, over: bool) {
+    /// A worker's wait ended with `came` events ([`epoll_wait`]). (None came
+    /// also where a signal ended it early, as that of a child of another
+    /// test: its time did not run out then.)
+    pub(super) fn waited(from: Instant, ms: i32, came: Option<&usize>) {
+        let all = Duration::from_millis(ms.unsigned_abs().into());
+        let over = came == Some(&0) && from.elapsed() >= all;
         DIARY.with_borrow(|d| {
             if let Some(d) = d {
                 d.lock().unwrap().push(Did::Waited { from, ms, over });
