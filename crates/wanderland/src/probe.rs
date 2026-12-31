@@ -2928,10 +2928,13 @@ async fn serve_direct(
     let test = test.filter(|_| !pinned);
     let (vni, port) = (test.map(|(v, _)| v), test.map_or(0, |(_, p)| p));
     let now = Instant::now();
-    let (packet, tested) = {
+    let (packet, before, tested) = {
         let Ok(mut tests) = shared.tests.lock() else {
             return false;
         };
+        // (What the client says is about the test before this request, never
+        // about the one it asks for.)
+        let before = tests.get(&peer).map(|(ip, ..)| *ip);
         // One test per gap and run of the client (a restarted client is
         // tested at once).
         let recent = tests.get(&peer).is_some_and(|(_, at, nonce)| {
@@ -2949,7 +2952,7 @@ async fn serve_direct(
             }
             _ => None,
         };
-        (packet, tests.get(&peer).map(|(ip, ..)| *ip))
+        (packet, before, tests.contains_key(&peer))
     };
     let to = SocketAddr::new(from.ip(), port);
     let test_socket = shared
@@ -2967,10 +2970,10 @@ async fn serve_direct(
             ),
         }
     }
-    let at = reached_at(request, from, tested, running, pinned);
+    let at = reached_at(request, from, before, running, pinned);
     if let Ok(mut t) = table.write() {
         t.entry(peer).or_default().direct_test = Some(DirectTest {
-            tested: tested.is_some() || running.is_some(),
+            tested: tested || running.is_some(),
             reached: at.is_some(),
             next: None,
         });
@@ -3580,6 +3583,7 @@ async fn probe_peer(
                 }
                 seen => seen,
             };
+            let reached = seen == Some(true);
             if let Some(seen) = seen {
                 match t.result(seen, now) {
                     Some(true) => info!(
@@ -3595,7 +3599,7 @@ async fn probe_peer(
                 }
             }
             if let Outcome::Answered(_, reply_flags, _) = outcome {
-                t.answer(reply_flags, now);
+                t.answer(reply_flags, reached, now);
             }
             if let Ok(mut table) = table.write() {
                 table.entry(name).or_default().direct_test = Some(t.status());
@@ -4417,12 +4421,22 @@ impl UplinkTest {
         None
     }
 
-    /// Takes the flags of a valid answer of the server. A server that no
-    /// longer runs the tunnel direct (it sees this site at another address,
-    /// it was reset) gets a new test soon.
-    fn answer(&mut self, flags: u8, now: Instant) {
+    /// Takes the flags of a valid answer of the server; `seen`: the test
+    /// frame for the same request came. A server that no longer runs the
+    /// tunnel direct sees this site at another address (it moved, maybe
+    /// behind a NAT) or was reset: what the tests found before says nothing
+    /// about that address, so this site is not reached until a test gets
+    /// through, and one is made soon. (Said on, the server took it for the
+    /// new address once it had sent a test there, whether it arrived or not:
+    /// the tunnel ran direct into the NAT until two tests had failed. A
+    /// server that only started again still runs it direct,
+    /// [`crate::direct`].)
+    fn answer(&mut self, flags: u8, seen: bool, now: Instant) {
         let direct = flags & wire::FLAG_DIRECT != 0;
-        if self.server_direct && !direct && self.reached {
+        if self.server_direct && !direct && self.reached && !seen {
+            self.reached = false;
+            self.reached_since = None;
+            self.failures = 0;
             let earliest = self
                 .last
                 .map_or(now, |l| l + TEST_MIN_GAP + Duration::from_secs(1));
@@ -6137,6 +6151,33 @@ mod tests {
         assert_eq!(ss.tests.lock().unwrap().get(&OTHER), None);
     }
 
+    /// The first request of a client from another address asks for a test as
+    /// it says that the last one reached it: that one went to the address
+    /// before. It is reached at the new one once it says so after a test
+    /// there.
+    #[tokio::test]
+    async fn what_a_client_says_is_never_about_the_test_it_asks_for() {
+        let server = Arc::new(Identity::from_secret([1; 32]));
+        let client = Identity::from_secret([2; 32]);
+        let (ss, table, _) = service_with(&server, Some(client.id()), "127.0.0.1:0", |c| {
+            c.tests.insert(OTHER, (7, 4789));
+            c.direct.insert(OTHER, IpAddr::from([192, 0, 2, 7]));
+        })
+        .await
+        .unwrap();
+        let (keys, nonce) = (client.pair(&server.id()).unwrap(), new_nonce());
+        let (events, _told) = mpsc::channel(16);
+        let from = SocketAddr::from(([192, 0, 2, 8], 51821));
+        let claims = wire::FLAG_REACHED;
+        let mut direct = Vec::new();
+        for (seq, flags) in [(1, claims | wire::FLAG_TEST_ME), (2, 0), (3, claims)] {
+            let announce = wire::Announce::default();
+            let request = own_request(seq, flags, announce, &client, nonce, None);
+            direct.push(serve_direct(&ss, &table, &events, OTHER, from, &request, &keys).await);
+        }
+        assert_eq!(direct, [false, false, true]);
+    }
+
     /// Copies of an old request of a client sent again and again from
     /// elsewhere (a thousand a second), right after this daemon started,
     /// keep neither its own requests from their challenge nor its run from
@@ -6535,7 +6576,7 @@ mod tests {
         assert_eq!(t.flags(), wire::FLAG_REACHED);
         // Direct only once the server says so too.
         assert!(!t.direct());
-        t.answer(wire::FLAG_DIRECT, now);
+        t.answer(wire::FLAG_DIRECT, false, now);
         assert!(t.direct());
         // One failed test: still direct, tested again soon.
         assert_eq!(t.result(false, now), None);
@@ -6554,9 +6595,94 @@ mod tests {
         // A server that stops running direct: tested again after the gap.
         let mut t = UplinkTest::new(true);
         t.result(true, now);
-        t.answer(0, now);
+        t.answer(0, false, now);
         assert!(!t.direct());
         assert_eq!(t.next, now + TEST_MIN_GAP + Duration::from_secs(1));
+    }
+
+    /// A client whose tunnel runs direct at `A` is seen at `B` from now on.
+    /// The modes at both ends (server, client) after each of its requests;
+    /// `asks`: the test that is due falls on the first of them; `through`:
+    /// the tests get through to `B`.
+    fn after_a_move(asks: bool, through: bool) -> Vec<(bool, bool)> {
+        let [a, b] = [7, 8].map(|n| SocketAddr::from(([192, 0, 2, n], 51821)));
+        let mut now = Instant::now();
+        let mut client = UplinkTest::new(true);
+        client.result(true, now);
+        client.next = now + if asks { RTT_INTERVAL } else { TEST_DIRECT };
+        // At the server: where it runs direct, and its last test.
+        let (mut running, mut tested) = (Some(a.ip()), Some(a.ip()));
+        let mut modes = Vec::new();
+        for _ in 0..60 {
+            now += RTT_INTERVAL;
+            let ask = now >= client.next;
+            let request = wire::Request {
+                seq: 1,
+                len: usize::from(RTT_SIZE),
+                flags: client.flags() | if ask { wire::FLAG_TEST_ME } else { 0 },
+                announce: wire::Announce::default(),
+                sender: A,
+                nonce: [1; wire::NONCE_LEN],
+                ports: None,
+                wireguard: [0; 32],
+                version: String::new(),
+            };
+            running = reached_at(&request, b, tested, running, false);
+            if ask {
+                tested = Some(b.ip());
+                client.result(through, now);
+            }
+            let said = if running.is_some() {
+                wire::FLAG_DIRECT
+            } else {
+                0
+            };
+            client.answer(said, ask && through, now);
+            modes.push((running.is_some(), client.direct()));
+        }
+        modes
+    }
+
+    #[test]
+    fn a_client_that_moved_behind_a_nat_runs_direct_no_more_until_a_test_gets_through() {
+        for asks in [false, true] {
+            // Behind a NAT: through it from the first request on, for good.
+            assert_eq!(after_a_move(asks, false), [(false, false); 60]);
+            // At an address that is reached too: direct again after a test.
+            let modes = after_a_move(asks, true);
+            assert_eq!(modes[0], (false, false));
+            let back = modes.iter().position(|m| *m == (true, true)).unwrap();
+            assert!(back <= 6, "{back}");
+            assert!(modes[back..].iter().all(|m| *m == (true, true)));
+        }
+    }
+
+    /// The daemon of the server starts again, the client stays where it is:
+    /// the server knows what ran direct ([`crate::direct`]), and nothing
+    /// changes at either end.
+    #[test]
+    fn a_server_that_starts_again_still_runs_its_client_direct() {
+        let now = Instant::now();
+        let from = SocketAddr::from(([192, 0, 2, 7], 51821));
+        let mut client = UplinkTest::new(true);
+        client.result(true, now);
+        let request = wire::Request {
+            seq: 1,
+            len: usize::from(RTT_SIZE),
+            flags: client.flags(),
+            announce: wire::Announce::default(),
+            sender: A,
+            nonce: [1; wire::NONCE_LEN],
+            ports: None,
+            wireguard: [0; 32],
+            version: String::new(),
+        };
+        // (No test since its start.)
+        let running = reached_at(&request, from, None, Some(from.ip()), false);
+        assert_eq!(running, Some(from.ip()));
+        client.answer(wire::FLAG_DIRECT, false, now);
+        assert!(client.direct());
+        assert_eq!(client.next, now + TEST_DIRECT);
     }
 
     #[test]
