@@ -689,6 +689,13 @@ impl Ready {
     }
 }
 
+/// How long nothing moved before the other box surely limited its leg
+/// ([`Stale::rested`]).
+const STALE_REST: Duration = Duration::from_secs(1);
+/// What may have moved the end of a window beside the bytes of the split:
+/// the greeting of the leg ([`Stale::rested`]).
+const STALE_SLACK: u64 = 4096;
+
 /// A window that was offered before the other box gave the leg the buffer
 /// it has now ([`Split::stale`]).
 #[derive(Debug, Clone, Copy)]
@@ -697,6 +704,8 @@ struct Stale {
     /// window has to end to be that of the buffer.
     end: u64,
     by: u64,
+    /// What the split had sent when it was offered ([`Way::bytes`]).
+    sent: u64,
     /// The send buffer of the leg at least, by half for each second since
     /// the leg sent much ([`Split::sleep`]; `None`: not yet).
     least: u32,
@@ -704,20 +713,35 @@ struct Stale {
 }
 
 impl Stale {
-    /// The window offered to `leg` now, which sends with `send` (as set)
-    /// next, at least with `least`. What moved before the other box limits
-    /// its leg ([`memory::JOIN_BYTES`], and what was on the way) still moves
-    /// the end. `None`: the kernel says no end (a leg that fell back to
-    /// TCP).
-    fn now(leg: &OwnedFd, send: u32, least: u32) -> Option<Self> {
+    /// The window offered to `leg` now, which took `sent` bytes so far and
+    /// sends with `send` (as set) next, at least with `least`. What moved
+    /// before the other box limits its leg ([`memory::JOIN_BYTES`], and what
+    /// was on the way) still moves the end. `None`: the kernel says no end
+    /// (a leg that fell back to TCP).
+    fn now(leg: &OwnedFd, sent: u64, send: u32, least: u32) -> Option<Self> {
         let end = super::sock::peer_window(leg)?.end?;
         let by = 2 * memory::JOIN_BYTES + 4 * u64::from(send);
         Some(Self {
             end,
             by,
+            sent,
             least,
             woke: None,
         })
+    }
+
+    /// The leg took `sent` bytes so far, the other box got all of them, and
+    /// nothing moved for `rest`. That box limits its leg soon after the
+    /// first [`memory::JOIN_BYTES`] since that window was offered, so by now
+    /// it did, and no more than what the leg sent since moved the end
+    /// before: any later end is that of the buffer. (Else the first
+    /// connection after a start, which may send much at once, would crawl
+    /// after a rest until four times its first buffer went through.)
+    fn rested(&mut self, sent: u64, rest: Duration) {
+        let sent = sent.saturating_sub(self.sent);
+        if rest >= STALE_REST && sent >= 2 * memory::JOIN_BYTES {
+            self.by = self.by.min(sent + STALE_SLACK);
+        }
     }
 
     /// What the leg sends with at least at `now`.
@@ -991,7 +1015,7 @@ impl Split {
         }
         let least = self.wake;
         // (One that fell back to TCP has no such end.)
-        if let Some(stale) = Stale::now(&self.leg, least, least) {
+        if let Some(stale) = Stale::now(&self.leg, self.out.bytes, least, least) {
             self.stale = Some(stale);
             self.send = self.send.min(least);
             self.told = (0, now);
@@ -1098,8 +1122,15 @@ impl Split {
             self.rate = follow(self.rate, back);
             self.rate_out = follow(self.rate_out, out);
             // (Where the kernel does not say: what the leg took.)
-            let holds = super::sock::unacknowledged(&self.leg).unwrap_or(0);
-            self.got.look(self.out.bytes, holds, since);
+            let holds = super::sock::unacknowledged(&self.leg);
+            self.got.look(self.out.bytes, holds.unwrap_or(0), since);
+            if let Some(stale) = &mut self.stale
+                && holds == Some(0)
+                && self.out.fill == 0
+                && self.moved.0 == self.out.bytes + self.back.bytes
+            {
+                stale.rested(self.out.bytes, now.saturating_duration_since(self.moved.1));
+            }
             self.rated = (self.back.bytes, self.out.bytes, now);
         }
         // (Both boxes size by it: where the tunnel's is not known yet, what
@@ -1411,7 +1442,7 @@ impl Split {
             self.told = (self.send, Instant::now());
             self.wake = memory::wake_send_of(self.send);
             if self.share.kept().is_none() {
-                self.stale = Stale::now(&self.leg, self.send, memory::SEND_MIN);
+                self.stale = Stale::now(&self.leg, self.out.bytes, self.send, memory::SEND_MIN);
             }
             self.cap();
         }
@@ -1561,7 +1592,7 @@ impl Loop {
             .unwrap_or(now);
         // (A leg waits warm with its full buffer, whatever the split gets.)
         let stale = match job.receive.kept() {
-            None => Stale::now(&job.leg, job.send, memory::SEND_MIN),
+            None => Stale::now(&job.leg, 0, job.send, memory::SEND_MIN),
             Some(_) => None,
         };
         let split = Split {
@@ -2725,6 +2756,48 @@ mod tests {
         let rest = during(2200);
         assert!(rest <= 3, "{rest} looks in 2.2 s at rest again");
         e.stop();
+    }
+
+    /// A window of a leg's start is the one of its buffer as soon as it ends
+    /// later than what the leg sent before a rest could move it; no sooner
+    /// where the other box may not have limited its leg yet.
+    #[test]
+    fn after_a_rest_the_next_later_window_is_that_of_the_buffer() {
+        const SENT: u64 = 5 << 20;
+        let window = |end| super::super::sock::Window {
+            bytes: 1 << 20,
+            end: Some(end),
+            floor: None,
+        };
+        // (As `Stale::now` for a leg told 4 MiB, after a way that had sent
+        // some already.)
+        let began = Stale {
+            end: 1000,
+            by: 2 * memory::JOIN_BYTES + 4 * (4 << 20),
+            sent: 300,
+            least: memory::SEND_MIN,
+            woke: None,
+        };
+        let later = |s: Stale, by| window(s.end + by).moved(s.end, s.by);
+        assert!(!later(began, 2 * SENT));
+        let mut rested = began;
+        rested.rested(300 + SENT, STALE_REST);
+        assert!(!later(rested, SENT + STALE_SLACK));
+        assert!(later(rested, SENT + STALE_SLACK + 1));
+        // Not after a short pause, nor after too little to be limited.
+        for (sent, rest) in [
+            (300 + SENT, STALE_REST / 2),
+            (300 + 2 * memory::JOIN_BYTES - 1, 10 * STALE_REST),
+            (0, 10 * STALE_REST),
+        ] {
+            let mut s = began;
+            s.rested(sent, rest);
+            assert_eq!(s.by, began.by, "{sent} bytes, {rest:?}");
+        }
+        // Never later than before.
+        let mut much = began;
+        much.rested(1 << 30, STALE_REST);
+        assert_eq!(much.by, began.by);
     }
 
     /// The server ends first (its half close reaches the device), the
