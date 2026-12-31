@@ -25,6 +25,7 @@ mod ways;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,6 +90,9 @@ use self::sync::{Kept, SyncState};
 /// configuration a few seconds apart; until all have switched, a bridge can
 /// learn addresses behind ports that are wrong in the new topology.
 const FOLLOW_UP_FLUSHES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+/// Of two such flushes closer together than this only the later one is made
+/// ([`follow_up`]): it forgets all the earlier one would.
+const FLUSHES_APART: Duration = Duration::from_secs(2);
 /// How long a removed peer may still fetch the configuration from us.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -5549,8 +5553,7 @@ impl Controller {
             );
             self.flush_bridges().await;
             let now = Instant::now();
-            self.flushes
-                .extend(FOLLOW_UP_FLUSHES.iter().map(|d| now + *d));
+            follow_up(&mut self.flushes, now);
         }
         self.applied_key = Some(key);
         if self.last_error.take().is_some() || !changes.is_empty() {
@@ -7382,6 +7385,21 @@ fn gateway_saved(
     })
 }
 
+/// Plans the flushes that follow a topology change at `now`
+/// ([`FOLLOW_UP_FLUSHES`]) beside those `planned`: of two within
+/// [`FLUSHES_APART`] the later one. (A start changes the topology a few times
+/// within a second or two, and each flush leaves a gap in what the bridges
+/// know.)
+fn follow_up(planned: &mut BTreeSet<Instant>, now: Instant) {
+    planned.extend(FOLLOW_UP_FLUSHES.map(|d| now + d));
+    let all = planned.clone();
+    planned.retain(|at| {
+        let after = (Bound::Excluded(*at), Bound::Unbounded);
+        let next = all.range(after).next();
+        next.is_none_or(|next| *next - *at >= FLUSHES_APART)
+    });
+}
+
 /// The gateways of [`Controller::update_upnp`]: `with_upnp` the breakouts
 /// with UPnP (router end, number), `list` the gateways that run from now
 /// on (their uplink is there), `before` those that ran, `saved` what waits
@@ -7560,6 +7578,33 @@ impl PmtuWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_two_follow_up_flushes_close_together_the_later_one_is_made() {
+        let start = Instant::now();
+        let ms = |t| start + Duration::from_millis(t);
+        let mut planned = BTreeSet::new();
+        // The changes of a start: each forgets at once by itself.
+        for t in [0, 300, 1100] {
+            follow_up(&mut planned, ms(t));
+        }
+        assert_eq!(planned, [ms(11_100), ms(31_100)].into());
+        // One long after them has its own, and none of theirs goes that is
+        // not close to one of them.
+        follow_up(&mut planned, ms(5_000));
+        let all = [11_100, 15_000, 31_100, 35_000];
+        assert_eq!(planned, all.map(ms).into());
+        // The later one may be that of the earlier change.
+        planned.remove(&ms(11_100));
+        follow_up(&mut planned, ms(20_000));
+        assert_eq!(planned, [15_000, 31_100, 35_000, 50_000].map(ms).into());
+        // Changes in a row put them off only as long as they last.
+        let mut planned = BTreeSet::new();
+        for t in 0..20 {
+            follow_up(&mut planned, ms(t * 1500));
+        }
+        assert_eq!(planned, [ms(28_500 + 10_000), ms(28_500 + 30_000)].into());
+    }
 
     #[test]
     fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {
