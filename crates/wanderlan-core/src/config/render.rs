@@ -14,7 +14,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::box_interface::BoxInterfaces;
-use super::guards::{AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
+use super::guards::{
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayFreshStart, RelayMacCheck, UserGuard,
+};
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
@@ -520,6 +522,10 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.relay_mac_check != RelayMacCheck::default() {
         let check = local.relay_mac_check.as_str();
         let _ = writeln!(out, "relay_mac_check = \"{check}\"");
+    }
+    if local.relay_fresh_start != RelayFreshStart::default() {
+        let fresh = local.relay_fresh_start.as_str();
+        let _ = writeln!(out, "relay_fresh_start = \"{fresh}\"");
     }
     if local.ask_public_address != AskPublicAddress::default() {
         let ask = local.ask_public_address.as_str();

@@ -175,47 +175,9 @@ pub fn begin_rested(fd: &impl AsRawFd, rest: Duration, path: Option<Duration>) -
 }
 
 /// The shortest round trip of the last minutes on any subflow of a leg.
-/// `None`: it fell back to TCP, or the kernel does not tell.
-#[allow(unsafe_code)]
 pub fn floor(fd: &impl AsRawFd) -> Option<Duration> {
-    // (tcp_info: tcpi_min_rtt, µs, at 148.)
-    const INFO: usize = 152;
-    let mut sfinfo = [0u8; SUBFLOWS_MAX * SFINFO];
-    let mut tcpinfo = [0u8; SUBFLOWS_MAX * INFO];
-    let mut head = [0u8; FULL_INFO];
-    let put32 = |b: &mut [u8], at: usize, v: usize| {
-        b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
-    };
-    put32(&mut head, 4, INFO);
-    put32(&mut head, 12, SFINFO);
-    put32(&mut head, 20, SUBFLOWS_MAX);
-    head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
-    head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
-    let mut len = libc::socklen_t::try_from(FULL_INFO).ok()?;
-    // SAFETY: the socket is open; `head` and `len` live for the call and
-    // `len` is the size of `head`; the arrays `head` points to live for the
-    // call and hold `SUBFLOWS_MAX` entries of the sizes `head` gives.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            SOL_MPTCP,
-            MPTCP_FULL_INFO,
-            head.as_mut_ptr().cast(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let field = |b: &[u8], at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
-    let size = |at: usize| usize::try_from(field(&head, at)?).ok();
-    let (tcp_size, n) = (size(4)?, size(16)?.min(SUBFLOWS_MAX));
-    (0..n)
-        .map(|i| &tcpinfo[i * tcp_size..])
-        .filter(|tcp| tcp.first() == Some(&TCP_ESTABLISHED))
-        .filter_map(|tcp| field(tcp, 148).filter(|us| *us > 0))
-        .min()
-        .map(|us| Duration::from_micros(u64::from(us)))
+    let floors = paces(fd)?.into_iter().map(|p| p.floor);
+    floors.filter(|f| !f.is_zero()).min()
 }
 
 /// Whether BBR would send too little where it began anew: it takes the
@@ -592,6 +554,65 @@ pub fn subflows(stream: &TcpStream) -> Option<Vec<LegSubflow>> {
             })
             .collect(),
     )
+}
+
+/// The subflows of a leg as [`super::held`] looks at them. `None`: it fell
+/// back to TCP, or the kernel does not tell.
+#[allow(unsafe_code)]
+pub fn paces(fd: &impl AsRawFd) -> Option<Vec<super::held::Pace>> {
+    // (tcp_info: tcpi_snd_mss at 16, tcpi_unacked at 24, tcpi_rtt, µs, at 68,
+    // tcpi_total_retrans, segments, at 100, tcpi_pacing_rate at 104,
+    // tcpi_bytes_acked at 120, tcpi_notsent_bytes at 144, tcpi_min_rtt, µs, at
+    // 148.)
+    const INFO: usize = 152;
+    let mut sfinfo = [0u8; SUBFLOWS_MAX * SFINFO];
+    let mut tcpinfo = [0u8; SUBFLOWS_MAX * INFO];
+    let mut head = [0u8; FULL_INFO];
+    let put32 = |b: &mut [u8], at: usize, v: usize| {
+        b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
+    };
+    put32(&mut head, 4, INFO);
+    put32(&mut head, 12, SFINFO);
+    put32(&mut head, 20, SUBFLOWS_MAX);
+    head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
+    head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
+    let mut len = libc::socklen_t::try_from(FULL_INFO).ok()?;
+    // SAFETY: the socket is open; `head` and `len` live for the call and
+    // `len` is the size of `head`; the arrays `head` points to live for the
+    // call and hold `SUBFLOWS_MAX` entries of the sizes `head` gives.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            SOL_MPTCP,
+            MPTCP_FULL_INFO,
+            head.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let field = |b: &[u8], at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let long = |b: &[u8], at: usize| Some(u64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?));
+    let port = |b: &[u8], at: usize| Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let size = |at: usize| usize::try_from(field(&head, at)?).ok();
+    let (tcp_size, sf_size, n) = (size(4)?, size(12)?, size(16)?.min(SUBFLOWS_MAX));
+    (0..n)
+        .map(|i| (&tcpinfo[i * tcp_size..], &sfinfo[i * sf_size..]))
+        .filter(|(tcp, _)| tcp.first() == Some(&TCP_ESTABLISHED))
+        .map(|(tcp, sf)| {
+            Some(super::held::Pace {
+                ports: (port(sf, SFINFO_LOCAL_PORT)?, port(sf, SFINFO_REMOTE_PORT)?),
+                rate: long(tcp, 104)?,
+                acked: long(tcp, 120)?,
+                again: u64::from(field(tcp, 100)?) * u64::from(field(tcp, 16)?),
+                sends: field(tcp, 24)? > 0 || field(tcp, 144)? > 0,
+                unsent: u64::from(field(tcp, 144)?),
+                rtt: Duration::from_micros(u64::from(field(tcp, 68)?)),
+                floor: Duration::from_micros(u64::from(field(tcp, 148)?)),
+            })
+        })
+        .collect()
 }
 
 /// The window the other end of a leg offers ([`peer_window`]).

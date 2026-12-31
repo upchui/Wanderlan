@@ -1081,6 +1081,7 @@ impl Controller {
             unrelayed,
             share: cfg.local.relay_share.count(),
             mac_check: cfg.local.relay_mac_check == config::RelayMacCheck::On,
+            fresh_start: cfg.local.relay_fresh_start == config::RelayFreshStart::Auto,
         })
     }
 

@@ -24,7 +24,8 @@ pub use box_interface::*;
 pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
 pub use guards::{
-    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayFreshStart, RelayMacCheck, RelayShare,
+    UserGuard,
 };
 pub use lanes::{
     LANE_GAIN, LANE_GAIN_MAX, LANE_GAIN_MIN, LaneAuto, LaneFrom, LaneKey, LaneRetest, LaneSettings,

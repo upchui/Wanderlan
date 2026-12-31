@@ -1428,6 +1428,11 @@ pub enum SettingName {
     /// on, or off (a device can use the address of another one of its VLAN;
     /// for routers with a shared address that need the speed of all lanes).
     RelayMacCheck,
+    /// Whether the lane relay lets the congestion control of a connection
+    /// begin anew where BBR holds a lane at a low rate after losses in the
+    /// first seconds: auto, or off (such a lane is left to the kernel). For
+    /// what this box sends; the other box has its own setting.
+    RelayFreshStart,
     /// The class of a VLAN in the shaper of the tunnels (with shape):
     /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
     Priority,

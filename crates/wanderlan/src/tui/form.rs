@@ -1107,6 +1107,12 @@ impl Form {
                 "on: a server here has to answer to the MAC of the device that asked; off: every answer counts",
                 l.relay_mac_check.as_str(),
             ),
+            setting_choice(
+                Setting::RelayFreshStart,
+                "Relay fresh start",
+                "auto: connections start fast again after a rest or losses; off: left to the kernel",
+                l.relay_fresh_start.as_str(),
+            ),
             Field::text(
                 Setting::Priority.key(),
                 "Priority",
@@ -3928,6 +3934,7 @@ mod tests {
                 "pmtu_guard",
                 "relay_share",
                 "relay_mac_check",
+                "relay_fresh_start",
                 "priority",
                 "lanes",
                 "lanes_min",

@@ -3007,6 +3007,34 @@ the line `lanes = auto:` what [`auto`](#lanes-auto) does. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
 it.
 
+### Slow starts
+
+Where a lane loses a fifth of its packets for some round trips, as at a start on
+a disturbed line, BBR takes the line for one that limits it, and sends on that
+lane at the rate that came through then for 48 round trips, whatever the line
+carries since. The connection waits for what that lane was given, for seconds.
+With [`relay_fresh_start = "auto"`](configuration.md) the relay then lets the
+congestion control of the leg begin anew, as that of a new connection, on all
+its subflows (the kernel does it only for all of them).
+
+Only in the first 10 seconds of a connection, up to three times: the relay looks
+at the subflows of a leg that sends five times a second then. One that sent a
+byte again for every eight that came through at least, but none for the last 16
+kB, and whose rate, 1 Mbit/s at most, stays the same to the byte for nine round
+trips (0.5 s at least) while its data is acknowledged and more waits for it, is
+held so. (On a line that is too full or policed the lanes lose on, and are left
+to BBR.) In the first 10 seconds of the leg itself, which may be older than the
+connection, 1.2 s are enough, unless nine of its shortest round trips take
+longer: until then BBR goes by the one it began with, and changes the rate of a
+healthy lane more often than that. Later the relay leaves it to the kernel:
+where others keep a queue on the line, a lane that begins anew has too small a
+window for 10 seconds, as BBR takes the shortest round trip of the last minutes
+for that of now.
+
+The setting is about what this box sends, and about these lanes alone. The relay
+also lets a leg begin anew that waited for its connection for 9 seconds or more,
+before it sends the first byte, and those of a peer whose send cap goes away.
+
 ### The legs' packets without the MPTCP option
 
 Every full segment of a leg has an MPTCP option of 28 bytes: which bytes

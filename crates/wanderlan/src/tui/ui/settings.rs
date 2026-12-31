@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 36] = [
+pub const ROWS: [SettingRow; 37] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -197,6 +197,12 @@ pub const ROWS: [SettingRow; 36] = [
         label: "Relay MAC check",
         scope: Scope::Local,
         help: "Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked. on: a device cannot connect with the address of another one of its VLAN. One that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) has a connection reset once, then its connections go past the relay for 24 hours, at the speed of one lane. off: every answer counts, and such a device keeps the speed of all lanes; only where every device of the VLANs is trusted.",
+    },
+    SettingRow {
+        key: "relay_fresh_start",
+        label: "Relay fresh start",
+        scope: Scope::Local,
+        help: "Whether the lane relay lets the congestion control of a connection begin anew where BBR holds one of its lanes at a low rate. auto: where a lane lost so many packets in the first 10 seconds that BBR takes the line for a limited one and holds the lane at 1 Mbit/s or less, it begins anew within about a second, instead of after 48 round trips. off: such a lane is left to the kernel, as before. For what this box sends; the other box has its own setting.",
     },
     SettingRow {
         key: "priority",

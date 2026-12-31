@@ -32,7 +32,8 @@ use toml::Spanned;
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::guards::{
-    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayFreshStart, RelayMacCheck, RelayShare,
+    UserGuard,
 };
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
@@ -303,6 +304,7 @@ struct RawLocal {
     pmtu_guard: Option<Spanned<String>>,
     relay_share: Option<Spanned<RawLimit>>,
     relay_mac_check: Option<Spanned<String>>,
+    relay_fresh_start: Option<Spanned<String>>,
     ask_public_address: Option<Spanned<String>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
@@ -2381,6 +2383,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         })
         .unwrap_or_default();
     let relay_mac_check: RelayMacCheck = choice(&mut lw, "relay_mac_check", raw.relay_mac_check);
+    let relay_fresh_start: RelayFreshStart =
+        choice(&mut lw, "relay_fresh_start", raw.relay_fresh_start);
     let ask_public_address: AskPublicAddress =
         choice(&mut lw, "ask_public_address", raw.ask_public_address);
     // The classes of VLANs in the shaper.
@@ -2472,6 +2476,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         pmtu_guard,
         relay_share,
         relay_mac_check,
+        relay_fresh_start,
         ask_public_address,
         priority,
         interfaces,

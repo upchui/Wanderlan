@@ -66,7 +66,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 use wanderlan_core::relay::{self, REPLY_LEN, Reply};
 
 use super::memory::{self, TcpMemory};
@@ -114,6 +114,9 @@ pub struct Job {
     pub lan: OwnedFd,
     /// The leg (the MPTCP connection between the boxes).
     pub leg: OwnedFd,
+    /// Since when its congestion control goes by the round trip it has
+    /// ([`super::leg::Leg::measured`]).
+    pub measured: Instant,
     /// At the device's side: the split id whose reply comes first on the
     /// leg ([`REPLY_LEN`] bytes, read before the leg's way starts).
     pub reply_of: Option<u64>,
@@ -158,6 +161,8 @@ pub struct Counts {
     /// Where this changes, the congestion control of the leg begins anew
     /// ([`super::sock::begin_cc`]).
     pub anew: AtomicU32,
+    /// It does not where BBR holds a lane (`relay_fresh_start = "off"`).
+    pub left: AtomicBool,
     /// The round trip floor of the lanes to the peer (µs; 0: none known
     /// yet), and the mean round trip of its probes lately, the less and the
     /// more of the last two ([`super::trips::Mean`]; the same), for what the
@@ -838,6 +843,10 @@ struct Split {
     told: (u32, Instant),
     /// What it sends with when it wakes ([`Self::sleep`]).
     wake: u32,
+    /// Its subflows that BBR holds at a fixed rate ([`Self::unhold`]).
+    held: super::held::Held,
+    /// The bytes of the way out at the last look at that.
+    looked: u64,
 }
 
 /// A rate as a worker follows it: up at once, down by a quarter of the way.
@@ -1076,6 +1085,33 @@ impl Split {
         };
         if bytes != self.applied && super::sock::set_send_buffer(&self.leg, bytes).is_ok() {
             self.applied = bytes;
+        }
+    }
+
+    /// Where BBR holds a subflow of the leg at a fixed rate in its first
+    /// seconds, its congestion control begins anew ([`super::held`]; a leg
+    /// that sent nothing since the last look has none that waits for one).
+    fn unhold(&mut self, now: Instant) {
+        if self.wait.is_some()
+            || !self.held.due(now)
+            || self.counts.left.load(Ordering::Relaxed)
+            || relay::leg_cc() != "bbr"
+            || !self.held.sends() && self.out.bytes == self.looked
+        {
+            return;
+        }
+        self.looked = self.out.bytes;
+        let Some(paces) = super::sock::paces(&self.leg) else {
+            return;
+        };
+        if let Some(rate) = self.held.see(now, &paces) {
+            let done = super::sock::begin_cc(&self.leg);
+            debug!(
+                "Lane relay: BBR held a subflow of split {} at {} kbit/s: its leg begins anew{}",
+                self.id,
+                rate / 125,
+                done.map_or_else(|e| format!(" (refused: {e})"), |()| String::new())
+            );
         }
     }
 
@@ -1647,6 +1683,8 @@ impl Loop {
             window_before: 0,
             told: (job.send, Instant::now()),
             wake: memory::wake_send_of(job.send),
+            held: super::held::Held::new(Instant::now(), job.measured),
+            looked: 0,
         };
         self.slots[slot] = Some(split);
         if let Err(e) = registered {
@@ -1709,7 +1747,8 @@ impl Loop {
             {
                 ended.push((slot, how));
             }
-            self.cut |= s.cut || s.comes;
+            s.unhold(now);
+            self.cut |= s.cut || s.comes || s.held.sends();
         }
         for (slot, how) in ended {
             self.finish(slot, how);
@@ -2054,6 +2093,7 @@ mod tests {
             id,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of,
             counts: Arc::default(),
             receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -2173,6 +2213,7 @@ mod tests {
                 id,
                 lan: lan.into(),
                 leg: leg.into(),
+                measured: Instant::now(),
                 reply_of: None,
                 counts: Arc::default(),
                 receive: memory::Share::fixed(MADE, relay::LEG_SNDBUF),
@@ -2253,6 +2294,7 @@ mod tests {
             id: 1,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: Arc::default(),
             receive: memory::Share::start(LIMIT, relay::LEG_SNDBUF),
@@ -2535,6 +2577,7 @@ mod tests {
             id: 9,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: counts.clone(),
             receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -2621,6 +2664,7 @@ mod tests {
             id: 1,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: counts.clone(),
             receive: memory::Share::start(1 << 20, relay::LEG_SNDBUF),
@@ -2983,6 +3027,7 @@ mod tests {
                     id,
                     lan: lan.into(),
                     leg: here.into(),
+                    measured: Instant::now(),
                     reply_of: None,
                     counts: Arc::default(),
                     receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -3041,6 +3086,7 @@ mod tests {
                     id,
                     lan: lan.into(),
                     leg: leg.into(),
+                    measured: Instant::now(),
                     reply_of: None,
                     counts: Arc::default(),
                     receive: memory::Share::start(limit, memory::SEND_MIN),

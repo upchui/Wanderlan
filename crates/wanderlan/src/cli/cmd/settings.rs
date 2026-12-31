@@ -289,6 +289,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::PmtuGuard => Setting::PmtuGuard,
         SettingName::RelayShare => Setting::RelayShare,
         SettingName::RelayMacCheck => Setting::RelayMacCheck,
+        SettingName::RelayFreshStart => Setting::RelayFreshStart,
         SettingName::Priority => Setting::Priority,
         SettingName::Lanes => Setting::LaneCount,
         SettingName::LanesMin => Setting::Lanes(LaneKey::Min),

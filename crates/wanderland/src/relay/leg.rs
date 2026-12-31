@@ -215,6 +215,10 @@ pub struct Leg {
     pub peer: Ipv4Addr,
     /// Since when it stands (its hello was answered with OK).
     pub since: Instant,
+    /// Since when its congestion control goes by the round trip it has:
+    /// since it stands, or since its split took it where it began anew then
+    /// ([`begin_rested`]).
+    pub measured: std::time::Instant,
     /// It had its subflows at the last tick ([`Joins::Complete`], or
     /// [`Joins::Unknown`]).
     pub settled: bool,
@@ -1626,10 +1630,10 @@ impl Legs {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let patient = start.elapsed() < TAKE_PATIENCE;
-            if let Some(taken) = self.take_now(peer, patient, &mut waits.counted) {
-                if let Some(leg) = &taken {
+            if let Some(mut taken) = self.take_now(peer, patient, &mut waits.counted) {
+                if let Some(leg) = &mut taken {
                     let path = path(&self.state, peer);
-                    begin_rested(&leg.stream, peer, leg.since, path);
+                    leg.measured = begin_rested(&leg.stream, peer, leg.since, path);
                 }
                 return taken;
             }
@@ -1783,6 +1787,8 @@ fn held_with(s: &State, peer: Ipv4Addr) -> usize {
 pub struct Held {
     state: Arc<Mutex<State>>,
     peer: Ipv4Addr,
+    /// [`Leg::measured`], once its split came.
+    pub measured: std::time::Instant,
 }
 
 impl Held {
@@ -1791,6 +1797,7 @@ impl Held {
         Self {
             state: state.clone(),
             peer,
+            measured: std::time::Instant::now(),
         }
     }
 }
@@ -1877,6 +1884,7 @@ async fn dial(
                 stream,
                 peer,
                 since: now,
+                measured: now.into_std(),
                 settled: false,
                 lanes,
                 probe,
@@ -2111,7 +2119,7 @@ async fn serve(
     peer: Ipv4Addr,
     own: Ipv4Addr,
     state: &Mutex<State>,
-    held: Held,
+    mut held: Held,
 ) {
     let mut b = [0u8; HEADER_LEN];
     match timeout(HEADER_WAIT, stream.read_exact(&mut b)).await {
@@ -2191,7 +2199,7 @@ async fn serve(
     };
     let r = if serving {
         let path = path(state, peer);
-        begin_rested(&stream, peer, since, path);
+        held.measured = begin_rested(&stream, peer, since, path);
         rest_of_header(&mut stream, &mut b, HEADER_WAIT).await
     } else {
         debug!("Lane relay: a warm leg from {peer} reset: this box no longer serves it");
@@ -2220,22 +2228,35 @@ fn path(state: &Mutex<State>, peer: Ipv4Addr) -> Option<Duration> {
 
 /// The split a leg waited for since `since` comes: the leg sends from now on
 /// ([`sock::begin_rested`]; one that the kernel refuses goes on as it is).
-fn begin_rested(leg: &TcpStream, peer: Ipv4Addr, since: Instant, path: Option<Duration>) {
+/// Since when its congestion control goes by the round trip it has then.
+fn begin_rested(
+    leg: &TcpStream,
+    peer: Ipv4Addr,
+    since: Instant,
+    path: Option<Duration>,
+) -> std::time::Instant {
     let rest = since.elapsed();
-    match sock::begin_rested(leg, rest, path) {
-        Ok(anew) if rest >= sock::RESTED => debug!(
+    let anew = sock::begin_rested(leg, rest, path);
+    if let (Ok(anew), true) = (&anew, rest >= sock::RESTED) {
+        debug!(
             "Lane relay: a leg of {peer} that waited {} s {} (its shortest round trip {:?}, \
              the last probe {path:?})",
             rest.as_secs(),
-            if anew {
+            if *anew {
                 "begins anew"
             } else {
                 "goes on as it is"
             },
             sock::floor(leg),
-        ),
-        Ok(_) => {}
-        Err(e) => debug!("Lane relay: the congestion control of a rested leg of {peer}: {e}"),
+        );
+    }
+    match anew {
+        Ok(true) => std::time::Instant::now(),
+        Ok(false) => since.into_std(),
+        Err(e) => {
+            debug!("Lane relay: the congestion control of a rested leg of {peer}: {e}");
+            since.into_std()
+        }
     }
 }
 
@@ -2394,6 +2415,7 @@ mod tests {
                 stream,
                 peer,
                 since: now,
+                measured: now.into_std(),
                 settled: i < 4,
                 lanes: 4,
                 probe: false,
@@ -3126,6 +3148,7 @@ mod tests {
                 stream,
                 peer,
                 since,
+                measured: since.into_std(),
                 settled: true,
                 lanes: 4,
                 probe: false,
@@ -3133,7 +3156,9 @@ mod tests {
             };
             pool.fallbacks.push((leg, vec![1]));
             legs.lock().pools.insert(peer, pool);
-            let mut leg = legs.take(peer).await.expect("the leg of the pool").stream;
+            let leg = legs.take(peer).await.expect("the leg of the pool");
+            assert_eq!(leg.measured > since.into_std(), anew);
+            let mut leg = leg.stream;
             let expected = if anew { relay::leg_cc() } else { "reno" };
             assert_eq!(sock::cc(&leg).unwrap(), expected, "taken after {rest:?}");
             leg.write_all(&hello).await.unwrap();
@@ -3284,6 +3309,7 @@ mod tests {
                 stream,
                 peer: Ipv4Addr::new(240, 0, 0, 2),
                 since: now,
+                measured: now.into_std(),
                 settled: true,
                 lanes: 4,
                 probe: false,
@@ -3350,6 +3376,7 @@ mod tests {
                 stream,
                 peer: Ipv4Addr::new(240, 0, 0, 2),
                 since: now,
+                measured: now.into_std(),
                 settled: true,
                 lanes: 4,
                 probe: false,

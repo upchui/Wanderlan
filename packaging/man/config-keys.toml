@@ -690,6 +690,17 @@ some bonded network cards) goes past the relay, at the speed of one lane. \
 trusted. `wanderlan settings relay-mac-check`."""
 
 [[table.key]]
+key = "relay_fresh_start"
+type = "\"auto\" or \"off\""
+default = "auto"
+meaning = """
+Whether the lane relay lets the congestion control of a connection begin \
+anew where BBR holds one of its lanes at a low rate after losses in the first \
+10 seconds. `"off"`: such a lane is left to the kernel. For what this box \
+sends; the other box has its own setting. `wanderlan settings \
+relay-fresh-start`."""
+
+[[table.key]]
 key = "ask_public_address"
 type = "\"on\" or \"off\""
 default = "on"

@@ -2014,6 +2014,9 @@ pub struct Local {
     pub relay_share: super::RelayShare,
     /// Whether the lane relay looks at the MAC a server here answers to.
     pub relay_mac_check: super::RelayMacCheck,
+    /// Whether the lane relay lets a connection that BBR would keep slow
+    /// begin anew.
+    pub relay_fresh_start: super::RelayFreshStart,
     /// Whether this box asks for its public address while an invitation is
     /// shown.
     pub ask_public_address: super::AskPublicAddress,

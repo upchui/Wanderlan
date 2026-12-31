@@ -112,6 +112,7 @@
 mod again;
 mod cap;
 mod headers;
+mod held;
 mod intercept;
 pub mod leg;
 mod memory;
@@ -208,6 +209,9 @@ pub struct NetInput {
     /// A server here has to answer to the MAC of the device that asked
     /// (`relay_mac_check` in `local.toml`).
     pub mac_check: bool,
+    /// A connection that BBR would keep slow begins its congestion control
+    /// anew (`relay_fresh_start` in `local.toml`).
+    pub fresh_start: bool,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -1848,6 +1852,7 @@ mod tests {
             unrelayed: BTreeMap::new(),
             share: None,
             mac_check: true,
+            fresh_start: true,
         }
     }
 

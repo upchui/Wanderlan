@@ -805,6 +805,9 @@ How many connections the lane relay of this box carries for one peer at once at 
 \fBrelay\-mac\-check\fR
 Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: on, or off (a device can use the address of another one of its VLAN; for routers with a shared address that need the speed of all lanes).
 .TP
+\fBrelay\-fresh\-start\fR
+Whether the lane relay lets the congestion control of a connection begin anew where BBR holds a lane at a low rate after losses in the first seconds: auto, or off (such a lane is left to the kernel). For what this box sends; the other box has its own setting.
+.TP
 \fBpriority\fR
 The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
 .TP
@@ -1557,6 +1560,9 @@ How many connections the lane relay of this box carries for one peer at once at 
 .TP
 \fBrelay_mac_check\fR = \fI"on" or "off"\fR
 Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: \fB"on"\fR: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. \fB"off"\fR: every answer counts, only where every device of the VLANs is trusted. \fBwanderlan settings relay\-mac\-check\fR. Default: \fBon\fR.
+.TP
+\fBrelay_fresh_start\fR = \fI"auto" or "off"\fR
+Whether the lane relay lets the congestion control of a connection begin anew where BBR holds one of its lanes at a low rate after losses in the first 10 seconds. \fB"off"\fR: such a lane is left to the kernel. For what this box sends; the other box has its own setting. \fBwanderlan settings relay\-fresh\-start\fR. Default: \fBauto\fR.
 .TP
 \fBask_public_address\fR = \fI"on" or "off"\fR
 Whether this box asks two services on the internet (stun.cloudflare.com and stun.l.google.com, one UDP packet each) for its public address while an invitation is shown, so that the invitation can name it. They see that address and the time, nothing about the network. \fB"off"\fR: never. Only in this file; versions before 1.5.4 refuse it. Default: \fBon\fR.

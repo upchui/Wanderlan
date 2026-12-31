@@ -1,6 +1,6 @@
 //! What the guards of this box do on their own, and how far (`loop_guard`,
 //! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`,
-//! `relay_mac_check`, `ask_public_address`, only in `local.toml`).
+//! `relay_mac_check`, `relay_fresh_start`, `ask_public_address`, only in `local.toml`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -387,6 +387,52 @@ impl FromStr for RelayMacCheck {
     }
 }
 
+/// Whether the lane relay lets the congestion control of a connection begin
+/// anew where BBR holds one of its lanes at a low rate after losses in the
+/// first seconds (`relay_fresh_start`). For what this box sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RelayFreshStart {
+    /// It does.
+    #[default]
+    Auto,
+    /// It leaves such a lane to the kernel.
+    Off,
+}
+
+impl RelayFreshStart {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::Auto, Self::Off];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto (a lane that BBR holds after early losses starts anew)",
+            Self::Off => "off (such a lane is left to the kernel)",
+        }
+    }
+}
+
+impl FromStr for RelayFreshStart {
+    type Err = String;
+
+    /// `auto` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not auto or off"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +489,11 @@ mod tests {
             assert_eq!(check.label().parse(), Ok(check));
         }
         assert!("auto".parse::<RelayMacCheck>().is_err());
+        for fresh in RelayFreshStart::ALL {
+            assert_eq!(fresh.as_str().parse(), Ok(fresh));
+            assert_eq!(fresh.label().parse(), Ok(fresh));
+        }
+        assert!("on".parse::<RelayFreshStart>().is_err());
         for bad in ["", "0", "often", "-1", "100000001"] {
             assert!(bad.parse::<LoopLimit>().is_err(), "{bad}");
         }

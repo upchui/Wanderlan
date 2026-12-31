@@ -293,6 +293,9 @@ struct View {
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
     /// The server's answers are not looked at ([`NetInput::mac_check`]).
     unchecked: bool,
+    /// The congestion control of the legs is left alone
+    /// ([`NetInput::fresh_start`]).
+    left: bool,
 }
 
 /// A listener of the interception: its network VLAN (bridge, VLAN) and
@@ -461,6 +464,7 @@ impl Splitter {
             v.own = input.map(|i| i.own);
             v.share = input.and_then(|i| i.share);
             v.unchecked = input.is_some_and(|i| !i.mac_check);
+            v.left = input.is_some_and(|i| !i.fresh_start);
             v.tunnels = input
                 .map(|i| {
                     i.peers
@@ -598,6 +602,7 @@ impl Splitter {
         waiting: BTreeSet<Ipv4Addr>,
     ) {
         let legs = self.running();
+        let left = lock(&self.view).left;
         // (The floor of each peer's lanes, for what its legs need.)
         let mut floor: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
         for ((peer, _), us) in floors {
@@ -612,6 +617,7 @@ impl Splitter {
             }));
             for (_, peer, c) in &legs {
                 c.path(floor.get(peer).copied(), trips.mean(*peer));
+                c.left.store(left, Ordering::Relaxed);
             }
         }
         *lock(&self.floors) = floor;
@@ -1168,7 +1174,7 @@ impl Splitter {
         };
         // A warm leg, else a new one (the device has its SYN-ACK: it only
         // waits for the bytes of the server).
-        let (mut stream, tells) = match self.legs.take(ctx.peer).await {
+        let (mut stream, tells, measured) = match self.legs.take(ctx.peer).await {
             Some(l) => {
                 debug!(
                     "Lane relay: {} takes a warm leg to {} ({:.0} s old)",
@@ -1176,14 +1182,15 @@ impl Splitter {
                     l.peer,
                     l.since.elapsed().as_secs_f64()
                 );
-                (l.stream, self.legs.tells_receive(ctx.peer) == Some(true))
+                let tells = self.legs.tells_receive(ctx.peer) == Some(true);
+                (l.stream, tells, l.measured)
             }
             // (With a hello first, as a warm one, though it takes a round
             // trip: data sent at once would be lost with the third packet
             // of the handshake, and the kernel of the peer then takes the
             // whole connection for plain TCP, see `leg::open`.)
             None => match leg::open(own, ctx.peer, self.settings).await {
-                Ok((s, takes)) => (s, takes.receive.is_some()),
+                Ok((s, takes)) => (s, takes.receive.is_some(), std::time::Instant::now()),
                 Err(e) => {
                     reset(conn);
                     self.fail(&ctx, &format!("no leg: {}", e.why));
@@ -1221,6 +1228,7 @@ impl Splitter {
                 id,
                 lan: OwnedFd::from(conn),
                 leg,
+                measured,
                 reply_of: Some(id),
                 counts: Arc::default(),
                 receive: buffers.share,
@@ -1462,6 +1470,7 @@ impl Splitter {
                 id,
                 lan,
                 leg,
+                measured: held.measured,
                 reply_of: None,
                 counts: Arc::default(),
                 receive: buffers.share,
@@ -1600,6 +1609,8 @@ impl Splitter {
         job.counts = ctx.counts.clone();
         let floor = lock(&self.floors).get(&ctx.peer).copied();
         job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
+        let left = lock(&self.view).left;
+        job.counts.left.store(left, Ordering::Relaxed);
         if lock(&self.caps).start(ctx.peer, &job.counts) {
             self.look_at_shares(ctx.peer);
         }
