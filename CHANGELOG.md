@@ -20,6 +20,10 @@ shut its port for some seconds.
   works from the update of the box that its entry names, or of the box itself
   where it names none. After a restart both ends have a part in how soon the
   relay carries new connections: all of it counts once both run 1.5.5.
+- **Change roles only when all boxes run 1.5.5.** Until then, do not make a
+  server a client or a client a server, and do not move a client to another
+  server. A box with 1.5.4 can refuse such a change, and then keeps another
+  network than the others.
 - **Until all boxes run 1.5.5**, `wanderlan macs` on one with an older version
   can show the IP address of a device at a wrong MAC address, that of the box
   that asked in the name of the device, until the device says its address again.
