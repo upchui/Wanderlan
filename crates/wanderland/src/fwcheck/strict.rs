@@ -1283,7 +1283,8 @@ impl Strict {
         if verdict == Verdict::Unanswered
             && let Some(g) = self.gateways.get_mut(&t.router)
         {
-            g.doubt(now);
+            let to = sent.as_ref().filter(|_| without.is_none());
+            g.doubt(to.map(|s| s.gateway), now);
         }
         let key = &to.key;
         let answer = match &verdict {

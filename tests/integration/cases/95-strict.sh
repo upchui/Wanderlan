@@ -373,15 +373,21 @@ check "check_wait 1000, check_remember 60 again" \
 # takes it (an ARP probe does, from 0.0.0.0: up to 1.5.4 a gateway could give
 # its address up). By IPv6 the kernel of c-site2 checks that itself. Then the
 # gateway answers only the devices of its subnet (as with rp_filter = 1): it
-# is asked in the name of c-site3.
+# is asked in the name of c-site3, and only then: site2 takes the address of
+# c-site3 for one of the box that sent the frame (its MAC table and lane relay
+# know the devices by that). The gateway and the other devices (c-site1) read
+# who asks in the ARP itself, so they know c-site3 by its own MAC address.
 asked44() { x c-site2 "nft -j list table inet asked44; nft -j list table arp asked44" | jq -s "[.[].nftables[].rule? | select(.comment == \"$1\") | .expr[] | .counter? | select(.) | .packets] | add // 0"; }
-check "the gateway by IPv6 too" change --check-gateway 10.44.0.1,2001:db8:44::1
+at_site2() { x site2 "wanderlan macs --json" | jq -r '[.[] | select(.vlan == 44 and (.ips // [] | index("10.44.0.3"))) | .mac] | join(" ")'; }
+client_vlan c-site1 44 10.44.0.11/24
+expect_ping c-site1 10.44.0.3 "c-site1 knows c-site3"
 x c-site2 "nft -f - <<'NFT'
 table arp asked44 {
   chain in {
     type filter hook input priority 0
     arp operation request arp saddr ip 0.0.0.0 arp daddr ip 10.44.0.1 counter comment \"probe\"
     arp operation request arp saddr ip 192.0.0.170 arp daddr ip 10.44.0.1 counter comment \"nobody\"
+    ether saddr != $dev arp operation request arp saddr ip 10.44.0.3 arp daddr ip 10.44.0.1 counter comment \"named\"
   }
 }
 table inet asked44 {
@@ -394,8 +400,17 @@ table inet asked44 {
     oifname \"trunk0.44\" icmpv6 type nd-neighbor-advert drop
   }
 }
-NFT
-ip addr del 10.44.0.1/24 dev trunk0.44"
+NFT"
+# (A changed setting asks for it at once.)
+for list in 10.44.0.1,2001:db8:44::1 10.44.0.1 10.44.0.1,2001:db8:44::1; do
+  n=$(asked44 nobody)
+  check "the gateway $list" change --check-gateway $list
+  wait_for 10 "it is asked for anew" eval '[ "$(asked44 nobody)" -gt '"$n"' ]'
+  wait_for 10 "and known" eval 'ck ".gateways[0].mac" | grep -q :'
+  check "site2 has the address of c-site3 at its own MAC address" test "$(at_site2)" = "$dev"
+done
+check "it answers the box and is not asked in the name of a device" test "$(asked44 named)" = 0
+x c-site2 "ip addr del 10.44.0.1/24 dev trunk0.44"
 tcp 8097 3 >/dev/null
 wait_eq 60 "the gateway goes: closed" "no_gateway" ck '.closed.reason // "open"'
 # (It answers nobody meanwhile, so that site3 goes on asking.)
@@ -408,6 +423,9 @@ check "its IPv6 address is there again each of 8 times, though site3 asks for it
     done"
 check "it did ask meanwhile ($(($(asked44 six) - six)) times)" test "$(asked44 six)" -gt $((six + 8))
 check "closed all the time" test "$(ck '.closed.reason // "open"')" = no_gateway
+check "it asked in the name of c-site3 too ($(asked44 named) times)" test "$(asked44 named)" -gt 5
+known44() { x "$1" "ip -4 neigh show 10.44.0.3 dev trunk0.44"; }
+check "c-site1 knows that by its own MAC address ($(known44 c-site1))" eval 'known44 c-site1 | grep -q "lladdr $dev "'
 check "it asks for the IPv4 address all the time ($(asked44 nobody) times), and never as one that takes it" \
   eval '[ "$(asked44 nobody)" -gt 5 ] && [ "$(asked44 probe)" = 0 ]'
 x c-site2 "nft add rule arp asked44 in arp saddr ip 192.0.0.170 counter drop
@@ -415,6 +433,8 @@ x c-site2 "nft add rule arp asked44 in arp saddr ip 192.0.0.170 counter drop
 wait_for 30 "it is back and answers only the devices of its subnet: open again" strict_is open
 wait_for 10 "TCP 8080 passes" opens 8080
 check "it still was never asked as by one that takes its address" test "$(asked44 probe)" = 0
+check "it knows c-site3 by its own MAC address ($(known44 c-site2))" eval 'known44 c-site2 | grep -q "lladdr $dev "'
+client_vlan_del c-site1 44
 # The gateway set answers no more, the server does.
 check "a gateway nobody has" change --check-gateway 10.44.0.77
 wait_eq 30 "closed, as none of them answers" "no_gateway" ck '.closed.reason // "open"'

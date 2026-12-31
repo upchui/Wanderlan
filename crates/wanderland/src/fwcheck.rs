@@ -1612,10 +1612,11 @@ impl Check {
                 continue;
             };
             let _ = self.sys.check_probe_remove(&p.key);
-            if verdict == Verdict::Unanswered
-                && let Some(g) = self.gateways.get_mut(&p.router)
-            {
-                g.doubt(now);
+            if verdict == Verdict::Unanswered {
+                let to = self.counts(p.way.server, p.began).then_some(p.gateway);
+                if let Some(g) = self.gateways.get_mut(&p.router) {
+                    g.doubt(to, now);
+                }
             }
             if verdict == Verdict::Unanswered
                 && p.silent == CheckSilent::Block

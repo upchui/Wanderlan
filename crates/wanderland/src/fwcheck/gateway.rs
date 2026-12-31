@@ -7,13 +7,16 @@
 //! Only what comes back through that tunnel counts. Two devices that both
 //! say they have the address: none of them counts, the status says so.
 //!
-//! By IPv4 some gateways answer nobody but the devices of the VLAN, so they
-//! are asked in the name of one of them too ([`Device`]): one that opened a
-//! connection a moment ago, or one the programs of the trunk ports heard
-//! ([`wanderlan_core::sys::neigh`]). That no answer comes says something only
-//! of a question the gateway would answer: one as it answered before
-//! ([`Way`]). Where no device is there to ask for, it stays as it was.
+//! By IPv4 some gateways answer nobody but the devices of the VLAN. One that
+//! does not answer the box is asked in the name of one of them too
+//! ([`Device`], [`Named`]): one that opened a connection a moment ago, or one
+//! the programs of the trunk ports heard ([`wanderlan_core::sys::neigh`]).
+//! That no answer comes says something only of a question the gateway would
+//! answer: one as it answered before ([`Way`]), or any where the tests to it
+//! get no answer either ([`Gateways::doubt`]). Where no device is there to ask
+//! for, it stays as it was.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -48,6 +51,8 @@ const KEPT: u32 = 3;
 /// How often a question goes out within [`WAIT`] until it is answered: on a
 /// line that loses packets no gateway counts as gone for that.
 const SENDS: u32 = 3;
+/// See [`Named::No`]: one of a pair may be off for long.
+const RARELY: u32 = 10;
 /// How long a device counts that opened a connection, and one the programs
 /// heard: that one is known to have its address still, as another that takes
 /// it is heard too.
@@ -71,12 +76,29 @@ struct Way {
     device: Option<Device>,
 }
 
+/// Whether an IPv4 address is asked in the name of a device too. That is
+/// kept for those that need it: the frame comes from the MAC address of this
+/// box, and the boxes of other sites with 1.5.4 and older take that for the
+/// one of the device ([`wanderlan_core::sys::neigh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Named {
+    /// From the first question on: it answers nobody else.
+    AtOnce,
+    /// Where the first question, from nobody, got no answer.
+    Unanswered,
+    /// It answered that one the last time (a packet that is lost on the way
+    /// is no reason), or it is not there while another gateway answers the
+    /// box: such a one is asked so every [`RARELY`]th time only.
+    No,
+}
+
 /// What to ask.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Questions {
     pub addresses: Vec<IpAddr>,
-    /// In whose name each answered last.
-    known: BTreeMap<IpAddr, Device>,
+    /// How each is asked, where one answered before: whether in the name of a
+    /// device too, and in whose it answered last.
+    known: BTreeMap<IpAddr, (Named, Option<Device>)>,
     /// A device that opened a connection lately.
     talks: Option<Device>,
 }
@@ -101,6 +123,9 @@ pub struct Gateways {
     /// Those that did not answer a question that says something, and have no
     /// MAC address.
     silent: BTreeSet<IpAddr>,
+    /// Those a test went to that got no answer, and that answered nothing
+    /// since.
+    doubted: BTreeSet<IpAddr>,
     /// A device that opened a connection, and when.
     talks: Option<(Device, Instant)>,
     /// It did so since the last question, which was without one.
@@ -109,6 +134,8 @@ pub struct Gateways {
     next: Option<Instant>,
     /// A question is under way.
     asking: bool,
+    /// How many there were.
+    asked: u32,
     /// The tunnel they are behind.
     tunnel: Option<String>,
     /// The questions left that are asked again after [`QUICK`].
@@ -228,9 +255,16 @@ impl Gateways {
             .then(|| self.next.unwrap_or(now))
     }
 
-    /// A test got no answer though the server is there: they are asked for
-    /// soon.
-    pub fn doubt(&mut self, now: Instant) {
+    /// A test got no answer: they are asked for soon. `mac`: the gateway it
+    /// went to, where the server was there all the time.
+    pub fn doubt(&mut self, mac: Option<[u8; 6]>, now: Instant) {
+        for (address, found) in &self.found {
+            if let Found::Mac(of, _) = found
+                && Some(*of) == mac
+            {
+                self.doubted.insert(*address);
+            }
+        }
         let soon = now + SOON;
         if self.next.is_some_and(|at| at > soon) {
             self.next = Some(soon);
@@ -243,10 +277,11 @@ impl Gateways {
     /// two devices have, has to answer a question first.) Whether it is one
     /// of them.
     pub fn spoke(&mut self, mac: [u8; 6]) -> bool {
-        for found in self.found.values_mut() {
+        for (address, found) in &mut self.found {
             if let Found::Mac(of, missed) = found
                 && *of == mac
             {
+                self.doubted.remove(address);
                 *missed = 0;
             }
         }
@@ -272,10 +307,25 @@ impl Gateways {
     /// What to ask for; [`Self::heard`] follows.
     pub fn ask(&mut self, now: Instant) -> Questions {
         (self.asking, self.unasked) = (true, false);
-        let known = |(address, way): (&IpAddr, &Way)| Some((*address, way.device?));
+        self.asked = self.asked.wrapping_add(1);
+        let found = |address: &IpAddr| match self.found.get(address) {
+            Some(Found::Mac(_, missed)) => Some(*missed),
+            _ => None,
+        };
+        let one_answers = (self.ways.iter()).any(|(a, way)| way.nobody && found(a).is_some());
+        let rarely = one_answers && !self.asked.is_multiple_of(RARELY);
+        let known = |(address, way): (&IpAddr, &Way)| {
+            let named = match (way.nobody, way.device, found(address)) {
+                (true, _, Some(0)) => Named::No,
+                (false, Some(_), _) => Named::AtOnce,
+                (_, _, None) if rarely => Named::No,
+                _ => Named::Unanswered,
+            };
+            (*address, (named, way.device))
+        };
         Questions {
             addresses: self.setting.addresses().collect(),
-            known: self.ways.iter().filter_map(known).collect(),
+            known: self.ways.iter().map(known).collect(),
             talks: (self.talks)
                 .filter(|(_, at)| now <= *at + TALKS)
                 .map(|(device, _)| device),
@@ -295,12 +345,18 @@ impl Gateways {
             let found = match (macs.next(), macs.next()) {
                 (None, _) => {
                     // As it answered before; one that never did, in every way
-                    // there is.
+                    // there is. In the name of another device it may keep
+                    // silent because of that one: this counts once a test to
+                    // it got no answer either, or it is known to be gone.
                     let same = |(device, _): &(Device, bool)| way.device == Some(*device);
                     let known = way.nobody || way.device.is_some();
-                    let says =
-                        address.is_ipv6() || way.nobody || asked.is_some_and(|a| !known || same(a));
-                    match self.found.get(&address) {
+                    let found = self.found.get(&address);
+                    let doubted =
+                        !matches!(found, Some(Found::Mac(..))) || self.doubted.contains(&address);
+                    let says = address.is_ipv6()
+                        || way.nobody
+                        || asked.is_some_and(|a| !known || doubted || same(a));
+                    match found {
                         Some(Found::Mac(mac, missed)) if says && missed + 1 < KEPT => {
                             Some(Found::Mac(*mac, missed + 1))
                         }
@@ -321,6 +377,7 @@ impl Gateways {
                         way.device = Some(*device);
                     }
                     self.silent.remove(&address);
+                    self.doubted.remove(&address);
                     Some(two.map_or(Found::Mac(one, 0), |two| Found::Two(one, two)))
                 }
             };
@@ -381,7 +438,7 @@ impl Questions {
     fn device(&self, address: Ipv4Addr, devices: &[Device]) -> Option<Device> {
         let gateway = |d: &Device| self.addresses.contains(&d.address.into());
         let all = || self.talks.iter().chain(devices).filter(|d| !gateway(d));
-        if let Some(known) = self.known.get(&address.into())
+        if let Some((_, Some(known))) = self.known.get(&address.into())
             && all().any(|d| d == known)
         {
             return Some(*known);
@@ -389,13 +446,24 @@ impl Questions {
         let apart = |d: &Device| u32::from(d.address) ^ u32::from(address);
         all().min_by_key(|d| 32 - apart(d).leading_zeros()).copied()
     }
+
+    /// Whether `address` is asked in the name of a device too, the `sent`th
+    /// time the question goes out.
+    fn named(&self, address: IpAddr, sent: u32) -> bool {
+        let known = self.known.get(&address);
+        match known.map_or(Named::Unanswered, |(named, _)| *named) {
+            Named::AtOnce => true,
+            Named::Unanswered => sent > 1,
+            Named::No => false,
+        }
+    }
 }
 
 /// Asks for the MAC addresses of the gateways of `questions` through
-/// `tunnel` in VLAN `vid`, from the MAC address `source` of this box and in
-/// the name of a device (`heard`: what the programs heard of them, read only
-/// where that is asked): who answered for each. Waits for the answers: off
-/// the threads of the runtime.
+/// `tunnel` in VLAN `vid`, from the MAC address `source` of this box and,
+/// where that is needed ([`Named`]), in the name of a device (`heard`: what the
+/// programs heard of them, read only then): who answered for each. Waits for
+/// the answers: off the threads of the runtime.
 pub fn ask_for(
     tunnel: &str,
     vid: u16,
@@ -405,20 +473,13 @@ pub fn ask_for(
 ) -> io::Result<Answers> {
     let addresses = &questions.addresses;
     let mut answers = Answers::default();
-    if addresses.iter().any(IpAddr::is_ipv4) {
+    let devices = LazyCell::new(|| {
         let is_tunnel = |index| {
             wanderlan_core::sys::clsact::name_of(index)
                 .is_none_or(|name| wanderlan_core::topology::is_tunnel_name(&name))
         };
-        let devices = devices(&heard(), vid, is_tunnel);
-        for address in addresses {
-            if let IpAddr::V4(v4) = address
-                && let Some(device) = questions.device(*v4, &devices)
-            {
-                answers.device.insert(*address, (device, false));
-            }
-        }
-    }
+        devices(&heard(), vid, is_tunnel)
+    });
     let mut taps = Vec::new();
     if addresses.iter().any(IpAddr::is_ipv4) {
         taps.push(Tap::open(tunnel, ask::ETH_ARP, ask::ARP_START, Some(vid))?);
@@ -445,9 +506,11 @@ pub fn ask_for(
                 }
                 rawframe::send(tunnel, &ask::question(*address, source, vid))?;
                 if let IpAddr::V4(v4) = address
-                    && let Some((device, _)) = answers.device.get(address)
+                    && questions.named(*address, sends)
+                    && let Some(device) = questions.device(*v4, &devices)
                 {
-                    rawframe::send(tunnel, &ask::question_as(*v4, *device, source, vid))?;
+                    answers.device.insert(*address, (device, false));
+                    rawframe::send(tunnel, &ask::question_as(*v4, device, source, vid))?;
                 }
             }
             continue;
@@ -594,6 +657,99 @@ mod tests {
         assert!(g.missing().is_some() && g.fault().is_none());
     }
 
+    /// One that answers only devices goes for good, and the device it
+    /// answered with it. That it is silent in the name of another may be
+    /// because of that one, but not that the tests get no answer either:
+    /// then it counts as gone like any other, and strict mode refuses at once.
+    #[test]
+    fn a_gateway_that_goes_with_its_device_is_forgotten_once_the_tests_fail() {
+        let now = Instant::now();
+        let mut g = gateways("10.20.0.1");
+        g.ask(now);
+        g.heard(Some(&as_device(PHONE, Some(A))), now);
+        let silent = |g: &mut Gateways| {
+            g.ask(now);
+            g.heard(Some(&as_device(PRINTER, None)), now);
+        };
+        let stays = |g: &mut Gateways| {
+            for _ in 0..3 * KEPT {
+                silent(g);
+                assert_eq!(g.target(FAMILY_V4), Some(A));
+            }
+        };
+        stays(&mut g);
+        // The server was away, or the test went to another one.
+        g.doubt(None, now);
+        g.doubt(Some(B), now);
+        stays(&mut g);
+        // It answered the next one.
+        g.doubt(Some(A), now);
+        assert!(g.spoke(A));
+        stays(&mut g);
+        g.doubt(Some(A), now);
+        for missed in 1..=KEPT {
+            assert!(g.is_one(A) && g.fault().is_none());
+            silent(&mut g);
+            assert_eq!(g.fault().is_some(), missed == KEPT);
+        }
+        // Whoever is asked for from then on.
+        silent(&mut g);
+        assert!(g.fault().is_some());
+        g.ask(now);
+        g.heard(Some(&as_device(PRINTER, Some(B))), now);
+        assert_eq!((g.target(FAMILY_V4), g.missing()), (Some(B), None));
+        // (What was doubted was the one before.)
+        for _ in 0..3 * KEPT {
+            g.ask(now);
+            g.heard(Some(&as_device(PHONE, None)), now);
+            assert_eq!(g.target(FAMILY_V4), Some(B));
+        }
+    }
+
+    /// The box asks in the name of a device only where the gateway does not
+    /// answer itself: the boxes of other sites with 1.5.4 and older learn
+    /// that wrong.
+    #[test]
+    fn a_device_is_named_only_where_the_box_gets_no_answer() {
+        let now = Instant::now();
+        let address: IpAddr = "10.20.0.1".parse().unwrap();
+        let mut g = gateways("10.20.0.1");
+        let named = |g: &mut Gateways| {
+            let questions = g.ask(now);
+            [1, 2, 3].map(|sent| questions.named(address, sent))
+        };
+        let box_too = said(&[("10.20.0.1", &[A])]);
+        assert_eq!(named(&mut g), [false, true, true], "not known yet");
+        g.heard(Some(&box_too), now);
+        assert_eq!(named(&mut g), [false; 3], "it answers the box");
+        g.heard(Some(&Answers::default()), now);
+        assert_eq!(named(&mut g), [false, true, true], "not the last time");
+        g.heard(Some(&as_device(PHONE, Some(A))), now);
+        assert_eq!(named(&mut g), [true; 3], "it answers only devices");
+        g.heard(Some(&as_device(PHONE, None)), now);
+        assert_eq!(named(&mut g), [true; 3]);
+        g.heard(Some(&box_too), now);
+        assert_eq!(named(&mut g), [false; 3]);
+
+        // One of a pair is off for long, the other one answers the box.
+        let mut g = gateways("10.20.0.2, 10.20.0.1");
+        let off: IpAddr = "10.20.0.2".parse().unwrap();
+        let mut times = 0;
+        for _ in 0..3 * RARELY {
+            let questions = g.ask(now);
+            times += u32::from(questions.named(off, 2));
+            g.heard(Some(&box_too), now);
+        }
+        assert_eq!(times, 4, "the first time, then every tenth");
+        // Both are off: every time.
+        for _ in 0..KEPT {
+            g.ask(now);
+            g.heard(Some(&Answers::default()), now);
+        }
+        assert_eq!(named(&mut g), [false, true, true]);
+        assert!(g.ask(now).named(off, 2));
+    }
+
     /// One that never answered at all, not even for a device, is not there.
     #[test]
     fn an_address_nobody_has_is_a_fault() {
@@ -663,7 +819,7 @@ mod tests {
         assert_eq!(of(&q, &[gateway]), None);
         assert_eq!(of(&q, &[far]), Some(far), "better than none");
         // As it answered before, while that one is there.
-        q.known.insert(v4(gateway), PRINTER);
+        q.known.insert(v4(gateway), (Named::AtOnce, Some(PRINTER)));
         assert_eq!(of(&q, &devices), Some(PRINTER));
         assert_eq!(of(&q, &[PHONE]), Some(PHONE));
         // The one that opened a connection counts like them.
@@ -762,7 +918,7 @@ mod tests {
         assert_eq!(g.target(FAMILY_V4), Some(B));
         assert!(!g.is_one(A));
         // A test without an answer brings the next question forward.
-        g.doubt(now);
+        g.doubt(None, now);
         assert_eq!(g.next(now), Some(now + SOON));
     }
 
