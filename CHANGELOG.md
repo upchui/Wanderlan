@@ -4,6 +4,82 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.5.5]
 
+After a restart of a box, new connections use the lane relay and all lanes
+again after two to six seconds; before, most of them did not for half a minute.
+And a transfer that starts on a disturbed line no longer waits for seconds on
+one lane that the kernel keeps slow.
+
+### Before you upgrade from 1.5.4
+
+- **There is nothing to prepare.** Boxes with 1.5.4 and 1.5.5 work together,
+  in any order. After a restart both ends have a part in how soon the relay
+  carries new connections: all of it counts once both run 1.5.5.
+- **To go back to 1.5.4**, reset the new setting `relay_fresh_start` first
+  where it is set (`wanderlan settings relay-fresh-start default --confirm`):
+  1.5.4 refuses a file with it.
+- `fast_stop = "off"` also holds for the start of the daemon now (see below).
+
+### Connections right after a start
+
+- **The bridges forget only the devices that do not answer.** After a start,
+  and after each change of the topology, they forgot all devices twice more, 10
+  and 30 s later, and a connection to a device passed the [lane
+  relay](docs/how-it-works.md#the-lane-relay) unsplit, at the speed of one lane,
+  until the device was known again. Now the daemon asks for the devices first. A
+  device that moved to another site is still found.
+- **A box that starts knows its devices from before.** It keeps them in
+  `/var/lib/wanderlan/relay-devices.json` (bridge, VLAN, MAC, tunnel, addresses
+  and when it was there last, nothing else) for a day and asks for them as soon
+  as their tunnels are there. The first connection to a device that the box
+  never saw still passes unsplit.
+- **Silent devices are no longer left out.** A device that does not answer the
+  relay's own address, such as one with `rp_filter` 2 and no default route, is
+  asked again in the name of a neighbour at the same site. Where the box knows
+  no such neighbour, the first connection to it still passes unsplit. (Boxes
+  with 1.5.4 and older note the neighbour's address with the MAC of the box that
+  asks, until the neighbour says it again.)
+- **A box that restarted gets connections over the relay at once.** The other
+  end sent it none for 30 s when three of them had failed meanwhile. A box that
+  runs and refuses connections gets none for 30 s, as before.
+- **The daemon starts faster.** It makes the pairs of interfaces of the relay,
+  one for each VLAN and up to 64, in a second or less (it took up to 6 s): the
+  inner end begins in the relay's namespace, where it was moved to before, and
+  the kernel waited for each. For the start, as for a stop since 1.5.4, the
+  kernel does not wait for the ticks of its CPUs (`/sys/kernel/rcu_expedited` is
+  1 until the interfaces are there, 10 s at most); [`fast_stop =
+  "off"`](docs/configuration.md) leaves that alone.
+- **A client whose server restarts finds it again sooner.** It asks every 0.4 s
+  for up to 20 s once all its connections to the server ended at once. At other
+  times it asks no more often than before.
+- **The first connections after a start go on after a rest like any other.**
+  Until 16 MiB had gone through in all, they went on slowly.
+
+### Transfers beside others
+
+- **A transfer over the relay holds its own beside an upload past the tunnel
+  that keeps a long queue on the line.** With 1.5.4 it was slower than with
+  1.5.3: in the lab 17 Mbit/s instead of 53 beside a queue of 170 ms. A
+  connection of the relay that waited for 9 s or more took the shortest round
+  trip of the last minutes for that of now when its transfer came. It does so
+  only where the line has no such queue now, and gets 51 Mbit/s there; without a
+  queue the first transfer starts as fast as with 1.5.4.
+
+### Transfers on disturbed lines
+
+- **A lane that the kernel keeps slow begins anew.** Where one lane lost about a
+  fifth of its packets for a moment, as a start on a disturbed line may do, the
+  kernel's BBR took the line for a limited one and sent on that lane at a few
+  hundred kbit/s for seconds, and the whole transfer waited for it. In the first
+  10 s of a connection the relay sees that and lets its congestion control begin
+  anew, three times at most, where the lane is kept at 1 Mbit/s or less: in the
+  lab no lane stayed so for longer than 1.3 s (with 1.5.4 for up to 6.2 s, and
+  for 1.5 s or longer in 19 of 28 disturbed starts). Later, and where a line
+  really has a limit, all is left to BBR.
+- **The new setting `relay_fresh_start = "off"`** in `local.toml` (`wanderlan
+  settings relay-fresh-start off`, or Settings `8`) leaves this to the kernel
+  alone, for what this box sends. The default is `"auto"`. See [Slow
+  starts](docs/how-it-works.md#slow-starts).
+
 ### Tunnels, joins and the firewall of the box
 
 - **An encrypted tunnel no longer stays down after a join.** In rare cases the
