@@ -1199,7 +1199,7 @@ prev_strict=no
 if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard|fast_stop|relay_fresh_start' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard|fast_stop|relay_fresh_start|spanning_tree' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
