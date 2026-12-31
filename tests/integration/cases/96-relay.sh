@@ -1248,14 +1248,18 @@ bundn96() { relay_peer96 "$1" "$2" ".wireguard.bundle.$3 // 0"; }
 # 700 and 1472 bytes at about 50 Mbit/s: per direction (to site2's client,
 # then to natc1's) a line "<sent> <arrived> <wrong> <behind> <twice>
 # <longest time without one, ms> <from>".
+# (Each sender stays on one CPU. Where a busy computer moves it to another
+# one, a few datagrams pass each other: in the lab that was so in 14 of 44
+# directions under load, with 1.5.4 as with 1.5.5, and in none of 44 with the
+# senders held.)
 bundle_udp96() {
   local c
   for c in c-natc1 c-site2; do
     x "$c" "(timeout 120 udp-check recv 5296 $2 > /tmp/bundle96.txt 2>&1 &); sleep 0.5"
   done
-  x c-natc1 "udp-check send 10.20.0.2 5296 $1 4 500 1472 60 1472 1400 700 1472" >"$RUN_DIR/bundle96-out" &
+  x c-natc1 "taskset -c 1 udp-check send 10.20.0.2 5296 $1 4 500 1472 60 1472 1400 700 1472" >"$RUN_DIR/bundle96-out" &
   local out=$!
-  x c-site2 "udp-check send 10.20.0.31 5296 $1 4 500 1472 60 1472 1400 700 1472" >"$RUN_DIR/bundle96-back" &
+  x c-site2 "taskset -c 1 udp-check send 10.20.0.31 5296 $1 4 500 1472 60 1472 1400 700 1472" >"$RUN_DIR/bundle96-back" &
   local back=$!
   if [ -n "${3:-}" ]; then
     sleep 2
