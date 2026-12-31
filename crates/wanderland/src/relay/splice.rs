@@ -2514,24 +2514,48 @@ mod tests {
         })
         .unwrap();
         let up = bytes(16 << 20, 4);
-        let n = up.len();
-        let writer = std::thread::spawn(move || device.write_all(&up).map(|()| device));
+        for s in [&device, &server] {
+            s.set_nonblocking(true).unwrap();
+        }
+        // (One thread is both ends, so no scheduler decides which of them is
+        // ahead: the device has written all that fits whenever the server
+        // reads a little, and the leg stays backlogged.)
+        let mut sent = 0;
+        let mut fill = || {
+            while sent < up.len()
+                && let Ok(n) = device.write(&up[sent..])
+            {
+                sent += n;
+            }
+        };
+        let end = Instant::now() + Duration::from_secs(60);
         // (The server reads nothing yet: everything on the way fills, what
         // its socket acknowledged counts; the worker's tick counts the
         // time.)
-        std::thread::sleep(Duration::from_millis(1500));
-        let ns = counts.backlog_ns.load(Ordering::Relaxed);
-        assert!(ns >= 300_000_000, "backlogged {ns} ns");
-        let before = counts.backlog_bytes.load(Ordering::Relaxed);
-        let size = buffer(&probe, libc::SO_SNDBUF);
-        assert_eq!(size, 128 << 10, "the cap, doubled by the kernel");
-        let mut got = vec![0u8; n];
-        server.read_exact(&mut got).unwrap();
-        drop(writer.join().unwrap().unwrap());
+        let ns = || counts.backlog_ns.load(Ordering::Relaxed);
+        let size = || buffer(&probe, libc::SO_SNDBUF);
+        // (The cap, doubled by the kernel.)
+        while ns() < 300_000_000 || size() != 128 << 10 {
+            let (ns, size) = (ns(), size());
+            assert!(Instant::now() < end, "backlogged {ns} ns, capped {size}");
+            fill();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let counted = || counts.backlog_bytes.load(Ordering::Relaxed);
+        let before = counted();
+        let (mut got, mut read) = (vec![0u8; 64 << 10], 0);
         // (What the server read went into the leg while it was backlogged,
-        // all but what the leg and the server's socket held before.)
-        let after = counts.backlog_bytes.load(Ordering::Relaxed);
-        assert!(after > before + (8 << 20), "{before} → {after}");
+        // all but what the leg and the server's socket held before. The
+        // worker counts a little after it moved the bytes.)
+        while read < up.len() || counted() <= before + (10 << 20) {
+            let after = counted();
+            assert!(Instant::now() < end, "{read} read, {before} → {after}");
+            fill();
+            match server.read(&mut got) {
+                Ok(n) => read += n,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
         e.stop();
     }
 
