@@ -142,7 +142,7 @@ pub const ROWS: [SettingRow; 36] = [
         key: "fast_stop",
         label: "Fast stop",
         scope: Scope::Local,
-        help: "Whether the kernel hurries while wanderlan stops and removes its interfaces and programs. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer. With several networks off in one of them is enough.",
+        help: "Whether the kernel hurries while wanderlan starts and makes its interfaces and programs, and while it stops and removes them. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer, and after a start new connections use all lanes up to 3 s later. With several networks off in one of them is enough.",
     },
     SettingRow {
         key: "tcp_congestion",

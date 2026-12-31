@@ -489,6 +489,8 @@ struct Inner {
     learned: tokio::sync::Notify,
     /// When the bridges last forgot what they learned ([`Relay::flushing`]).
     flushed: tokio::sync::watch::Sender<Option<Instant>>,
+    /// The veths of a network were made ([`Relay::settled`]).
+    settled: tokio::sync::watch::Sender<bool>,
     /// Something a peer waits for: the next tick comes now ([`spawn`]).
     early: Arc<pm_events::Stir>,
 }
@@ -883,6 +885,12 @@ impl Relay {
             {
                 break;
             }
+        }
+        let made = |i: &NetInput| i.segments.values().any(|s| !s.vlans.is_empty());
+        if input.as_ref().is_some_and(made) {
+            self.inner
+                .settled
+                .send_if_modified(|s| !std::mem::replace(s, true));
         }
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
@@ -1308,6 +1316,13 @@ impl Relay {
         self.inner.hooks.subscribe()
     }
 
+    /// Until the relay has made what it needs in the kernel for a network
+    /// (never where none has tunnels it serves).
+    pub async fn settled(&self) {
+        let mut settled = self.inner.settled.subscribe();
+        let _ = settled.wait_for(|s| *s).await;
+    }
+
     /// A network reconciled for a new count of [`Self::hooks`]: the relay
     /// goes on with it now.
     pub fn hooked(&self) {
@@ -1536,6 +1551,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             moves: tokio::sync::Notify::new(),
             learned: tokio::sync::Notify::new(),
             flushed: tokio::sync::watch::Sender::new(None),
+            settled: tokio::sync::watch::Sender::new(false),
             early,
         }),
     })

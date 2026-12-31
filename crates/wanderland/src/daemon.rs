@@ -93,6 +93,9 @@ const FOLLOW_UP_FLUSHES: [Duration; 2] = [Duration::from_secs(10), Duration::fro
 /// Of two such flushes closer together than this only the later one is made
 /// ([`follow_up`]): it forgets all the earlier one would.
 const FLUSHES_APART: Duration = Duration::from_secs(2);
+/// How long the kernel hurries at a start on a box without the lane relay
+/// ([`crate::hurry`]): its tunnels are there then.
+const START_ALONE: Duration = Duration::from_secs(3);
 /// How long a removed peer may still fetch the configuration from us.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -1170,6 +1173,14 @@ pub async fn run(args: Args) -> Result<()> {
     // The lane relay (on where the box can), the same: the
     // programs of the lanes keep its subflows.
     let relay = crate::relay::start(&sys.net, &args.state_dir).await;
+    // (Its veths are the last and the most of what a start makes.)
+    let settled = relay.clone();
+    let starting = crate::hurry::begin_start(layout_of(&args).fast_stop(), async move {
+        match settled {
+            Some(relay) => relay.settled().await,
+            None => tokio::time::sleep(START_ALONE).await,
+        }
+    });
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
     let mut sighup = signal(SignalKind::hangup()).context("cannot handle SIGHUP")?;
@@ -1341,7 +1352,10 @@ pub async fn run(args: Args) -> Result<()> {
         stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
     // From here on interfaces and programs go, until the end of the stop.
-    let hurry = crate::hurry::begin(layout_of(&args).fast_stop());
+    let hurry = crate::hurry::take(&starting).unwrap_or_else(|| {
+        let fast = layout_of(&args).fast_stop();
+        crate::hurry::begin(fast, "until everything is removed")
+    });
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
     if let Some(r) = &shared.relay {
@@ -2183,7 +2197,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::hurry::restore_recorded();
     let hurry = something_left(&sys.net)
         .await
-        .then(|| crate::hurry::begin(layout_of(args).fast_stop()));
+        .then(|| crate::hurry::begin(layout_of(args).fast_stop(), "until everything is removed"));
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
     let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {

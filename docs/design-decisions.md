@@ -301,8 +301,9 @@
   things down: the kernel then asks the CPUs at once instead of waiting for
   their ticks. It is a setting of the whole box, and each such question
   interrupts the CPUs for some microseconds. That is why it is on only for
-  the second of a stop or a cleanup, and stays as it is on a box that has it
-  on already. The value before comes back at the end, after a kill from its
+  the second of a stop, a cleanup or a start (which attaches as many programs:
+  the lane relay takes connections once all its veths are there), and stays as
+  it is on a box that has it on already. The value before comes back at the end, after a kill from its
   record. A real-time kernel goes by its own `rcu_normal` and does not hurry.
   A box where even that disturbs something sets [`fast_stop =
   "off"`](configuration.md).

@@ -1,21 +1,26 @@
-//! The kernel hurries while wanderlan takes down what it made. Whenever an
-//! interface or a program goes, the kernel waits until no CPU can be using
-//! it any more (an RCU grace period), and a stop removes hundreds of them,
-//! one after the other: with 250 ticks a second each takes about 20 ms, 2.5 s
-//! for the veth pairs of the lane relay alone. With `rcu_expedited` the
-//! kernel asks the CPUs instead of waiting for their next tick, which takes
-//! well below a millisecond.
+//! The kernel hurries while wanderlan makes its interfaces and programs at a
+//! start, and while it takes them down at a stop. Whenever an interface or a
+//! program goes, or a program comes, the kernel waits until no CPU can be
+//! using what was there any more (an RCU grace period), and a start and a stop
+//! have hundreds of them, one after the other: with 250 ticks a second each
+//! takes about 20 ms, 2.5 s for the veth pairs of the lane relay alone. Until
+//! those are there every new connection passes the relay. With
+//! `rcu_expedited` the kernel asks the CPUs instead of waiting for their next
+//! tick, which takes well below a millisecond.
 //!
 //! The setting is one of the whole box, so it is on only while there is
-//! something to take down (a second or two), and never where it does not
+//! something to make or to take down (a second or two; at a start
+//! [`START_MOST`] at most), and never where it does not
 //! belong to wanderlan: one that is on already stays on. The value before
 //! comes back at the end, and after a crash or a kill from its record
 //! (`wanderland --cleanup`, the start). `fast_stop = "off"` leaves it alone
 //! altogether, but for that. A kernel that has the grace periods
 //! as they are for good (`rcu_normal`, as real-time kernels do) goes by that
-//! and the stop takes as long as without it.
+//! and the start and the stop take as long as without it.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tracing::debug;
 use wanderlan_core::config::FastStop;
@@ -32,6 +37,33 @@ struct Record {
     before: String,
 }
 
+/// How long the kernel hurries at a start at most, where what the daemon
+/// waits for does not come (no tunnel is up).
+pub const START_MOST: Duration = Duration::from_secs(10);
+
+/// That of the start, which ends by itself, or with the stop's.
+pub type Starting = Arc<Mutex<Option<Hurry>>>;
+
+/// From now until `done` ends, [`START_MOST`] at most.
+pub fn begin_start(fast: FastStop, done: impl Future<Output = ()> + Send + 'static) -> Starting {
+    let hurry = begin(fast, "until its interfaces are made");
+    let starting = Arc::new(Mutex::new(Some(hurry)));
+    let held = starting.clone();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(START_MOST, done).await;
+        drop(take(&held));
+    });
+    starting
+}
+
+/// Takes it over, where the start is not done yet.
+pub fn take(starting: &Starting) -> Option<Hurry> {
+    starting
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
 /// The kernel hurries as long as this is there.
 #[derive(Debug)]
 #[must_use = "the kernel hurries only as long as this is there"]
@@ -40,10 +72,15 @@ pub struct Hurry {
     ours: Option<(PathBuf, PathBuf)>,
 }
 
-/// From now on, until the value is dropped. (Nothing changes where it cannot
-/// be set: an older unit, a container; nor where the box does not want it.)
-pub fn begin(fast: FastStop) -> Hurry {
-    begin_at(Path::new(KNOB), &crate::tuning::state_file(RECORD), fast)
+/// From now on, until the value is dropped (the log says `until` when).
+/// (Nothing changes where it cannot be set: an older unit, a container; nor
+/// where the box does not want it.)
+pub fn begin(fast: FastStop, until: &str) -> Hurry {
+    let hurry = begin_at(Path::new(KNOB), &crate::tuning::state_file(RECORD), fast);
+    if hurry.ours.is_some() {
+        log_change!("The kernel does not wait for its ticks {until} ({KNOB} 1, 0 before)");
+    }
+    hurry
 }
 
 fn begin_at(knob: &Path, record: &Path, fast: FastStop) -> Hurry {
@@ -51,13 +88,7 @@ fn begin_at(knob: &Path, record: &Path, fast: FastStop) -> Hurry {
         return Hurry { ours: None };
     }
     let ours = match set(knob, record) {
-        Ok(true) => {
-            log_change!(
-                "The kernel does not wait for its ticks until everything is removed ({} 1, 0 before)",
-                knob.display()
-            );
-            Some((knob.to_path_buf(), record.to_path_buf()))
-        }
+        Ok(true) => Some((knob.to_path_buf(), record.to_path_buf())),
         Ok(false) => None,
         Err(e) => {
             debug!("{}: {e}; the kernel takes its time", knob.display());
@@ -88,6 +119,7 @@ impl Drop for Hurry {
     fn drop(&mut self) {
         if let Some((knob, record)) = self.ours.take() {
             put_back(&knob);
+            debug!("The kernel waits for its ticks again");
             let _ = wanderlan_core::sys::record::remove(&record);
         }
     }
