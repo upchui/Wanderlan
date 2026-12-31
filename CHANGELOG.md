@@ -2,6 +2,40 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.5]
+
+### Tunnels, joins and the firewall of the box
+
+- **An encrypted tunnel no longer stays down after a join.** In rare cases the
+  inviting site never took note that the new box had proved its identity
+  (`the identity of site ... is not confirmed yet`), although both reached each
+  other; only a new start of its daemon helped. The version of the inviting
+  site counts.
+- **A tunnel without encryption works again within seconds after its client
+  moved behind a NAT** (another line, a mobile one). After some seconds the
+  server sent directly again, although nothing of that arrived, and the tunnel
+  carried no data for about 40 s. The version of the client counts; its server
+  can be older.
+- **Large UDP packets and other IP fragments of devices without a VLAN tag
+  arrive where the box runs Docker**, or anything else that has bridged frames
+  pass the box's firewall (`net.bridge.bridge-nf-call-iptables = 1`). The box
+  put the fragments together and then dropped the packet as too large for the
+  tunnel. 1.5.3 fixed that for the packets of the box itself. Your own firewall
+  rules keep counting for all other untagged frames; fragments pass them, as
+  frames with a tag always did (see [The box's own rules for bridged
+  frames](docs/how-it-works.md#the-boxs-own-rules-for-bridged-frames)).
+- **The breakout check no longer disturbs a gateway that is starting.** It asked
+  for the gateway's MAC address the way a device asks whether an address is
+  free. A gateway that checked its own IPv4 address at that moment could take it
+  for used and give it up. Now the box asks in a way that claims no address, and
+  for gateways that answer only their own subnet also in the name of a device of
+  the VLAN. A healthy gateway no longer counts as gone because no device was
+  there to ask for.
+- **Where `nft` is a script that starts the real one, wanderlan knows its own
+  changes again.** It took each of them for another program's, wrote its rules
+  again at every sync and reported an error when a network was removed. Changes
+  of other programs are noticed as before.
+
 ## [1.5.4] - 2026-12-31
 
 A network can have sites over IPv4 and over IPv6: the address a box joins at
