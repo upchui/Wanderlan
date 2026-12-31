@@ -18,10 +18,10 @@ Topology:
 | nat       | 10.100.20.10 (its LAN: 192.168.77.254) | – (a NAT router: masquerade with random ports) |
 | natc1     | 192.168.77.11, behind nat | 10.200.31.0/24              |
 | natc2     | 192.168.77.12, behind nat | 10.200.32.0/24              |
-| v6s1      | 2001:db8:60::10         | veth pair trunk0/trunk0p      |
-| v6s2      | 2001:db8:60::20         | veth pair trunk0/trunk0p      |
-| fw6       | 2001:db8:60::fe (its LAN: 2001:db8:66::fe) | – (a stateful firewall of IPv6, no NAT) |
-| v6c       | 2001:db8:66::11, behind fw6 | veth pair trunk0/trunk0p  |
+| v6s1      | 2001:db8:60::10, 10.106.0.10 | veth pair trunk0/trunk0p |
+| v6s2      | 2001:db8:60::20, 10.106.0.20 | veth pair trunk0/trunk0p |
+| fw6       | 2001:db8:60::fe, 10.106.0.254 (its LAN: 2001:db8:66::fe, 10.166.0.254) | – (a stateful firewall of IPv6, no NAT; a router of IPv4) |
+| v6c       | 2001:db8:66::11, 10.166.0.11, behind fw6 | veth pair trunk0/trunk0p |
 | c-<site>  | –                       | client on the trunk of <site> |
 
 The underlay networks stand in for the transport network (the internet, a
@@ -44,7 +44,7 @@ have IPv6 off (Docker's default, `net.ipv6.conf.{all,default}.disable_ipv6
 = 1`) and cannot write `/proc/sys`, as many boxes: the VXLAN tunnels
 inside WireGuard run over IPv4 and need neither (case 94 checks it at
 natc1). Invitations make encrypted tunnels; the cases that check the
-mechanics of plain tunnels (92, 93, the tunnel modes of 85) invite with
+mechanics of plain tunnels (92, 93-ipv6, the tunnel modes of 85) invite with
 `--plain`.
 
 In case 57 (addresses of the box itself in VLANs) site2 is the box and
@@ -62,11 +62,21 @@ VLAN, and each says who it is to whoever connects. In case 59 something is
 there twice: the subnet of the uplink or the address of a peer in a VLAN,
 one MAC address at two boxes; and a DHCP server refuses the address it gave.
 
-v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
+v6s1, v6s2 and v6c form a network of their own over IPv6 (93-ipv6): the
 tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers
 to its flows (and what goes to the ports of its set `open`), so v6s1 reaches
 it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
+In `93-two-families` they are one network over both families: v6s1 has an
+IPv4 and an IPv6 address, v6c joins it over IPv4 (fw6 masquerades it there)
+and v6s2 over IPv6. In `93-invitation` v6c invites from behind fw6, which is
+the internet as well.
+
+No test asks a service on the internet. The names of the two that tell a box
+its public address lead to the container itself in every container
+(`extra_hosts` in `compose.yml`), where nobody answers. In `93-invitation`
+they lead to `wl-stun` on fw6, which answers right, late, wrong or not at
+all, as the case tells it.
 
 Options: `KEEP=1` keeps the containers running (those of the last chain),
 `CASES="10 20"` runs only some cases, `PART=1/3` only those of one part of
@@ -128,9 +138,10 @@ tunnels) run in two ways:
 
 * `scripts/kernel-tests.sh`: on the kernel of this machine, as root in a
   container (NET_ADMIN, BPF).
-* `scripts/pi-kernels.sh`: on the kernels of Raspberry Pi OS (6.6, 6.12 and
-  6.18, Pi 3/4 and Pi 5), Debian 13 and Ubuntu 24.04 (arm64). Each package
-  is fetched once (Docker volume `wanderlan-pi-kernels`) and booted in QEMU
-  with the test binary in an initramfs (`tests/pi/boot-kernels`), so every
-  program meets the verifier and JIT of that kernel. Arguments pick kernels,
-  e.g. `scripts/pi-kernels.sh 6.18:2712 6.6.47:v8 debian:13`.
+* `scripts/pi-kernels.sh`: on the kernels of Raspberry Pi OS (6.12 and 6.18,
+  Pi 3/4 and Pi 5), Debian 13 and Ubuntu 24.04 (its newer kernel,
+  `linux-generic-hwe-24.04`; arm64). Each package is fetched once (Docker
+  volume `wanderlan-pi-kernels`) and booted in QEMU with the test binary in
+  an initramfs (`tests/pi/boot-kernels`), so every program meets the
+  verifier and JIT of that kernel. Arguments pick kernels, e.g.
+  `scripts/pi-kernels.sh 6.18:2712 6.12.47:v8 debian:13`.

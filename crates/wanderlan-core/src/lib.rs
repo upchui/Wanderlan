@@ -15,6 +15,7 @@ pub mod desired;
 pub mod forward;
 pub mod forwarding;
 pub mod fwcheck;
+pub mod hostinfo;
 pub mod identity;
 pub mod join;
 pub mod kernel;
@@ -29,9 +30,11 @@ pub mod reconcile;
 pub mod relay;
 pub mod rename;
 pub mod signed;
+pub mod stun;
 pub mod sync;
 pub mod sys;
 pub mod text;
+pub mod times;
 pub mod topology;
 pub mod upnp;
 pub mod view;
@@ -102,6 +105,9 @@ pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod second_address_tests;
 
 #[cfg(test)]
 mod version_tests {

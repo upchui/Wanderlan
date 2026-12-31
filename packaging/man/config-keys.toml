@@ -100,10 +100,21 @@ key = "address"
 type = "IP address"
 meaning = """
 The unique address of the site in the transport network, IPv4 or IPv6 \
-(clients behind one NAT share it). Both ends of every tunnel have the same \
-family: a network runs over IPv4 or over IPv6. Not a link-local, \
-IPv4-mapped, multicast, loopback or unspecified address; IPv6 in the form \
-of RFC 5952 (`2001:db8::1`)."""
+(clients behind one NAT share it). The tunnels between servers run over it, \
+so all servers have one of the same family; the tunnel of a client has the \
+family of the client's address. Not a link-local, IPv4-mapped, multicast, \
+loopback or unspecified address; IPv6 in the form of RFC 5952 \
+(`2001:db8::1`)."""
+
+[[table.key]]
+key = "second_address"
+type = "IP address"
+meaning = """
+The address of the site in the other family, IPv6 for one at an IPv4 \
+address and the other way round: its clients over that family reach it \
+there. The first box that joins over that family sets it. Every server needs \
+1.5.4 or later: older versions refuse a file with it. `wanderlan site \
+second-address`."""
 
 [[table.key]]
 key = "server"
@@ -567,6 +578,18 @@ end them. Until the next start nothing of them passes; after that time \
 nothing of them is left. `0` or `"off"`: they end with the stop."""
 
 [[table.key]]
+key = "fast_stop"
+type = "\"auto\" or \"off\""
+default = "auto"
+meaning = """
+Whether the kernel hurries while wanderlan stops and removes its interfaces \
+and programs: `"auto"` /sys/kernel/rcu_expedited, a setting of the whole \
+box, is 1 for that second, then as before, also after a crash (a box that \
+has it on already keeps it); `"off"`: wanderlan leaves it alone, and a stop \
+takes longer. With several networks `"off"` in one of them is enough. Older \
+versions refuse a local.toml with it. `wanderlan settings fast-stop`."""
+
+[[table.key]]
 key = "tcp_congestion"
 type = "\"bbr\" or \"system\""
 default = "bbr"
@@ -665,6 +688,17 @@ sends from another MAC than it is answered at (a router with VRRP or CARP, \
 some bonded network cards) goes past the relay, at the speed of one lane. \
 `"off"`: every answer counts, only where every device of the VLANs is \
 trusted. `wanderlan settings relay-mac-check`."""
+
+[[table.key]]
+key = "ask_public_address"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+Whether this box asks two services on the internet (stun.cloudflare.com and \
+stun.l.google.com, one UDP packet each) for its public address while an \
+invitation is shown, so that the invitation can name it. They see that \
+address and the time, nothing about the network. `"off"`: never. Only in \
+this file; versions before 1.5.4 refuse it."""
 
 [[table.key]]
 key = "priority"

@@ -98,8 +98,8 @@
 //! a part is made on the stack. Several bytes of
 //! the stack are written with one store of 8 (`st8`), and such a slot is
 //! not written again in parts, not by a helper either, on any way through
-//! the program: the verifier of 6.6 before its later stable releases
-//! refuses that without `CAP_PERFMON`.
+//! the program: the verifier of Linux 6.12.0 to 6.12.4 refuses that
+//! without `CAP_PERFMON`.
 
 use super::bpf::*;
 use super::hook::{Count, Detour};
@@ -178,18 +178,17 @@ const S6_PART: i16 = -456;
 const S6_PART_LEN: i32 = 256;
 
 /// Writes `bytes` onto the stack at `at` (a multiple of 8) with one store.
-/// Not with two: the verifier of 6.6 before its later stable releases
-/// (Raspberry Pi OS: 6.6.62 does, 6.6.74 no more) records a narrow store of
-/// a constant or bounded value at the start of an 8-byte slot as a spilled
-/// register, and without `CAP_PERFMON` refuses every narrow store into the
-/// rest of that slot after it ("attempt to corrupt spilled pointer on
-/// stack"; later kernels refuse that only for pointers). This store of a
-/// constant is such a spill itself there: after it, on no way through the program (the blocks after this
-/// one too), may a narrow store or a helper (`bpf_skb_load_bytes`, which
-/// writes byte by byte) write into that slot. The answer below leaves only
-/// to `drop` or its end once it used `st8` (the test
-/// `nothing_writes_into_a_spilled_slot` of [`super::hookgen`] follows every
-/// way).
+/// Not with two: the verifier of Linux 6.12.0 to 6.12.4 records a narrow
+/// store of a constant or bounded value at the start of an 8-byte slot as a
+/// spilled register, and without `CAP_PERFMON` refuses every narrow store
+/// into the rest of that slot after it ("attempt to corrupt spilled pointer
+/// on stack"; from 6.12.5 on only for pointers). This store of a constant is
+/// such a spill itself there: after it, on no way through the program (the
+/// blocks after this one too), may a narrow store or a helper
+/// (`bpf_skb_load_bytes`, which writes byte by byte) write into that slot.
+/// The answer below leaves only to `drop` or its end once it used `st8` (the
+/// test `nothing_writes_into_a_spilled_slot` of [`super::hookgen`] follows
+/// every way).
 fn st8(a: &mut Asm, at: i16, bytes: [u8; 8]) {
     a.movi(
         R2,

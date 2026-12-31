@@ -27,11 +27,13 @@ use std::ops::Range;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_spanned::Spanned;
+use toml::Spanned;
 
 use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
-use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard};
+use super::guards::{
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+};
 use super::lanes::{LaneKey, LaneSettings};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -41,9 +43,11 @@ use super::model::{
     RpsMode, STORM_MAX, Shape, Site, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin,
     TunnelVlans, VlanMap, site_pair,
 };
+use super::stop::FastStop;
 use super::strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
+use crate::times;
 
 mod box_interfaces;
 mod nesting;
@@ -93,6 +97,8 @@ enum RawVlanItem {
 struct RawSite {
     name: Option<Spanned<String>>,
     address: Option<Spanned<String>>,
+    /// Its address of the other family.
+    second_address: Option<Spanned<String>>,
     id: Option<Spanned<String>>,
     vlans: Option<Spanned<RawVlans>>,
     own_vlans: Option<Spanned<RawVlans>>,
@@ -236,6 +242,8 @@ struct RawSite2 {
     /// Format 3: the name of the site (the key is its identity).
     name: Option<Spanned<String>>,
     address: Option<Spanned<String>>,
+    /// Its address of the other family.
+    second_address: Option<Spanned<String>>,
     id: Option<Spanned<String>>,
     server: Option<Spanned<String>>,
     changes: Option<Spanned<String>>,
@@ -284,6 +292,7 @@ struct RawLocal {
     breakout_check_mode: Option<Spanned<String>>,
     breakout_check_outage: Option<Spanned<RawLimit>>,
     breakout_keep: Option<Spanned<RawLimit>>,
+    fast_stop: Option<Spanned<String>>,
     tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
@@ -294,6 +303,7 @@ struct RawLocal {
     pmtu_guard: Option<Spanned<String>>,
     relay_share: Option<Spanned<RawLimit>>,
     relay_mac_check: Option<Spanned<String>>,
+    ask_public_address: Option<Spanned<String>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
     /// VLAN ID (key) = the address of the box there.
@@ -519,7 +529,7 @@ impl Lowering {
     }
 
     fn duration(&mut self, path: &FieldPath, text: &str) -> Option<Duration> {
-        match humantime::parse_duration(text) {
+        match times::parse_duration(text) {
             Ok(d) => Some(d),
             Err(e) => {
                 self.error(
@@ -1024,6 +1034,7 @@ fn parse_network_2(
         let site = RawSite {
             name,
             address: raw_site.address,
+            second_address: raw_site.second_address,
             id,
             vlans: raw_site.vlans,
             own_vlans: raw_site.own_vlans,
@@ -1373,6 +1384,8 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
     let name = lw.take(&name_path, s.name);
     let addr_path = FieldPath::site_field(i, "address");
     let address = lw.take(&addr_path, s.address);
+    let second_path = FieldPath::site_field(i, "second_address");
+    let second = lw.take(&second_path, s.second_address);
     let id_path = FieldPath::site_field(i, "id");
     let id_text = lw.take(&id_path, s.id);
     let vlans_path = FieldPath::site_field(i, "vlans");
@@ -1506,6 +1519,17 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             None
         }
     });
+    let second_address = match second.map(|t| (t.trim().parse::<IpAddr>(), t)) {
+        None => None,
+        Some((Ok(a), _)) => Some(a),
+        Some((Err(_), text)) => {
+            lw.error(
+                second_path,
+                format!("{label}: second_address \"{text}\" is not an IP address"),
+            );
+            None
+        }
+    };
     let name = name?;
     let refs = SiteRefs {
         uplink: uplink.map(|text| Ref {
@@ -1527,6 +1551,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             id: id?.unwrap_or_else(|| SiteId::provisional(&name)),
             name,
             address: address?,
+            second_address,
             vlans,
             own_vlans,
             online,
@@ -2339,6 +2364,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         })
         .unwrap_or_default();
     let loop_guard_return: LoopReturn = choice(&mut lw, "loop_guard_return", raw.loop_guard_return);
+    let fast_stop: FastStop = choice(&mut lw, "fast_stop", raw.fast_stop);
     let user_guard: UserGuard = choice(&mut lw, "user_guard", raw.user_guard);
     let pmtu_guard: PathGuard = choice(&mut lw, "pmtu_guard", raw.pmtu_guard);
     let path = FieldPath::local("relay_share");
@@ -2355,6 +2381,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         })
         .unwrap_or_default();
     let relay_mac_check: RelayMacCheck = choice(&mut lw, "relay_mac_check", raw.relay_mac_check);
+    let ask_public_address: AskPublicAddress =
+        choice(&mut lw, "ask_public_address", raw.ask_public_address);
     // The classes of VLANs in the shaper.
     let mut priority = std::collections::BTreeMap::new();
     if let Some(table) = raw.priority {
@@ -2434,6 +2462,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         breakout_check_mode,
         breakout_check_outage,
         breakout_keep,
+        fast_stop,
         tcp_congestion,
         storm,
         storm_vlans,
@@ -2443,6 +2472,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         pmtu_guard,
         relay_share,
         relay_mac_check,
+        ask_public_address,
         priority,
         interfaces,
         tunnel_interfaces,

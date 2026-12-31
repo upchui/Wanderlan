@@ -286,8 +286,11 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             1,
         ));
         out.extend(wrapped(
-            "The firewall on this box (if it filters) lets in what comes out of \
-             WireGuard, by the prefix (the lanes are wlgx1 to wlgx3):",
+            &format!(
+                "The firewall on this box (if it filters) lets in what comes out of \
+                 WireGuard, by the prefix (the lanes are wlgx1 to wlgx{}):",
+                lanes::LANES_MAX - 1
+            ),
             1,
         ));
         for rule in [

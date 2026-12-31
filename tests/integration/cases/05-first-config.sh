@@ -9,15 +9,16 @@
 # write the guard of the encrypted tunnels. The reconcile goes on with the
 # rest then and ends with the error, the bridge and the tunnels in place.
 
-# nft_refuses <site> [all]: nft writes nothing there from now on (`all`: nor
-# does it read).
+# nft_refuses <site> [all|late]: nft writes nothing there from now on (`all`:
+# nor does it read; `late`: it takes 5 s to refuse).
 nft_refuses() {
-  local writes='-f'
+  local writes='-f' first=
   [ "${2:-}" = all ] && writes='*'
+  [ "${2:-}" = late ] && first='sleep 5;'
   put "$1" /usr/local/sbin/nft <<EOF
 #!/bin/sh
 case "\$1" in
-  $writes) cat >/dev/null; echo "refused by the test" >&2; exit 1 ;;
+  $writes) cat >/dev/null; $first echo "refused by the test" >&2; exit 1 ;;
 esac
 exec /usr/sbin/nft "\$@"
 EOF
@@ -25,6 +26,16 @@ EOF
 }
 
 nft_works() { x "$1" "rm -f /usr/local/sbin/nft"; }
+
+# nft_slow <site>: nft takes 3 s longer for all it writes there.
+nft_slow() {
+  put "$1" /usr/local/sbin/nft <<'EOF'
+#!/bin/sh
+[ "$1" != -f ] || sleep 3
+exec /usr/sbin/nft "$@"
+EOF
+  x "$1" "chmod +x /usr/local/sbin/nft"
+}
 
 # first_network <vlans>: a network of site1 and site3 with an encrypted
 # tunnel. site3 does not run; it has an identity (without one there is no
@@ -206,21 +217,60 @@ x site2 "wl-daemon start"
 wait_for 30 "site2 runs, not configured" \
   x site2 "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 code=$(x site1 "wanderlan invite" | awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}')
-nft_refuses site2
+# (Its setup fails after 5 s, and it answers the probes of site1 meanwhile:
+# site1 must wait until site2 says that it is set up.)
+nft_refuses site2 late
 mark=$(daemon_log_lines site2)
+mark1=$(daemon_log_lines site1)
 not_applied "the join" "$(x site2 "wanderlan join 10.100.1.10 $code" 2>&1)"
 check "site2 had built the tunnel to site1" \
   eval 'built=$(daemon_log_since site2 "$mark") && grep -q "Creating bridge br0" <<<"$built" && grep -q "Creating VXLAN tunnel vx" <<<"$built"'
 unbuilt site2 "the join"
 nft_works site2
-wait_for 30 "site1 takes the new site out again" \
+wait_for 45 "site1 takes the new site out again" \
   x site1 "wanderlan status --json | jq -e '.pending == null and ([.sites[].name] | index(\"site2\") | not)'"
+check "site1 says that site2 answered at first, but could not be set up" \
+  eval 'daemon_log_plain site1 "$mark1" | grep "answered this site.s probes at first, then no more: it could not be set up there" >/dev/null'
+
+begin "First configuration: the inviting site restarts while the new one sets itself up"
+
+# site1 forgets the join that waits: it knows nothing of site2 after its
+# start, the code works again, and site2 hears no more of it.
+nft_slow site2
+x site2 "rm -f /tmp/join.out; { wanderlan join 10.100.1.10 $code; echo \"status \$?\"; } </dev/null >/tmp/join.out 2>&1 &"
+wait_for 20 "site1 waits until site2 is set up" \
+  x site1 "wanderlan status --json | jq -e '.pending != null'"
+x site1 "wl-daemon restart"
+wait_for 90 "the join of site2 ends" x site2 "grep -q '^status' /tmp/join.out"
+check "it did not join" x site2 "! grep -q '^Done: ' /tmp/join.out && ! grep -qx 'status 0' /tmp/join.out"
+unbuilt site2 "the join"
+check "site1 does not know site2" \
+  x site1 "wanderlan status --json | jq -e '.pending == null and ([.sites[].name] | index(\"site2\") | not)'"
+
+begin "First configuration: a join whose setup takes its time counts once it is done"
+
+# said_at <mark> <text>: when site1 logged it, in seconds (none: 0).
+said_at() {
+  local at
+  at=$(daemon_log_plain site1 "$1" | awk -v text="$2" 'index($0, text) {at = $1} END {print at}')
+  date -d "${at:-@0}" +%s
+}
+mark1=$(daemon_log_lines site1)
 out=$(x site2 "wanderlan join 10.100.1.10 $code" 2>&1)
 if grep -q 'Done: "site2" is part of the network' <<<"$out"; then
-  pass "site2 joins with the same code once nft works"
+  pass "site2 joins with the same code"
 else
   fail "unexpected join output: $out"
 fi
+wait_for 20 "site1 has it for good" \
+  x site1 "wanderlan status --json | jq -e '.pending == null and ([.sites[].name] | index(\"site2\"))'"
+took=$(($(said_at "$mark1" '"site2" joined the network') - $(said_at "$mark1" 'is joining with invitation')))
+if [ "$took" -ge 3 ] && [ "$took" -lt 30 ]; then
+  pass "site1 waited for it ($took s)"
+else
+  fail "site1 did not wait for it as it should: $took s"
+fi
+nft_works site2
 
 for s in site2 site1; do
   check "$s is reset" x "$s" "wanderlan reset --yes"

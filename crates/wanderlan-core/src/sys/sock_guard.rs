@@ -18,19 +18,22 @@
 //! a ping socket is no tunnel packet, and a subflow MPTCP opens on its own
 //! (as root) joins only a connection the other end knows.
 //!
-//! The links are not pinned: they go with the daemon, so a downgrade leaves
-//! nothing behind and `wanderland --cleanup` has nothing to remove.
+//! While the box has tunnels the links are pinned next to those of the
+//! tunnels' programs ([`Pins`]), and stay until the tunnels are gone: a stop
+//! and `wanderland --cleanup` remove the pins after the tunnels, and a start
+//! puts its own links in the place of those it finds.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::bpf::{
     ADD, ATTR_SIZE, Asm, Insn, JEQ, JNE, Kind, Label, MAP_LOOKUP_ELEM, Map, R0, R1, R2, R6, R7,
     R10, RSH, Size, load_kind, put32, sys_bpf,
 };
+use super::tcx;
 
 /// What the guard keeps from local users.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,13 +46,73 @@ pub struct Wanted {
     pub binds: BTreeSet<u16>,
 }
 
+impl Wanted {
+    /// The box has tunnels (or gets them now).
+    pub fn has_tunnels(&self) -> bool {
+        !self.own_inner.is_empty() || !self.plain.is_empty()
+    }
+}
+
 /// The guard in place: its maps and its links.
 #[derive(Debug)]
 pub struct Guard {
     own: Map,
     plain: Map,
     binds: Map,
-    _links: Vec<OwnedFd>,
+    /// In the order of [`HOOKS`].
+    links: Vec<OwnedFd>,
+}
+
+/// The calls the programs hang on, as their pins are named.
+const HOOKS: [&str; 6] = [
+    "connect4", "sendmsg4", "connect6", "sendmsg6", "bind4", "bind6",
+];
+
+/// Where the links of the guard of a network namespace are pinned:
+/// `guard-<cookie>-<call>` in the directory of the TCX pins
+/// ([`tcx::dir`]), which daemons in several namespaces may share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pins {
+    dir: PathBuf,
+    netns: u64,
+}
+
+impl Pins {
+    /// Those of the network namespace with the cookie `netns`.
+    pub fn of(netns: u64) -> Self {
+        Self {
+            dir: tcx::dir(),
+            netns,
+        }
+    }
+
+    fn prefix(&self) -> String {
+        format!("guard-{:x}-", self.netns)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{}{name}", self.prefix()))
+    }
+
+    /// Every pin there is, whatever call it names (another version may have
+    /// others).
+    fn all(&self) -> Vec<PathBuf> {
+        let prefix = self.prefix();
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// Removes them, and with them the guard of a daemon that is gone: how
+    /// many.
+    pub fn remove(&self) -> usize {
+        let pins = self.all().into_iter();
+        pins.filter(|pin| std::fs::remove_file(pin).is_ok()).count()
+    }
 }
 
 const PROG_CGROUP_SOCK: u32 = 9;
@@ -113,8 +176,30 @@ impl Guard {
             own,
             plain,
             binds,
-            _links: links,
+            links,
         })
+    }
+
+    /// Pins its links at `pins`, each in the place of one that is there: at
+    /// no moment is there none. All or, with an error, none.
+    pub fn pin(&self, pins: &Pins) -> Result<(), String> {
+        let parent = pins.dir.parent().unwrap_or(Path::new("/"));
+        if !tcx::is_bpffs(parent) {
+            return Err(format!("{} is no BPF file system", parent.display()));
+        }
+        tcx::make_dir(&pins.dir)?;
+        let pinned = self.links.iter().zip(HOOKS).try_for_each(|(link, hook)| {
+            let (new, path) = (pins.path(&format!("{hook}-new")), pins.path(hook));
+            // (One a run left that ended right here.)
+            let _ = std::fs::remove_file(&new);
+            tcx::pin(link.as_fd(), &new)
+                .and_then(|()| std::fs::rename(&new, &path))
+                .map_err(|e| format!("pin {}: {e}", path.display()))
+        });
+        if pinned.is_err() {
+            pins.remove();
+        }
+        pinned
     }
 
     /// Makes the maps hold exactly `wanted`.
@@ -299,6 +384,52 @@ mod tests {
         assert_eq!(v6[..2], [0x20, 0x01]);
     }
 
+    #[test]
+    fn only_the_pins_of_its_network_namespace_are_its_own() {
+        let dir = std::env::temp_dir().join(format!("wl-guard-pins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pins = |netns| Pins {
+            dir: dir.clone(),
+            netns,
+        };
+        assert_eq!(pins(0x1a).remove(), 0);
+        for name in ["guard-1a-connect4", "guard-1a-bind6-new", "guard-1a-later"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let others = ["guard-1-connect4", "guard-1ab-connect4", "7-i", "relay"];
+        for name in others {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        assert_eq!(pins(0x1a).remove(), 3);
+        assert_eq!(pins(0x1a).remove(), 0);
+        for name in others {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert_eq!(pins(0x1).remove() + pins(0x1ab).remove(), 2);
+        assert_eq!(pins(0x5).remove(), 0);
+    }
+
+    #[test]
+    fn the_box_has_tunnels_with_an_inner_address_or_a_plain_peer() {
+        let ports = Wanted {
+            binds: [51829].into(),
+            ..Wanted::default()
+        };
+        assert!(!ports.has_tunnels());
+        let inner = [Ipv4Addr::new(240, 0, 0, 1)].into();
+        let encrypted = Wanted {
+            own_inner: inner,
+            ..Wanted::default()
+        };
+        assert!(encrypted.has_tunnels());
+        let plain = ["192.0.2.7:51822".parse().unwrap()].into();
+        let plain = Wanted {
+            plain,
+            ..Wanted::default()
+        };
+        assert!(plain.has_tunnels());
+    }
+
     mod in_kernel {
         use std::net::{TcpStream, UdpSocket};
 
@@ -399,6 +530,73 @@ mod tests {
             });
             assert_ne!(connect("240.0.0.2:51823"), eperm, "root");
             assert!(UdpSocket::bind("0.0.0.0:51829").is_ok(), "root binds");
+        }
+
+        /// How many programs hang on connect at the root of the hierarchy.
+        fn on_connect() -> u32 {
+            let dir = std::fs::File::open("/sys/fs/cgroup").unwrap();
+            let mut attr = [0u8; ATTR_SIZE];
+            put32(&mut attr, 0, u32::try_from(dir.as_raw_fd()).unwrap());
+            put32(&mut attr, 4, INET4_CONNECT.1);
+            const BPF_PROG_QUERY: libc::c_long = 16;
+            sys_bpf(BPF_PROG_QUERY, &mut attr).unwrap();
+            u32::from_ne_bytes(attr[24..28].try_into().unwrap())
+        }
+
+        /// The guard stays with its pins; the next one takes their place,
+        /// and lets root through meanwhile and after.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_BPF, a cgroup v2 hierarchy and a BPF file system"]
+        fn a_pinned_guard_stays_until_the_next_one_or_the_cleanup() {
+            let eperm = Some(libc::EPERM);
+            let cookie = netns_cookie();
+            let pins = Pins {
+                dir: PathBuf::from("/sys/fs/bpf/wlguardtest"),
+                netns: cookie,
+            };
+            let user = |to: &'static str| as_user(move || connect(to));
+            let binds = || UdpSocket::bind("0.0.0.0:51829").is_ok();
+            let before = on_connect();
+            // Not pinned it goes at once, pinned it stays.
+            drop(guard(cookie));
+            assert_ne!(user("240.0.0.2:51823"), eperm);
+            let first = guard(cookie);
+            restricted(|| first.pin(&pins)).unwrap();
+            drop(first);
+            assert_eq!(user("240.0.0.2:51823"), eperm);
+            assert_ne!(user("240.0.0.1:51823"), eperm, "own inner address");
+            assert!(!as_user(binds) && binds(), "root binds, others do not");
+            assert_eq!(on_connect(), before + 1);
+            // The next daemon with another address of its own: both hold,
+            // until its links are in the place of the first ones.
+            let next = guard(cookie);
+            let own = [Ipv4Addr::new(240, 0, 0, 9)].into();
+            next.set(&Wanted {
+                own_inner: own,
+                ..Wanted::default()
+            })
+            .unwrap();
+            assert_eq!(user("240.0.0.9:51823"), eperm, "the first one's");
+            assert!(binds());
+            assert_ne!(connect("240.0.0.2:51823"), eperm, "root");
+            // (And what a run left that was killed while it pinned.)
+            let left = pins.path("connect4-new");
+            tcx::pin(next.links[1].as_fd(), &left).unwrap();
+            restricted(|| next.pin(&pins)).unwrap();
+            assert_eq!(on_connect(), before + 1, "the first one is gone");
+            assert_eq!(pins.all().len(), HOOKS.len(), "{:?}", pins.all());
+            assert_ne!(user("240.0.0.9:51823"), eperm, "the next one's own");
+            assert_eq!(user("240.0.0.1:51823"), eperm);
+            assert!(as_user(binds), "none of the first one's ports");
+            // Its pins again are the same ones; without them it goes with
+            // the daemon.
+            next.pin(&pins).unwrap();
+            assert_eq!(pins.remove(), HOOKS.len());
+            assert_eq!(user("240.0.0.1:51823"), eperm, "it still runs");
+            drop(next);
+            assert_ne!(user("240.0.0.1:51823"), eperm);
+            assert_eq!(on_connect(), before);
+            std::fs::remove_dir(&pins.dir).unwrap();
         }
 
         #[test]

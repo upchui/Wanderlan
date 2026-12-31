@@ -658,21 +658,9 @@ async fn del_rule(inner: &Netlink, k: u8) -> Result<(), String> {
 }
 
 /// Removes every veth of the relay in the box's namespace (by its alias,
-/// [`VETH_ALIAS`]): how many.
+/// [`VETH_ALIAS`]), all in one step: how many.
 pub async fn remove_all(main: &Netlink) -> usize {
-    let Ok(links) = main.links().await else {
-        return 0;
-    };
-    let mut n = 0;
-    for l in links
-        .iter()
-        .filter(|l| l.alias.as_deref() == Some(VETH_ALIAS))
-    {
-        if main.delete_link(l.index).await.is_ok() {
-            n += 1;
-        }
-    }
-    n
+    main.delete_links_with(VETH_ALIAS).await.unwrap_or(0)
 }
 
 /// `setsockopt` of an int.

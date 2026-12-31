@@ -4,14 +4,15 @@ set -e
 # wanderlan needs this kernel or a later one, whatever the distribution. On
 # a box that runs an older one an update (and an installation) stops here,
 # before anything is stopped or unpacked: the version there and its tunnels
-# go on. Both as in crates/wanderlan-core/src/kernel.rs (its test compares
+# go on. All three as in crates/wanderlan-core/src/kernel.rs (its test compares
 # them).
-KERNEL_MIN=6.6
-# The last version for older kernels; it stays in the APT repository
-# (scripts/apt-repo.sh).
+KERNEL_MIN=6.12
+# The last version for Linux 6.6 to 6.11, and the one for kernels before;
+# both stay in the APT repository (scripts/apt-repo.sh).
+LAST_FOR_6_6=1.5.3
 LAST_FOR_OLDER=1.3.31
 
-# The numbers a kernel release starts with: 6.6.51 of 6.6.51+rpt-rpi-v8.
+# The numbers a kernel release starts with: 6.12.47 of 6.12.47+rpt-rpi-v8.
 number() {
     echo "${1%%[!0-9.]*}"
 }
@@ -71,6 +72,10 @@ case "$1" in
         if dpkg --compare-versions "$running" lt "$KERNEL_MIN" && runs_here; then
             installed=
             [ "$1" = install ] || installed=${2:-}
+            last=$LAST_FOR_OLDER
+            if dpkg --compare-versions "$running" ge 6.6; then
+                last=$LAST_FOR_6_6
+            fi
             {
                 echo
                 echo "wanderlan${3:+ $3} needs Linux $KERNEL_MIN or later, and this box runs $release."
@@ -95,9 +100,9 @@ case "$1" in
                     echo "  \`sudo apt upgrade\` again."
                 fi
                 echo
-                echo "  To stay on this kernel: wanderlan $LAST_FOR_OLDER is the last version for it."
-                [ "$installed" = "$LAST_FOR_OLDER" ] ||
-                    echo "    sudo apt install wanderlan=$LAST_FOR_OLDER"
+                echo "  To stay on this kernel: wanderlan $last is the last version for it."
+                [ "$installed" = "$last" ] ||
+                    echo "    sudo apt install wanderlan=$last"
                 echo "    sudo apt-mark hold wanderlan       (updates leave it alone from then on)"
                 echo
                 echo "  https://github.com/upchui/Wanderlan/blob/main/docs/installation.md#older-kernels"

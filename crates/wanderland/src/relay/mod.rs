@@ -56,10 +56,10 @@
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
-//! changes nothing): x86_64 or aarch64, a kernel of 6.12 or later,
-//! `net.mptcp.enabled = 1`, the in-kernel path manager (not the userspace
-//! one of `mptcpd`), the namespace with all its settings (it needs
-//! `CAP_SYS_ADMIN` at the start: not in a container without it), the path
+//! changes nothing): x86_64 or aarch64, `net.mptcp.enabled = 1`, the
+//! in-kernel path manager (not the userspace one of `mptcpd`), the
+//! namespace with all its settings (it needs `CAP_SYS_ADMIN` at the start:
+//! not in a container without it), the path
 //! manager answers with no endpoints of another that do more than
 //! open subflows (NetworkManager's `subflow` ones are fine, `signal`,
 //! `fullmesh` and newer flags are not), the programs load, the
@@ -162,9 +162,6 @@ const SAMPLE: Duration = Duration::from_millis(200);
 /// every second with them: a read of its links that fails now and then
 /// does not move the claim.
 const STALE: Duration = Duration::from_secs(30);
-/// The kernel version from which on the relay runs (the one `wanderlan
-/// kernel` checks for it).
-const KERNEL_MIN: (u32, u32) = wanderlan_core::kernel::LANE_RELAY_KERNEL;
 /// The record of what the relay added to the box (in the state
 /// directory): what the cleanup removes after a run that ended without its
 /// stop.
@@ -1511,25 +1508,14 @@ const PM_TYPE: &str = "/proc/sys/net/mptcp/pm_type";
 
 /// What the box lacks for the relay that shows before anything is made
 /// (the daemon asks before it makes the relay's namespace): x86_64 or
-/// aarch64, a kernel of [`KERNEL_MIN`] or later, MPTCP on, the kernel's
-/// path manager (the relay's signal endpoints are its; the userspace one
-/// ignores them).
+/// aarch64, MPTCP on, the kernel's path manager (the relay's signal
+/// endpoints are its; the userspace one ignores them).
 pub fn can_try() -> Result<(), String> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return Err(format!(
             "{}, the relay runs on x86_64 and aarch64 only",
             std::env::consts::ARCH
         ));
-    }
-    match crate::offload::kernel() {
-        Some(v) if v >= KERNEL_MIN => {}
-        Some((major, minor)) => {
-            return Err(format!(
-                "the kernel is {major}.{minor}, the relay needs {}.{} or later",
-                KERNEL_MIN.0, KERNEL_MIN.1
-            ));
-        }
-        None => return Err("the version of the kernel is unknown".into()),
     }
     let enabled = std::fs::read_to_string("/proc/sys/net/mptcp/enabled")
         .map_err(|e| format!("MPTCP is not there (net.mptcp.enabled: {e})"))?;

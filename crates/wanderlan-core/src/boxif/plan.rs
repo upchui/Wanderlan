@@ -6,9 +6,9 @@
 //!
 //! 1. Addresses nobody wants any more go, then links, rules and routes. A
 //!    link goes down, then its filter goes, then the link itself: Linux
-//!    6.6.62 panics where a link is deleted that still has a filter of its
-//!    own. One that cannot go down keeps its filter, and one that keeps its
-//!    filter is not deleted.
+//!    6.12.0 to 6.12.5 panic where a link is deleted that still has a filter
+//!    of its own (`nft_release_basechain_rcu`). One that cannot go down keeps
+//!    its filter, and one that keeps its filter is not deleted.
 //! 2. A new pair is down until the filter knows its name.
 //! 3. The rules and the `unreachable` at the end of the table are there
 //!    before the address, so nothing with it ever takes the main table.
@@ -698,7 +698,7 @@ mod tests {
                 Step::DelLink(name) => {
                     assert!(
                         !state.filtered.contains(&name),
-                        "{name} deleted with its filter: Linux 6.6.62 panics"
+                        "{name} deleted with its filter: Linux 6.12.0 to 6.12.5 panic"
                     );
                     assert!(state.links.remove(&name).is_some());
                     state.links.remove(&peer_name(&name));

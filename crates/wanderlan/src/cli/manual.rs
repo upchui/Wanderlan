@@ -53,6 +53,11 @@ const CHANGES: &str = "Applying a change";
 /// `\ ` in the page.
 const NBSP: char = '\u{a0}';
 
+/// The longest name of a command that leaves the flags of the changes room
+/// on one line of a page of 80 columns: groff fills 78, 7 are the margin and
+/// 43 the flags, after a space.
+const NAME_BESIDE_FLAGS: usize = 27;
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -274,8 +279,14 @@ fn synopsis(roff: &mut Roff, name: &str, cmd: &Command, top: bool) {
         let timeout = own(cmd, top)
             .find(|a| a.get_id() == "timeout")
             .expect("--timeout");
-        // On one line, as they belong together.
-        let bar = format!("{NBSP}|{NBSP}");
+        // On one line, as they belong together; after a name too long for
+        // that, a line may end behind a bar.
+        let after = if name.len() > NAME_BESIDE_FLAGS {
+            ' '
+        } else {
+            NBSP
+        };
+        let bar = format!("{NBSP}|{after}");
         let mut flags = vec![
             roman("["),
             bold("--confirm"),

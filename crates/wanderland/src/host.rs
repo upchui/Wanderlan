@@ -751,6 +751,7 @@ impl Host {
                         headers::set_refused(datapath::headers_refused(&merged.desired, &actual));
                         headers::set_in_place(datapath::headers_in_place(&merged.desired, &actual));
                     }
+                    crate::guard::settled();
                     // Their bridges are there now.
                     self.boxes
                         .want(merged.desired.boxes.clone(), !changes.is_empty());
@@ -899,6 +900,7 @@ impl Host {
                     })
                     .and_then(|r| r);
             if result.is_ok() {
+                crate::guard::unpin();
                 self.applied.send_modify(|g| *g += 1);
             }
             result

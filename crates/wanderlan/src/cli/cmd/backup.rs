@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{self, NetworkBackup, NetworkInfo, Request, RestoreParams, Restored};
+use wanderlan_core::times;
 
 use crate::backup::{self, Contents, Header, Kdf, Saved, Summary};
 use crate::cli::cmd::support::is_root;
@@ -248,7 +249,7 @@ fn for_network(client: &Client, name: &str) -> Client {
 
 /// The day of `at` (UTC), e.g. `2026-12-05`.
 pub(super) fn date(at: SystemTime) -> String {
-    let mut text = humantime::format_rfc3339_seconds(at).to_string();
+    let mut text = times::format_rfc3339_seconds(at);
     text.truncate(10);
     text
 }

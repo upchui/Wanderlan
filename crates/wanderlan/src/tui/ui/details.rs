@@ -7,8 +7,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
 use unicode_width::UnicodeWidthStr as _;
-use wanderlan_core::api::{PeerStatus, Traffic};
-use wanderlan_core::config::{LocalVid, Network, Site, wireguard_port_for};
+use wanderlan_core::api::{Invitation, PeerStatus, Traffic};
+use wanderlan_core::config::{LocalVid, Network, Site, settings, wireguard_port_for};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
 
@@ -1399,7 +1399,7 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
         ]),
         Line::from(vec![
             label("Address"),
-            Span::raw(site.address.to_string()),
+            Span::raw(site.addresses_text()),
             if site.online {
                 dim("   online")
             } else if app.may_change_quietly(site.id) {
@@ -1532,7 +1532,10 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
     let reached = app
         .draft
         .as_ref()
-        .and_then(|d| d.local.reach_set(site))
+        .and_then(|d| {
+            let home = settings::home_of(&d.network, d.local.self_id?, site);
+            d.local.reach_set(site, home)
+        })
         .filter(|_| from_here.is_some());
     if from_here.is_some() || trunk.is_some() {
         lines.push(Line::raw(""));
@@ -1633,22 +1636,14 @@ pub fn networks(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
 pub fn invites(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
     let rows = app.invitations.len().max(1);
     // The selected invitation in full below the list (a row is cut at 80
-    // columns): its rules, wrapped, and the command for the new site.
+    // columns).
     let width = usize::from(area.width.min(100).saturating_sub(4)).max(20);
-    let rules = app
+    let full = app
         .invitations
         .get(selected)
-        .map(|inv| format::wrap(&format!("Rules: {}", inv.rules.summary()), width))
+        .map(|inv| in_full(inv, width))
         .unwrap_or_default();
-    // Below the command: where a box outside the LAN or VPN joins, for a
-    // site at a private address.
-    let note = app
-        .invitations
-        .get(selected)
-        .and_then(|inv| inv.note.as_deref())
-        .map(|n| format::wrap(n, width))
-        .unwrap_or_default();
-    let below = rules.len() + 2 + note.len();
+    let below = full.len();
     let height = u16::try_from(rows + 4 + below).unwrap_or(u16::MAX);
     // Wider than the other windows: the rules of an invitation can be long.
     let popup = area.centered(Constraint::Max(100), Constraint::Max(height));
@@ -1695,22 +1690,46 @@ pub fn invites(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
             header: true,
         },
     );
-    let cmd = app
-        .invitations
-        .get(selected)
-        .map(|inv| inv.command.clone())
-        .unwrap_or_default();
-    let mut lines: Vec<Line> = rules
-        .into_iter()
-        .map(|l| Line::raw(format!(" {l}")))
-        .collect();
-    lines.push(Line::styled(" On the new site run:", theme::dim()));
-    lines.push(Line::styled(format!(" {cmd}"), theme::bold()));
-    lines.extend(
-        note.into_iter()
-            .map(|l| Line::styled(format!(" {l}"), theme::dim())),
-    );
-    frame.render_widget(Paragraph::new(lines), command);
+    frame.render_widget(Paragraph::new(full), command);
+}
+
+/// An invitation in lines of at most `width`: its rules, a command for the
+/// new site per address it can join at, and what there is to say of them.
+fn in_full(inv: &Invitation, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut add = |text: &str, style: Style| {
+        let wrapped = format::wrap(text, width).into_iter();
+        lines.extend(wrapped.map(|l| Line::styled(format!(" {l}"), style)));
+    };
+    add(&format!("Rules: {}", inv.rules.summary()), Style::default());
+    let (internal, public) = (inv.commands(false), inv.commands(true));
+    let router = inv.router.as_deref();
+    if !internal.is_empty() {
+        let one_of = if internal.len() > 1 { " one of" } else { "" };
+        add(&format!("On the new site run{one_of}:"), theme::dim());
+        internal.iter().for_each(|c| add(c, theme::bold()));
+    }
+    if !public.is_empty() {
+        let from = if internal.is_empty() {
+            "On the new site run"
+        } else {
+            "From the internet"
+        };
+        let router = router.map_or_else(String::new, |r| format!(" ({r})"));
+        add(&format!("{from}{router}:"), theme::dim());
+        public.iter().for_each(|c| add(c, theme::bold()));
+    }
+    let over = |v6: bool| inv.ways.iter().any(|w| w.address.is_ipv6() == v6);
+    if over(false) && over(true) {
+        add(
+            "Its tunnel runs over IPv4 or IPv6, as the address it joins with.",
+            theme::dim(),
+        );
+    }
+    if let Some(note) = &inv.note {
+        add(note, theme::dim());
+    }
+    lines
 }
 
 /// How long an invitation that expires at `expires_secs` is still valid

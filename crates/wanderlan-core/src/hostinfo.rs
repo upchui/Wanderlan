@@ -4,7 +4,13 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
-use wanderlan_core::api::Interface;
+use crate::api::Interface;
+
+/// An address on the internet that no host has: the way there is the default
+/// route.
+const EXAMPLE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+/// [`EXAMPLE`] over IPv6.
+const EXAMPLE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
 /// The host name (`/proc/sys/kernel/hostname`), empty if unknown.
 pub fn hostname() -> String {
@@ -117,6 +123,44 @@ pub fn route_interface(target: IpAddr) -> Option<String> {
     }
 }
 
+/// Whether what `from`, an address of this host, sends to the internet
+/// leaves by the interface it is on: a router there knows it. (Not so the
+/// address in a VPN of a host that reaches the internet beside it.)
+pub fn leads_out(from: IpAddr) -> bool {
+    match from {
+        IpAddr::V4(from) => {
+            default_address() == Some(from)
+                || std::fs::read_to_string("/proc/net/route")
+                    .is_ok_and(|text| on_way_out(&parse_routes(&text), from))
+        }
+        IpAddr::V6(from) => {
+            default_address6() == Some(from)
+                || std::fs::read_to_string("/proc/net/ipv6_route")
+                    .is_ok_and(|text| on_way_out6(&parse_routes6(&text), from))
+        }
+    }
+}
+
+/// Whether the network `from` is in is at the interface of the default
+/// route (not where only the default route covers `from`: its interface is
+/// not known then).
+fn on_way_out(routes: &[Route], from: Ipv4Addr) -> bool {
+    let (ways_out, networks): (Vec<Route>, Vec<Route>) = routes
+        .iter()
+        .cloned()
+        .partition(|r| r.mask.is_unspecified());
+    route_interface_in(&ways_out, EXAMPLE)
+        .is_some_and(|out| route_interface_in(&networks, from) == Some(out))
+}
+
+/// [`on_way_out`] over IPv6.
+fn on_way_out6(routes: &[Route6], from: Ipv6Addr) -> bool {
+    let (ways_out, networks): (Vec<Route6>, Vec<Route6>) =
+        routes.iter().cloned().partition(|r| r.prefix == 0);
+    route6_interface_in(&ways_out, EXAMPLE6)
+        .is_some_and(|out| route6_interface_in(&networks, from) == Some(out))
+}
+
 /// The interface of the default route.
 pub fn default_interface() -> Option<String> {
     let text = std::fs::read_to_string("/proc/net/route").ok()?;
@@ -140,18 +184,13 @@ fn source_address(target: Ipv4Addr) -> Option<Ipv4Addr> {
 /// The address this site most likely has in the transport network: the
 /// source address of the default route.
 pub fn default_address() -> Option<Ipv4Addr> {
-    source_address(Ipv4Addr::new(192, 0, 2, 1))
+    source_address(EXAMPLE)
 }
 
 /// The source address of the default route of IPv6 (no packet is sent).
 fn default_address6() -> Option<Ipv6Addr> {
     let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).ok()?;
-    socket
-        .connect(SocketAddr::from((
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
-            9,
-        )))
-        .ok()?;
+    socket.connect(SocketAddr::from((EXAMPLE6, 9))).ok()?;
     match socket.local_addr().ok()? {
         SocketAddr::V6(a) if !a.ip().is_unspecified() => Some(*a.ip()),
         _ => None,
@@ -162,6 +201,29 @@ fn default_address6() -> Option<Ipv6Addr> {
 /// address of a site: temporary (privacy extensions), failed duplicate
 /// address detection, deprecated, tentative.
 const IFA_UNFIT: u32 = 0x01 | 0x08 | 0x20 | 0x40;
+
+/// Whether this host has `address`, an IPv6 address, and keeps it: not a
+/// temporary one of the privacy extensions, nor one that is about to go
+/// (`text`: `/proc/net/if_inet6`).
+fn keeps(text: &str, address: Ipv6Addr) -> bool {
+    text.lines().any(|line| {
+        let mut f = line.split_whitespace();
+        let at = f.next().and_then(|hex| u128::from_str_radix(hex, 16).ok());
+        let flags = f.nth(3).and_then(|x| u32::from_str_radix(x, 16).ok());
+        at == Some(address.into()) && flags.is_some_and(|flags| flags & IFA_UNFIT == 0)
+    })
+}
+
+/// Whether this host keeps `address`, one of its own: an IPv6 address may be
+/// a temporary one ([`keeps`]).
+pub fn keeps_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(address) => {
+            std::fs::read_to_string("/proc/net/if_inet6").is_ok_and(|text| keeps(&text, address))
+        }
+    }
+}
 
 /// The global and unique local IPv6 addresses of this host in
 /// `/proc/net/if_inet6` (address, index, prefix, scope, flags, interface)
@@ -243,11 +305,20 @@ fn is_local_bridge(interface: &str) -> bool {
 /// packet is sent); then its global and unique local IPv6 addresses in the
 /// same order (IPv4 first: a network over IPv6 is chosen by its address).
 pub fn host_addresses() -> Vec<HostAddress> {
-    let mut out = host_addresses4();
-    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
-        out.extend(host_addresses6(&text, default_address6()));
-    }
+    let mut out = addresses_of(false);
+    out.extend(addresses_of(true));
     out
+}
+
+/// [`host_addresses`] of one family.
+pub fn addresses_of(v6: bool) -> Vec<HostAddress> {
+    if !v6 {
+        return host_addresses4();
+    }
+    std::fs::read_to_string("/proc/net/if_inet6").map_or_else(
+        |_| Vec::new(),
+        |text| host_addresses6(&text, default_address6()),
+    )
 }
 
 /// [`host_addresses`] of IPv4.
@@ -261,7 +332,7 @@ fn host_addresses4() -> Vec<HostAddress> {
     for route in &routes {
         // A host of the network of the route, or one on the internet.
         let target = if route.mask.is_unspecified() {
-            Ipv4Addr::new(192, 0, 2, 1)
+            EXAMPLE
         } else {
             Ipv4Addr::from(u32::from(route.destination).saturating_add(1))
         };
@@ -382,6 +453,13 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         assert_eq!(via([10, 8, 0, 2]).as_deref(), Some("wg0"));
         assert_eq!(via([1, 1, 1, 1]).as_deref(), Some("ens18"));
         assert_eq!(via([10, 9, 0, 1]).as_deref(), Some("ens18"));
+        // The router in front knows the addresses of its LAN, not those in
+        // a VPN, nor one whose network no route tells.
+        let out = |a: [u8; 4]| on_way_out(&routes, Ipv4Addr::from(a));
+        assert!(out([10, 10, 13, 104]));
+        assert!(!out([10, 8, 0, 2]));
+        assert!(!out([100, 64, 0, 5]));
+        assert!(!on_way_out(&routes[1..], Ipv4Addr::new(10, 10, 13, 104)));
     }
 
     #[test]
@@ -412,6 +490,24 @@ fe800000000000000000000000000001 02 40 20 80    ens18
         );
     }
 
+    /// A temporary address, one that is about to go and one of another host
+    /// are not kept; a stable one is, as is an address set by hand.
+    #[test]
+    fn a_temporary_ipv6_address_is_not_kept() {
+        let text = "\
+20010db8000100000000000000000005 02 40 00 80    ens18
+20010db8000100001111222233334444 02 40 00 01    ens18
+20010db800010000aaaa000000000001 02 40 00 20    ens18
+20010db800010000bbbb000000000001 02 40 00 00    ens18
+";
+        let kept = |a: &str| keeps(text, a.parse().unwrap());
+        assert!(kept("2001:db8:1::5"));
+        assert!(kept("2001:db8:1:0:bbbb::1"));
+        assert!(!kept("2001:db8:1:0:1111:2222:3333:4444"));
+        assert!(!kept("2001:db8:1:0:aaaa::1"));
+        assert!(!kept("2001:db8:1::6"));
+    }
+
     #[test]
     fn ipv6_routes_pick_the_longest_prefix() {
         let text = "\
@@ -426,6 +522,13 @@ fd000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000
         let via = |a: &str| route6_interface_in(&routes, a.parse().unwrap());
         assert_eq!(via("fd00:8::1").as_deref(), Some("wg0"));
         assert_eq!(via("2001:db8::1").as_deref(), Some("ens18"));
+        assert!(!on_way_out6(&routes, "fd00:8::1".parse().unwrap()));
+        assert!(!on_way_out6(&routes, "fc00:9::1".parse().unwrap()));
+        let lan = "\
+fc000009000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001    ens18
+";
+        let routes = parse_routes6(&format!("{text}{lan}"));
+        assert!(on_way_out6(&routes, "fc00:9::1".parse().unwrap()));
     }
 
     fn iface(name: &str, kind: &str, master: Option<&str>) -> Interface {

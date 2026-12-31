@@ -96,7 +96,7 @@
 //! one, sent again by anyone, gets the same answer but changes nothing
 //! here.
 //!
-//! The probes run over the family of the network's addresses: over IPv6
+//! The probes run over the family of the tunnel to the peer: over IPv6
 //! the outer header takes 20 bytes more, the path MTU is searched from the
 //! IPv6 minimum (see [`mtu::Family`]), and no probe without DF goes out
 //! (no router fragments IPv6; such a tunnel splits inside).
@@ -161,10 +161,11 @@ const ASK_ON: Duration = Duration::from_millis(500);
 /// Up to this many lost probes in a row (a minute), then only the probes
 /// themselves: a peer that is off may stay so for long.
 const ASK_ON_LOST: u32 = 10;
-/// How often a new site whose join waits here is probed
-/// ([`ProbeConfig::joining`]): it counts as up with an answer some time
-/// after it was let in, and the one after the first would come 5 s later.
-/// Until then its path is not measured: that may take many seconds.
+/// How often the other site of a join that waits here is probed
+/// ([`ProbeConfig::joining`]). The new site confirms the join with an answer
+/// after its setup, the inviting site once the new one says that it did, and
+/// the probe after the first would come 5 s later. Until then the path is
+/// not measured: that may take many seconds.
 const JOIN_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the round trips to a client that stopped answering
 /// ([`RoundTrips`]) are still asked for where it was. Its own next request
@@ -280,6 +281,10 @@ impl Eq for Me {}
 pub struct ProbeConfig {
     /// Local address and port to bind.
     pub bind: Option<SocketAddr>,
+    /// Where it listens too: the second address of this site, for its
+    /// clients of the other family. It comes and goes without a word of the
+    /// other peers.
+    pub second: Option<SocketAddr>,
     /// Former addresses of this site (another control port before, in this
     /// run of the daemon or an earlier one): they keep answering until
     /// every peer probes the new one.
@@ -314,8 +319,9 @@ pub struct ProbeConfig {
     /// The keys towards the peers whose identity is known: only those are
     /// probed; the others get hellos (see [`hello_peer`]).
     pub keys: BTreeMap<SiteId, PeerKeys>,
-    /// The new site whose join waits to be confirmed here: probed every
-    /// [`JOIN_INTERVAL`], its path measured once that is over.
+    /// The other site of a join that waits to be confirmed here (the new
+    /// site, or the inviting one): probed every [`JOIN_INTERVAL`], its path
+    /// measured once that is over.
     pub joining: Option<SiteId>,
     /// Peers this site never sends anything to first (its clients with a
     /// key, maybe behind NAT): probed only where their authenticated probes
@@ -449,6 +455,20 @@ impl ProbeConfig {
             0
         };
         wireguard | self.lanes.get(&peer).map_or(0, |o| wire::lane_flags(*o))
+    }
+
+    /// What a request to `peer` that is none of its prober's (those carry
+    /// what the test of the tunnel found) says of the tunnel to it: at a
+    /// client whose tunnel runs direct, that the server still reaches it. A
+    /// request without that tells the server that the tunnel runs through
+    /// NAT now, and it makes it anew.
+    fn reached_flag(&self, peer: SiteId) -> u8 {
+        let uplink = self.uplink.as_ref().filter(|u| u.peer == peer);
+        if uplink.is_some_and(|u| u.direct && !u.nat) {
+            wire::FLAG_REACHED
+        } else {
+            0
+        }
     }
 
     /// What to announce to `peer`.
@@ -1035,8 +1055,18 @@ impl Default for ChallengeLimits {
 /// key), and when they were used last.
 type Claimed = (Option<Arc<PairKeys>>, Instant);
 
+/// The sockets at the second address of this site ([`ProbeConfig::second`]).
+#[derive(Clone)]
+struct Second {
+    socket: Arc<UdpSocket>,
+    /// The one the test frames leave from.
+    test: Option<Arc<UdpSocket>>,
+}
+
 struct Shared {
     socket: Arc<UdpSocket>,
+    /// The sockets of the other family, while this site has an address of it.
+    second: Mutex<Option<Second>>,
     /// Held while a probe of the path MTU leaves (with DF), and while the
     /// socket sends one without (see [`send_fragmented`]).
     df: tokio::sync::Mutex<()>,
@@ -1088,7 +1118,7 @@ struct Shared {
     /// What the challenges may still send.
     challenges: Mutex<ChallengeLimits>,
     /// The socket the test frames leave from (not the tunnel port).
-    test_socket: Option<UdpSocket>,
+    test_socket: Option<Arc<UdpSocket>>,
     /// The last test frame per passive peer: to which address, when, for
     /// which run of the peer (its nonce).
     tests: Mutex<HashMap<SiteId, (IpAddr, Instant, wire::Nonce)>>,
@@ -1103,6 +1133,25 @@ struct Shared {
 }
 
 impl Shared {
+    /// The sockets at the second address of this site, where `to` is of its
+    /// family.
+    fn second_for(&self, to: SocketAddr) -> Option<Second> {
+        let second = self.second.lock().ok()?.clone()?;
+        let at = second.socket.local_addr().ok()?;
+        (at.is_ipv6() == to.is_ipv6()).then_some(second)
+    }
+
+    /// The control socket that reaches `to`: of its family.
+    fn socket_to(&self, to: SocketAddr) -> Arc<UdpSocket> {
+        self.second_for(to)
+            .map_or_else(|| self.socket.clone(), |s| s.socket)
+    }
+
+    /// Sends `packet` from the control port.
+    async fn send_to(&self, packet: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        self.socket_to(to).send_to(packet, to).await
+    }
+
     /// Forgets the endpoints, candidates, tests and reports of every peer
     /// for which `keep` is false.
     fn forget_all_but(&self, keep: impl Fn(&SiteId) -> bool) {
@@ -1344,7 +1393,7 @@ async fn send_table(shared: &Shared, tell: &Tell) {
         let now = wanderlan_core::sys::pacer::monotonic_ns();
         let _ = left.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
     }
-    if let Err(e) = shared.socket.send_to(&packet, to).await {
+    if let Err(e) = shared.send_to(&packet, to).await {
         debug!("cannot send a message of the table to {to}: {e}");
     }
 }
@@ -1513,18 +1562,16 @@ async fn run(
         nonce_now.send_replace(nonce);
         let avoid = config.borrow().own_ports();
         let test_socket = match test_socket(&avoid, bind.ip()).await {
-            Ok(s) => Some(s),
+            Ok(s) => Some(Arc::new(s)),
             Err(e) => {
                 warn!("Cannot open the socket for the tests of the client tunnels: {e}");
                 None
             }
         };
-        let test_port = test_socket
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port());
+        let test_port = port_of(test_socket.as_deref());
         let shared = Arc::new(Shared {
-            socket,
+            socket: socket.clone(),
+            second: Mutex::new(None),
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq,
@@ -1550,7 +1597,13 @@ async fn run(
             history: history.clone(),
             limits: tells.1.clone(),
         });
-        let receiver = tokio::spawn(receive(shared.clone(), table.clone(), events.clone()));
+        let receiver = tokio::spawn(receive(
+            shared.clone(),
+            socket,
+            table.clone(),
+            events.clone(),
+        ));
+        let mut second = SecondTask::default();
         let mut prober: BTreeMap<SiteId, (Target, JoinHandle<()>)> = BTreeMap::new();
         let mut asked: JoinSet<()> = JoinSet::new();
         let mut gone = false;
@@ -1572,7 +1625,9 @@ async fn run(
                 &answers,
             )
             .await;
+            let listens = second.follow(&current, &shared, &table, &events).await;
             sync_probers(&mut prober, &current, &shared, &table, &events);
+            let again = if listens { SUPERVISE } else { BIND_RETRY };
             // Every few seconds also without a change: a task that ended is
             // started again (the receiver with a new socket).
             tokio::select! {
@@ -1589,7 +1644,7 @@ async fn run(
                     send_table(&shared, &tell).await;
                     continue;
                 }
-                () = tokio::time::sleep(SUPERVISE) => {}
+                () = tokio::time::sleep(again) => {}
             }
             // Sequence numbers running out: a new run, before the peers
             // would take them for copies.
@@ -1601,6 +1656,7 @@ async fn run(
         // (else it may find the address still in use).
         receiver.abort();
         let _ = receiver.await;
+        second.close(&shared).await;
         for (_, (_, task)) in prober {
             task.abort();
             let _ = task.await;
@@ -1641,6 +1697,90 @@ async fn run(
         }
     }
     // (The sockets of the former control ports close with `formers`.)
+}
+
+/// The port `socket` is bound to.
+fn port_of(socket: Option<&UdpSocket>) -> Option<u16> {
+    socket.and_then(|s| s.local_addr().ok()).map(|a| a.port())
+}
+
+/// The task that receives at the second address of this site.
+#[derive(Default)]
+struct SecondTask {
+    /// Where, and the task.
+    runs: Option<(SocketAddr, JoinHandle<()>)>,
+    /// Why it cannot listen there now, as it was logged.
+    refused: Option<String>,
+}
+
+impl SecondTask {
+    /// Listens at the second address `config` says, or no more. False where
+    /// it cannot now.
+    async fn follow(
+        &mut self,
+        config: &ProbeConfig,
+        shared: &Arc<Shared>,
+        table: &ProbeTable,
+        events: &mpsc::Sender<ProbeEvent>,
+    ) -> bool {
+        let taken = shared.second.lock().ok().and_then(|s| {
+            let port = port_of(s.as_ref()?.test.as_deref())?;
+            Some(config.own_ports().contains(&port))
+        });
+        let runs = self.runs.as_ref();
+        if runs.is_some_and(|(at, task)| Some(*at) == config.second && !task.is_finished())
+            && taken != Some(true)
+        {
+            return true;
+        }
+        self.close(shared).await;
+        let Some(at) = config.second else {
+            self.refused = None;
+            return true;
+        };
+        let socket = match bind_socket(at).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                let why = format!("Cannot listen for control probes on {at}: {e:#}");
+                if self.refused.as_ref() != Some(&why) {
+                    warn!("{why}; trying again every second");
+                    self.refused = Some(why);
+                }
+                return false;
+            }
+        };
+        self.refused = None;
+        info!("Listening for control probes on {at} (UDP)");
+        let test = match test_socket(&config.own_ports(), at.ip()).await {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                warn!("Cannot open the socket for the tests of the client tunnels at {at}: {e}");
+                None
+            }
+        };
+        if let Ok(mut second) = shared.second.lock() {
+            *second = Some(Second {
+                socket: socket.clone(),
+                test,
+            });
+        }
+        let (table, events) = (table.clone(), events.clone());
+        let task = tokio::spawn(receive(shared.clone(), socket, table, events));
+        self.runs = Some((at, task));
+        true
+    }
+
+    /// Closes the socket: it is free when this returns, unless a probe is
+    /// just leaving.
+    async fn close(&mut self, shared: &Shared) {
+        if let Ok(mut second) = shared.second.lock() {
+            *second = None;
+        }
+        if let Some((_, task)) = self.runs.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 /// How often a client hears the new ports from a control port that closes:
@@ -1686,7 +1826,7 @@ async fn send_request(
         config.ports,
     );
     if let Some(packet) = request_packet(&ask, RTT_SIZE, &keys.keys)
-        && let Err(e) = shared.socket.send_to(&packet, at).await
+        && let Err(e) = shared.send_to(&packet, at).await
     {
         debug!("cannot send a request to {at}: {e}");
     }
@@ -2136,8 +2276,13 @@ fn sync_probers(
 }
 
 /// Receives requests (answered if they come from a peer) and replies
-/// (handed to the waiting probe).
-async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<ProbeEvent>) {
+/// (handed to the waiting probe) at `socket`, one of `shared`.
+async fn receive(
+    shared: Arc<Shared>,
+    socket: Arc<UdpSocket>,
+    table: ProbeTable,
+    events: mpsc::Sender<ProbeEvent>,
+) {
     let mut buf = vec![0u8; 65536];
     // The peers whose probes of an older version were told, with the
     // version they said.
@@ -2146,7 +2291,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
     let mut challenges: JoinSet<()> = JoinSet::new();
     loop {
         while challenges.try_join_next().is_some() {}
-        let (n, from) = match shared.socket.recv_from(&mut buf).await {
+        let (n, from) = match socket.recv_from(&mut buf).await {
             Ok(r) => r,
             Err(e) => {
                 debug!("probe receive error: {e}");
@@ -2196,7 +2341,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     // (One of the send limits: the time counts.)
                     if crate::sendlimit::is_message(&plain) {
                         if let Some(limits) = &shared.limits {
-                            let at = wanderlan_core::sys::limit::came_ns(shared.socket.as_fd());
+                            let at = wanderlan_core::sys::limit::came_ns(socket.as_fd());
                             limits.take(peer, plain, at);
                         }
                     } else {
@@ -2283,7 +2428,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             );
             if let Some(reply) = reply
                 && shared.may_answer(from.ip())
-                && let Err(e) = shared.socket.send_to(&reply, from).await
+                && let Err(e) = shared.send_to(&reply, from).await
             {
                 debug!("cannot answer probe from {from}: {e}");
             }
@@ -2367,7 +2512,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         };
         if let Some(reply) = reply
             && (fresh || named || may(from.ip()))
-            && let Err(e) = shared.socket.send_to(&reply, from).await
+            && let Err(e) = shared.send_to(&reply, from).await
         {
             debug!("cannot answer probe from {from}: {e}");
         }
@@ -2482,7 +2627,19 @@ async fn challenge(shared: Arc<Shared>, asked: Asked, size: u16) {
     let (peer, at) = (asked.peer, asked.from);
     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
     let timeout = RTT_TIMEOUT;
-    probe_for(&shared, peer, at, size, timeout, 0, seq, false, Some(asked)).await;
+    let flags = shared.config.borrow().reached_flag(peer);
+    probe_for(
+        &shared,
+        peer,
+        at,
+        size,
+        timeout,
+        flags,
+        seq,
+        false,
+        Some(asked),
+    )
+    .await;
     if let Ok(mut c) = shared.candidates.lock()
         && let Some(waiting) = c.get_mut(&peer)
     {
@@ -2636,7 +2793,7 @@ async fn answer_hello(
         return;
     }
     let reply = wire::hello_reply(hello, &announce, &me.0.id());
-    if let Err(e) = shared.socket.send_to(&reply, from).await {
+    if let Err(e) = shared.send_to(&reply, from).await {
         debug!("cannot answer hello from {from}: {e}");
     }
 }
@@ -2794,8 +2951,11 @@ async fn serve_direct(
         };
         (packet, tests.get(&peer).map(|(ip, ..)| *ip))
     };
-    if let (Some(packet), Some(socket)) = (packet, &shared.test_socket) {
-        let to = SocketAddr::new(from.ip(), port);
+    let to = SocketAddr::new(from.ip(), port);
+    let test_socket = shared
+        .second_for(to)
+        .map_or_else(|| shared.test_socket.clone(), |s| s.test);
+    if let (Some(packet), Some(socket)) = (packet, test_socket) {
         match socket.send_to(&packet, to).await {
             Ok(_) => debug!(
                 "test frame for client \"{}\" sent to {to}",
@@ -2990,7 +3150,8 @@ async fn probe_once(
     timeout: Duration,
 ) -> Outcome {
     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-    probe_seq(shared, name, peer, size, timeout, 0, seq, false).await
+    let flags = shared.config.borrow().reached_flag(name);
+    probe_seq(shared, name, peer, size, timeout, flags, seq, false).await
 }
 
 /// [`probe_once`] with the flags and the sequence number of the request;
@@ -3089,9 +3250,9 @@ async fn probe_nth(
     } else if size > RTT_SIZE {
         // A probe of the path MTU: never while the socket sends without DF.
         let _df = shared.df.lock().await;
-        shared.socket.send_to(&packet, peer).await
+        shared.send_to(&packet, peer).await
     } else {
-        shared.socket.send_to(&packet, peer).await
+        shared.send_to(&packet, peer).await
     };
     let nothing = |outcome| (outcome, None);
     match sent {
@@ -3118,8 +3279,9 @@ async fn send_fragmented(
     peer: SocketAddr,
 ) -> std::io::Result<usize> {
     let _df = shared.df.lock().await;
-    let _without = WithoutDf::set(&shared.socket)?;
-    shared.socket.send_to(packet, peer).await
+    let socket = shared.socket_to(peer);
+    let _without = WithoutDf::set(&socket)?;
+    socket.send_to(packet, peer).await
 }
 
 /// A socket that sends without DF while this lives: DF again when it ends,
@@ -3217,7 +3379,7 @@ async fn hello_once(
     }
     // Removed again also when the task is aborted while waiting.
     let _pending = PendingGuard { shared, key };
-    shared.socket.send_to(&packet, to).await.ok()?;
+    shared.send_to(&packet, to).await.ok()?;
     let answer = tokio::time::timeout(timeout, rx).await.ok()?.ok()?;
     // (The box there got the hello: see `Shared::named`.)
     if let Ok(mut named) = shared.named.lock() {
@@ -4446,7 +4608,19 @@ mod tests {
         edit: impl FnOnce(&mut ProbeConfig),
     ) -> Option<(Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>)> {
         let socket = UdpSocket::bind(at).await.ok()?;
-        crate::sockopt::set_pmtudisc_probe(&socket).ok()?;
+        Some(service_on(Arc::new(socket), nonce, me, expect, edit))
+    }
+
+    /// [`service_of_run`] with a socket that is bound: its port was never
+    /// free for another test meanwhile (see [`end`]).
+    fn service_on(
+        socket: Arc<UdpSocket>,
+        nonce: wire::Nonce,
+        me: &Arc<Identity>,
+        expect: Option<SiteId>,
+        edit: impl FnOnce(&mut ProbeConfig),
+    ) -> (Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>) {
+        crate::sockopt::set_pmtudisc_probe(&*socket).unwrap();
         let bind = socket.local_addr().unwrap();
         let mut keys = BTreeMap::new();
         if let Some(id) = expect {
@@ -4464,7 +4638,8 @@ mod tests {
         // The sender stays alive with the service (leaked for the test).
         std::mem::forget(_tx);
         let shared = Arc::new(Shared {
-            socket: Arc::new(socket),
+            socket: socket.clone(),
+            second: Mutex::new(None),
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq: Arc::new(AtomicU32::new(1)),
@@ -4492,24 +4667,25 @@ mod tests {
         });
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let (events, received) = mpsc::channel(16);
-        let task = tokio::spawn(receive(shared.clone(), table.clone(), events));
+        let task = tokio::spawn(receive(shared.clone(), socket, table.clone(), events));
         let mut receivers = RECEIVERS.lock().unwrap();
         receivers.insert(bind, task.abort_handle());
-        Some((shared, table, received))
+        (shared, table, received)
     }
 
     /// The receivers of the test services, by where they listen ([`end`]).
     static RECEIVERS: Mutex<BTreeMap<SocketAddr, AbortHandle>> = Mutex::new(BTreeMap::new());
 
-    /// Ends the service `shared`: where it listened, once another one can
-    /// listen there.
-    async fn end(shared: Arc<Shared>) -> String {
-        let at = port(&shared);
+    /// Ends the service `shared`: its socket, once nothing reads from it any
+    /// more. It stays bound for the next run ([`service_on`]): closed for a
+    /// moment, its port may go to another test.
+    async fn end(shared: Arc<Shared>) -> Arc<UdpSocket> {
+        let (at, socket) = (port(&shared), shared.socket.clone());
         drop(shared);
         let task = RECEIVERS.lock().unwrap().remove(&at);
         task.unwrap().abort();
-        assert!(soon(|| std::net::UdpSocket::bind(at).is_ok()).await);
-        at.to_string()
+        assert!(soon(|| Arc::strong_count(&socket) == 1).await);
+        socket
     }
 
     /// What `peer` announced last as `table` has it.
@@ -4762,19 +4938,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut at = "127.0.0.1:0".to_string();
+        let mut socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         for run in 1..=3u16 {
             // (A start comes more than a second after the last challenge.)
             *ss.challenges.lock().unwrap() = ChallengeLimits::default();
             // (Every run of the client at the same port.)
-            let (sc, ..) = service_with(&client, Some(server.id()), &at, |c| {
+            let (sc, ..) = service_on(socket, new_nonce(), &client, Some(server.id()), |c| {
                 c.ports = Some(wire::Ports {
                     control: 51821,
                     tunnel: run,
                 });
-            })
-            .await
-            .unwrap();
+            });
             let config = sc.config.borrow().clone();
             let before = Instant::now();
             send_request(&sc, &config, OTHER, port(&ss), wire::FLAG_TEST_ME).await;
@@ -4794,7 +4968,7 @@ mod tests {
                 .count();
             assert_eq!(restarts, usize::from(run > 1), "run {run}");
             assert_eq!(peer_starts(&table, OTHER), u32::from(run) - 1);
-            at = end(sc).await;
+            socket = end(sc).await;
         }
     }
 
@@ -4883,8 +5057,8 @@ mod tests {
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 0);
         assert!(peer_started(&table, OTHER).is_none());
-        let at = end(sb).await;
-        let (sb, ..) = service_at(&b, Some(a.id()), &at).await.unwrap();
+        let socket = end(sb).await;
+        let (sb, ..) = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
         assert!(ask().await);
         assert_eq!(peer_starts(&table, OTHER), 1);
         assert!(peer_started(&table, OTHER).is_some());
@@ -4930,6 +5104,68 @@ mod tests {
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(reported(), 1);
+    }
+
+    /// What a client asks its server beside the probes of its prober says
+    /// nothing against its tunnel: neither the question back about a request
+    /// of a run that does not count yet (the server's daemon started again)
+    /// nor one of the breakout check. The server took both for a tunnel that
+    /// runs through NAT now, and made it anew. A client that says itself
+    /// that it is not reached any more is believed as before.
+    #[tokio::test]
+    async fn a_question_of_a_client_leaves_its_tunnel_direct() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        for (direct, nat) in [(true, false), (false, false), (true, true)] {
+            // b is a client of a, which runs their tunnel direct.
+            let (sa, _, mut events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+                cfg.passive.insert(OTHER);
+                cfg.direct.insert(OTHER, IpAddr::from([127, 0, 0, 1]));
+            })
+            .await
+            .unwrap();
+            let at = port(&sa);
+            let (sb, ..) = service_with(&b, Some(a.id()), "127.0.0.1:0", |cfg| {
+                cfg.peers.insert(OTHER, at);
+                cfg.uplink = Some(UplinkTunnel {
+                    peer: OTHER,
+                    interface: "none".to_string(),
+                    direct,
+                    port: 4789,
+                    nat,
+                });
+            })
+            .await
+            .unwrap();
+            let mut through_nat = || {
+                let gone = |e: &ProbeEvent| matches!(e, ProbeEvent::Direct { at: None, .. });
+                drain(&mut events).iter().any(gone)
+            };
+            let stays = direct && !nat;
+            // The server knows where the client is, and asks it with a run
+            // that the client has not heard of yet.
+            sa.endpoints.lock().unwrap().insert(OTHER, port(&sb));
+            let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+            assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+            // (The question back was answered: that run counts now.)
+            assert!(soon(|| sb.run(OTHER) == Some(sa.nonce)).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(through_nat(), !stays, "asked back: {direct} {nat}");
+            // The breakout check asks whether the server answers. (Told
+            // once: nothing new where it ran through NAT before.)
+            let (answer, rx) = oneshot::channel();
+            let ask = Ask {
+                peer: OTHER,
+                probes: 1,
+                left: false,
+                answer,
+            };
+            answer_ask(sb.clone(), ask).await;
+            assert!(rx.await.unwrap().is_some());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!through_nat(), "asked: {direct} {nat}");
+        }
     }
 
     #[tokio::test]
@@ -5030,10 +5266,11 @@ mod tests {
         let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
             .await
             .unwrap();
-        // (Its port, closed again.)
-        let at = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let to = at.local_addr().unwrap();
-        drop(at);
+        // Its port: nothing answers there yet. (Bound all the while: closed,
+        // it may go to another test before the peer starts.)
+        let quiet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        quiet.set_nonblocking(true).unwrap();
+        let to = quiet.local_addr().unwrap();
         let (events, mut heard) = mpsc::channel(16);
         let prober = tokio::spawn(probe_peer(sa.clone(), OTHER, to, table.clone(), events));
         let lost = |t: &ProbeTable| t.read().unwrap().get(&OTHER).map_or(0, |e| e.lost);
@@ -5041,7 +5278,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        let (_sb, _) = service_at(&b, Some(a.id()), &to.to_string()).await.unwrap();
+        // (What came before it listens is gone.)
+        while quiet.recv(&mut [0; 2048]).is_ok() {}
+        let socket = Arc::new(UdpSocket::from_std(quiet).unwrap());
+        let _sb = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
         let runs = Instant::now();
         while !matches!(
             heard.recv().await.unwrap(),
@@ -5058,10 +5298,10 @@ mod tests {
         prober.abort();
     }
 
-    /// A new site whose join waits here is probed on every 0.5 s: with the
-    /// first answer it does not count as up yet, and the next one would come
-    /// 5 s later, or after the measurement of its path, which waits. The
-    /// start and the end of the join end a pause.
+    /// The other site of a join that waits here is probed on every 0.5 s:
+    /// with the first answer the join is not confirmed yet, and the next one
+    /// would come 5 s later, or after the measurement of its path, which
+    /// waits. The start and the end of the join end a pause.
     #[tokio::test]
     async fn a_site_whose_join_waits_is_probed_often() {
         let a = Arc::new(Identity::from_secret([1; 32]));
@@ -5312,6 +5552,70 @@ mod tests {
 
     fn port(shared: &Shared) -> SocketAddr {
         shared.socket.local_addr().unwrap()
+    }
+
+    /// The second address of a site answers as its first, as the same run of
+    /// the daemon, and comes and goes without a new one: a peer would take
+    /// that for a restart.
+    #[tokio::test]
+    async fn a_second_address_answers_like_the_first_and_as_the_same_run() {
+        let hq = Arc::new(Identity::from_secret([1; 32]));
+        let lab = Arc::new(Identity::from_secret([2; 32]));
+        let Some((over6, _)) = service_at(&lab, Some(hq.id()), "[::1]:0").await else {
+            return; // a box without IPv6
+        };
+        let (over4, _) = service(&lab, Some(hq.id())).await;
+        // (Free again at once, for the service.)
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let first = free.local_addr().unwrap();
+        drop(free);
+        let second = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, first.port()));
+        let config = ProbeConfig {
+            bind: Some(first),
+            peers: [(OTHER, SocketAddr::from(([127, 0, 0, 1], 9)))].into(),
+            me: Some(Me(hq.clone())),
+            keys: [(OTHER, keys_to(&hq, lab.id()))].into(),
+            passive: [OTHER].into(),
+            ..ProbeConfig::default()
+        };
+        let (tx, rx) = watch::channel(config.clone());
+        let (events, _events) = mpsc::channel(16);
+        let (_asker, asks) = asker();
+        let table = ProbeTable::default();
+        let service = spawn(rx, table, events, Arc::default(), asks, teller(None).1);
+        // The run that answers there, if one does.
+        let run = async |shared: &Arc<Shared>, to: SocketAddr| {
+            let wait = Duration::from_millis(200);
+            match probe_once(shared, OTHER, to, RTT_SIZE, wait).await {
+                Outcome::Answered(_, flags, _) => wire::run_tag_of(flags),
+                _ => None,
+            }
+        };
+        let mut began = None;
+        for _ in 0..50 {
+            began = run(&over4, first).await;
+            if began.is_some() {
+                break;
+            }
+        }
+        assert!(began.is_some());
+        assert_eq!(run(&over6, second).await, None, "no second address yet");
+        for there in [true, false, true] {
+            tx.send_replace(ProbeConfig {
+                second: there.then_some(second),
+                ..config.clone()
+            });
+            let mut now = None;
+            for _ in 0..50 {
+                now = run(&over6, second).await;
+                if now.is_some() == there {
+                    break;
+                }
+            }
+            assert_eq!(now, began.filter(|_| there));
+            assert_eq!(run(&over4, first).await, began, "the same run");
+        }
+        service.abort();
     }
 
     /// A control port that closes at once (its site needs the port itself)

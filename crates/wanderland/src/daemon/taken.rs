@@ -397,6 +397,7 @@ mod tests {
             lineage: None,
             fingerprint: config::fingerprint(&now.network),
             announced: None,
+            sent: None,
             graced: Vec::new(),
             records: None,
             user: None,

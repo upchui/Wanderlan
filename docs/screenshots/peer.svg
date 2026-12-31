@@ -318,7 +318,7 @@
 <text x="134.4" y="63.8" fill="#1b1e24">s</text>
 <text x="159.6" y="63.8" font-weight="bold" textLength="134.4">Tunnel settings:</text>
 <text x="302.4" y="63.8" textLength="470.4">relay queue auto (default), shape off (as the box), loss</text>
-<text x="159.6" y="80.8" textLength="268.8">budget auto (1 %), lanes default</text>
+<text x="159.6" y="80.8" textLength="386.4">budget auto (1 %), split size auto, lanes auto</text>
 <text x="16.8" y="97.8" fill="#81848a" textLength="84">Round trip</text>
 <text x="126" y="97.8" font-weight="bold" textLength="33.6">11ms</text>
 <text x="176.4" y="97.8" textLength="327.6">min 11ms avg 13ms max 17ms jitter 1.2ms</text>
@@ -353,8 +353,8 @@
 <text x="184.8" y="233.8" textLength="100.8">TCP MSS 1326</text>
 <text x="310.8" y="233.8" textLength="142.8">MACs behind it 12</text>
 <text x="16.8" y="250.8" fill="#81848a" textLength="50.4">Tuning</text>
-<text x="126" y="250.8" textLength="226.8">RPS transport off (setting)</text>
-<text x="378" y="250.8" fill="#81848a" textLength="420">(Settings 8: auto measures it; t: the peer's side)</text>
+<text x="126" y="250.8" textLength="260.4">RPS transport auto, tunnel auto</text>
+<text x="411.6" y="250.8" fill="#81848a" textLength="193.2">(local load, t to test)</text>
 <text x="16.8" y="267.8" fill="#81848a" textLength="42">VLANs</text>
 <text x="126" y="267.8" textLength="42">10-50</text>
 <text x="193.2" y="267.8" fill="#81848a" textLength="42">trunk</text>

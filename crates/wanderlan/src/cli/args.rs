@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
 use wanderlan_core::config::{BreakoutCheck, CheckGateway, VlanSet};
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::times;
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -66,7 +67,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// How long to wait for the daemon's answer.
-        #[arg(long, default_value = "10s", value_parser = humantime::parse_duration)]
+        #[arg(long, default_value = "10s", value_parser = times::parse_duration)]
         timeout: Duration,
     },
     /// Check a network.toml (and optionally a local.toml) for errors.
@@ -175,7 +176,7 @@ pub enum Command {
         json: bool,
     },
     /// Check what this kernel has for wanderlan: whether it is new enough
-    /// (6.6 or later), the modules (loaded, built in, loadable or missing)
+    /// (6.12 or later), the modules (loaded, built in, loadable or missing)
     /// and which function works here, and what it lacks where it does not.
     /// Runs without the daemon, also before setting up; exit code 1 if
     /// wanderlan cannot run on this kernel.
@@ -302,7 +303,7 @@ pub enum Command {
     /// client to its server. A client that moves to another server keeps
     /// how its tunnel runs (`--plain` makes it plain).
     ///
-    /// Examples: `wanderlan role marcel client alex`, `wanderlan role dc server`.
+    /// Examples: `wanderlan role office client hq`, `wanderlan role dc server`.
     Role {
         /// The site.
         site: String,
@@ -700,7 +701,7 @@ pub struct ChangeArgs {
     #[arg(long, conflicts_with = "timeout")]
     pub dry_run: bool,
     /// Time to confirm, e.g. 60s (default: the commit timeout).
-    #[arg(long, value_parser = humantime::parse_duration, conflicts_with = "confirm")]
+    #[arg(long, value_parser = times::parse_duration, conflicts_with = "confirm")]
     pub timeout: Option<Duration>,
     /// The identity a user confirms for a site with the change (`wanderlan
     /// online <site> --identity <key>`): no flag of its own.
@@ -1155,7 +1156,7 @@ pub fn parse_validity(text: &str) -> Result<u64, String> {
     if text.trim() == "never" {
         return Ok(0);
     }
-    let d = humantime::parse_duration(text.trim())
+    let d = times::parse_duration(text.trim())
         .map_err(|e| format!("\"{text}\" is not a duration like 2h or 7d, nor \"never\": {e}"))?;
     if d < Duration::from_secs(60) {
         return Err(format!("\"{text}\" is shorter than a minute"));
@@ -1190,8 +1191,8 @@ pub enum SiteAction {
     Add {
         /// Its name (a-z, 0-9 and -, at most 12 characters).
         name: String,
-        /// The address the other sites reach it at (IPv4 or IPv6, the
-        /// family of the network).
+        /// The address the other sites reach it at, IPv4 or IPv6 (a server:
+        /// as the other servers).
         address: IpAddr,
         /// The site it is a client of (its only tunnel leads there); "none":
         /// a server. Default: this site.
@@ -1236,12 +1237,32 @@ pub enum SiteAction {
     },
     /// Set the address a site is reached at in the transport network (its
     /// server decides; a server: every server).
+    ///
+    /// The tunnel of a client runs over IPv4 or IPv6 as its address is one
+    /// of IPv4 or IPv6. A site moved to the other one keeps the address it
+    /// had as its second one while a client of it needs that.
     Address {
         /// The site.
         name: String,
         /// Its address in the transport network (e.g. the VPN), IPv4 or
         /// IPv6.
         address: IpAddr,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Set the second address of a site, for its clients over the other
+    /// family: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6
+    /// address; "none": it has one address.
+    ///
+    /// A server gets it by itself when the first box joins over that family.
+    /// The servers reach each other at their first address. Every server of
+    /// the network needs wanderlan 1.5.4 or later.
+    #[command(name = "second-address")]
+    SecondAddress {
+        /// The site.
+        name: String,
+        /// Its address of the other family, or "none".
+        address: String,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -1359,6 +1380,12 @@ pub enum SettingName {
     /// them: seconds, 0 to 60 (60), or off. Until the next start nothing of
     /// them passes; after that time nothing of them is left.
     BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops and removes what it
+    /// made: auto (/sys/kernel/rcu_expedited, a setting of the whole box, is
+    /// 1 for that second, then as before) or off (it is left alone, and a
+    /// stop takes longer; with several networks off in one of them is
+    /// enough).
+    FastStop,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).
@@ -1415,7 +1442,7 @@ pub enum SettingName {
     /// network: `<site> <address>` (e.g. the public address of a router in
     /// front of it that forwards its ports with the same numbers), `<site>
     /// default` its address in the network again. Only for its server or
-    /// another server, in the family of the network; never synced.
+    /// another server, in the family of the tunnel there; never synced.
     TunnelAddress,
     /// The share of retransmitted segments the tunnel to a site may have:
     /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (1 %), `<site> off`

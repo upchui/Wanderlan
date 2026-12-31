@@ -191,7 +191,7 @@ impl App {
             .filter(|(i, _)| {
                 d.network.sites.get(*i).is_some_and(|s| {
                     let vlans = d.network.vlans_of(s).to_string();
-                    let address = s.address.to_string();
+                    let address = s.addresses_text();
                     let uplink = s.uplink.map(|up| d.network.label(up));
                     let role =
                         format::role(uplink.as_deref(), topology::has_clients(&d.network, s.id));

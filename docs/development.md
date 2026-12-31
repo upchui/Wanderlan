@@ -14,7 +14,7 @@ scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a 
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
 scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel (TCX links too)
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
-scripts/box-interface-kernels.sh  # what the box interfaces need of the kernel and nft, on 6.6, 6.12 and 6.18 (QEMU, arm64)
+scripts/box-interface-kernels.sh  # what the box interfaces need of the kernel and nft, on 6.12 and 6.18 (QEMU, arm64)
 scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
 scripts/relay-cap.sh          # what the cap of the lane relay costs and gives on an emulated line (rate, ping)
 scripts/vm-bench.sh           # the same as bench.sh in VMs on KVM, like Proxmox: where packets are dropped
@@ -76,12 +76,14 @@ anew with `WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual`.
 
 The workflows run each action at the commit of a release: its hash, with
 the tag as a comment. Dependabot (`.github/dependabot.yml`) proposes new
-versions once a week: the actions in one pull request, the crates with
-every compatible update in one pull request and each incompatible one in
-a pull request of its own. It leaves `spake2` alone, a pre-release pinned
-in `Cargo.toml`: both ends of a join must derive the same key from the
-code, so a new version comes by hand, with a join between the versions
-before and after it.
+versions once a week: the actions in one pull request, the crates for
+netlink in one, every other compatible update of a crate in one, and each
+other incompatible one in a pull request of its own. The crates for
+netlink (`rtnetlink`, `genetlink`, `netlink-*`) hand each other their
+types: an incompatible version builds only once all of them have it. It
+leaves `spake2` alone, a pre-release pinned in `Cargo.toml`: both ends of a
+join must derive the same key from the code, so a new version comes by
+hand, with a join between the versions before and after it.
 
 ## Audit of the crates
 

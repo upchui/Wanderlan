@@ -447,7 +447,8 @@ fn comparison(
     before: &wanderlan_core::api::PreviousSpeedtest,
 ) -> Vec<String> {
     let peer = &test.peer;
-    let age = humantime::format_duration(std::time::Duration::from_secs(before.age_secs));
+    let age =
+        wanderlan_core::times::format_duration(std::time::Duration::from_secs(before.age_secs));
     let mut out = vec![format!("Before ({age} ago):")];
     let mut transport_moved = false;
     // TCP sent with another congestion control (the setting, a peer of a

@@ -247,7 +247,7 @@ impl Controller {
 
     /// Signs `units` of `network` with the key of this box, each with the
     /// number `seq` gives it.
-    fn sign_units(
+    pub(super) fn sign_units(
         &self,
         network: &Network,
         units: impl IntoIterator<Item = Unit>,
@@ -675,9 +675,7 @@ impl Controller {
         // What this site added itself (its uplink may set it back).
         if own && let Some(old) = previous {
             for unit in signed::units(network) {
-                if matches!(unit, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
-                    && signed::content(old, &unit).is_none()
-                {
+                if unit.comes_and_goes() && signed::content(old, &unit).is_none() {
                     self.signing.added.insert(unit);
                 }
             }
@@ -804,12 +802,12 @@ impl Controller {
                 .is_some_and(|r| r.fingerprint.as_deref() == Some(fingerprint))
     }
 
-    /// Remembers a network refused for its signatures.
-    pub(super) fn refused_for_signatures(&mut self, fingerprint: String) {
+    /// Remembers a network refused for its signatures. True if it is news.
+    pub(super) fn refused_for_signatures(&mut self, fingerprint: String) -> bool {
         if self.signing.refused.len() >= REFUSED {
             self.signing.refused.clear();
         }
-        self.signing.refused.insert(fingerprint);
+        self.signing.refused.insert(fingerprint)
     }
 
     /// Counts the parts of the network in effect that this site checks and
@@ -901,21 +899,17 @@ impl Controller {
             .collect()
     }
 
-    /// Checks the signatures of `network`, taken over from `peer` (its text
-    /// carried `received`; see [`signed::check`]). `Err`: refused (stage 2),
-    /// and why.
-    pub(super) fn check_signed(
-        &mut self,
-        peer: SiteId,
+    /// What is wrong with the signatures of `network`, which came with
+    /// `received` (see [`signed::check`]). `None`: nothing is in effect here.
+    pub(super) fn found_in(
+        &self,
         network: &Network,
         received: &Records,
         takeback: signed::Takeback,
         relayed: bool,
-    ) -> Result<Incoming, String> {
-        let Some(cfg) = &self.confirmed else {
-            return Ok(Incoming::own(received.clone()));
-        };
-        let found = signed::check(&signed::Change {
+    ) -> Option<signed::Checked> {
+        let cfg = self.confirmed.as_ref()?;
+        Some(signed::check(&signed::Change {
             old: &cfg.network,
             new: network,
             received,
@@ -928,17 +922,31 @@ impl Controller {
             before: &self.signing.before,
             names: (now_secs() >= signed::NAMED_FROM).then_some(&self.signing.names),
             pruned: self.signing.pruned,
-        });
+        }))
+    }
+
+    /// Checks the signatures of `network`, taken over from `peer` (its text
+    /// carried `received`; see [`signed::check`]). `Err`: refused (stage 2),
+    /// and why.
+    pub(super) fn check_signed(
+        &mut self,
+        peer: SiteId,
+        network: &Network,
+        received: &Records,
+        takeback: signed::Takeback,
+        relayed: bool,
+    ) -> Result<Incoming, String> {
+        let found = self.found_in(network, received, takeback, relayed);
+        let (Some(cfg), Some(found)) = (&self.confirmed, found) else {
+            return Ok(Incoming::own(received.clone()));
+        };
         self.signing.names_wanted.extend(&found.unnamed);
         // A client's additions this site passes on to its uplink.
         let added: BTreeSet<Unit> =
             if relayed && cfg.self_site().is_some_and(|s| s.uplink.is_some()) {
                 signed::units(network)
                     .into_iter()
-                    .filter(|u| {
-                        matches!(u, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
-                            && signed::content(&cfg.network, u).is_none()
-                    })
+                    .filter(|u| u.comes_and_goes() && signed::content(&cfg.network, u).is_none())
                     .collect()
             } else {
                 BTreeSet::new()

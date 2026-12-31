@@ -1,7 +1,7 @@
 # Proposes new versions once a week (docs/development.md): the actions of
 # the workflows, pinned to commits, in one pull request, and the crates of
-# Cargo.lock, every compatible update in one pull request and each
-# incompatible one in a pull request of its own.
+# Cargo.lock: those for netlink in one, every other compatible update in one,
+# and each other incompatible one in a pull request of its own.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -17,6 +17,11 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # (A crate goes to the first group it matches.) These hand each other
+      # their types, so an incompatible version builds only once all have it:
+      # until then this pull request fails, and waits.
+      netlink:
+        patterns: ["netlink-*", "rtnetlink", "genetlink"]
       crates:
         patterns: ["*"]
         update-types: [minor, patch]

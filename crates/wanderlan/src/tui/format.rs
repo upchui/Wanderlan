@@ -4,6 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::times;
 
 #[cfg(test)]
 thread_local! {
@@ -94,7 +95,7 @@ pub fn bytes(n: u64) -> String {
 
 /// A duration as written in the configuration (`5m`, `90s`).
 pub fn duration(d: Duration) -> String {
-    humantime::format_duration(d).to_string()
+    times::format_duration(d).to_string()
 }
 
 /// First 12 characters of a fingerprint.
@@ -105,8 +106,7 @@ pub fn short_fingerprint(fingerprint: &str) -> &str {
 /// Date (`2026-11-24`) and time of day (`10:00:01`) of a Unix time in
 /// milliseconds, in UTC.
 pub fn clock(time_ms: u64) -> (String, String) {
-    let stamp =
-        humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(time_ms)).to_string();
+    let stamp = times::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(time_ms));
     let date = stamp.get(..10).unwrap_or_default().to_string();
     let time = stamp.get(11..19).unwrap_or_default().to_string();
     (date, time)
@@ -199,7 +199,7 @@ pub fn kind(uplink: Option<&str>) -> &'static str {
     if uplink.is_some() { "client" } else { "server" }
 }
 
-/// A site name with its kind: `marcel (client)`.
+/// A site name with its kind: `office (client)`.
 pub fn site_with_kind(
     network: &wanderlan_core::config::Network,
     site: &wanderlan_core::config::Site,
@@ -208,7 +208,7 @@ pub fn site_with_kind(
     format!("{} ({})", network.label(site.id), kind(uplink.as_deref()))
 }
 
-/// The tunnel of a client, from its server: `hq → marcel`; its VLAN
+/// The tunnel of a client, from its server: `hq → office`; its VLAN
 /// mappings and breakouts are at its end. A server has no such tunnel:
 /// `home (server)`.
 pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String {
@@ -476,7 +476,7 @@ pub fn vlan_id(vid: u16) -> String {
     }
 }
 
-/// What a VLAN mapping does: `source VLAN 30 = VLAN 130 at marcel`.
+/// What a VLAN mapping does: `source VLAN 30 = VLAN 130 at office`.
 pub fn map_meaning(
     network: &wanderlan_core::config::Network,
     map: &wanderlan_core::config::VlanMap,

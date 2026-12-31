@@ -85,6 +85,11 @@ pub enum Request {
     Invite(SiteRules),
     /// Lists the open invitations of this site → [`Vec<Invitation>`].
     Invites,
+    /// [`Self::Invites`] with the public addresses of this site, which it
+    /// asks two services on the internet for (at most two seconds, not
+    /// again within a minute). For who shows an invitation →
+    /// [`Vec<Invitation>`].
+    InvitesPublic,
     /// Deletes an open invitation → [`Done`].
     DeleteInvite(InviteParams),
     /// Joins an existing network with an invitation (unconfigured sites
@@ -185,7 +190,7 @@ pub struct ChangeEntry {
 }
 
 impl ChangeEntry {
-    /// How it came, in words: `here by alex`, `via hq`, `lab joined`,
+    /// How it came, in words: `here by admin`, `via hq`, `lab joined`,
     /// `files edited`.
     pub fn how(&self) -> String {
         match (self.source, &self.via, &self.user) {
@@ -245,6 +250,7 @@ impl Request {
             Self::Tune(_) => "tune",
             Self::Invite(_) => "invite",
             Self::Invites => "invites",
+            Self::InvitesPublic => "invites_public",
             Self::DeleteInvite(_) => "delete_invite",
             Self::Join(_) => "join",
             Self::Reset => "reset",
@@ -580,18 +586,53 @@ impl std::fmt::Debug for JoinParams {
     }
 }
 
+/// An address of this site a new one can join at.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinWay {
+    /// The address.
+    pub address: std::net::IpAddr,
+    /// It is one of the internet, not of the LAN or VPN of this site.
+    pub public: bool,
+    /// The command to run on the new site.
+    pub command: String,
+}
+
+/// Without the command (it has the code).
+impl std::fmt::Debug for JoinWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinWay")
+            .field("address", &self.address)
+            .field("public", &self.public)
+            .field("command", &"(secret)")
+            .finish()
+    }
+}
+
 /// An open invitation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
     /// The code, e.g. `K7F3Q-9QX2M`.
     pub code: String,
-    /// The command to run on the new site.
+    /// The command to run on the new site, with the address this site has in
+    /// the network.
     pub command: String,
+    /// Every address a new site can join at, at most four: the internal
+    /// IPv4 and IPv6 address, then the public ones. A public one behind a
+    /// router only where it is known ([`Request::InvitesPublic`]). None: an
+    /// older version, or it is not known where joins are served
+    /// ([`Self::commands`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ways: Vec<JoinWay>,
+    /// With a public address: what the router in front must do for a new
+    /// site to get through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<String>,
     /// For an invitation that names an existing site: that the box that
     /// joins with it takes over that site, with the role of a server where
-    /// it is one. Where the address in the command is a private one: that a
-    /// new site outside the LAN or VPN of this site joins at the public
-    /// address of the router in front of it, and which ports that forwards.
+    /// it is one. Where the address in the command is a private one and no
+    /// public one is known: that a new site outside the LAN or VPN of this
+    /// site joins at the public address of the router in front of it, and
+    /// which ports that forwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Unix time the invitation was created.
@@ -607,12 +648,30 @@ pub struct Invitation {
     pub expires_secs: Option<u64>,
 }
 
+impl Invitation {
+    /// The commands for the new site, one per address: those of the LAN or
+    /// VPN of this site, or those from the internet (`public`). Where no
+    /// address is said, the one of the network.
+    pub fn commands(&self, public: bool) -> Vec<&str> {
+        if self.ways.is_empty() && !public && !self.command.is_empty() {
+            return vec![&self.command];
+        }
+        self.ways
+            .iter()
+            .filter(|w| w.public == public)
+            .map(|w| w.command.as_str())
+            .collect()
+    }
+}
+
 /// Without the code (also in the command).
 impl std::fmt::Debug for Invitation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Invitation")
             .field("code", &"(secret)")
             .field("command", &"(secret)")
+            .field("ways", &self.ways)
+            .field("router", &self.router)
             .field("note", &self.note)
             .field("created_secs", &self.created_secs)
             .field("in_use", &self.in_use)
@@ -3338,6 +3397,10 @@ pub struct SiteSummary {
     pub name: String,
     /// Transport address.
     pub address: String,
+    /// Its address of the other family, for its clients there; only where it
+    /// has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_address: Option<String>,
     /// Shared VLANs the site takes part in.
     #[serde(default)]
     pub vlans: String,
@@ -3352,7 +3415,7 @@ pub struct SiteSummary {
     #[serde(default)]
     pub uplink: Option<String>,
     /// For sites without a tunnel from here: the neighbour traffic to it
-    /// passes ("via alex").
+    /// passes ("via hq").
     #[serde(default)]
     pub via: Option<String>,
     /// The short form of its identity, if it has one.
@@ -3374,6 +3437,10 @@ pub struct Status {
     pub site: Option<String>,
     /// Transport address of this site.
     pub address: Option<String>,
+    /// Its address of the other family, for its clients there; only where it
+    /// has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_address: Option<String>,
     /// False while this site is offline: its tunnels stay down.
     #[serde(default = "online_default")]
     pub online: bool,
@@ -3429,8 +3496,9 @@ pub struct Status {
     /// (the server's state applies again).
     #[serde(default)]
     pub sync_problem: Option<String>,
-    /// The address of this site (IPv6) is not on the box: what the site
-    /// does instead (a client sends from the address it has now).
+    /// An address of this site (its IPv6 one, or its second one) is not on
+    /// the box: what the site does instead (a client sends from the address
+    /// it has now).
     #[serde(default)]
     pub address_problem: Option<String>,
     /// All ports of the default trunk, the main port first.

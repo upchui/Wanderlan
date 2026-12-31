@@ -17,8 +17,8 @@
   kernel) would have needed a key exchange of its own (IKE, or one of
   wanderlan's) and was 2–4 times slower on a Raspberry Pi 4, which has no
   AES instructions (ChaCha20 is fast without them); MACsec is missing in the
-  kernels of Raspberry Pi OS; crypto in BPF needs the kfuncs of kernel 6.10
-  and BTF (the programs of wanderlan run from 6.6 on without), and a
+  kernels of Raspberry Pi OS; crypto in BPF needs BTF
+  (the programs of wanderlan run without), and a
   kernel module of wanderlan's own would have to be built for every kernel
   and would never be as well reviewed. The VXLAN tunnel stays, inside
   WireGuard: the bridge, the split horizon, the BPF programs and the shaper
@@ -89,18 +89,24 @@
   says otherwise; until then whoever has it can join in place of the box it
   is meant for, so send it as you would send a password, and delete an
   invitation you no longer need (`wanderlan invite delete <code>`).
-* <a id="one-family-per-network"></a>**One address family per network.** A site has one
-  address in the transport network, IPv4 or IPv6, and both ends of every
-  tunnel must have the same family: the servers share one, and the
-  clients join over it. A tunnel per pair over both families would need two
-  VXLAN interfaces per peer (the kernel fixes the family of one when it
-  makes it) or a choice per packet, two sets of probes, of path MTUs and
-  of MSS values per tunnel, and a rule which family wins; a network whose
-  transport (usually a VPN) has both families works over either. Moving a
-  network from IPv4 to IPv6 is one change of every address, taken only
-  once every peer of the site that makes it says that it knows such sites
-  (older versions cannot read the file). Dual stack per tunnel stays
-  possible later.
+* <a id="one-family-per-tunnel"></a>**One address family per tunnel.** The
+  tunnel of a client runs over the family it joined with, IPv4 or IPv6, and
+  stays there. A server has at most one address of each; the tunnels between
+  servers run over their first addresses. No tunnel uses both, and nothing
+  chooses for the user: a tunnel over both families would need two VXLAN
+  interfaces per peer (the kernel fixes the family of one when it makes it)
+  or a choice per packet, two sets of probes, of path MTUs and of MSS values,
+  and a rule which family wins. The address in the join command is that
+  choice, made once and seen by who makes it. Until 1.5.3 the whole network
+  had one family.
+* <a id="public-address"></a>**The public address is asked for, only while an
+  invitation is shown.** A box behind a router does not know the address it has
+  on the internet, but whoever invites a site from outside needs it. So
+  wanderlan asks two independent STUN services and shows the address only if
+  both say the same. STUN needs one packet each way without content of the
+  user, and no library. Nothing is asked at any other time, and
+  [`ask_public_address = "off"`](configuration.md#the-public-address) ends it.
+  A service of its own would have to run for as long as any box does.
 * **VXLAN for every tunnel.** L2 over UDP that every kernel segments and
   aggregates (GSO/GRO) and many network cards offload, through NAT as well.
   GRE inside UDP (FOU) was the first try: on kernels before October 2026
@@ -216,7 +222,7 @@
   runs in one tc program per interface and direction, assembled by
   wanderlan itself (no compiler, no BTF), its settings as constants: a
   frame nothing concerns costs a few instructions, and it works the same on
-  every kernel from 6.6 on, without kernel modules of nftables for bridges
+  every kernel from 6.12 on, without kernel modules of nftables for bridges
   and without vendor options. The programs hang on TCX links where the
   box lets them, else on `clsact` with `cls_bpf` (see [below](#tcx-or-cls-bpf)): they stay
   in place while the daemon is restarted or killed (a filter by itself, a
@@ -265,12 +271,12 @@
   should an override of the unit grant it): what the verifier loads with
   it, it leaves without its hardening against Spectre (variants 1 and 4:
   no masking of pointer arithmetic, no barrier after stores to the stack).
-  Linux takes direct access without it from 6.6 on; the daemon checks it at
-  its start with a small program, and on a kernel that does not (one of a
-  vendor, say) every program takes the helper variant. A program the kernel refuses in its
-  direct variant gets the helper one, with the reason in the log and the
-  status. `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
-  (`systemctl edit wanderland`:
+  The kernels wanderlan runs on take direct access without it; the daemon
+  checks it at its start with a small program, and on a kernel that does not
+  (one of a vendor, say) every program takes the helper variant. A program
+  the kernel refuses in its direct variant gets the helper one, with the
+  reason in the log and the status. `WANDERLAN_BPF_ACCESS=helper` in the
+  environment of the service (`systemctl edit wanderland`:
   `Environment=WANDERLAN_BPF_ACCESS=helper`) keeps every program on the
   helpers. On x86 the direct variant takes 4–12 ns less per frame and
   program (`scripts/bpf-cost.sh`: the program of a tunnel with every block
@@ -281,6 +287,25 @@
   such frame, against a few ns saved per frame it writes; the helper
   copies only a frame it writes. Both variants are checked on every kernel
   of `scripts/pi-kernels.sh`, with and without `CAP_PERFMON`.
+* <a id="rcu-expedited"></a>**The kernel hurries during a stop.** Before the
+  kernel gives an interface or a BPF program free it waits until no CPU can
+  be using it any more (an RCU grace period), about 20 ms where it has 250
+  ticks a second. The [lane relay](how-it-works.md#the-lane-relay) has up to
+  64 veth pairs with two programs each: a stop took more than 5 s on Linux
+  6.12, during which the site has no network. The pairs now go in one step
+  (an interface group with a number drawn for it; the daemon first checks
+  that nothing else has it, and removes them one by one if so), which leaves
+  one of the three waits per pair. The other two are for its programs, and
+  the kernel makes them one after the other whatever removes them. So the
+  daemon sets `/sys/kernel/rcu_expedited` to 1 for as long as it takes
+  things down: the kernel then asks the CPUs at once instead of waiting for
+  their ticks. It is a setting of the whole box, and each such question
+  interrupts the CPUs for some microseconds. That is why it is on only for
+  the second of a stop or a cleanup, and stays as it is on a box that has it
+  on already. The value before comes back at the end, after a kill from its
+  record. A real-time kernel goes by its own `rcu_normal` and does not hurry.
+  A box where even that disturbs something sets [`fast_stop =
+  "off"`](configuration.md).
 * <a id="cap-sys-admin"></a>**`CAP_SYS_ADMIN` for the first moment of the daemon only, for the
   lane relay's namespace.** The [lane relay](how-it-works.md#the-lane-relay)
   ends the devices' TCP connections on the box and opens the onward ones
@@ -423,20 +448,23 @@
   daemon only reads counters and writes one control per tunnel every
   100 ms, with a lease of 3 s: a daemon that hangs or ends leaves the
   tunnels as they would be without it.
-* <a id="kernel-6-6"></a>**Linux 6.6 is the oldest kernel.** Until 1.3.31
-  wanderlan ran from 5.15 on. What that cost: a second way to give a frame
-  its departure time, a hold of ACKs that had to ask for the version, tests
-  that skipped what old kernels cannot do, and four old kernels in every
-  check of the programs. From 6.6 on every kernel has TCX links,
-  `bpf_skb_set_tstamp`, direct access to the frames without `CAP_PERFMON`
-  and ifb devices that take what a BPF program redirects. The fallbacks that
-  a newer kernel needs too stayed (no BPF file system, a program the
-  verifier finds too complex, a kernel built without an option). The limit
-  is the kernel, not the distribution, and the package refuses the update
-  before it stops anything: a box that cannot run the new version keeps its
-  tunnels ([Installation](installation.md#older-kernels)). A kernel from 6.6
-  on that is built without something a site needs is not refused: no
-  version ran there (`wanderlan kernel` says what is missing).
+* <a id="kernel-6-12"></a>**Linux 6.12 is the oldest kernel.** Until 1.3.31
+  wanderlan ran from 5.15 on, until 1.5.3 from 6.6 on. 6.6 cost a version
+  check of its own for the lane relay (which needs 6.12), tests that left out
+  what the verifier of 6.6 gives up on, and checks of the programs on more
+  kernels, while the systems wanderlan is made for have 6.12 or later or can
+  have it. The fallbacks that a newer kernel needs too stayed: no BPF file
+  system, a program the verifier finds too complex, a kernel built without an
+  option (MPTCP, say: the tunnels run without the lane relay then). So did two
+  precautions that the first releases of 6.12 need: the box interfaces lose
+  their filter before they are deleted (Linux 6.12.0 to 6.12.5 panic
+  otherwise), and the programs never write in parts into a slot of the stack
+  they wrote whole (6.12.0 to 6.12.4 refuse such a program). The limit is the
+  kernel, not the distribution, and the package refuses the update before it
+  stops anything: a box that cannot run the new version keeps its tunnels
+  ([Installation](installation.md#older-kernels)). A kernel from 6.12 on that
+  is built without something a site needs is not refused: no version ran there
+  (`wanderlan kernel` says what is missing).
 * <a id="rps-tunnel-on-top"></a>**Manual RPS calibration tests the tunnel interfaces on top of the
   transport's**, in a second round with what the transport kept, not over
   every combination of both (twice as long again): the tunnel interface

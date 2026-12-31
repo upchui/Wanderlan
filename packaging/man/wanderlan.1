@@ -262,7 +262,7 @@ Print JSON.
 [\fB\-\-json\fR]
 .YS
 .PP
-Check what this kernel has for wanderlan: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel.
+Check what this kernel has for wanderlan: whether it is new enough (6.12 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel.
 .PP
 As root also whether the BPF programs can read the frames directly (without \fBCAP_PERFMON\fR; else they go through helpers), whether they can hang on TCX links (and why not), whether the programs of the tunnels load with the blocks that measure and steer their TCP for the pacer (and why not: they run without them), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them.
 .TP
@@ -417,7 +417,7 @@ Make a site a server (connected with the other servers) or a client of another s
 .PP
 Its new tunnels run through WireGuard unless \fB\-\-plain\fR: those of a site made a server to the other servers, the one of a site made a client to its server. A client that moves to another server keeps how its tunnel runs (\fB\-\-plain\fR makes it plain).
 .PP
-Examples: \fBwanderlan role marcel client alex\fR, \fBwanderlan role dc server\fR.
+Examples: \fBwanderlan role office client hq\fR, \fBwanderlan role dc server\fR.
 .TP
 \fISITE\fR
 The site.
@@ -558,7 +558,7 @@ Every tunnel this site may change.
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan site"
 .SY "wanderlan site"
-\fBadd\fR|\fBremove\fR|\fBvlans\fR|\fBaddress\fR
+\fBadd\fR|\fBremove\fR|\fBvlans\fR|\fBaddress\fR|\fBsecond\-address\fR
 .YS
 .PP
 Sites by hand: add one, remove one, or set its VLANs. A new site usually joins with an invitation instead (\fBwanderlan invite\fR).
@@ -575,7 +575,7 @@ Add a site by hand, managed by this site: online with the key of its box (\-\-id
 Its name (a\-z, 0\-9 and \-, at most 12 characters).
 .TP
 \fIADDRESS\fR
-The address the other sites reach it at (IPv4 or IPv6, the family of the network).
+The address the other sites reach it at, IPv4 or IPv6 (a server: as the other servers).
 .TP
 \fB\-\-server\fR\ \fISERVER\fR
 The site it is a client of (its only tunnel leads there); "none": a server. Default: this site.
@@ -629,12 +629,31 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .YS
 .PP
 Set the address a site is reached at in the transport network (its server decides; a server: every server).
+.PP
+The tunnel of a client runs over IPv4 or IPv6 as its address is one of IPv4 or IPv6. A site moved to the other one keeps the address it had as its second one while a client of it needs that.
 .TP
 \fINAME\fR
 The site.
 .TP
 \fIADDRESS\fR
 Its address in the transport network (e.g. the VPN), IPv4 or IPv6.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan site second\-address"
+.SY "wanderlan site second\-address"
+\fINAME\fR \fIADDRESS\fR [\fB\-\-confirm\fR\ | \fB\-\-dry\-run\fR\ | \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set the second address of a site, for its clients over the other family: IPv6 for a site at an IPv4 address, IPv4 for one at an IPv6 address; "none": it has one address.
+.PP
+A server gets it by itself when the first box joins over that family. The servers reach each other at their first address. Every server of the network needs wanderlan 1.5.4 or later.
+.TP
+\fINAME\fR
+The site.
+.TP
+\fIADDRESS\fR
+Its address of the other family, or "none".
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -753,6 +772,9 @@ How long after its last test a target the firewall allowed still counts while th
 \fBbreakout\-keep\fR
 How long the connections of the local breakouts of this box outlive a stop of wanderlan, so that a restart or an update does not end them: seconds, 0 to 60 (60), or off. Until the next start nothing of them passes; after that time nothing of them is left.
 .TP
+\fBfast\-stop\fR
+Whether the kernel hurries while wanderlan stops and removes what it made: auto (/sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before) or off (it is left alone, and a stop takes longer; with several networks off in one of them is enough).
+.TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
 .TP
@@ -790,7 +812,7 @@ The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\f
 How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct). An encrypted tunnel is one WireGuard flow either way: there it counts only once the tunnel is plain.
 .TP
 \fBtunnel\-address\fR
-Where this box reaches a site instead of at its address in the network: \fB<site> <address>\fR (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \fB<site> default\fR its address in the network again. Only for its server or another server, in the family of the network; never synced.
+Where this box reaches a site instead of at its address in the network: \fB<site> <address>\fR (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \fB<site> default\fR its address in the network again. Only for its server or another server, in the family of the tunnel there; never synced.
 .TP
 \fBloss\-budget\fR
 The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (1 %), \fB<site> off\fR (only measured). The pacer of the tunnel holds its TCP to it.
@@ -1345,7 +1367,10 @@ One table per site, named by the identity of its box (its public key, 44 charact
 What the site is called: \fBa\-z\fR, \fB0\-9\fR and \fB\-\fR, at most 12 characters. Two sites with identities may have the same one.
 .TP
 \fBaddress\fR = \fIIP address\fR
-The unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). Both ends of every tunnel have the same family: a network runs over IPv4 or over IPv6. Not a link\-local, IPv4\-mapped, multicast, loopback or unspecified address; IPv6 in the form of RFC 5952 (\fB2001:db8::1\fR).
+The unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). The tunnels between servers run over it, so all servers have one of the same family; the tunnel of a client has the family of the client's address. Not a link\-local, IPv4\-mapped, multicast, loopback or unspecified address; IPv6 in the form of RFC 5952 (\fB2001:db8::1\fR).
+.TP
+\fBsecond_address\fR = \fIIP address\fR
+The address of the site in the other family, IPv6 for one at an IPv4 address and the other way round: its clients over that family reach it there. The first box that joins over that family sets it. Every server needs 1.5.4 or later: older versions refuse a file with it. \fBwanderlan site second\-address\fR.
 .TP
 \fBserver\fR = \fIidentity\fR
 The site this one is a client of (its only tunnel leads there); without it the site is a server.
@@ -1503,6 +1528,9 @@ The longest \fBcheck_outage\fR of the strict breakout checks on this box: the sh
 \fBbreakout_keep\fR = \fIinteger, 0 to 60 (seconds), or "off"\fR
 How long the connections of the local breakouts and port forwards of this box outlive a stop of wanderlan, so that a restart or an update does not end them. Until the next start nothing of them passes; after that time nothing of them is left. \fB0\fR or \fB"off"\fR: they end with the stop. Default: \fB60\fR.
 .TP
+\fBfast_stop\fR = \fI"auto" or "off"\fR
+Whether the kernel hurries while wanderlan stops and removes its interfaces and programs: \fB"auto"\fR /sys/kernel/rcu_expedited, a setting of the whole box, is 1 for that second, then as before, also after a crash (a box that has it on already keeps it); \fB"off"\fR: wanderlan leaves it alone, and a stop takes longer. With several networks \fB"off"\fR in one of them is enough. Older versions refuse a local.toml with it. \fBwanderlan settings fast\-stop\fR. Default: \fBauto\fR.
+.TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.
 .TP
@@ -1529,6 +1557,9 @@ How many connections the lane relay of this box carries for one peer at once at 
 .TP
 \fBrelay_mac_check\fR = \fI"on" or "off"\fR
 Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked: \fB"on"\fR: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. \fB"off"\fR: every answer counts, only where every device of the VLANs is trusted. \fBwanderlan settings relay\-mac\-check\fR. Default: \fBon\fR.
+.TP
+\fBask_public_address\fR = \fI"on" or "off"\fR
+Whether this box asks two services on the internet (stun.cloudflare.com and stun.l.google.com, one UDP packet each) for its public address while an invitation is shown, so that the invitation can name it. They see that address and the time, nothing about the network. \fB"off"\fR: never. Only in this file; versions before 1.5.4 refuse it. Default: \fBon\fR.
 .TP
 \fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
 The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.
@@ -1727,7 +1758,10 @@ VLANs.
 wanderlan does not route or hand out addresses (only a local breakout
 routes, and only the public destinations of its VLANs).
 Every site is a box with an address in a \fItransport network\fR (the
-internet, a VPN or a LAN), IPv4 or IPv6; a network runs over one family.
+internet, a VPN or a LAN), IPv4 or IPv6.
+It can have a second address of the other family: the tunnel of a client runs
+over the one it joined with (\fBwanderlan join 10.8.0.1\fR or \fBwanderlan
+join 2001:db8::1\fR), those between servers over their first addresses.
 .TP
 .B Servers and clients
 The first site of a network is a \fIserver\fR.
@@ -1739,8 +1773,9 @@ A client that invites sites is their server (\fIclient + server\fR).
 Servers know the whole network; a client knows only itself, its server and
 the sites below it.
 A server behind a router keeps its LAN address in the network; a box
-elsewhere joins at the router's public address, which forwards the
-server's ports with the same numbers, and keeps it as
+elsewhere joins at the router's public address (the invitation shows it where
+the server finds it out), which forwards the server's ports with the same
+numbers, and keeps it as
 \fB[tunnels."<identity>"] address\fR (\fBwanderlan settings
 tunnel\-address\fR).
 .TP
@@ -1769,12 +1804,12 @@ Encrypted tunnels need the module \fBwireguard\fR (not IPv6: the VXLAN
 tunnels inside WireGuard run over IPv4), UDP on the tunnel port + 1 open at
 every server, and a firewall on the box that accepts what comes in at
 \fBwlg*\fR.
-An encrypted tunnel can have up to four WireGuard \fIlanes\fR, each its
+An encrypted tunnel can have up to 16 WireGuard \fIlanes\fR, each its
 own UDP flow on the path (\fBlanes\fR in local.toml), and the \fIlane
 relay\fR carries one TCP connection of a device over all of them as one
 MPTCP connection between the two boxes (see DAEMON): where neither end
-sets the lanes, a tunnel whose two boxes both run the relay has four,
-any other one.
+sets the lanes, a tunnel whose two boxes both run the relay finds its
+number (2 to 16), any other has one.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,
@@ -1880,12 +1915,13 @@ service stops, for whatever reason (a stop, an update, a crash), nothing of
 wanderlan stays, and a start builds it anew.
 systemd restarts it after a crash; an update restarts it too.
 .PP
-It needs Linux 6.6 or later.
+It needs Linux 6.12 or later.
 On an older kernel the package refuses an update before anything is stopped
 (the version there and its tunnels go on), and the daemon does not start and
 says why.
-wanderlan 1.3.31 is the last version for such a box:
-\fBsudo apt install wanderlan=1.3.31\fR, then
+wanderlan 1.5.3 is the last version for Linux 6.6 to 6.11, 1.3.31 the one
+for kernels before:
+\fBsudo apt install wanderlan=1.5.3\fR (or \fBwanderlan=1.3.31\fR), then
 \fBsudo apt\-mark hold wanderlan\fR.
 .PP
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
@@ -1898,9 +1934,8 @@ the device's SYN at once, carries the connection as one MPTCP connection
 over the lanes to the box at the other end, and that box opens it on to
 the server (a closed port or a host that does not answer looks open to the
 device at first and is then reset, the latter after about 10 s).
-It runs, on by default, where the box can: x86_64 or aarch64, a kernel of 6.12 or
-later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
-says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
+It runs, on by default, where the box can: x86_64 or aarch64, MPTCP on
+with the kernel's path manager (\fBwanderlan kernel\fR says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
 (not between link-local addresses, not behind an extension header), and
 only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
@@ -2162,8 +2197,9 @@ before every start).
 .TP
 .B /sys/fs/bpf/wanderlan
 The pins of the BPF programs and their TCX links,
-so that they stay while the daemon restarts, and under \fBrelay/\fR those
-of the lane relay; the cleanup removes them.
+so that they stay while the daemon restarts, \fBguard\-\fR... those that keep
+other users of the box from the tunnels, and under \fBrelay/\fR those of the
+lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.
@@ -2199,7 +2235,7 @@ box does not have, wrong arguments).
 .PP
 \fBwanderland\fR ends with 0 after a stop (SIGTERM, SIGINT), with 1 after an
 error (also when another daemon runs), with 2 when it is started from a
-terminal without \fB\-\-foreground\fR, and with 78 on a kernel before 6.6
+terminal without \fB\-\-foreground\fR, and with 78 on a kernel before 6.12
 (the unit does not start it again then).
 .SH EXAMPLES
 .\" EXAMPLES of man wanderlan.
@@ -2290,7 +2326,7 @@ after \fBwanderlan reset\fR) it comes back with the same identity, on a
 trunk of other hardware; the old box must not run any more:
 .PP
 .EX
-wanderlan backup \-o hq.backup
+sudo wanderlan backup \-o hq.backup
 sudo wanderlan restore hq.backup \-\-trunk enp2s0
 .EE
 .PP

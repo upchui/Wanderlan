@@ -22,12 +22,13 @@ service stops, for whatever reason (a stop, an update, a crash), nothing of
 wanderlan stays, and a start builds it anew.
 systemd restarts it after a crash; an update restarts it too.
 .PP
-It needs Linux 6.6 or later.
+It needs Linux 6.12 or later.
 On an older kernel the package refuses an update before anything is stopped
 (the version there and its tunnels go on), and the daemon does not start and
 says why.
-wanderlan 1.3.31 is the last version for such a box:
-\fBsudo apt install wanderlan=1.3.31\fR, then
+wanderlan 1.5.3 is the last version for Linux 6.6 to 6.11, 1.3.31 the one
+for kernels before:
+\fBsudo apt install wanderlan=1.5.3\fR (or \fBwanderlan=1.3.31\fR), then
 \fBsudo apt\-mark hold wanderlan\fR.
 .PP
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
@@ -40,9 +41,8 @@ the device's SYN at once, carries the connection as one MPTCP connection
 over the lanes to the box at the other end, and that box opens it on to
 the server (a closed port or a host that does not answer looks open to the
 device at first and is then reset, the latter after about 10 s).
-It runs, on by default, where the box can: x86_64 or aarch64, a kernel of 6.12 or
-later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
-says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
+It runs, on by default, where the box can: x86_64 or aarch64, MPTCP on
+with the kernel's path manager (\fBwanderlan kernel\fR says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
 (not between link-local addresses, not behind an extension header), and
 only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.

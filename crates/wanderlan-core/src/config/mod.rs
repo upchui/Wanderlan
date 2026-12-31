@@ -15,6 +15,7 @@ mod model;
 mod raw;
 mod render;
 pub mod settings;
+mod stop;
 mod strict;
 mod validate;
 mod vlan;
@@ -22,7 +23,9 @@ mod vlan;
 pub use box_interface::*;
 pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
-pub use guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard};
+pub use guards::{
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+};
 pub use lanes::{
     LANE_GAIN, LANE_GAIN_MAX, LANE_GAIN_MIN, LaneAuto, LaneFrom, LaneKey, LaneRetest, LaneSettings,
     LaneStart,
@@ -34,6 +37,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
+pub use stop::FastStop;
 pub use strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
@@ -73,6 +77,13 @@ impl Config {
         self.local
             .commit_timeout
             .unwrap_or(self.network.commit_timeout)
+    }
+
+    /// Time a join has at the inviting and at the joining site, until the
+    /// other one confirms it: like a change, but never less than
+    /// [`JOIN_TIMEOUT_MIN`].
+    pub fn join_timeout(&self) -> std::time::Duration {
+        self.commit_timeout().max(JOIN_TIMEOUT_MIN)
     }
 
     /// How often this site measures the path MTU.
@@ -141,7 +152,21 @@ impl Config {
     /// network. One set for a client of this site or of another family is
     /// not used ([`Local::reach_set`]; the validation warns).
     pub fn reach(&self, peer: &Site) -> std::net::IpAddr {
-        self.local.reach_set(peer).unwrap_or(peer.address)
+        let home = self.home_of(peer);
+        self.local.reach_set(peer, home).unwrap_or(home)
+    }
+
+    /// The address of `peer` in the network for this box: the one its tunnel
+    /// with this site ends at ([`Site::address_toward`]).
+    pub fn home_of(&self, peer: &Site) -> std::net::IpAddr {
+        self.self_site()
+            .map_or(peer.address, |me| peer.address_toward(me))
+    }
+
+    /// The address of this site for `peer`: the one its tunnel with it ends
+    /// at here.
+    pub fn own_toward(&self, peer: &Site) -> Option<std::net::IpAddr> {
+        Some(self.self_site()?.address_toward(peer))
     }
 }
 

@@ -15,10 +15,12 @@ mod lanes;
 mod pmtu;
 mod publish;
 mod report;
+mod second;
 mod signing;
 mod status;
 mod sync;
 mod taken;
+mod ways;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -33,8 +35,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use wanderlan_core::api::{
-    self, ApiError, ChangeSource, ConfigInput, Done, Interface, Invitation, JoinParams, Level,
-    MacEntry, Request, ResetReport, VlanPortTraffic, VlanTraffic,
+    self, ApiError, ChangeSource, ConfigInput, Done, Interface, JoinParams, Level, MacEntry,
+    Request, ResetReport, VlanPortTraffic, VlanTraffic,
 };
 use wanderlan_core::config::{
     self, Config, ConfigFile, Loaded, Network, render_local, render_network,
@@ -68,7 +70,7 @@ use crate::fdb_guard::{self, LoopReport, PortMap};
 use crate::files::{Layout, Paths};
 use crate::history::{self, History, SharedHistory};
 use crate::host::Host;
-use crate::invites::{Invite, Invites};
+use crate::invites::Invites;
 use crate::keepalive;
 use crate::logging::log_change;
 use crate::probe::{self, PeerKeys, ProbeConfig, ProbeEvent, ProbeTable};
@@ -211,10 +213,20 @@ pub enum Input {
     JoinRequest {
         /// Source address of the connection: the new site's address.
         from: IpAddr,
+        /// The address of this box it came in at.
+        at: IpAddr,
         /// The request.
         request: JoinRequest,
         /// Where to send the answer.
         reply: oneshot::Sender<JoinReply>,
+    },
+    /// What two services on the internet said of the public address of this
+    /// box, or that it cannot be told (IPv4, IPv6).
+    PublicAddresses {
+        /// The addresses of the box they were asked from.
+        from: [Option<IpAddr>; 2],
+        /// The public ones.
+        seen: [Option<IpAddr>; 2],
     },
     /// A box that joins with an invitation of this site begins: the
     /// invitation its first characters choose, before any curve math
@@ -585,6 +597,8 @@ struct Pending {
     /// For changes of a client merged here: the fingerprint the client
     /// announced, rejected too on a rollback (else fetched again at once).
     announced: Option<String>,
+    /// For the same: the view it sent (see [`sync::SyncState::took_view`]).
+    sent: Option<Network>,
     /// The peers this change removed (in grace): their grace starts again
     /// when it is confirmed.
     graced: Vec<SiteId>,
@@ -609,9 +623,8 @@ struct JoinWait {
 }
 
 /// How long a joining box waits for the inviting site to answer its
-/// probes before it says what that tells (at most half the commit
-/// timeout): its first probe goes out at once, the next every 5 s with a
-/// timeout of 1 s, so two are lost by then.
+/// probes before it says what that tells: well below the least time a join
+/// has ([`config::JOIN_TIMEOUT_MIN`]), and many probes are lost by then.
 const JOIN_QUIET: Duration = Duration::from_secs(10);
 
 /// Learned MAC addresses per bridge port index.
@@ -843,6 +856,8 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
+    /// The public addresses its invitations show.
+    public: ways::Public,
     /// The join attempts that did not prove their code, by the network
     /// they came from ([`join::attempts`]).
     join_attempts: crate::rate::SourceLimits,
@@ -852,6 +867,10 @@ struct Controller {
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
     joining: bool,
+    /// The inviting site of the last join of this box, from before the
+    /// network it sent is applied: probed often until that is confirmed (see
+    /// [`Self::join_waits_for`]).
+    joins_via: Option<SiteId>,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
     /// The edit by hand told of last ([`Controller::keep_edits`]): the
@@ -1132,6 +1151,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
     crate::reserved::restore_recorded();
+    crate::hurry::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1316,6 +1336,8 @@ pub async fn run(args: Args) -> Result<()> {
     for network in &mut networks {
         stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
+    // From here on interfaces and programs go, until the end of the stop.
+    let hurry = crate::hurry::begin(layout_of(&args).fast_stop());
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
     if let Some(r) = &shared.relay {
@@ -1357,6 +1379,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::congestion::restore_all();
         crate::reasm::restore_all();
         crate::reserved::restore_all();
+        drop(hurry);
         if let Some(task) = connection {
             task.abort();
         }
@@ -1381,6 +1404,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::congestion::restore_all();
     crate::reasm::restore_all();
     crate::reserved::restore_all();
+    drop(hurry);
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -1647,10 +1671,12 @@ impl Controller {
             reload_wanted: false,
             generation: 0,
             invites,
+            public: ways::Public::default(),
             join_attempts: join::attempts(),
             join_exchanges: join::exchanges(),
             join_refused: (None, 0),
             joining: false,
+            joins_via: None,
             last_repeated: None,
             edit_told: None,
             last_trunk_warning: None,
@@ -2091,16 +2117,20 @@ const STOP_LIMIT: Duration = Duration::from_secs(28);
 
 /// Removes everything wanderlan made on the box within `limit` all told:
 /// also the wait for the host's lock, which a controller that did not
-/// stop in time may hold.
+/// stop in time may hold. Then the pins of the guard.
 async fn teardown(host: &Host, limit: Duration, pause: Option<u32>) -> anyhow::Result<Vec<Change>> {
-    tokio::time::timeout(limit, host.teardown(limit, pause))
+    let removed = tokio::time::timeout(limit, host.teardown(limit, pause))
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
                 "did not finish within {} s",
                 limit.as_secs()
             ))
-        })
+        });
+    if removed.is_ok() {
+        crate::guard::unpin();
+    }
+    removed
 }
 
 /// Made by the package before an older version comes, which would not end the
@@ -2110,13 +2140,16 @@ const NO_PAUSE: &str = "/run/wanderlan/no-pause";
 /// How long the connections of the breakouts outlive this stop or cleanup
 /// (`--keep-connections`, [`Layout::breakout_keep`]).
 fn pause_of(args: &Args) -> Option<u32> {
-    let layout = Layout {
+    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
+        .then(|| layout_of(args).breakout_keep())
+        .flatten()
+}
+
+fn layout_of(args: &Args) -> Layout {
+    Layout {
         config_dir: args.config_dir.clone(),
         state_dir: args.state_dir.clone(),
-    };
-    (args.keep_connections && !std::path::Path::new(NO_PAUSE).exists())
-        .then(|| layout.breakout_keep())
-        .flatten()
+    }
 }
 
 /// How long `wanderland --cleanup` may take.
@@ -2124,8 +2157,9 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the cleanup may take for the device of the hold of the ACKs.
 const HOLD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the stop of the lane relay may take (the cleanup after the
-/// service does the rest).
-const RELAY_STOP: Duration = Duration::from_secs(3);
+/// service does the rest, no faster). A kernel with 250 ticks a second
+/// waits up to 40 ms for the programs of each of its 64 veth pairs.
+const RELAY_STOP: Duration = Duration::from_secs(6);
 
 /// How often the MAC table is read for the names of the devices
 /// (`names.json`) where nobody asks for it.
@@ -2138,6 +2172,11 @@ const NAMES_EVERY: Duration = Duration::from_secs(300);
 pub async fn cleanup(args: &Args) -> Result<()> {
     let pause = pause_of(args);
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
+    crate::tuning::set_state_dir(&args.state_dir);
+    crate::hurry::restore_recorded();
+    let hurry = something_left(&sys.net)
+        .await
+        .then(|| crate::hurry::begin(layout_of(args).fast_stop()));
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
     let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {
@@ -2254,6 +2293,10 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     {
         warn!("Cleanup: the lane relay's rest not removed in time");
     }
+    // The guard of the tunnels, once they are gone.
+    if result.is_ok() && crate::guard::cleanup() {
+        log_change!("Cleanup: removed the pins of the guard");
+    }
     // The pins of TCX links left (those of interfaces that are gone went
     // with the teardown), the names of their programs and the directory of
     // the pins (/sys/fs/bpf/wanderlan, made by the unit before the start).
@@ -2262,14 +2305,23 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     }
     // RPS and the TCP congestion control as they were before (the daemon
     // puts them back itself when it can).
-    crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
     crate::reserved::restore_recorded();
+    drop(hurry);
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result.and(boxes)
+}
+
+/// True if an interface of wanderlan or of its lane relay is there.
+async fn something_left(net: &impl wanderlan_core::sys::NetOps) -> bool {
+    let links = net.links().await.unwrap_or_default();
+    links.iter().any(|l| {
+        let alias = l.alias.as_deref();
+        desired::is_owner_alias(alias) || alias == Some(wanderlan_core::relay::VETH_ALIAS)
+    })
 }
 
 /// A warning if br_netfilter sends bridged frames through iptables (Docker
@@ -2545,6 +2597,11 @@ impl Controller {
                 self.sync.ancestry = kept.ancestry;
                 self.sync.set_own(&fp, kept.own);
                 self.sync.own_change_up = kept.unsent;
+                // Nor its signatures: what the uplink announces may be from
+                // before that change, also where it has the same content.
+                if kept.unsent && !kept.taken_up {
+                    self.signing.unsent = true;
+                }
                 self.sync.pushed = kept.taken_up.then_some(fp);
             }
             if !cut_off {
@@ -2933,7 +2990,7 @@ impl Controller {
                 && peers.contains_key(&peer.id)
             {
                 let encap = wanderlan_core::mtu::Encap {
-                    family: wanderlan_core::mtu::Family::of(peer.address),
+                    family: wanderlan_core::mtu::Family::of(cfg.home_of(peer)),
                     wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
                 };
                 self.runtime.pmtu.insert(peer.id, encap.pmtu_for_mss(mss));
@@ -3626,12 +3683,11 @@ impl Controller {
     }
 
     /// A join of this box whose inviting site did not answer within
-    /// [`JOIN_QUIET`] of `since` (at most half the commit timeout): says
-    /// once what that tells (where the join went, which ports must lead
-    /// there as well). It may still answer: the join waits on.
+    /// [`JOIN_QUIET`] of `since`: says once what that tells (where the join
+    /// went, which ports must lead there as well). It may still answer: the
+    /// join waits on.
     fn join_silent(&mut self, since: std::time::Instant) {
         let Some(cfg) = &self.config else { return };
-        let quiet = JOIN_QUIET.min(cfg.commit_timeout() / 2);
         let Some(wait) = self
             .pending
             .as_ref()
@@ -3643,7 +3699,7 @@ impl Controller {
         let Some(inviter) = cfg.network.site(wait.inviter) else {
             return;
         };
-        if since.elapsed() < quiet {
+        if since.elapsed() < JOIN_QUIET {
             return;
         }
         let me = cfg.self_id();
@@ -3697,7 +3753,7 @@ impl Controller {
         })
     }
 
-    /// This site's address where it is one of IPv6: the connections of this
+    /// This site's IPv6 address, if it has one: the connections of this
     /// daemon to its peers leave from there (see [`crate::net::connect`]),
     /// or from the one a client takes instead of it (see
     /// [`Self::follow_own_address`]). Over IPv4 they leave as the kernel
@@ -3707,8 +3763,7 @@ impl Controller {
             self.config
                 .as_ref()
                 .and_then(|cfg| cfg.self_site())
-                .map(|s| s.address)
-                .filter(IpAddr::is_ipv6)
+                .and_then(|s| s.address_of(true))
         })
     }
 
@@ -3742,7 +3797,8 @@ impl Controller {
                 };
                 (source, Some(problem))
             }
-            _ => (None, None),
+            Some(site) => (None, second::missing(site, crate::net::has_address)),
+            None => (None, None),
         };
         if problem != self.address_problem {
             match &problem {
@@ -3845,6 +3901,12 @@ impl Controller {
                 ..
             } => self.start_join(params, reply),
             Input::Api {
+                request: Request::InvitesPublic,
+                reply,
+                ..
+            } => self.start_public(reply),
+            Input::PublicAddresses { from, seen } => self.public_found(from, seen),
+            Input::Api {
                 request: Request::Speedtest(params),
                 reply,
                 ..
@@ -3911,6 +3973,7 @@ impl Controller {
             }
             Input::JoinRequest {
                 from,
+                at,
                 request,
                 reply,
             } => {
@@ -3919,7 +3982,7 @@ impl Controller {
                 if reply.is_closed() {
                     return;
                 }
-                let answer = self.admit(from, request).await;
+                let answer = self.admit(from, at, request).await;
                 let _ = reply.send(answer);
             }
             Input::JoinCode {
@@ -4799,6 +4862,7 @@ impl Controller {
             }
             Err(e) => self.error_once(format!("{e:#}")),
         }
+        self.follow_door();
         self.learn_endpoints().await;
         self.watch_wireguard(false).await;
         self.refresh_carrying().await;
@@ -4956,6 +5020,8 @@ impl Controller {
                     .invites
                     .create(now_secs(), rules, valid)
                     .map_err(api_err)?;
+                // (Before the user reads where to join.)
+                self.follow_door();
                 let invitation = self.invitation(&invite);
                 // The whole code lets a box join: not in the logs.
                 let until = if valid == 0 {
@@ -4969,15 +5035,7 @@ impl Controller {
                 ));
                 to_value(&invitation)
             }
-            Request::Invites => {
-                let list: Vec<Invitation> = self
-                    .invites
-                    .list()
-                    .iter()
-                    .map(|i| self.invitation(i))
-                    .collect();
-                to_value(&list)
-            }
+            Request::Invites => to_value(&self.invitations()),
             Request::DeleteInvite(params) => {
                 match self.invites.remove(&params.code).map_err(api_err)? {
                     Some(code) => {
@@ -4992,6 +5050,7 @@ impl Controller {
                 }
             }
             Request::Join(_)
+            | Request::InvitesPublic
             | Request::Speedtest(_)
             | Request::Perf(_)
             | Request::Tune(_)
@@ -5012,53 +5071,6 @@ impl Controller {
             Request::RevisionText(p) => {
                 to_value(&self.revisions.text(p.revision).map_err(ApiError::new)?)
             }
-        }
-    }
-
-    /// An invitation as shown to the user.
-    fn invitation(&self, invite: &Invite) -> Invitation {
-        let command = self
-            .confirmed
-            .as_ref()
-            .and_then(|c| c.self_site().map(|s| (s.address, c.control_port())))
-            .map(|(address, port)| {
-                // The same name on the new box is a good guess.
-                let net = if self.network == api::DEFAULT_NETWORK {
-                    String::new()
-                } else {
-                    format!("--net {} ", self.network)
-                };
-                // An address of IPv6 with a port in brackets.
-                let target =
-                    wanderlan_core::join::target_text(address, port, config::DEFAULT_CONTROL_PORT);
-                format!("wanderlan {net}join {target} {}", invite.code)
-            })
-            .unwrap_or_default();
-        // An existing site it names: that the box takes it over. A private
-        // address: where a box outside the LAN or VPN joins.
-        let note = self.confirmed.as_ref().and_then(|c| {
-            let own = c.self_site()?;
-            let notes: Vec<String> = [
-                wanderlan_core::join::takeover_note(&c.network, &invite.rules),
-                wanderlan_core::join::invitation_note(
-                    own.address,
-                    c.control_port(),
-                    c.tunnel_port(),
-                ),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            (!notes.is_empty()).then(|| notes.join(" "))
-        });
-        Invitation {
-            code: invite.code.clone(),
-            command,
-            note,
-            created_secs: invite.created_secs,
-            in_use: self.invites.is_reserved(&invite.code),
-            rules: invite.rules.clone(),
-            expires_secs: invite.expires_secs(),
         }
     }
 
@@ -6859,12 +6871,13 @@ impl Controller {
         // As in desired::derive_in, only IPv6 binds a source. The IPv4
         // address in the network may belong to a router in front of us,
         // in which case a lookup from that address finds no interface.
-        let local = self.own_address();
+        let own = self.own_address();
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             // (Where this box sends to it: its address, or the one set here.)
             let address = cfg.reach(tunnel.peer);
+            let local = own.filter(|_| address.is_ipv6());
             let index = match routes.get(&address) {
                 Some(index) => *index,
                 None => {

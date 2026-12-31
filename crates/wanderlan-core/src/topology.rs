@@ -570,7 +570,7 @@ pub fn tree_order_by<K: Eq + Hash + Copy>(sites: &[(K, Option<K>)]) -> Vec<(usiz
     out
 }
 
-/// A site name indented below its server: `alex`, `└ marcel`, `  └ x`.
+/// A site name indented below its server: `hq`, `└ office`, `  └ x`.
 pub fn tree_name(name: &str, depth: usize) -> String {
     match depth {
         0 => name.to_string(),
@@ -693,15 +693,15 @@ mod tests {
         network
     }
 
-    /// Two servers; alex has the clients marcel and site2, marcel has x.
+    /// Two servers; hq has the clients office and site2, office has x.
     fn with_clients() -> Network {
         let mut network = Network::new(VlanSet::from_range(10, 50));
         network.sites = vec![
-            site("alex", 1),
+            site("hq", 1),
             site("dc", 2),
-            client("marcel", 3, "alex"),
-            client("site2", 4, "alex"),
-            client("x", 5, "marcel"),
+            client("office", 3, "hq"),
+            client("site2", 4, "hq"),
+            client("x", 5, "office"),
         ];
         network
     }
@@ -753,22 +753,22 @@ mod tests {
         let network = with_clients();
         use TunnelKind::{Client, Server, Uplink};
         assert_eq!(
-            peers(&network, "alex"),
+            peers(&network, "hq"),
             [
                 ("dc".to_string(), Server),
-                ("marcel".to_string(), Client),
+                ("office".to_string(), Client),
                 ("site2".to_string(), Client)
             ]
         );
         assert_eq!(
-            peers(&network, "marcel"),
-            [("alex".to_string(), Uplink), ("x".to_string(), Client)]
+            peers(&network, "office"),
+            [("hq".to_string(), Uplink), ("x".to_string(), Client)]
         );
-        assert_eq!(peers(&network, "site2"), [("alex".to_string(), Uplink)]);
-        assert_eq!(peers(&network, "x"), [("marcel".to_string(), Uplink)]);
-        assert_eq!(peers(&network, "dc"), [("alex".to_string(), Server)]);
+        assert_eq!(peers(&network, "site2"), [("hq".to_string(), Uplink)]);
+        assert_eq!(peers(&network, "x"), [("office".to_string(), Uplink)]);
+        assert_eq!(peers(&network, "dc"), [("hq".to_string(), Server)]);
         assert!(
-            !tunnels_for(&network, id("marcel"))
+            !tunnels_for(&network, id("office"))
                 .iter()
                 .any(Tunnel::isolated),
             "client ports are ordinary ports"
@@ -779,13 +779,13 @@ mod tests {
     fn via_names_the_next_hop() {
         let network = with_clients();
         let via = |a: &str, b: &str| via(&network, id(a), id(b));
-        assert_eq!(via("marcel", "site2"), Some(id("alex")));
-        assert_eq!(via("marcel", "dc"), Some(id("alex")));
-        assert_eq!(via("marcel", "alex"), None, "direct");
-        assert_eq!(via("alex", "x"), Some(id("marcel")));
-        assert_eq!(via("dc", "x"), Some(id("alex")));
-        assert_eq!(via("dc", "site2"), Some(id("alex")));
-        assert_eq!(via("x", "site2"), Some(id("marcel")));
+        assert_eq!(via("office", "site2"), Some(id("hq")));
+        assert_eq!(via("office", "dc"), Some(id("hq")));
+        assert_eq!(via("office", "hq"), None, "direct");
+        assert_eq!(via("hq", "x"), Some(id("office")));
+        assert_eq!(via("dc", "x"), Some(id("hq")));
+        assert_eq!(via("dc", "site2"), Some(id("hq")));
+        assert_eq!(via("x", "site2"), Some(id("office")));
         assert_eq!(via("x", "x"), None);
         assert_eq!(via("x", "nowhere"), None);
     }
@@ -799,22 +799,16 @@ mod tests {
             .collect();
         assert_eq!(
             order,
-            [
-                ("alex", 0),
-                ("marcel", 1),
-                ("x", 2),
-                ("site2", 1),
-                ("dc", 0)
-            ]
+            [("hq", 0), ("office", 1), ("x", 2), ("site2", 1), ("dc", 0)]
         );
         // A loop does not hang and nothing is lost.
         let looped = [("a", Some("b")), ("b", Some("a")), ("c", None)];
         assert_eq!(tree_order_by(&looped).len(), 3);
         // A client's view: its server (no uplink there) is the root.
-        let view = [("site2", Some("alex")), ("alex", None)];
+        let view = [("site2", Some("hq")), ("hq", None)];
         assert_eq!(tree_order_by(&view), [(1, 0), (0, 1)]);
-        assert_eq!(tree_name("alex", 0), "alex");
-        assert_eq!(tree_name("marcel", 1), "└ marcel");
+        assert_eq!(tree_name("hq", 0), "hq");
+        assert_eq!(tree_name("office", 1), "└ office");
         assert_eq!(tree_name("x", 2), "  └ x");
     }
 
@@ -827,8 +821,8 @@ mod tests {
         assert!(e.contains(&edge("haus2", "heim", true)));
         let e = edges(&with_clients());
         assert_eq!(e.len(), 4);
-        assert!(e.contains(&edge("alex", "marcel", false)));
-        assert!(!e.contains(&edge("marcel", "site2", false)));
+        assert!(e.contains(&edge("hq", "office", false)));
+        assert!(!e.contains(&edge("office", "site2", false)));
     }
 
     #[test]
@@ -860,7 +854,7 @@ mod tests {
         // dc takes part in 30-60.
         network.sites[1].vlans = Some(VlanSet::from_range(30, 60));
         assert_eq!(
-            tunnel_vlans(&network, id("alex"), id("dc")),
+            tunnel_vlans(&network, id("hq"), id("dc")),
             Some(VlanSet::from_range(30, 50)),
             "servers: what both have"
         );
@@ -868,31 +862,31 @@ mod tests {
         network.sites[0].own_vlans = Some(VlanSet::from_range(60, 60));
         network.sites[2].vlans = Some(VlanSet::from_range(10, 60));
         assert!(
-            tunnel_vlans(&network, id("alex"), id("marcel"))
+            tunnel_vlans(&network, id("hq"), id("office"))
                 .unwrap()
                 .contains(60)
         );
         assert_eq!(
-            tunnel_vlans(&network, id("marcel"), id("alex")),
-            tunnel_vlans(&network, id("alex"), id("marcel")),
+            tunnel_vlans(&network, id("office"), id("hq")),
+            tunnel_vlans(&network, id("hq"), id("office")),
             "the same from both ends"
         );
         // The limit narrows it, entered in either order.
-        network.set_tunnel_limit(id("dc"), id("alex"), Some(VlanSet::from_range(40, 45)));
+        network.set_tunnel_limit(id("dc"), id("hq"), Some(VlanSet::from_range(40, 45)));
         assert_eq!(
-            tunnel_vlans(&network, id("alex"), id("dc")),
+            tunnel_vlans(&network, id("hq"), id("dc")),
             Some(VlanSet::from_range(40, 45))
         );
-        network.set_tunnel_limit(id("alex"), id("dc"), Some(VlanSet::new()));
+        network.set_tunnel_limit(id("hq"), id("dc"), Some(VlanSet::new()));
         assert_eq!(
-            tunnel_vlans(&network, id("dc"), id("alex")),
+            tunnel_vlans(&network, id("dc"), id("hq")),
             Some(VlanSet::new())
         );
         assert_eq!(network.tunnels.len(), 1);
-        assert_eq!(network.tunnels[0].sites, site_pair(id("alex"), id("dc")));
+        assert_eq!(network.tunnels[0].sites, site_pair(id("hq"), id("dc")));
         // Two clients of one site have no tunnel.
-        assert_eq!(tunnel_vlans(&network, id("marcel"), id("site2")), None);
-        network.set_tunnel_limit(id("alex"), id("dc"), None);
+        assert_eq!(tunnel_vlans(&network, id("office"), id("site2")), None);
+        network.set_tunnel_limit(id("hq"), id("dc"), None);
         assert!(network.tunnels.is_empty());
     }
 

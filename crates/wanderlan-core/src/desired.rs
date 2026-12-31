@@ -125,7 +125,7 @@ pub struct TunnelSpec {
     /// sends a zero checksum, and every tunnel over IPv6 takes such packets.
     /// Never inside WireGuard (it checks its packets by their tag).
     pub udp_csum: bool,
-    /// How its packets are wrapped on the path: the family of the network,
+    /// How its packets are wrapped on the path: the family of the tunnel,
     /// and whether the tunnel runs inside the WireGuard device of the
     /// network ([`WgSpec`]; its VXLAN then runs between the inner addresses
     /// over IPv4, on the inner port, see [`crate::config::inner_port_for`]).
@@ -957,13 +957,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let local_address = cfg
         .self_site()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |s| s.address);
-    // The family of the network (one per network, see the validation): a
-    // tunnel over IPv6 sends from the site's address (a client whose
-    // address is gone from the box from the one it has now).
-    let family = mtu::Family::of(local_address);
-    let local = match local_address {
-        IpAddr::V6(a) => Some(IpAddr::V6(runtime.source6.unwrap_or(a))),
-        IpAddr::V4(_) => None,
+    // The families this site has an address of: its tunnels run over those,
+    // each over one ([`crate::config::Site::address_toward`]).
+    let over = |v6: bool| match cfg.self_site() {
+        Some(site) => site.address_of(v6).is_some(),
+        None => !v6,
     };
     let inner = topology::inner_address(&me);
 
@@ -1048,6 +1046,17 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // Where this box sends to it: its address in the network, or the
         // one `local.toml` sets for it (a router in front of it).
         let at = cfg.reach(t.peer);
+        let own_end = cfg.own_toward(t.peer).unwrap_or(local_address);
+        let family = mtu::Family::of(own_end);
+        // A tunnel over IPv6 sends from the site's address (a client whose
+        // address is gone from the box from the one it has now).
+        let local = match own_end {
+            IpAddr::V6(a) if own_end == local_address => {
+                Some(IpAddr::V6(runtime.source6.unwrap_or(a)))
+            }
+            IpAddr::V6(_) => Some(own_end),
+            IpAddr::V4(_) => None,
+        };
         // Both ends in one family (the validation sees to it).
         if mtu::Family::of(at) != family {
             unbuilt.insert(
@@ -1354,21 +1363,27 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     }
     // A server sends to the tunnel port of each direct peer from a port per
     // flow (through NAT from its own: the rule above).
-    let notrack_out: BTreeSet<u16> = if runtime.conntrack && server && skip == ConntrackSkip::All {
+    let direct_ports = |v6: bool| -> BTreeSet<u16> {
+        if !(runtime.conntrack && server && skip == ConntrackSkip::All) {
+            return BTreeSet::new();
+        }
         tunnels
             .iter()
+            .filter(|t| t.encap.family.is_v6() == v6)
             .filter(|t| t.params.source_port.is_none() && !t.encap.wireguard)
             .filter_map(|t| t.remote.map(|r| r.port()))
             .collect()
+    };
+    // The rules of the tunnels over IPv6 go into the table `ip6 wanderlan`.
+    let (mut notrack_out, notrack_out6) = (direct_ports(false), direct_ports(true));
+    let notrack6 = if over(true) {
+        notrack.clone()
     } else {
         BTreeSet::new()
     };
-    // The rules of a network over IPv6 go into the table `ip6 wanderlan`.
-    let (mut notrack, mut notrack_out, notrack6, notrack_out6) = if family.is_v6() {
-        (BTreeSet::new(), BTreeSet::new(), notrack, notrack_out)
-    } else {
-        (notrack, notrack_out, BTreeSet::new(), BTreeSet::new())
-    };
+    if !over(false) {
+        notrack.clear();
+    }
     // The tunnels inside WireGuard (always IPv4): to the inner port of this
     // site, and from a port per flow to those of the peers. On every site
     // but with `off`: both ends send from a port per flow to the other's
@@ -1415,16 +1430,14 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .collect();
     // What else keeps the tunnels: the WireGuard devices from what the box
     // forwards, the plain tunnels' sockets from what it sends to itself.
-    let plain: BTreeSet<u16> = tunnels
-        .iter()
-        .filter(|t| !t.encap.wireguard)
-        .map(|t| t.params.port)
-        .collect();
-    let (plain, plain6) = if family.is_v6() {
-        (BTreeSet::new(), plain)
-    } else {
-        (plain, BTreeSet::new())
+    let plain_over = |v6: bool| -> BTreeSet<u16> {
+        tunnels
+            .iter()
+            .filter(|t| !t.encap.wireguard && t.encap.family.is_v6() == v6)
+            .map(|t| t.params.port)
+            .collect()
     };
+    let (plain, plain6) = (plain_over(false), plain_over(true));
     // At the inner port only the peers' own tunnels: each from its inner
     // address with the VNI of its tunnel.
     let peers: BTreeMap<Ipv4Addr, u32> = tunnels
@@ -1453,24 +1466,27 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     // the paths to the peers take: the lowest floor of the peers, for the
     // ports of the network; a peer not measured yet counts with the
     // default (none at all: the default). A fixed MSS turns the probes off:
-    // the path it is for counts where that is below the default.
-    let v6 = family.is_v6();
-    let floors: Vec<Option<u16>> = tunnels
-        .iter()
-        .map(|t| match cfg.mss() {
-            Some(mss) => {
-                Some(pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)))
-            }
-            None => runtime.df_pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)),
-        })
-        .collect();
-    let floor = floors.iter().any(Option::is_some).then(|| {
-        floors
+    // the path it is for counts where that is below the default. Each family
+    // has its own, from the tunnels over it.
+    let floor = |v6: bool| {
+        let floors: Vec<Option<u16>> = tunnels
             .iter()
-            .map(|f| f.unwrap_or(PmtuGuard::default().floor(v6)))
-            .min()
-            .unwrap_or_default()
-    });
+            .filter(|t| t.encap.family.is_v6() == v6)
+            .map(|t| match cfg.mss() {
+                Some(mss) => Some(
+                    pmtu_floor(t.encap.pmtu_for_mss(mss), v6).min(PmtuGuard::default().floor(v6)),
+                ),
+                None => runtime.df_pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)),
+            })
+            .collect();
+        floors.iter().any(Option::is_some).then(|| {
+            floors
+                .iter()
+                .map(|f| f.unwrap_or(PmtuGuard::default().floor(v6)))
+                .min()
+                .unwrap_or_default()
+        })
+    };
     let mut ports: BTreeSet<u16> = [cfg.control_port(), tunnel_port].into();
     if encrypted {
         ports.insert(wg_port);
@@ -1482,21 +1498,19 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .filter(|t| !t.encap.wireguard)
         .filter_map(|t| t.remote)
         .collect();
-    let guarded = !tunnels.is_empty() && cfg.local.pmtu_guard == PathGuard::On;
-    let pmtu = guarded.then(|| PmtuGuard {
-        ports,
-        peers: outer
-            .iter()
-            .map(IpAddr::to_canonical)
-            .filter(|p| p.is_ipv6() == v6)
-            .collect(),
-        floor,
-    });
-    let (pmtu, pmtu6) = if family.is_v6() {
-        (None, pmtu)
-    } else {
-        (pmtu, None)
+    let guard = |v6: bool| {
+        let there = tunnels.iter().any(|t| t.encap.family.is_v6() == v6);
+        (there && cfg.local.pmtu_guard == PathGuard::On).then(|| PmtuGuard {
+            ports: ports.clone(),
+            peers: outer
+                .iter()
+                .map(IpAddr::to_canonical)
+                .filter(|p| p.is_ipv6() == v6)
+                .collect(),
+            floor: floor(v6),
+        })
     };
+    let (pmtu, pmtu6) = (guard(false), guard(true));
     let shield = Shield {
         wireguard: encrypted,
         plain,

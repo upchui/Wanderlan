@@ -8,8 +8,8 @@
 <text x="518" y="19.5" text-anchor="middle" font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="13" fill="#8b929e">wanderlan</text>
 <g transform="translate(14 44)">
 <path fill="#56b6c2" d="M92.4 0h100.8v17h-100.8zM0 663h75.6v17h-75.6zM134.4 663h42v17h-42z"/>
-<path fill="#d4d7dd" d="M999.6 51h8.4v17h-8.4zM999.6 68h8.4v17h-8.4zM999.6 85h8.4v17h-8.4z"/>
-<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M310.8 25.5H1003.8M4.2 637.5H1003.8M4.2 25.5V637.5M1002.3 34V51M1002.3 102V629M1003.8 25.5V34M1003.8 629V637.5M1005.3 34V51M1005.3 102V629"/>
+<path fill="#d4d7dd" d="M999.6 51h8.4v17h-8.4zM999.6 68h8.4v17h-8.4z"/>
+<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M310.8 25.5H1003.8M4.2 637.5H1003.8M4.2 25.5V637.5M1002.3 34V51M1002.3 85V629M1003.8 25.5V34M1003.8 629V637.5M1005.3 34V51M1005.3 85V629"/>
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="8.4" y="12.8" font-weight="bold" textLength="75.6">wanderlan</text>
 <text x="100.8" y="12.8" fill="#1b1e24" font-weight="bold" textLength="84">1 Overview</text>
@@ -47,26 +47,26 @@
 <text x="33.6" y="250.8" textLength="621.6">differs, late replies). Red: unreachable or blocked by the loop guard. The</text>
 <text x="33.6" y="267.8" textLength="621.6">graphs show what came in above the line (green) and what went out below it</text>
 <text x="33.6" y="284.8" textLength="604.8">(magenta), each on its own scale; the daemon records the last hour, LOAD</text>
-<text x="33.6" y="301.8" textLength="613.2">compares the tunnels. With RPS transport auto (Settings 8) here or at the</text>
-<text x="33.6" y="318.8" textLength="613.2">peer, optimizing a tunnel (by itself when it comes up, or t) measures for</text>
-<text x="33.6" y="335.8" textLength="621.6">about 30 s with the peer whether spreading the receive work over the cores</text>
-<text x="33.6" y="352.8" textLength="604.8">(RPS) helps, with full load on the transport meanwhile: a line above the</text>
-<text x="33.6" y="369.8" textLength="571.2">peers, "tuning…" in its row and the status line show it; its details</text>
-<text x="33.6" y="386.8" textLength="571.2">(Enter) what was kept. In the details, n pins the tunnel to NAT: nat</text>
-<text x="33.6" y="403.8" textLength="613.2">(always through NAT, one flow from tunnel port to tunnel port) instead of</text>
-<text x="33.6" y="420.8" textLength="621.6">auto (direct where the other end is reached, else through NAT), or back to</text>
-<text x="33.6" y="437.8" textLength="588">auto; only on this box, applied at once, c keeps it. s there opens the</text>
-<text x="33.6" y="454.8" textLength="613.2">tunnel settings, all this box sets for that tunnel in one window, applied</text>
-<text x="33.6" y="471.8" textLength="596.4">at once too. The relay queue trades rate against ping for what this box</text>
-<text x="33.6" y="488.8" textLength="579.6">sends: auto (the default: a short queue on the path, 10 ms unless the</text>
-<text x="33.6" y="505.8" textLength="621.6">daemon's environment sets another, at a small cost in rate), off (the lane</text>
-<text x="33.6" y="522.8" textLength="604.8">relay sends uncapped, a ping beside a transfer waits) or a value of your</text>
-<text x="33.6" y="539.8" textLength="596.4">own in ms; set it at both ends for both ways; l switches it without the</text>
-<text x="33.6" y="556.8" textLength="604.8">window (auto, off, 10 ms). The shape is the most this box sends into the</text>
-<text x="33.6" y="573.8" textLength="571.2">tunnel: off, auto (learned: just below the rate above which the path</text>
-<text x="33.6" y="590.8" textLength="512.4">drops) or a rate of your own. The loss budget is the share of</text>
-<text x="33.6" y="607.8" textLength="604.8">retransmitted segments the tunnel may have (auto: 1 %; 0.1 % to 10 %; or</text>
-<text x="33.6" y="624.8" textLength="613.2">off: only measured), which the pacer holds its TCP to; b opens the window</text>
+<text x="33.6" y="301.8" textLength="613.2">compares the tunnels. RPS auto (Settings 8) follows local receive and CPU</text>
+<text x="33.6" y="318.8" textLength="613.2">load on transport, trunk and tunnel without sending test traffic. Press t</text>
+<text x="33.6" y="335.8" textLength="604.8">to measure RPS with the peer at full load (about 30 s per stage). A line</text>
+<text x="33.6" y="352.8" textLength="588">above the peers, "tuning…" in its row and the status line show it. The</text>
+<text x="33.6" y="369.8" textLength="604.8">details (Enter) show what was kept. In the details, n pins the tunnel to</text>
+<text x="33.6" y="386.8" textLength="596.4">NAT: nat (always through NAT, one flow from tunnel port to tunnel port)</text>
+<text x="33.6" y="403.8" textLength="621.6">instead of auto (direct where the other end is reached, else through NAT),</text>
+<text x="33.6" y="420.8" textLength="596.4">or back to auto; only on this box, applied at once, c keeps it. s there</text>
+<text x="33.6" y="437.8" textLength="562.8">opens the tunnel settings, all this box sets for that tunnel in one</text>
+<text x="33.6" y="454.8" textLength="613.2">window, applied at once too. The relay queue trades rate against ping for</text>
+<text x="33.6" y="471.8" textLength="604.8">what this box sends: auto (the default: a short queue on the path, 10 ms</text>
+<text x="33.6" y="488.8" textLength="596.4">unless the daemon's environment sets another, at a small cost in rate),</text>
+<text x="33.6" y="505.8" textLength="604.8">off (the lane relay sends uncapped, a ping beside a transfer waits) or a</text>
+<text x="33.6" y="522.8" textLength="613.2">value of your own in ms; set it at both ends for both ways; l switches it</text>
+<text x="33.6" y="539.8" textLength="579.6">without the window (auto, off, 10 ms). The shape is the most this box</text>
+<text x="33.6" y="556.8" textLength="621.6">sends into the tunnel: off, auto (learned: just below the rate above which</text>
+<text x="33.6" y="573.8" textLength="588">the path drops) or a rate of your own. The loss budget is the share of</text>
+<text x="33.6" y="590.8" textLength="604.8">retransmitted segments the tunnel may have (auto: 1 %; 0.1 % to 10 %; or</text>
+<text x="33.6" y="607.8" textLength="613.2">off: only measured), which the pacer holds its TCP to; b opens the window</text>
+<text x="33.6" y="624.8" textLength="604.8">there. The split size is how large the packets are for what does not fit</text>
 <text x="571.2" y="658.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>
 <text x="798" y="658.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="658.8" fill="#98c379" textLength="42">hq r7</text>

@@ -792,7 +792,7 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     // one, has no address translation either: it would leave with the
     // address of the device. Only such packets: a packet of a running
     // connection that comes late or twice keeps its connection (the kernel
-    // passes it as it is: `NFCT_TCP_IGNORE`, 6.6 to 6.18), and one of a
+    // passes it as it is: `NFCT_TCP_IGNORE`, 6.12 to 6.18), and one of a
     // connection that was on the fast path too (its window is not looked
     // at). Left without one are a wrong checksum, impossible flags, and
     // what lies beyond the window the other end opened.

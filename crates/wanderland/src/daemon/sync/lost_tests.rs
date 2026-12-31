@@ -50,6 +50,7 @@ impl TestBox {
             &self.shared,
         );
         ctl.startup();
+        let ctl = Box::new(ctl);
         Daemon { ctl }
     }
 
@@ -68,7 +69,7 @@ impl TestBox {
     }
 
     /// The networks kept aside.
-    fn aside(&self) -> Vec<Network> {
+    pub(super) fn aside(&self) -> Vec<Network> {
         let files = std::fs::read_dir(self.dir.join("etc")).unwrap();
         files
             .map(|f| f.unwrap().path())
@@ -82,7 +83,8 @@ impl TestBox {
 /// The daemon of a box; gone with it (a stop, a crash) is what it has in
 /// memory only.
 pub(super) struct Daemon {
-    pub(super) ctl: Controller,
+    // (Boxed: several in one test are too much for its stack.)
+    pub(super) ctl: Box<Controller>,
 }
 
 impl Daemon {
@@ -90,7 +92,7 @@ impl Daemon {
         self.ctl.confirmed.clone().unwrap().network
     }
 
-    fn pending(
+    pub(super) fn pending(
         &mut self,
         network: Network,
         source: ChangeSource,
@@ -109,6 +111,7 @@ impl Daemon {
             lineage,
             fingerprint: config::fingerprint(&cfg.network),
             announced: None,
+            sent: None,
             graced: Vec::new(),
             records,
             user: None,
@@ -163,10 +166,14 @@ impl Daemon {
     pub(super) fn takes(&mut self, client: &TestBox, text: &str) {
         let own = self.network();
         let pushed = config::parse_network(text).unwrap().network.unwrap();
-        let known = &self.ctl.sync.known;
-        let pushed = merge3::rebase_view(known, &own, client.id, &pushed, &ancestry_of(text))
+        let sent = pushed.clone();
+        let (known, view) = (&self.ctl.sync.known, &self.ctl.sync.client_views);
+        let (view, ancestry) = (view.get(&client.id), ancestry_of(text));
+        let pushed = merge3::rebase_view(known, view, &own, client.id, &pushed, &ancestry)
             .map_or(pushed, |m| m.network);
-        let network = view::merge(&own, &pushed, client.id).unwrap().network;
+        let mut merged = view::merge(&own, &pushed, client.id).unwrap();
+        merged.count_past(client.id, &config::fingerprint(&sent), sent.revision);
+        let network = merged.network;
         let fingerprint = config::fingerprint(&pushed);
         let received = Records::parse(text);
         let incoming = self
@@ -176,6 +183,8 @@ impl Daemon {
             peer: client.name.into(),
         };
         self.pending(network, source, Some((incoming.unwrap(), None)));
+        let pending = self.ctl.pending.as_mut().unwrap();
+        (pending.peer, pending.sent) = (Some(client.id), Some(sent));
         if self.ctl.has_uplink() {
             self.ctl.sync.relayed.insert(client.id, fingerprint);
         }
@@ -191,15 +200,22 @@ impl Daemon {
 
     /// It fetched the newer network `text` from `from`, put a change of its
     /// own together with it, if it has one, and confirmed that.
-    async fn takes_over(&mut self, from: &TestBox, text: String) {
+    pub(super) async fn takes_over(&mut self, from: &TestBox, text: String) {
         let theirs = config::parse_network(&text).unwrap().network.unwrap();
-        let (received, ancestry) = (Records::parse(&text), ancestry_of(&text));
+        let (mut received, ancestry) = (Records::parse(&text), ancestry_of(&text));
         self.fetches(from, text).await;
         let ours = self.ctl.confirmed.clone().unwrap();
         let merged = self
             .ctl
-            .concurrent(&theirs, &ancestry, &ours.local, &received)
-            .unwrap();
+            .concurrent(from.id, &theirs, &ancestry, &ours.local, &received)
+            .unwrap_or_else(|e| panic!("{e}: {}", self.said()));
+        let mut signed_here = BTreeSet::new();
+        for record in merged.iter().flat_map(|t| t.made.iter()) {
+            signed_here.insert(record.unit);
+            received.insert(record.clone());
+        }
+        let merged = merged.map(|t| t.merge);
+        let lost = merged.as_ref().is_some_and(|m| !m.conflicts.is_empty());
         let fp = |n| config::fingerprint(n);
         let lineage = Lineage {
             source: fp(merged.as_ref().map_or(&theirs, |m| &m.network)),
@@ -213,18 +229,24 @@ impl Daemon {
             own: merged.is_some(),
         };
         let network = merged.map_or(theirs, |m| m.network);
-        // (As in `take_over`: the uplink has the last word.)
-        let takeback = match self.ctl.has_uplink() {
-            true => Takeback::All,
-            false => Takeback::None,
+        // (As in `take_over`: the uplink has the last word, a server only
+        // where this site's change goes.)
+        let takeback = match (self.ctl.has_uplink(), lost) {
+            (true, _) => Takeback::All,
+            (_, true) => Takeback::Changed,
+            _ => Takeback::None,
         };
         let incoming = self
             .ctl
             .check_signed(from.id, &network, &received, takeback, false);
+        let mut incoming = incoming.unwrap_or_else(|e| panic!("{e}: {}", self.said()));
+        if let Some(checked) = &mut incoming.checked {
+            checked.extend(signed_here);
+        }
         let source = ChangeSource::Sync {
             peer: from.name.into(),
         };
-        self.pending(network, source, Some((incoming.unwrap(), Some(lineage))));
+        self.pending(network, source, Some((incoming, Some(lineage))));
         self.ctl.confirm(false).unwrap();
     }
 
@@ -260,6 +282,11 @@ fn offline(c: SiteId) -> impl Fn(&mut Network) {
 
 fn mss(mss: u16) -> impl Fn(&mut Network) {
     move |n| n.mss = Some(mss)
+}
+
+/// The VLANs of the network, up to `last` (a part a server signs).
+fn network_vlans(last: u16) -> impl Fn(&mut Network) {
+    move |n| n.vlans = format!("10-{last}").parse().unwrap()
 }
 
 /// The server starts again before it confirmed the change, and changes the
@@ -660,7 +687,7 @@ async fn a_change_made_during_a_fetch_is_sent_first() {
 /// The server s and its client c in a network that takes only signed
 /// changes, some time after they started: the signatures went up, the names
 /// are known. The server announced the network they have.
-fn settled(s: &TestBox, c: &TestBox, network: &str) -> (Daemon, Daemon) {
+pub(super) fn settled(s: &TestBox, c: &TestBox, network: &str) -> (Daemon, Daemon) {
     let mut server = s.first(network);
     let mut client = c.first(&server.view_of(c.id));
     for daemon in [&mut server, &mut client] {
@@ -684,6 +711,12 @@ fn hears(client: &Daemon, server: SiteId, view: &str) {
 fn looks(client: &mut Daemon) {
     client.ctl.fetching = false;
     client.ctl.maybe_sync();
+}
+
+/// `client` fetches the newer network its server announced (not only the
+/// name of the network).
+fn fetches_network(client: &Daemon) -> bool {
+    client.ctl.fetching && client.ctl.sync.fetch_announced.is_some()
 }
 
 /// c takes itself offline and online again, and its server takes both,
@@ -768,6 +801,31 @@ async fn a_change_made_while_the_last_one_is_sent_is_sent_too() {
     }
 }
 
+/// The same, and the client starts again before it sent the last change: it
+/// remembers that the server does not have that yet.
+#[tokio::test]
+async fn a_change_not_sent_yet_outlasts_a_start() {
+    let (s, c, network) = boxes("starts");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    client.changes(offline(c.id));
+    let text = client.starts_to_send();
+    server.takes(&c, &text);
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    let revision = client.network().revision;
+    drop(client);
+    let mut client = c.start();
+    client.ctl.signing.enforced = true;
+    client.ctl.signing.bump_wanted = false;
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert_eq!(client.network().revision, revision, "{}", client.said());
+    assert!(client.ctl.pushing, "{}", client.said());
+    server.ctl.confirm(false).unwrap();
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    assert!(server.network().site(c.id).unwrap().online);
+}
+
 /// The same, and the server makes two changes of its own before it gets the
 /// last one of its client: its network is the newer one then. The client
 /// sends its change first all the same, and both are kept.
@@ -797,6 +855,120 @@ async fn a_change_not_sent_yet_outlasts_two_of_the_server() {
     let both = server.network();
     assert!(both.site(c.id).unwrap().online);
     assert_eq!(both.vlans, "10,20,30".parse().unwrap());
+}
+
+/// The client sends its change before it takes a newer network of its server,
+/// for a while. In a series of changes at both ends each one has that time,
+/// not only the first.
+#[tokio::test]
+async fn each_change_of_a_series_has_its_time_to_go_first() {
+    let (s, c, network) = boxes("series");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    client.changes(offline(c.id));
+    server.changes(network_vlans(20));
+    server.changes(network_vlans(30));
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    let since = client.ctl.sync.push_first_since.as_mut().unwrap();
+    *since = since.checked_sub(RESYNC_AFTER).unwrap();
+    let text = client.starts_to_send();
+    server.takes(&c, &text);
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.hears_that_it_took_it(s.id);
+    client.pushed_long_ago();
+    server.ctl.confirm(false).unwrap();
+    assert!(!server.network().site(c.id).unwrap().online);
+    server.changes(network_vlans(40));
+    server.changes(network_vlans(50));
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    let both = server.network();
+    assert!(both.site(c.id).unwrap().online);
+    assert_eq!(both.vlans, "10-50".parse().unwrap());
+}
+
+/// A client counts its revision on for signatures it made while its server
+/// changes the network: both have the same revision then (or the client the
+/// higher one), each with another content. The client sends what it has,
+/// which changes nothing there; the server counts its revision on past that
+/// of the client, which so gets the change at once and not only with the next
+/// one.
+#[tokio::test]
+async fn a_change_made_while_the_client_counts_on_arrives() {
+    // Also where the server has all signatures of the client already.
+    for (counts, signed) in [(1, false), (1, true), (2, true), (3, true)] {
+        let (s, c, network) = boxes("beside");
+        let (mut server, mut client) = settled(&s, &c, &network);
+        if signed {
+            let revision = server.network().revision;
+            let records = client.ctl.signing.records.clone();
+            server.ctl.take_records(c.id, revision, &records, true);
+            server.ctl.signing.bump_wanted = false;
+        }
+        server.changes(network_vlans(20));
+        for _ in 0..counts {
+            client.ctl.count_on_for_records();
+        }
+        let ahead = client.network().revision - server.network().revision;
+        assert_eq!(ahead, counts - 1);
+        hears(&client, s.id, &server.view_of(c.id));
+        looks(&mut client);
+        assert!(!fetches_network(&client), "{}", client.said());
+        let text = client.sends(s.id);
+        let answer = server.ctl.pushed_to_us(c.id, text).await;
+        assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+        let view = server.view_of(c.id);
+        hears(&client, s.id, &view);
+        looks(&mut client);
+        assert!(fetches_network(&client), "{}", client.said());
+        client.takes_over(&s, view).await;
+        assert_eq!(client.network().vlans, server.network().vlans);
+        assert_eq!(client.network().revision, server.network().revision);
+    }
+}
+
+/// A client changes something, and takes it back or changes it again before it
+/// hears that its server put the first change together with one of its own:
+/// the server takes the second for what it is, a change of the first, also
+/// where that makes what it had before.
+#[tokio::test]
+async fn a_change_after_one_put_together_with_the_servers_is_taken() {
+    for changes in 1..=2 {
+        for back in [true, false] {
+            let (s, c, network) = boxes("again-off");
+            let (mut server, mut client) = settled(&s, &c, &network);
+            for i in 0..changes {
+                server.changes(network_vlans(20 + i));
+            }
+            client.changes(offline(c.id));
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            assert!(!server.network().site(c.id).unwrap().online);
+            client.changes(|n| {
+                let site = n.site_mut(c.id).unwrap();
+                site.online = back;
+                site.own_vlans = Some("30".parse().unwrap());
+            });
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            let both = server.network();
+            assert_eq!(both.site(c.id).unwrap().online, back);
+            assert!(both.site(c.id).unwrap().own_vlans.is_some());
+            assert!(both.vlans.contains(20));
+            assert!(both.revision > client.network().revision);
+            let view = server.view_of(c.id);
+            hears(&client, s.id, &view);
+            looks(&mut client);
+            assert!(fetches_network(&client), "{}", client.said());
+            client.takes_over(&s, view).await;
+            assert_eq!(client.network().site(c.id).unwrap().online, back);
+            assert_eq!(client.network().vlans, both.vlans);
+        }
+    }
 }
 
 /// A server put back from a backup has the content of its client at a lower
@@ -846,6 +1018,42 @@ async fn a_client_goes_back_with_a_server_put_back_from_a_backup() {
     }
 }
 
+/// A client signed its change for a higher revision than its server has with
+/// the same content, and went back to that one. The server is put back from a
+/// backup without the change: it gets it again, and takes it.
+#[tokio::test]
+async fn a_change_signed_for_a_higher_revision_is_taken_again() {
+    let (s, c, network) = boxes("numbered");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    let backup = s.paths.backup().unwrap();
+    client.changes(offline(c.id));
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    // On and off again, faster than it sends it.
+    client.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.changes(offline(c.id));
+    let text = client.sends(s.id);
+    let took = server.ctl.pushed_to_us(c.id, text).await;
+    assert_eq!(took, sync_net::PushAnswer::Ok, "{}", server.said());
+    client.pushed_long_ago();
+    let there = server.network().revision;
+    assert!(there < client.network().revision);
+    hears(&client, s.id, &server.view_of(c.id));
+    looks(&mut client);
+    assert_eq!(client.network().revision, there, "{}", client.said());
+    drop(server);
+    s.paths.reset().unwrap();
+    s.paths.restore(&backup).unwrap();
+    let mut server = s.start();
+    server.ctl.signing.enforced = true;
+    hears(&client, s.id, &server.view_of(c.id));
+    client.ctl.sync.pushed = None;
+    looks(&mut client);
+    assert!(client.ctl.pushing, "{}", client.said());
+    let refused = answer(&mut server, &c, &mut client, s.id).await;
+    assert_eq!(refused, "", "{}", server.said());
+}
+
 /// A server put back from a backup lacks a change its client made since: it
 /// gets it again, onto the network it has, and keeps its own parts of that.
 #[tokio::test]
@@ -880,65 +1088,4 @@ async fn a_server_put_back_from_a_backup_gets_the_change_of_its_client_again() {
     server.ctl.confirm(false).unwrap();
     assert!(!server.network().site(c.id).unwrap().online);
     assert_eq!(server.network().mss, None);
-}
-
-/// A new site answers the first probes while it still sets itself up, and is
-/// gone again where that fails: its join is confirmed only with an answer some
-/// time after it was let in, whatever version it runs. Else it is taken out
-/// again, and its invitation stays.
-#[tokio::test]
-async fn a_new_site_counts_as_up_once_it_answers_after_its_setup() {
-    use crate::daemon::join::JOIN_SETTLES;
-    let x = Identity::from_secret([9; 32]).id();
-    let early = JOIN_SETTLES.checked_sub(Duration::from_millis(1)).unwrap();
-    for (answers, up) in [
-        (vec![], false),
-        (vec![Duration::from_millis(7)], false),
-        (vec![Duration::from_millis(7), early], false),
-        (vec![Duration::from_millis(7), JOIN_SETTLES], true),
-    ] {
-        let (s, c, network) = boxes("joins");
-        let (mut server, _client) = settled(&s, &c, &network);
-        let rules = api::SiteRules::default();
-        let code = server.ctl.invites.create(now_secs(), rules, 0);
-        let code = code.unwrap().code;
-        let mut with = server.network();
-        with.revision += 1;
-        with.sites.push(Site {
-            id: x,
-            uplink: Some(s.id),
-            ..Site::new("x", std::net::Ipv4Addr::new(192, 0, 2, 9))
-        });
-        server.pending(with, ChangeSource::Join { site: "x".into() }, None);
-        // (It had to ask a server of its own first, which took a while.)
-        let pending = server.ctl.pending.as_mut().unwrap();
-        pending.peer = Some(x);
-        let applied = pending.applied_at;
-        pending.applied_at = applied.checked_sub(Duration::from_secs(9)).unwrap();
-        server.ctl.invites.reserve(&code);
-        server.ctl.join_begins();
-        let left = server.ctl.pending.as_ref().unwrap().deadline - Instant::now();
-        assert!(left > Duration::from_secs(50), "{left:?}");
-        assert_eq!(server.ctl.probe_config.borrow().joining, Some(x));
-        let since = server.ctl.pending.as_ref().unwrap().applied_at;
-        assert!(since >= applied, "{:?} before its answer", applied - since);
-        for after in &answers {
-            let mut table = server.ctl.probes.write().unwrap();
-            table.entry(x).or_default().last_reply_at = Some(since + *after);
-            drop(table);
-            server.ctl.confirm_join();
-            assert_eq!(server.ctl.pending.is_none(), *after >= JOIN_SETTLES);
-        }
-        assert_eq!(server.ctl.pending.is_none(), up, "{answers:?}");
-        if !up {
-            server.ctl.rollback("not confirmed in time").await.unwrap();
-            let said = server.said();
-            let gone = said.contains("at first, then no more");
-            assert_eq!(gone, !answers.is_empty(), "{said}");
-        }
-        assert_eq!(server.network().site(x).is_some(), up);
-        assert_eq!(server.ctl.probe_config.borrow().joining, None);
-        let free = server.ctl.invites.find_free(&code, now_secs()).is_some();
-        assert_eq!(free, !up, "{answers:?}");
-    }
 }

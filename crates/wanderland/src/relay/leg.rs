@@ -1502,6 +1502,9 @@ impl Legs {
             changed.as_mut().enable();
             let patient = start.elapsed() < TAKE_PATIENCE;
             if let Some(taken) = self.take_now(peer, patient, &mut waits.counted) {
+                if let Some(leg) = &taken {
+                    begin_rested(&leg.stream, peer, leg.since);
+                }
                 return taken;
             }
             let look = if self.events.load(Ordering::Relaxed) {
@@ -2042,6 +2045,7 @@ async fn serve(
     sock::reset_on_close(&stream);
     // The split it waits for (or its end); reset where this box stops
     // serving the peer meanwhile (its pool dials anew and hears why).
+    let since = Instant::now();
     let mut resting = false;
     let serving = loop {
         tokio::select! {
@@ -2059,7 +2063,7 @@ async fn serve(
         }
     };
     let r = if serving {
-        rest_of_header(&mut stream, &mut b, HEADER_WAIT).await
+        split_header(&mut stream, &mut b, peer, since).await
     } else {
         debug!("Lane relay: a warm leg from {peer} reset: this box no longer serves it");
         sock::abort(&stream);
@@ -2076,6 +2080,26 @@ async fn serve(
         };
         refuse(stream, Reply::new(status, id)).await;
     }
+}
+
+/// The split a leg waited for since `since` comes: the leg sends from now on
+/// ([`sock::begin_rested`]; one that the kernel refuses goes on as it is).
+fn begin_rested(leg: &TcpStream, peer: Ipv4Addr, since: Instant) {
+    if let Err(e) = sock::begin_rested(leg, since.elapsed()) {
+        debug!("Lane relay: the congestion control of a rested leg of {peer}: {e}");
+    }
+}
+
+/// The header of the split a leg of `peer` waited for since `since`, whose
+/// first byte came (`b`): the leg answers it, and sends what the server does.
+async fn split_header(
+    stream: &mut TcpStream,
+    b: &mut [u8; HEADER_LEN],
+    peer: Ipv4Addr,
+    since: Instant,
+) -> std::io::Result<()> {
+    begin_rested(stream, peer, since);
+    rest_of_header(stream, b, HEADER_WAIT).await
 }
 
 /// The rest of a header whose first byte came (`b`): within `wait`
@@ -2911,6 +2935,49 @@ mod tests {
         far.write_all(&hello).await.unwrap();
         rest_of_header(&mut near, &mut b, wait).await.unwrap();
         assert_eq!(b, hello);
+    }
+
+    /// A leg that rested for [`sock::RESTED`] begins its congestion control
+    /// anew as its split comes, at the end that takes it out of its pool and
+    /// at the one that waits for its header; one that rested less does not.
+    #[tokio::test]
+    async fn a_split_begins_the_congestion_control_of_a_rested_leg_anew() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let peer = Ipv4Addr::new(240, 0, 0, 2);
+        let hello = Header::hello(7, [1; 8], None).encode();
+        for (rest, anew) in [(sock::RESTED, true), (sock::RESTED - SECOND, false)] {
+            let stream = TcpStream::connect(at).await.unwrap();
+            let mut far = listener.accept().await.unwrap().0;
+            for leg in [&stream, &far] {
+                sock::set_cc(leg, "reno").unwrap();
+            }
+            let since = Instant::now().checked_sub(rest).unwrap();
+            let legs = Legs::new();
+            let mut pool = Pool::new(since, 4, true);
+            // (A leg of plain TCP lacks lanes: a split takes it all the same
+            // where there is no other.)
+            let leg = Leg {
+                stream,
+                peer,
+                since,
+                settled: true,
+                lanes: 4,
+                probe: false,
+                rests: false,
+            };
+            pool.fallbacks.push((leg, vec![1]));
+            legs.lock().pools.insert(peer, pool);
+            let mut leg = legs.take(peer).await.expect("the leg of the pool").stream;
+            let expected = if anew { relay::leg_cc() } else { "reno" };
+            assert_eq!(sock::cc(&leg).unwrap(), expected, "taken after {rest:?}");
+            leg.write_all(&hello).await.unwrap();
+            assert_eq!(sock::cc(&far).unwrap(), "reno");
+            let mut b = [0u8; HEADER_LEN];
+            split_header(&mut far, &mut b, peer, since).await.unwrap();
+            assert_eq!(b, hello);
+            assert_eq!(sock::cc(&far).unwrap(), expected, "asked after {rest:?}");
+        }
     }
 
     /// The hello came while a dial still waited for its answer.

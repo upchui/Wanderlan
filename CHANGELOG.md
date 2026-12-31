@@ -2,6 +2,233 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.4] - 2026-12-31
+
+A network can have sites over IPv4 and over IPv6: the address a box joins at
+decides over what its tunnel runs, and an invitation shows every address to
+join at. A join that fails leaves nothing behind. Changes made at several sites
+at once come together again also where 1.5.3 still named a known limitation, and
+a new connection after a pause starts faster. **wanderlan needs Linux 6.12 or
+later from now on.**
+
+### Before you upgrade from 1.5.3
+
+- **wanderlan needs Linux 6.12 or later**; what counts is the kernel that runs
+  (`uname -r`). On an older one the update is refused before anything is
+  stopped: the version there, its daemon and its tunnels go on. Install the
+  newer kernel, reboot, then update:
+  - Ubuntu 24.04 with its own 6.8: `sudo apt install linux-generic-hwe-24.04`.
+    On a Raspberry Pi Ubuntu 24.04 has no newer kernel: upgrade it to Ubuntu
+    26.04, or stay on 1.5.3.
+  - Raspberry Pi OS with 6.6: `sudo apt full-upgrade`.
+  - Proxmox VE 8 with its own 6.8 (never tested, but it ran until now):
+    `sudo apt install proxmox-kernel-6.14`, or an upgrade to Proxmox VE 9.
+  - Debian 13, Proxmox VE 9 and Raspberry Pi OS with 6.12 or 6.18 need nothing.
+- **1.5.3 is the last version for Linux 6.6 to 6.11**, as 1.3.31 is for those
+  before 6.6. Both stay in the APT repository for good. To stay on such a
+  kernel: `sudo apt install wanderlan=1.5.3`, then `sudo apt-mark hold
+  wanderlan`, so that updates leave it alone (see [Older
+  kernels](docs/installation.md#older-kernels)).
+- **Update the servers first, then their clients.** Boxes with 1.5.3 and 1.5.4
+  work together meanwhile, so they need not change at the same time. Several of
+  the fixes below count from the server on.
+- **A network stays as it is.** Nothing changes for a network without a second
+  address.
+- **Set a second address only once every server of the network runs 1.5.4**, and
+  every client that has clients of its own below it with one. While a neighbour
+  with an older version could not read it, wanderlan refuses it: the command, the
+  terminal UI and a join over the other family say which site to update. The
+  same holds for making such a box a server where a site has one already. A
+  server that is off at that time cannot be checked; it takes no more changes
+  of the network until it is updated. A client with 1.5.3 can join over the
+  second address: it sees its server at the address it joined at.
+- **While an invitation is open, a site also listens on TCP port 51821 at its
+  addresses of the other family**, where only a join is served. A firewall that
+  is open for IPv4 only stays in charge.
+- **While an invitation is shown, the box asks two services on the internet**
+  (Cloudflare and Google, STUN) for its public address. `ask_public_address =
+  "off"` in `local.toml` prevents that (see [The public
+  address](docs/configuration.md#the-public-address)).
+- **`wanderlan invite` can print more than one `wanderlan join` command** and
+  takes up to 2 s longer to end. Each command works on its own and has the same
+  code. `wanderlan invite list --json` keeps its fields and asks nobody.
+- **A filter for spans or fields in `RUST_LOG`** of the daemon is not read any
+  more; levels and modules are, as documented (see Crates).
+- **Before you go back to 1.5.3**, take the second addresses,
+  `ask_public_address` and `fast_stop` away where you set them: that version
+  refuses files and backups with them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)). After a crash or a kill
+  of the daemon, also start the service once and stop it normally before.
+
+### IPv4 and IPv6
+
+- **The address a box joins at decides over what its tunnel runs.**
+  `wanderlan join 10.8.0.1 <code>` makes a tunnel over IPv4, `wanderlan join
+  2001:db8::1 <code>` one over IPv6, both to the same server. It stays that
+  way: nothing chooses or changes the family on its own, and no tunnel uses
+  both. Until now a whole network ran over one of the two.
+- A server can have a second address, of the other family, for its clients
+  there. The first box that joins over that family sets it; by hand: `wanderlan
+  site second-address <site> <address>|none`, "Second address" in the form of a
+  site, or `second_address` in `network.toml`. The tunnels between servers keep
+  running over their first addresses.
+- A client moves to the other family with `wanderlan site address <client>
+  <address>` on its server, or with an invitation that names it, once its box
+  was reset and joins at the other address. It keeps its VLANs and mappings.
+
+### Invitations
+
+- **An invitation shows every address a new site can join at**, in the terminal
+  UI and in `wanderlan invite`: the internal IPv4 and IPv6 address, then the
+  public IPv4 and IPv6 address, with a command for each. A line is there only
+  if joins are served at that address. The public lines name the ports that
+  the router must forward.
+- Behind a router the site asks for its public address, only while an
+  invitation is shown. The internal lines are there at once, the public ones
+  follow within 2 s. If the address cannot be told, only the internal lines are
+  shown.
+
+### Joining
+
+- A join counts at the inviting site only once the new site says that it is
+  set up. Until now it counted 2 s after the answer to the new site, as soon
+  as that one answered a probe. Where the setup of the new box failed later,
+  its site stayed in the network and its invitation was used up. Now the site
+  is taken out again and the code still works. This holds for new sites with
+  an older version too. The log of the inviting site tells a box that is not
+  reached from one whose setup failed.
+- A join has at least 30 s for this, also where the commit timeout is shorter.
+- The inviting site takes no other change until the new site is set up:
+  1 to 3 s, up to 7 s where the new site runs 1.5.3 or older.
+
+### Changes made at several sites
+
+The cases in which sites could stay with different settings, which 1.5.3 named
+as rare cases and known limitations, are gone. Four others are left, named at
+the end of this list:
+
+- **Sites no longer stay apart after a change of a role.** Where one server
+  made a site a client (or a client a server) while another one changed the
+  VLANs of that site, as after a broken line or a crash, both refused each
+  other's network from then on (`changed without a signature` or `goes back to
+  an older signed state` in the log). Now the server that hears of the other's
+  network puts both changes together and signs the result. Where it may not, it
+  leaves that to a server that may; the log names it. A change that the site
+  may not make in its new role gives way to the role and is put aside in
+  `network.toml.lost-<revision>`. Both servers need 1.5.4 for this. Servers
+  that went apart with an earlier version come together again once both run
+  1.5.4. Where the server that had put them together still took unsigned
+  changes then (`Signed changes: stage 1`), make the same change of the role
+  once more, at the server that took the VLANs.
+- A change made at a server within seconds after one at its client reaches that
+  client by itself, mostly within seconds. The client could keep the earlier
+  settings until the next change at the server. The server needs 1.5.4 for this.
+- A setting of a client that is switched twice within about 10 s, while
+  something is changed at its server too, is the same at both sides. The server
+  could keep the first of the two. The server needs 1.5.4 for this.
+- A change made at a client is not lost where the daemon of the client starts
+  again within seconds of it. The client needs 1.5.4 for this.
+- Of several changes made at a client one after another, each has its 15 s to
+  reach the server. Until now the time ran on from the first one, and the last
+  could be put aside. The client needs 1.5.4 for this.
+- A client that changed something and took it back brings its settings to a
+  server that was put back from an older backup. The server refused them. The
+  client needs 1.5.4 for this.
+- Known limitation, as in 1.5.3: where a site that has clients of its own is
+  made a server within seconds after one of these clients changed its VLANs, it
+  can keep its earlier role, while the other servers take it for a server. What
+  usually helps: take the change of the VLANs back at that client, make any
+  change at one of the servers, then set the VLANs at the client again.
+- Known limitation, as in 1.5.2 and 1.5.3: where a site leaves the network that
+  a box knows and comes back within a few minutes, as with two changes of a role
+  within seconds, the encrypted tunnel to it can stay down. `wanderlan status`
+  on that box then shows its port as `down` and says that it waits for the
+  WireGuard key of that site. Restart the daemon on that box (`sudo systemctl
+  restart wanderland`): the site tells its key again.
+- Known limitation, as in 1.5.3: where a server is cut off from the others while
+  two roles change, first that of another server, which becomes a client, and
+  then its own, which becomes a client of that one, it can keep the network it
+  had before once the line is back, if their tunnel was encrypted. It still
+  takes itself for a server then, and its log says `Not using the configuration
+  from …: the encryption of the tunnel between … changed without a signature`.
+  Make any change at one of the servers: with the next revision it asks again.
+  Should it still keep the old one, make one more.
+- Known limitation: where a server starts again within seconds after a change
+  of its client, while something was changed at both, the last change of the
+  client can still give way. The client says so and puts it aside in
+  `network.toml.lost-<revision>`.
+
+### Lane relay and tunnels
+
+- A new connection after a pause of 10 s or more starts as fast as one right
+  after another. The lane relay keeps connections to the other end ready. The
+  kernel no longer trusted what it had measured on one that had waited that
+  long, and in about two of three cases sent slowly on one lane for the first
+  200 ms or more. In the lab (100 Mbit/s, 40 ms) the first half second of the
+  first download 17 to 29 s after a start of the daemon ran at 53 instead of
+  42 Mbit/s, its first 4 s at 91.0 instead of 89.3. It is the version of the end
+  that sends that counts: for a download that of the site the data comes from.
+  A connection that stays open and pauses itself starts as before.
+- A plain tunnel (one without encryption) that runs direct is no longer made
+  anew twice while its client already runs a newer version than its server, as
+  during an update. The client asked such a server something without saying that
+  the tunnel runs direct, and the server took it for one through NAT. Each time
+  the tunnel was gone for about 0.2 s. The client needs 1.5.4 for this.
+
+### Stop and restart
+
+- The daemon removes the veth pairs of the [lane
+  relay](docs/how-it-works.md#the-lane-relay) in one step instead of one by
+  one, and has more time for it: with many VLANs a stop on Linux 6.12 took
+  longer than the relay had, and each one said `The lane relay did not stop in
+  time; the cleanup removes the rest`.
+- A stop is faster: with 64 VLANs about 1 s on Linux 6.12 (it took more than
+  5) and 0.9 s on 7.3 (2.3). While the daemon takes down what it made, and
+  while the cleanup does after a crash, the kernel does not wait for the ticks
+  of its CPUs before it frees an interface or a program
+  (`/sys/kernel/rcu_expedited` is 1 for that second, then as before; a box
+  that has it on already keeps it). See [Project
+  decisions](docs/design-decisions.md#rcu-expedited).
+- `fast_stop = "off"` in `local.toml` (`wanderlan settings fast-stop off`, or
+  Settings `8`) leaves that setting of the kernel alone; a stop then takes
+  longer. The default is `"auto"`.
+- The programs that keep other users of the box from the tunnels
+  (`user_guard`) are pinned in `/sys/fs/bpf/wanderlan`, as those of the tunnels
+  are, and go after the tunnels.
+
+### Terminal UI
+
+- The firewall view (`F`) names all lanes a firewall on the box has to let in,
+  `wlgx1` to `wlgx15`; it still stopped at `wlgx3`.
+
+### Kernels
+
+- The refusal of an update, and of a daemon that starts on a kernel too old
+  (exit status 78), name the last version for the kernel that runs: 1.5.3 or
+  1.3.31.
+- The APT repository keeps 1.5.3 for good. It would have dropped it after 20
+  more versions.
+- The [lane relay](docs/how-it-works.md#the-lane-relay) has no version check of
+  its own any more: it runs on every kernel wanderlan runs on, with MPTCP on.
+  Without MPTCP, or switched off, the tunnels run without it as before.
+- What existed only for Linux 6.6 to 6.11 is gone from the tests and the
+  documentation. Nothing changes on 6.12 and later: the BPF programs loaded
+  there are byte for byte those of 1.5.3.
+
+### Crates
+
+- `humantime`, which is no longer maintained (RUSTSEC-2026-0542), is gone:
+  wanderlan reads and writes durations (`90s`, `1h 30m`) and points in time
+  itself. What was read before is read the same and written the same; only the
+  reason why something is no duration has other words.
+- `RUST_LOG` of the daemon takes a level and levels of modules, as documented
+  (`info,wanderland::relay=debug`). It took filters for spans and fields too,
+  which needed the crates for regular expressions; those are gone, and the
+  daemon logs at `info` where it finds such a filter. Fewer parts of `ratatui`
+  are built in as well (no calendar).
+- The other crates are at their newest compatible versions, among them `mio`
+  and `socket2` (the sockets of the daemon). Nothing changes for a network.
+
 ## [1.5.3] - 2026-12-25
 
 A restart, an update or a crash of wanderlan no longer ends the connections of
@@ -680,10 +907,12 @@ signing key.
   setting too): a number holds for both directions and switches `auto` off at
   the other end. With a box of 1.5.0 or older there are four lanes at most and
   no test, as before.
-- **A firewall of your own on the box** has to let in UDP 61004 to 61015 (the
-  lanes from the fifth on, for the default network) and, inside the tunnel,
-  TCP 51804 to 51815 (the lane relay), if it names the ports of wanderlan.
-  Nothing more is forwarded at the router.
+- **A firewall of your own on the box** has to let in, inside the tunnel, TCP
+  51804 to 51815 (the lane relay on the lanes from the fifth on), if it names
+  the ports of wanderlan. The UDP ports of these lanes on the box (61004 to
+  61015 for the default network) need no rule: at the server the lanes arrive
+  at the WireGuard port, at the client only answers come in there. Nothing
+  more is forwarded at the router.
 - **Rules of your own for bridged packets** (iptables `PREROUTING` on the
   bridge, with `br_netfilter`) no longer see the downloads of a local
   breakout. The uploads from a tagged trunk they never saw. Rules for what the
@@ -7224,7 +7453,7 @@ identities, and joins need the new join protocol (2) on both sides.
   trunk. The window, like `wanderlan trunk <site> ens20,ens21`, says what
   changes elsewhere.
 - An interface the tunnels run over can be a trunk port again, marked with
-  a warning ("tunnels to marcel, site2"). Which interface that is, the
+  a warning ("tunnels to office, site2"). Which interface that is, the
   daemon asks the kernel the way the tunnel packets are routed, with the
   policy rules: behind a VPN such as Tailscale or WireGuard the default
   route's interface is no longer taken for it. `wanderlan trunk` warns
@@ -7492,14 +7721,14 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   who may change them) instead of creating an invitation without rules.
 - Sites added by hand are managed by the site that added them (field
   "Changes").
-- A site managed by itself ("only alex may change alex") is not
+- A site managed by itself ("only hq may change hq") is not
   restricted: it changes the network's VLANs and its mappings as before
   (it was shown read-only and its edits were refused).
 
 ### Servers and clients
 
 - A site that joins with an invitation is a client of the site that invited
-  it (`[[site]] uplink = "alex"`): its only tunnel leads there, so it only
+  it (`[[site]] uplink = "hq"`): its only tunnel leads there, so it only
   has to reach that site. Sites without uplink are servers, connected with
   each other as before (split horizon). Clients have no tunnel to each other;
   every tunnel carries the VLANs both ends take part in, so two clients meet
@@ -7507,9 +7736,9 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 - Configurations without `uplink`: a site with a manager (`managed_by`)
   becomes a client of it. Update all sites: older 0.2 builds refuse the new
   key.
-- Visible everywhere: column ROLE (`server`, `client of alex`) in Sites and
+- Visible everywhere: column ROLE (`server`, `client of hq`) in Sites and
   in the overview, the own role in the overview header and in Settings
-  (with its clients), `via alex` for sites without a tunnel from here, also
+  (with its clients), `via hq` for sites without a tunnel from here, also
   in `wanderlan status`. Change it in the site form ("Connected to") or with
   `wanderlan role <site> server|client <site>`.
 - A client that joins again through another site becomes a client of that
@@ -7521,7 +7750,7 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   its own clients and the network settings, checked against its rights).
   A client may only change itself and its own clients.
 - VLAN mappings (table and form) show whether a site is a server or a client:
-  `marcel (client)`.
+  `office (client)`.
 - Sync: a higher revision with the same content (e.g. a site taken offline
   and online again quickly) is adopted, so the revisions agree everywhere;
   a local change is no longer refused as outdated because a peer only has a

@@ -6,17 +6,27 @@ use wanderlan_core::api::{
     ApiError, Applied, ChangeSource, ConfigTexts, Confirmed, Interface, Invitation, Joined,
     Request, ResetReport, SiteState, Status, TrafficPoint, VlanTraffic, VlanTrafficParams,
 };
+use wanderlan_core::hostinfo;
 use wanderlan_core::policy;
 
 use super::types::VLAN_HISTORY_MAX;
 use super::*;
 use crate::client::ClientError;
-use crate::hostinfo;
 use crate::tui::draft::{Draft, Rebased, Running, same_network};
 use crate::tui::traffic;
 use crate::tui::wizard::{Step, Wizard};
 
 impl App {
+    /// Asks for the open invitations: at once as they are known, and while
+    /// their window is open again with the public addresses of this site,
+    /// which takes up to two seconds.
+    pub(super) fn ask_invites(&self, fx: &mut Vec<Effect>) {
+        fx.push(Effect::Request(Request::Invites));
+        if matches!(self.modal, Some(Modal::Invites { .. })) {
+            fx.push(Effect::Request(Request::InvitesPublic));
+        }
+    }
+
     pub(super) fn on_response(
         &mut self,
         request: Request,
@@ -150,7 +160,7 @@ impl App {
                     MessageKind::Success,
                     format!("Invitation {} deleted.", p.code),
                 );
-                fx.push(Effect::Request(Request::Invites));
+                self.ask_invites(fx);
                 self.request_status(fx);
             }
             (Request::Join(_), Ok(Reply::Joined(joined))) => self.on_joined(&joined, fx),
@@ -261,6 +271,8 @@ impl App {
                 }
                 "invitation"
             }
+            // The list has them without the public addresses.
+            Request::InvitesPublic => return,
             Request::Invites | Request::DeleteInvite(_) => "invitation",
             Request::Networks | Request::AddNetwork(_) | Request::RemoveNetwork(_) => "networks",
             Request::Join(_) => {
@@ -376,7 +388,7 @@ impl App {
             .as_ref()
             .is_some_and(|old| status.invites < old.invites);
         if fewer && self.invitation.is_some() {
-            fx.push(Effect::Request(Request::Invites));
+            self.ask_invites(fx);
         }
         if !self.wizard_offered {
             self.wizard_offered = true;
@@ -812,7 +824,7 @@ impl App {
         if self.modal.is_none() {
             self.modal = Some(Modal::Invites { selected: 0 });
             self.select_invite = Some(invitation.code.clone());
-            fx.push(Effect::Request(Request::Invites));
+            self.ask_invites(fx);
         }
         self.invitation = Some(invitation);
         self.request_status(fx);

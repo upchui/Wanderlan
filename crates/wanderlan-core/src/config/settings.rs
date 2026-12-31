@@ -12,13 +12,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    BreakoutKeep, ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings,
-    Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace,
-    PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode, SHAPE_AUTO_PERCENT, Shape,
-    SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard, VID_MAX, VID_MIN,
-    address_error, family_name, format_rate,
+    BreakoutKeep, ConntrackSkip, FastStop, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey,
+    LaneSettings, Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
+    OwnPace, PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode,
+    SHAPE_AUTO_PERCENT, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard,
+    VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
+use crate::times;
 use crate::topology::{self, TunnelKind};
 
 /// A setting of this site.
@@ -54,6 +55,8 @@ pub enum Setting {
     BreakoutCheckOutage,
     /// How long the connections of the breakouts outlive a stop.
     BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops.
+    FastStop,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -85,7 +88,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -101,6 +104,7 @@ impl Setting {
         Self::BreakoutCheckMode,
         Self::BreakoutCheckOutage,
         Self::BreakoutKeep,
+        Self::FastStop,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -139,6 +143,7 @@ impl Setting {
             Self::BreakoutCheckMode => "breakout_check_mode",
             Self::BreakoutCheckOutage => "breakout_check_outage",
             Self::BreakoutKeep => "breakout_keep",
+            Self::FastStop => "fast_stop",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -171,6 +176,7 @@ impl Setting {
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::FastStop => FastStop::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
@@ -216,6 +222,8 @@ pub enum Value {
     BreakoutCheckOutage(OwnOutage),
     /// [`Setting::BreakoutKeep`].
     BreakoutKeep(BreakoutKeep),
+    /// [`Setting::FastStop`].
+    FastStop(FastStop),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -253,7 +261,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         if default {
             return Ok(None);
         }
-        humantime::parse_duration(text)
+        times::parse_duration(text)
             .map(Some)
             .map_err(|_| format!("\"{text}\" is not a duration like 60s or 5m"))
     };
@@ -283,6 +291,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::BreakoutCheckMode => Value::BreakoutCheckMode(choice(text, default)?),
         Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
         Setting::BreakoutKeep => Value::BreakoutKeep(choice(text, default)?),
+        Setting::FastStop => Value::FastStop(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -376,8 +385,7 @@ pub fn apply(
     value: Value,
 ) -> Result<String, String> {
     let shown = |text: Option<String>| text.unwrap_or_else(|| "the network's default".into());
-    let duration =
-        |d: Option<Duration>| shown(d.map(|d| humantime::format_duration(d).to_string()));
+    let duration = |d: Option<Duration>| shown(d.map(|d| times::format_duration(d).to_string()));
     let number = |n: Option<u16>| shown(n.map(|n| n.to_string()));
     Ok(match value {
         Value::CommitTimeout(d) => {
@@ -487,6 +495,13 @@ pub fn apply(
                 None => {
                     "The connections of the local breakouts end when wanderlan stops".to_string()
                 }
+            }
+        }
+        Value::FastStop(stop) => {
+            local.fast_stop = stop;
+            match stop {
+                FastStop::Auto => "The kernel hurries while wanderlan stops (/sys/kernel/rcu_expedited is 1 meanwhile, then as before)".to_string(),
+                FastStop::Off => "wanderlan leaves /sys/kernel/rcu_expedited alone while it stops: a stop takes longer".to_string(),
             }
         }
         Value::TcpCongestion(congestion) => {
@@ -1196,7 +1211,7 @@ pub fn show_lanes(network: &Network, local: &Local) -> String {
 /// Sets where this box (site `me`) reaches `site` (a name or an
 /// identity): `value` is an IP address, or `default` (its address in the
 /// network, as is that address itself: no entry). Only for a site this box
-/// sends to (its server, another server), in the family of the network.
+/// sends to (its server, another server), in the family of the tunnel there.
 /// Returns what changed, in a sentence.
 pub fn apply_tunnel_address(
     network: &Network,
@@ -1206,7 +1221,7 @@ pub fn apply_tunnel_address(
     value: &str,
 ) -> Result<String, String> {
     let peer = network.find(site)?;
-    let (id, home) = (peer.id, peer.address);
+    let (id, home) = (peer.id, home_of(network, me, peer));
     let label = network.label(id);
     let kind = topology::tunnels_for(network, me)
         .into_iter()
@@ -1262,6 +1277,13 @@ pub fn apply_tunnel_address(
     }
 }
 
+/// The address of `peer` in the network for this box (site `me`).
+pub fn home_of(network: &Network, me: SiteId, peer: &super::Site) -> std::net::IpAddr {
+    network
+        .site(me)
+        .map_or(peer.address, |me| peer.address_toward(me))
+}
+
 /// Why `address` cannot be where this box reaches `label` (at `home` in
 /// the network): no unicast address of its own, or one of another family
 /// (a tunnel needs one family at both ends). The command line and the form
@@ -1276,7 +1298,7 @@ pub fn tunnel_address_error(
     }
     (address.is_ipv6() != home.is_ipv6()).then(|| {
         format!(
-            "this box would reach \"{label}\" over {}, but the network runs over {} (\"{label}\" is at {home} in it): a tunnel needs one family at both ends",
+            "this box would reach \"{label}\" over {}, but the tunnel runs over {} (\"{label}\" is at {home} in the network): it needs one family at both ends",
             family_name(address),
             family_name(home)
         )
@@ -1300,11 +1322,13 @@ fn reach_unused(
         Some(TunnelKind::Client) => {
             Some("a client of this site, answered where its packets come from".into())
         }
-        Some(_) if local.reach_set(peer).is_none() => Some(format!(
-            "the network runs over {}",
-            family_name(peer.address)
-        )),
-        Some(_) => None,
+        Some(_) => {
+            let home = home_of(network, me, peer);
+            local
+                .reach_set(peer, home)
+                .is_none()
+                .then(|| format!("the tunnel runs over {}", family_name(home)))
+        }
     }
 }
 
@@ -1318,7 +1342,7 @@ pub fn show_tunnel_address(
     site: &str,
 ) -> Result<String, String> {
     let peer = network.find(site)?;
-    let home = peer.address;
+    let home = home_of(network, me, peer);
     let Some(set) = local.tunnel_address(peer.id) else {
         return Ok(format!("{home}  (its address in the network)"));
     };
@@ -1372,7 +1396,7 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
     let marked = |label: &str, is_default: bool| {
         format!("{label}{}", if is_default { "  (default)" } else { "" })
     };
-    let duration = |d: Duration| humantime::format_duration(d).to_string();
+    let duration = |d: Duration| times::format_duration(d).to_string();
     match setting {
         Setting::CommitTimeout => format!(
             "{}{}",
@@ -1461,6 +1485,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
                 .secs()
                 .map_or_else(|| "off".into(), |secs| format!("{secs} s after a stop")),
             local.breakout_keep == BreakoutKeep::default(),
+        ),
+        Setting::FastStop => marked(
+            local.fast_stop.label(),
+            local.fast_stop == FastStop::default(),
         ),
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),
@@ -2172,7 +2200,7 @@ mod tests {
         for (site, value, says) in [
             ("dc", "router", "is not an IP address"),
             ("dc", "127.0.0.1", "is not a usable unicast address"),
-            ("dc", "2001:db8::7", "but the network runs over IPv4"),
+            ("dc", "2001:db8::7", "but the tunnel runs over IPv4"),
             ("far", "203.0.113.21", "this site has no tunnel to \"far\""),
             ("lab", "203.0.113.22", "is a client of this site"),
         ] {

@@ -39,7 +39,7 @@ impl App {
             return;
         }
         self.modal = Some(Modal::Invites { selected: 0 });
-        fx.push(Effect::Request(Request::Invites));
+        self.ask_invites(fx);
     }
 
     pub(super) fn on_modal_key(

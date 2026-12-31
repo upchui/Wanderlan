@@ -14,13 +14,15 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::box_interface::BoxInterfaces;
-use super::guards::{LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
+use super::guards::{AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
+use super::stop::FastStop;
 use super::strict::{BreakoutKeep, OwnPace};
 use crate::identity::SiteId;
+use crate::times;
 
 const NETWORK_HEADER: &str = "\
 # wanderlan network configuration, shared by all sites.
@@ -54,7 +56,7 @@ fn quote(s: &str) -> String {
 }
 
 fn duration(d: Duration) -> String {
-    quote(&humantime::format_duration(d).to_string())
+    quote(&times::format_duration(d).to_string())
 }
 
 /// The site that holds what is said of the tunnel between the two sites
@@ -137,6 +139,11 @@ fn render_form(network: &Network, annotated: bool) -> String {
         if let Some(site) = site {
             let _ = writeln!(out, "name = {}", quote(&site.name));
             let _ = writeln!(out, "address = {}", quote(&site.address.to_string()));
+            // (Only where there is one: the file of a network over one
+            // family stays as it was, and versions before 1.5.4 read it.)
+            if let Some(second) = site.second_address {
+                let _ = writeln!(out, "second_address = {}", quote(&second.to_string()));
+            }
             if let Some(up) = site.uplink {
                 let _ = writeln!(
                     out,
@@ -478,6 +485,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.breakout_keep != BreakoutKeep::default() {
         let _ = writeln!(out, "breakout_keep = {}", local.breakout_keep);
     }
+    if local.fast_stop != FastStop::default() {
+        let _ = writeln!(out, "fast_stop = \"{}\"", local.fast_stop.as_str());
+    }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(
             out,
@@ -510,6 +520,10 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.relay_mac_check != RelayMacCheck::default() {
         let check = local.relay_mac_check.as_str();
         let _ = writeln!(out, "relay_mac_check = \"{check}\"");
+    }
+    if local.ask_public_address != AskPublicAddress::default() {
+        let ask = local.ask_public_address.as_str();
+        let _ = writeln!(out, "ask_public_address = \"{ask}\"");
     }
     if let Some(n) = local.box_lanes {
         let _ = writeln!(out, "lanes = {n}");

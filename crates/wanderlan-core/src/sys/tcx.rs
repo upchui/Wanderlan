@@ -1,6 +1,6 @@
 //! TCX: the BPF programs of wanderlan on an interface through links of the
-//! kernel (`BPF_LINK_CREATE` with `BPF_TCX_INGRESS` or `BPF_TCX_EGRESS`,
-//! from Linux 6.6 on) instead of filters of `cls_bpf` on a clsact qdisc
+//! kernel (`BPF_LINK_CREATE` with `BPF_TCX_INGRESS` or `BPF_TCX_EGRESS`)
+//! instead of filters of `cls_bpf` on a clsact qdisc
 //! ([`super::netlink_tc`]). The kernel calls a TCX program straight from
 //! its hook, without the classifier layer of tc (no qdisc, no walk over the
 //! priorities of the filters); `scripts/bpf-cost.sh` measures both.

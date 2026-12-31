@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use wanderlan_core::api::{Event, Level, Request};
+use wanderlan_core::times;
 
 use crate::cli::chosen_network;
 use crate::client::{Client, ClientError};
@@ -112,7 +113,7 @@ fn print_event(e: &Event, json: bool) {
         Level::Error => "error",
     };
     let time = std::time::UNIX_EPOCH + Duration::from_millis(e.time_ms);
-    let stamp = humantime::format_rfc3339_seconds(time);
+    let stamp = times::format_rfc3339_seconds(time);
     match &e.peer {
         Some(peer) => println!("{stamp} {level:<5} [{peer}] {}", e.message),
         None => println!("{stamp} {level:<5} {}", e.message),

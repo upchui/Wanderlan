@@ -180,6 +180,18 @@ impl Controller {
         }
     }
 
+    /// The other site of a join that waits to be confirmed here: the new
+    /// site, or for a box that joins the inviting one.
+    fn join_waits_for(&self) -> Option<SiteId> {
+        let admitted = self
+            .pending
+            .as_ref()
+            .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
+            .and_then(|p| p.peer);
+        // (A box that joins has no confirmed network until the join is.)
+        admitted.or_else(|| self.joins_via.filter(|_| self.confirmed.is_none()))
+    }
+
     /// Updates the probe service and the sync server.
     pub(super) fn publish(&mut self) {
         self.note_server_ports();
@@ -197,8 +209,8 @@ impl Controller {
             self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
                 topology::tunnels_for(&cfg.network, cfg.self_id())
                     .into_iter()
-                    .filter(|t| peers.get(&t.peer.id) != Some(&t.peer.address))
-                    .map(|t| (t.peer.id, t.peer.address))
+                    .map(|t| (t.peer.id, cfg.home_of(t.peer)))
+                    .filter(|(id, home)| peers.get(id) != Some(home))
                     .collect()
             });
         let now = Instant::now();
@@ -234,7 +246,17 @@ impl Controller {
                 })
             });
         self.follow_bind(bind);
-        let former: Vec<SocketAddr> = self.former_binds.iter().map(|(a, _)| *a).collect();
+        let second = self.second_bind();
+        // (The clients at the second address look for it at the former
+        // ports there.)
+        let former: Vec<SocketAddr> = self
+            .former_binds
+            .iter()
+            .flat_map(|(at, _)| {
+                let there = second.map(|s| SocketAddr::new(s.ip(), at.port()));
+                std::iter::once(*at).chain(there)
+            })
+            .collect();
         // The clients with a key are never contacted first: they come.
         let passive: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
@@ -380,6 +402,7 @@ impl Controller {
         self.probe_config.send_replace(ProbeConfig {
             other_ports: self.host.ports_of_others(&self.network),
             bind,
+            second,
             former: former.clone(),
             // In every request: the peers follow a change at once.
             ports: self.config.as_ref().map(|cfg| wire::Ports {
@@ -394,11 +417,7 @@ impl Controller {
             mtu_interval,
             announce,
             announce_to,
-            joining: self
-                .pending
-                .as_ref()
-                .filter(|p| matches!(p.source, ChangeSource::Join { .. }))
-                .and_then(|p| p.peer),
+            joining: self.join_waits_for(),
             me: self.identity.clone().map(Me),
             // Former peers (in grace) are told apart by their key too.
             keys: self
@@ -536,6 +555,8 @@ impl Controller {
         self.offer.send_replace(Offer {
             bind,
             former,
+            second,
+            door: self.door(),
             me: self.identity.clone().map(crate::probe::Me),
             keyed: Arc::new(keyed),
             unnamed: Arc::new(unnamed),

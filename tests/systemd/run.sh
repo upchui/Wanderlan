@@ -148,14 +148,11 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
-# The lane relay runs where its gates let it: x86_64 or aarch64, a kernel of 6.12 or
-# later with MPTCP on (all containers share the host's kernel). Elsewhere
-# (a CI runner's older kernel) its checks are skipped.
+# The lane relay runs where its gates let it: x86_64 or aarch64, MPTCP on
+# (all containers share the host's kernel). Elsewhere its checks are skipped.
 relay_kernel() {
-  x alpha 'IFS=. read -r major minor _ < /proc/sys/kernel/osrelease; minor=${minor%%[!0-9]*}
-    case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac &&
-      [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ] \
-      && { [ "$major" -gt 6 ] || { [ "$major" = 6 ] && [ "$minor" -ge 12 ]; }; }'
+  x alpha 'case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac &&
+    [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ]'
 }
 # relay_ready <box> <peer>: its lane relay splits toward the peer now.
 relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.ready == true' >/dev/null; }
@@ -167,6 +164,8 @@ legs_short() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] |
 # other than at boot, its record, its veths, its pins). (wlr1 and so on are
 # its veths; wlrest is that of the bundling, there while the daemon runs.)
 relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr[0-9]|pin relay|file /var/lib/wanderlan/relay)'; }
+# guard_pins <box>: the calls the pinned programs of its guard hang on.
+guard_pins() { x "$1" wl-state | sed -n 's/^pin guard-//p' | xargs; }
 # lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
 lanes_four() {
   [ "$(x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.lanes.agreed // 1')" = 4 ]
@@ -344,7 +343,9 @@ for word in 'wanderlan breakout' --uplink --natpmp 'wanderland --cleanup' commit
 done
 check "man wanderland shows it too" \
   x alpha "MANWIDTH=80 man wanderland 2>/dev/null | grep -q '^WANDERLAN(1)'"
-warnings=$(x alpha "MANWIDTH=80 man --warnings wanderlan 2>&1 >/dev/null")
+# (The file itself: of a page by its name man may show the one it formatted
+# above and kept, without a warning.)
+warnings=$(x alpha "MANWIDTH=80 man --warnings -l \"\$(man -w wanderlan)\" 2>&1 >/dev/null")
 check "groff gives no warnings for it (man --warnings)" test -z "$warnings"
 [ -z "$warnings" ] || head -n 5 <<<"$warnings" | sed 's/^/          /'
 check "whatis finds both (man-db indexed them)" \
@@ -471,6 +472,7 @@ check "alpha is unconfigured" test "$(state alpha)" = unconfigured
 check "no bridge and no tunnels are left" \
   x alpha "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx'"
 check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/dev/null"
+check "no pin of the guard is left" eval '[ -z "$(guard_pins alpha)" ]'
 # (The lane relay takes its record and the rest out 5 s after its last
 # network with lanes, and up to 30 s after it while sockets of its legs may
 # still send. The network itself counts as gone a moment later.)
@@ -647,7 +649,21 @@ check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 wait_for 15 "the kernel has the program of the filter" split_loaded
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
+hurry=/sys/kernel/rcu_expedited
+hurry_before=$(x beta "cat $hurry" 2>/dev/null || true)
+cursor=$(journal_cursor beta)
 x beta "systemctl stop wanderland"
+# (One setting for all containers: only this stop changes it now.)
+if [ "$hurry_before" = 0 ]; then
+  check "beta stopped: the kernel did not wait for its ticks meanwhile (ReadWritePaths)" \
+    eval 'journal_since beta "$cursor" | grep -F "until everything is removed ($hurry 1, 0 before)" >/dev/null'
+  check "beta stopped: it does again, the record gone" \
+    eval '[ "$(x beta "cat $hurry")" = 0 ] && x beta "[ ! -e /var/lib/wanderlan/rcu-expedited-before ]"'
+else
+  echo "  info  $hurry is ${hurry_before:-not there}: left alone"
+fi
+check "beta stopped: the lane relay stopped in its time" \
+  eval '! journal_since beta "$cursor" | grep -F "did not stop in time" >/dev/null'
 check "beta stopped: its reassembly as before, the record gone" \
   eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_max_dist" | xargs)" = "30 64" ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
 check "beta stopped: no tunnel left, its program released" \
@@ -719,7 +735,11 @@ wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded und
 # after a stop is gone, and the unit that waits for its end too.
 pause_over() { x "$1" "! nft list table inet wanderlan-pause 2>/dev/null && [ \"\$(systemctl show -p ActiveState --value wanderland-pause)\" = inactive ]"; }
 check "beta: the connections of its breakouts outlive a stop for 5 s" x beta "wanderlan settings breakout-keep 5 --confirm"
+check "beta: the kernel takes its time in a stop" x beta "wanderlan settings fast-stop off --confirm"
+cursor=$(journal_cursor beta)
 x beta "systemctl stop wanderland"
+check "beta stopped: $hurry was left alone" \
+  eval '! journal_since beta "$cursor" | grep -F "$hurry" >/dev/null && [ "$(x beta "cat $hurry" 2>/dev/null || true)" = "$hurry_before" ]'
 check "beta: a table that drops the packets of its connections takes the place of the breakout's" \
   x beta "nft list table inet wanderlan-pause | grep -q 'ct mark'"
 wait_for 15 "beta: and goes, with the unit that waited for it" pause_over beta
@@ -733,7 +753,8 @@ wait_for 30 "beta: the breakout is back after the start" \
 x beta "systemctl restart wanderland"
 wait_for 30 "beta: and after a restart, which ended the pause itself" \
   x beta "wanderlan status --json | jq -e '.breakout[0].ready' && ! nft list table inet wanderlan-pause 2>/dev/null"
-check "beta: the default again" x beta "wanderlan settings breakout-keep default --confirm"
+check "beta: the defaults again" \
+  x beta "wanderlan settings breakout-keep default --confirm && wanderlan settings fast-stop default --confirm"
 check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
 wait_for 30 "beta: forwarding on $uplink is off again" eval '[ "$(forwarding)" = 0 ]'
 x beta "ip route del default via 10.8.0.254"
@@ -1012,8 +1033,24 @@ gone() {
   done <<<"$2"
 }
 # listed <host> <wl-state --bpf>: the kernel lists all those programs as
-# wanderlan's (wl_…), so the checks of the kernel see them.
+# wanderlan's (wl_…), so the checks of the kernel see them. Something may be
+# made anew between the two looks (a tunnel in its other mode), with other
+# ids: where one is not listed, what the host uses is read once more and
+# compared again. It must be as many programs as before then: one that is
+# gone for good is in no second look.
 listed() {
+  local before now
+  listed_now "$1" "$2" && return 0
+  before=$(grep -c '^prog' <<<"$2")
+  now=$(settled "$1" --bpf)
+  if [ "$(grep -c '^prog' <<<"$now")" -lt "$before" ]; then
+    echo "$before programs before, $(grep -c '^prog' <<<"$now") now"
+    return 1
+  fi
+  listed_now "$1" "$now"
+}
+# listed_now <host> <wl-state --bpf>: one look for listed.
+listed_now() {
   local kernel kind id
   kernel=$(x "$1" "wl-state --kernel")
   while read -r kind id; do
@@ -1086,13 +1123,16 @@ show_state() {
       && grep -q "^nft " <<<"$shown"'
 }
 
-# old_kernel <host>: the host says it runs Linux 6.1 (/proc is the kernel's
-# own: a file mounted over the one that tells the release). real_kernel
-# <host> takes that back.
-OLD_RELEASE=6.1.0-28-amd64
+# old_kernel <host> [<release>]: the host says it runs that kernel, Ubuntu
+# 24.04's own 6.8 or the one given (/proc is the kernel's own: a file
+# mounted over the one that tells the release). real_kernel <host> takes
+# that back.
+OLD_RELEASE=6.8.0-163-generic
+OLDER_RELEASE=6.1.0-28-amd64
 old_kernel() {
-  x "$1" "echo $OLD_RELEASE > /run/old-osrelease && mount --bind /run/old-osrelease /proc/sys/kernel/osrelease \
-    && [ \"\$(cat /proc/sys/kernel/osrelease)\" = $OLD_RELEASE ]"
+  local release="${2:-$OLD_RELEASE}"
+  x "$1" "echo $release > /run/old-osrelease && mount --bind /run/old-osrelease /proc/sys/kernel/osrelease \
+    && [ \"\$(cat /proc/sys/kernel/osrelease)\" = $release ]"
 }
 real_kernel() { x "$1" "umount /proc/sys/kernel/osrelease && rm /run/old-osrelease"; }
 # service_of <host>: which daemon runs there and since when, the restarts of
@@ -1159,7 +1199,7 @@ prev_strict=no
 if prev_is ge 1.5.0~; then prev_strict=yes; fi
 strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
 paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
-new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)|interfaces|lanes_min|user_guard|fast_stop' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
 # beta_20: state, MAC and address of beta's box interface.
 beta_20() { x beta "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
 beta_there() { [[ "$(beta_20)" = '["ok",'* ]] && x c-beta "ping -c 1 -W 1 10.20.0.201"; }
@@ -1242,7 +1282,8 @@ fi
 # no network. (For a later version: a setting that came after it.)
 newer=""
 if [ "$prev_strict" = yes ]; then
-  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"; fi
+  if prev_is lt 1.5.1~; then newer="lanes-min 3"; elif prev_is lt 1.5.2~; then newer="user-guard off"
+  elif prev_is lt 1.5.4~; then newer="fast-stop off"; fi
 fi
 if [ -n "$newer" ]; then
   newer_key=${newer% *}
@@ -1309,27 +1350,32 @@ before=$(settled beta --bpf)
 check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the kernel lists them as wanderlan's" \
   eval 'grep -q "^prog" <<<"$before" && listed beta "$before"'
 
-# On a kernel before 6.6 the update stops before it touches anything. (The
-# postinst of $prev_ver restarts the daemon after an update that stopped, so
-# this also checks that the preinst keeps it from that.) A ping goes through
-# the tunnel all the while.
-check "beta says it runs Linux 6.1" old_kernel beta
+# On a kernel before 6.12 the update stops before it touches anything. (The
+# postinst of a version up to 1.3.31 restarts the daemon after an update that
+# stopped, and the preinst keeps it from that.) A ping goes through the
+# tunnel all the while. First a kernel before 6.6, whose last version is
+# another one, then one from 6.6 on.
 service=$(service_of beta)
 x c-alpha "rm -f /tmp/refused.txt; timeout -s INT 300 ping -i 0.05 10.20.0.2 > /tmp/refused.txt" &
 pinging=$!
-says="wanderlan $new_ver needs Linux 6.6 or later, and this box runs $OLD_RELEASE.
+for old in "$OLDER_RELEASE 1.3.31" "$OLD_RELEASE 1.5.3"; do
+  read -r release last <<<"$old"
+  check "beta says it runs Linux $release" old_kernel beta "$release"
+  says="wanderlan $new_ver needs Linux 6.12 or later, and this box runs $release.
 It was not updated: wanderlan $prev_ver stays, its daemon and its tunnels go on.
 sudo apt --fix-broken install
 For new versions: install a newer kernel, reboot the box and run
-wanderlan 1.3.31 is the last version for it.
+wanderlan $last is the last version for it.
 sudo apt-mark hold wanderlan"
-# (Not where that is the version on the box.)
-[ "$prev_ver" = 1.3.31 ] || says+=$'\nsudo apt install wanderlan=1.3.31'
-for try in 1 2; do
-  refused "beta, kernel 6.1, try $try" beta "$says"
+  # (Not where that is the version on the box.)
+  [ "$prev_ver" = "$last" ] || says+=$'\n'"sudo apt install wanderlan=$last"
+  for try in 1 2; do
+    refused "beta, kernel $release, try $try" beta "$says"
+  done
+  [ "$release" = "$OLD_RELEASE" ] || check "beta says its own kernel again" real_kernel beta
 done
 x beta "mkdir -p /lib/modules/6.12.9+bpo-amd64 && touch /lib/modules/6.12.9+bpo-amd64/modules.builtin"
-refused "beta, kernel 6.1, a newer one installed but not booted" beta \
+refused "beta, kernel $OLD_RELEASE, a newer one installed but not booted" beta \
   "Linux 6.12.9+bpo-amd64 is on the box already, but not running: then reboot the box"
 x beta "rm -r /lib/modules/6.12.9+bpo-amd64"
 # APT stops after the error: another package of the same run stays unpacked
@@ -1337,7 +1383,7 @@ x beta "rm -r /lib/modules/6.12.9+bpo-amd64"
 # and leaves wanderlan alone.
 x beta "mkdir -p /tmp/other/DEBIAN && printf 'Package: wl-other\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.org>\nDescription: another package of the same update\n' \
   > /tmp/other/DEBIAN/control && dpkg-deb -b /tmp/other /tmp/wl-other.deb"
-refused "beta, kernel 6.1, with another package in the same run" beta "sudo apt --fix-broken install" /tmp/wl-other.deb
+refused "beta, kernel $OLD_RELEASE, with another package in the same run" beta "sudo apt --fix-broken install" /tmp/wl-other.deb
 other() { x beta "dpkg-query -W -f '\${db:Status-Status}' wl-other"; }
 check "the other package is unpacked, not set up" test "$(other)" = unpacked
 apt_get "beta: apt-get --fix-broken install" beta --fix-broken install
@@ -1431,6 +1477,30 @@ x beta "ip route del default via 10.8.0.254"
 wait_for 30 "VLAN 20 works" ping_ok
 healthy
 
+begin "The pins of the guard: there with the tunnels, and gone after them"
+guarded="bind4 bind6 connect4 connect6 sendmsg4 sendmsg6"
+# guard_holds <box>: another user gets EPERM for an inner address.
+guard_holds() { x "$1" "setpriv --reuid nobody --clear-groups bash -c ': >/dev/udp/240.0.0.9/9' 2>&1 | grep -q 'not permitted'"; }
+check "beta: they are there" test "$(guard_pins beta)" = "$guarded"
+check "beta: the guard holds" guard_holds beta
+# A run without the cleanup before and after it.
+x beta "mkdir -p $dropin && printf '[Service]\nRestart=no\nExecStopPost=\nExecStartPre=\nExecStartPre=-+/bin/mkdir -p -m 0700 /sys/fs/bpf/wanderlan\n' > $dropin/no-cleanup.conf && systemctl daemon-reload"
+x beta "kill -KILL \$(systemctl show -p MainPID --value wanderland)"
+wait_for 10 "beta: the daemon is dead" x beta "systemctl is-failed -q wanderland"
+check "beta: its tunnels and the guard are there" \
+  eval '[ -n "$(x beta "ip -o link show type vxlan")" ] && [ "$(guard_pins beta)" = "$guarded" ] && guard_holds beta'
+x beta "systemctl start wanderland"
+wait_for 30 "beta: the next daemon is up on what is there" ping_ok
+check "beta: its guard took the place of the one before" \
+  eval '[ "$(guard_pins beta)" = "$guarded" ] && guard_holds beta'
+expect_none "beta: and nothing is left of that one in the kernel" bpf_orphans alpha beta
+x beta "rm -r $dropin && systemctl daemon-reload && systemctl stop wanderland"
+wait_for 70 "beta: the pause of its breakout is over" pause_over beta
+nothing_left "beta stopped: nothing of wanderlan left" beta alpha
+x beta "systemctl start wanderland"
+wait_for 30 "VLAN 20 works" ping_ok
+healthy
+
 begin "A crash: the cleanup removes what is left, the restart builds it anew"
 dead=$(x alpha "wl-state --bpf")
 before=$(br0_index)
@@ -1483,7 +1553,7 @@ wait_for 30 "VLAN 20 works after the start" ping_ok
 healthy
 
 begin "A kernel too old under this version (an old one booted again): the daemon does not start and says why"
-check "alpha says it runs Linux 6.1" old_kernel alpha
+check "alpha says it runs Linux $OLD_RELEASE" old_kernel alpha
 cursor=$(journal_cursor alpha)
 # (A simple service: systemctl does not wait for the daemon's end.)
 x alpha "systemctl restart wanderland"
@@ -1492,7 +1562,7 @@ ended() {
     grep -qx "ActiveState=failed ExecMainStatus=78 NRestarts=0 "
 }
 wait_for 20 "the service failed with the exit code of a kernel too old (78)" ended
-why="wanderlan needs Linux 6.6 or later, this box runs $OLD_RELEASE"
+why="wanderlan needs Linux 6.12 or later, this box runs $OLD_RELEASE"
 check "its journal says why" \
   eval 'journal_since alpha "$cursor" | grep -F "wanderland does not start: $why" >/dev/null'
 out=$(x alpha "wanderlan status" 2>&1) && fail "wanderlan status ends with 0"

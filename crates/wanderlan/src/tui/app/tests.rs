@@ -1948,6 +1948,30 @@ fn a_form_with_input_asks_before_it_closes() {
     assert!(app.modal.is_none());
 }
 
+/// The public addresses are asked for while the window of the invitations is
+/// open, and nothing is said where they cannot be told.
+#[test]
+fn the_window_of_the_invitations_asks_for_the_public_addresses() {
+    let asks = |fx: &[Effect]| {
+        fx.iter()
+            .any(|e| matches!(e, Effect::Request(Request::InvitesPublic)))
+    };
+    let mut app = connected();
+    app.update(ch('2'));
+    let fx = app.update(ch('I'));
+    assert!(asks(&fx));
+    let before = app.message.clone();
+    app.update(Msg::Response {
+        request: Request::InvitesPublic,
+        result: Err(ClientError::Api(ApiError::new("unknown method"))),
+    });
+    assert_eq!(app.message, before);
+    app.update(key(KeyCode::Esc));
+    let mut fx = Vec::new();
+    app.ask_invites(&mut fx);
+    assert!(!asks(&fx), "no window, no question");
+}
+
 #[test]
 fn deleting_an_invitation_asks() {
     let mut app = connected();
@@ -1956,6 +1980,8 @@ fn deleting_an_invitation_asks() {
     app.update(reply(
         Request::Invites,
         Reply::Invites(vec![wanderlan_core::api::Invitation {
+            ways: Vec::new(),
+            router: None,
             code: "K7F3Q-9QX2M".into(),
             command: "wanderlan join 10.8.0.1 K7F3Q-9QX2M".into(),
             note: None,

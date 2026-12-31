@@ -12,9 +12,9 @@
 <text x="0" y="12.8" fill="#56b6c2" font-weight="bold">$</text>
 <text x="16.8" y="12.8" fill="#56b6c2" textLength="134.4">wanderlan status</text>
 <text x="0" y="29.8" textLength="537.6">Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50</text>
-<text x="0" y="46.8" textLength="554.4">Identity of this box: SUw+culyYlfrgPRdL5jPnY+HzRm6WEuPJ/L9fYvj+RE=</text>
-<text x="0" y="63.8" textLength="268.8">Daemon version 1.2.105 (9cd8790)</text>
-<text x="0" y="80.8" textLength="294">Network revision 110 (fc132102c06b)</text>
+<text x="0" y="46.8" textLength="554.4">Identity of this box: mQGQiqelfWnSg11Cz5POXTz1/NEiKL0dqj3MYsIlMzA=</text>
+<text x="0" y="63.8" textLength="252">Daemon version 1.5.4 (7cb4a8b)</text>
+<text x="0" y="80.8" textLength="294">Network revision 109 (dcc334ae9224)</text>
 <text x="0" y="97.8" textLength="655.2">Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)</text>
 <text x="0" y="114.8" textLength="730.8">TCP congestion control of this box: cubic (cannot set bbr: /proc/sys is read-only here)</text>
 <text x="0" y="148.8" textLength="33.6">SITE</text>
@@ -24,12 +24,12 @@
 <text x="554.4" y="148.8" textLength="33.6">LINK</text>
 <text x="0" y="165.8" textLength="16.8">hq</text>
 <text x="109.2" y="165.8" textLength="92.4">10.100.1.10</text>
-<text x="243.6" y="165.8" textLength="67.2">SUw+culy</text>
+<text x="243.6" y="165.8" textLength="67.2">mQGQiqel</text>
 <text x="327.6" y="165.8" textLength="50.4">server</text>
 <text x="554.4" y="165.8" textLength="75.6">this site</text>
 <text x="0" y="182.8" textLength="50.4">office</text>
 <text x="109.2" y="182.8" textLength="92.4">10.100.2.10</text>
-<text x="243.6" y="182.8" textLength="67.2">b1cWZ+tO</text>
+<text x="243.6" y="182.8" textLength="67.2">VYPG7hJt</text>
 <text x="327.6" y="182.8" textLength="50.4">server</text>
 <text x="554.4" y="182.8" textLength="50.4">tunnel</text>
 <text x="0" y="216.8" textLength="33.6">PEER</text>
@@ -49,37 +49,37 @@
 <text x="109.2" y="233.8" textLength="92.4">10.100.2.10</text>
 <text x="243.6" y="233.8" textLength="16.8">up</text>
 <text x="319.2" y="233.8" textLength="25.2">yes</text>
-<text x="403.2" y="233.8" textLength="16.8">2s</text>
-<text x="453.6" y="233.8" textLength="42">0.1ms</text>
+<text x="403.2" y="233.8" textLength="16.8">1s</text>
+<text x="453.6" y="233.8" textLength="42">0.2ms</text>
 <text x="512.4" y="233.8" textLength="33.6">1500</text>
 <text x="562.8" y="233.8" textLength="33.6">1406</text>
-<text x="638.4" y="233.8" textLength="210">1 976.7kbit/s 900.8Mbit/s</text>
-<text x="865.2" y="233.8" textLength="58.8">1.2.105</text>
+<text x="638.4" y="233.8" textLength="210">1 547.8kbit/s 901.5Mbit/s</text>
+<text x="865.2" y="233.8" textLength="42">1.5.4</text>
 <text x="940.8" y="233.8" textLength="42">10-50</text>
 <text x="0" y="250.8" textLength="940.8">BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)</text>
 <text x="0" y="267.8" textLength="932.4">BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))</text>
 <text x="16.8" y="284.8" textLength="33.6">eth1</text>
 <text x="159.6" y="284.8" textLength="58.8">ingress</text>
 <text x="235.2" y="284.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="284.8" textLength="134.4">wl i824fcbe5 ecn</text>
+<text x="310.8" y="284.8" textLength="243.6">wl ie83b320b rehash=51822 ecn</text>
 <text x="16.8" y="301.8" textLength="50.4">trunk0</text>
 <text x="159.6" y="301.8" textLength="58.8">ingress</text>
 <text x="235.2" y="301.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="301.8" textLength="151.2">wl i9141dcf7 neigh</text>
-<text x="16.8" y="318.8" textLength="126">vxn5lrmz7lj3pvx</text>
+<text x="310.8" y="301.8" textLength="151.2">wl i5ad2eb13 neigh</text>
+<text x="16.8" y="318.8" textLength="126">vxkwb4n3qsnxpwy</text>
 <text x="159.6" y="318.8" textLength="50.4">egress</text>
 <text x="235.2" y="318.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="318.8" textLength="260.4">wl e31cc06e9 mss=1406/1386 pace</text>
-<text x="16.8" y="335.8" textLength="126">vxn5lrmz7lj3pvx</text>
+<text x="310.8" y="318.8" textLength="302.4">wl ed83560b5 mss=1406/1386 pace hash</text>
+<text x="16.8" y="335.8" textLength="126">vxkwb4n3qsnxpwy</text>
 <text x="159.6" y="335.8" textLength="58.8">ingress</text>
 <text x="235.2" y="335.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="335.8" textLength="302.4">wl i82c22301 mss=1406/1386 win neigh</text>
+<text x="310.8" y="335.8" textLength="302.4">wl i0831673b mss=1406/1386 win neigh</text>
 <text x="0" y="369.8" textLength="504">Tunnel to office: VXLAN direct: the servers reach each other</text>
-<text x="16.8" y="386.8" textLength="428.4">interface vxn5lrmz7lj3pvx; the same network as here</text>
-<text x="16.8" y="403.8" textLength="268.8">runs wanderlan 1.2.105 (9cd8790)</text>
-<text x="16.8" y="420.8" textLength="991.2">pacer: measuring: 900mbit (best 902mbit), RTT 0.0 ms (min 0.0 ms), 22.6 KB in flight, 1 connection; retransmitted 0.00</text>
-<text x="8.4" y="437.8" textLength="403.2">% over 60 s, 0.00 % since the start (budget 1 %)</text>
-<text x="16.8" y="454.8" textLength="814.8">steering: startup, window 2.1 MB, class cubic, window only: no loss over the budget within 10 min</text>
+<text x="16.8" y="386.8" textLength="428.4">interface vxkwb4n3qsnxpwy; the same network as here</text>
+<text x="16.8" y="403.8" textLength="252">runs wanderlan 1.5.4 (7cb4a8b)</text>
+<text x="16.8" y="420.8" textLength="982.8">pacer: measuring: 900mbit (best 912mbit), RTT 0.2 ms (min 0.0 ms), 8.6 KB in flight, 1 connection; retransmitted 0.00</text>
+<text x="0" y="437.8" textLength="630">% over 60 s, 0.00 % since the start (budget 1 %); ticks late by up to 10 ms</text>
+<text x="16.8" y="454.8" textLength="814.8">steering: startup, window 3.2 MB, class cubic, window only: no loss over the budget within 10 min</text>
 <text x="0" y="471.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>
 </g>

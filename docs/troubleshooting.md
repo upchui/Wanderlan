@@ -85,10 +85,10 @@
   them arrive, with lanes also `wlgx1` and so on); it must accept them (see [Firewall and port
   forwarding](installation.md#firewall-and-port-forwarding)).
 * **Some TCP connections through an encrypted tunnel hang, others pass**
-  (since an update, often): the tunnel has lanes now (four where both
-  boxes run the [lane relay](how-it-works.md#the-lane-relay)), and a
-  firewall on a box lets in `wlgx` by its name but not `wlgx1` to
-  `wlgx3`, or lets in the VXLAN port inside but not the relay's TCP
+  (since an update, often): the tunnel has several lanes now (2 to 16
+  where both boxes run the [lane relay](how-it-works.md#the-lane-relay)),
+  and a firewall on a box lets in `wlgx` by its name but not `wlgx1` to
+  `wlgx15`, or lets in the VXLAN port inside but not the relay's TCP
   51824 to 51827 (with more than four lanes 51804 to 51815 too): the
   flows pinned to those lanes, or the relay's
   subflows, are dropped without a sign. Let in `wlg*` (`iifname "wlg*"
@@ -170,15 +170,26 @@
   TCP on the control port
   of the inviting site is not reachable. "… is a private address: from
   outside its LAN or VPN, join at the public address of the router in
-  front of it": the invitation shows the server's LAN address; from
-  elsewhere join at the router's public address, which forwards TCP 51821
+  front of it": you took an internal line of the invitation; from
+  elsewhere join at the router's public address (a line of its own in the
+  invitation, where the site finds it out), which forwards TCP 51821
   and UDP 51821 to 51823 to it (see [A server behind a
   router](concepts.md#a-server-behind-a-router)). "… runs an older
   wanderlan that does not join encrypted (join protocol 5); update it
   first": both boxes need 1.2 or later. "create a new invitation": the
-  code dates from before the update and starts like another open one. A
-  site the inviting site took in but that does not answer its probes
-  within the commit timeout is removed again, and the join is rolled back.
+  code dates from before the update and starts like another open one. "this
+  site has no IPv6 address in the network yet, and "dc" runs wanderlan
+  1.5.3, which cannot read a network with one": the box joins over the
+  family its server has no address of in the network; update the server named
+  there, or join at the other address. "… is a temporary address of this
+  site, it changes": join at the address the invitation shows. A
+  site the inviting site took in is removed again, and the join is rolled
+  back, unless it says within the commit timeout (at least 30 s) that it is
+  set up. Its code works again. The log of the inviting site tells what
+  it was: no probe of the new site arrived; "it answered this site's probes
+  at first, then no more" (the setup of the new box failed: see its log); or
+  "it answers this site's probes, but did not say that it is set up" (its
+  setup takes longer than that).
   10 s after the join the joining box says so: ""hq" does not answer at
   203.0.113.20: TCP 51821 took the join there, but this box's probes to
   UDP 51821 get no answer. A router in front of "hq" must forward UDP
@@ -188,8 +199,7 @@
   tunnel) between the two boxes, in both firewalls and in the port forward
   of a router in front of the inviting site. Its log says whether any
   probe of the new site arrived ("no probe of it reached this site at UDP
-  51821"). Its code works again; the setup goes back to its summary with
-  the same fields.
+  51821"). The setup goes back to its summary with the same fields.
   "took the request but no answer arrived": the connection stood, but the
   answer (the network, several full packets) was lost on the way. The join
   and the sync send in the least packets every path carries (576 bytes
@@ -585,10 +595,10 @@ devices' TCP connections through it:
   subflow on every lane, so the splits ride the one with the most lanes
   while the pool looks for a whole one.
 * **`off (this box: …)`**: the relay does not run on this box, with why:
-  `WANDERLAN_LANE_RELAY=0`, the architecture (x86_64 and aarch64 only), the kernel
-  (6.12 or later), MPTCP off (`sysctl net.mptcp.enabled`), the userspace
-  path manager of `mptcpd`, MPTCP endpoints of the box's own that do more
-  than open subflows (`ip mptcp endpoint show`), `the relay's network
+  `WANDERLAN_LANE_RELAY=0`, the architecture (x86_64 and aarch64 only),
+  MPTCP missing or off (`sysctl net.mptcp.enabled`), the userspace path
+  manager of `mptcpd`, MPTCP endpoints of the box's own that do more than
+  open subflows (`ip mptcp endpoint show`), `the relay's network
   namespace was not made` (the unit's `CAP_SYS_ADMIN` or
   `RestrictNamespaces=net mnt` missing, a drop-in that tightens the unit,
   a container). The log says it once at the start (`journalctl -u

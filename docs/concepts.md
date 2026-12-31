@@ -162,9 +162,10 @@ private (a LAN, a VPN).
 A server with a private address (its LAN address, say 10.8.0.1) behind a
 router whose public address forwards its ports to it keeps that LAN
 address in the network: its LAN and VPN neighbours reach it there. A box
-elsewhere cannot; it joins at the router's public address instead of the
-address the invitation shows (`wanderlan join 203.0.113.20 <code>`; the
-invitation says so for a private address) and keeps that address as where
+elsewhere cannot; it joins at the router's public address
+(`wanderlan join 203.0.113.20 <code>`; [an
+invitation](everyday-tasks.md#the-addresses-of-an-invitation) shows it where
+the server finds it out) and keeps that address as where
 it reaches the server: `[tunnels."<identity>"] address` in its
 `local.toml`. Its probes, the sync, its tunnel and WireGuard go there, on
 the server's own ports, so the router forwards them with the same numbers
@@ -179,7 +180,7 @@ the tunnel. `wanderlan settings tunnel-address <site> <address>|default`
 and "Address from here" in the form of the site change it, also later (a
 new public address of the router), and also between servers: where both
 sit behind routers, each sets the other's public address. A box in the
-server's own LAN joins at the address the invitation shows; one that
+server's own LAN joins at the internal address of the invitation; one that
 joined at the router's address goes through the router until `wanderlan
 settings tunnel-address <server> default`. Where the server does not
 answer 10 s after a join, the joining box says which ports must lead to
@@ -187,28 +188,63 @@ it (`wanderlan join`, the setup and `wanderlan status`).
 
 ## IPv4 or IPv6
 
-A site's address in the transport network is an IPv4 or an IPv6 address.
-Both ends of every tunnel have the same family, so a network runs over IPv4
-or over IPv6 (see [Project decisions](design-decisions.md#one-family-per-network)):
-the servers have addresses of one family, and the clients join over it. The
-VLANs themselves carry both, whatever the network runs over. Over IPv6 a
-site sends its probes and tunnel packets from its address (no NAT), not from
-a temporary address of the privacy extensions, and a box that joins gives
-its public address. A server needs that address on the box: the other sites
-send there. A client whose address is gone (its provider gave it a new
-prefix; its address in the network is its server's to change) sends from
-the address the box has now towards its server, and its server finds it
-there as it finds a client behind NAT; `wanderlan status` warns about it
-until the address is back or its server changed it
-(`wanderlan site address <client> <address>` there). A box joins a network over IPv6
-with the address of the inviting site in brackets where a port follows:
-`wanderlan join [2001:db8::1]:51821 <code>` (without a port also
-`wanderlan join 2001:db8::1 <code>`).
+The address of a site in the transport network is an IPv4 or an IPv6
+address. A site can have a second address of the other family. Both ends of
+a tunnel always have the same family:
 
-A network over IPv4 moves to IPv6 with one change of every address at
-once (in the terminal UI, which applies its draft as one change, or in
-`network.toml`; one address alone would leave tunnels between the
-families).
+* **Between servers** a tunnel runs between their first addresses
+  (`address`), so all servers have a first address of the same family.
+* **Between a client and its server** it runs over the family the client
+  joined with. `wanderlan join 10.8.0.1 <code>` makes a tunnel over IPv4,
+  `wanderlan join 2001:db8::1 <code>` one over IPv6. It stays that way:
+  wanderlan never chooses or changes the family on its own, and no tunnel
+  uses both (see [Project
+  decisions](design-decisions.md#one-family-per-tunnel)).
+
+So one server can have some clients over IPv4 and others over IPv6. The
+VLANs themselves carry both, whatever the tunnels run over.
+
+A server with one address gets its second one from the first box that joins
+over the other family. While an invitation is open, it also takes joins at
+its addresses of that family (nothing else is served there), and the address
+the box joined at becomes its second one. It has to be a stable address: a
+join at a temporary address of the privacy extensions is refused. By hand:
+`wanderlan site second-address <site> <address>`, or `none` to take it away.
+From then on the site serves that family at this address alone. So where a
+box has an internal and a public IPv6 address and boxes elsewhere are to join
+over IPv6 too, set the public one by hand first: its LAN reaches it there as
+well.
+The second address is only for the clients of that family. Every server of
+the network needs wanderlan 1.5.4 or later for it. While one runs an older
+version, an invitation names no address of the other family, a join there is
+refused and says so, and a box with an older version becomes no server where a
+site has a second address.
+
+To move a client to the other family, give it its address of that family on
+its server, which needs one of that family too: `wanderlan site address
+<client> <address>`. Or make an invitation that names it there (`wanderlan
+invite --name <site>`), reset its box (`wanderlan reset`) and join again at
+the other address. Both ways the site keeps its VLANs and mappings. A box that
+was reset is a new one for the clients of its own: these join again too.
+
+Over IPv6 a site sends its probes and tunnel packets from its own address
+(there is no NAT), not from a temporary one, and a box that joins gives its
+stable address. A server needs its addresses on the box: the other sites send
+there. `wanderlan status` warns when one is gone. A client whose address is
+gone (its provider gave it a new prefix; its address in the network is its
+server's to change) sends from the address the box has now towards its
+server, and its server finds it there as it finds a client behind NAT.
+`wanderlan status` warns about it until the address is back or its server
+changed it (`wanderlan site address <client> <address>` there).
+
+Where a port follows, an address of IPv6 stands in brackets: `wanderlan join
+[2001:db8::1]:41821 <code>`.
+
+The servers of a network move from IPv4 to IPv6 with one change of all their
+addresses at once (in the terminal UI, which applies its draft as one change,
+or in `network.toml`; one address alone would leave tunnels between the
+families). Each keeps its IPv4 address as its second one for as long as it
+has clients there.
 
 ## VLANs like a switch trunk
 
@@ -275,7 +311,7 @@ and 30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
 the VLAN ID up in a decision tree (a few comparisons also for many
 mappings), rewrites it with its priority bits kept, or drops the frame; a
 trunk without mappings gets none. It runs on standard, Raspberry Pi
-(checked on Pi OS 6.6 to 6.18, `scripts/pi-kernels.sh`) and vendor
+(checked on Pi OS 6.12 and 6.18, `scripts/pi-kernels.sh`) and vendor
 kernels alike. Without BPF there are no mappings (the status and
 `wanderlan kernel` say why). Earlier versions translated in tc (flower and
 the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
@@ -490,7 +526,7 @@ behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 | tunnel port, UDP (51822) | the plain tunnels (VXLAN) |
 | tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
 | tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there for the box other than out of a WireGuard device of wanderlan (what the box forwards, say for a LAN it routes, passes) |
-| tunnel port + 3 to + 5, UDP (51825 to 51827), and + 9182 to + 9193 (61004 to 61015) from the fifth lane on | the WireGuard lanes of a tunnel that has them (`lanes`, see [WireGuard lanes](how-it-works.md#wireguard-lanes)): local on the box, no port forward and no firewall rule for them |
+| tunnel port + 3 to + 5, UDP (51825 to 51827), and + 9182 to + 9193 (61004 to 61015) from the fifth lane on | the WireGuard lanes of a tunnel that has them (`lanes`, see [WireGuard lanes](how-it-works.md#wireguard-lanes)): local on the box, no port forward and no firewall rule for them. At the server all lanes arrive at the WireGuard port; at the client only the answers to its own packets come in at these ports, which a stateful firewall lets in by itself |
 | TCP 51824 to 51827 and 51804 to 51815 (fixed) at the inner address | the [lane relay](how-it-works.md#the-lane-relay)'s connections between two boxes, inside WireGuard only (51824 and 51825 to 51827 for the first four lanes, the others from the fifth on): no port forward; a firewall on the box that does not let in all of `wlg*` must let these in |
 
 An encrypted tunnel needs the module `wireguard` and nftables (the guard
@@ -510,7 +546,7 @@ The *lane relay* gives one TCP connection all of them: the box on the
 device's side answers its SYN at once and carries the connection to the
 other box as one MPTCP connection over all lanes, and that box connects
 on to the server with the device's address. It runs by default on every
-box that can (x86_64 or aarch64, Linux 6.12 or later, MPTCP on;
+box that can (x86_64 or aarch64, MPTCP on;
 `WANDERLAN_LANE_RELAY=0` turns it off), for the TCP of the devices over
 IPv4 and IPv6 (IPv6 where both boxes have 1.3.29 or later; the legs
 between the boxes are IPv4 inside WireGuard either way).

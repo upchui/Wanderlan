@@ -1,0 +1,28 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+expression: render(&app)
+---
+" 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
+"┌ Sites (draft): 6 ────────────────────────────────────────────────────────────┐"
+"│ NAME   ADDRESS   VLANS                        ROLE         CHANGES TUNNEL    │"
+"                                                                                "
+"┌ Open invitations ────────────────────────────────────────────────────────────┐"
+"│CODE         RULES FOR THE NEW SITE                                           │"
+"│K7F3Q-9QX2M  defaults of the network                                          │"
+"│                                                                              │"
+"│ Rules: defaults of the network                                               │"
+"│ On the new site run one of:                                                  │"
+"│ wanderlan --net office join 10.8.0.1:41821 K7F3Q-9QX2M                       │"
+"│ wanderlan --net office join [fd00:8::1]:41821 K7F3Q-9QX2M                    │"
+"│ From the internet (a router in front must forward TCP 41821 and UDP 41821 to │"
+"│ 41823 to this site):                                                         │"
+"│ wanderlan --net office join 203.0.113.20:41821 K7F3Q-9QX2M                   │"
+"│ wanderlan --net office join [2001:db8:1234:5678:9abc:def0:1234:5678]:41821   │"
+"│ K7F3Q-9QX2M                                                                  │"
+"│ Its tunnel runs over IPv4 or IPv6, as the address it joins with.             │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
+" Up/Down choose  n new  d delete  Esc close                                     "

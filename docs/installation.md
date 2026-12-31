@@ -17,24 +17,28 @@ that key; otherwise run the first command of the README again.
 
 ## Older kernels
 
-wanderlan needs **Linux 6.6 or later**; what counts is the kernel that runs
-(`uname -r`), not the distribution. Supported are Debian 13, Ubuntu 24.04,
-Proxmox VE 9 and Raspberry Pi OS with its kernels 6.6 (from 6.6.47 on), 6.12
-and 6.18. Another system with such a kernel is not refused (Proxmox VE 8
-with its 6.8 or Debian 12 with a kernel of its backports, say), but it is
-neither supported nor tested any more.
+wanderlan needs **Linux 6.12 or later**; what counts is the kernel that runs
+(`uname -r`), not the distribution. Supported are Debian 13, Proxmox VE 9,
+Raspberry Pi OS with its kernels 6.12 and 6.18, and Ubuntu 24.04 with its
+newer kernel (`linux-generic-hwe-24.04`). Another system with such a kernel
+is not refused (Debian 12 with a kernel of its backports or Proxmox VE 8
+with `proxmox-kernel-6.14`, say), but it is neither supported nor tested.
 
-**1.3.31 is the last version for older kernels**: Debian 12 with its own
-6.1, Raspberry Pi OS with 6.1 or 5.15. It stays in the APT repository for
-good, but gets no changes any more.
+**The last versions for older kernels** stay in the APT repository for good,
+but get no changes any more:
+
+| Kernel that runs | Last version | Where it is found |
+|---|---|---|
+| 6.6 to 6.11 | 1.5.3 | Ubuntu 24.04 and Proxmox VE 8 with their own 6.8, Raspberry Pi OS with 6.6 |
+| before 6.6 | 1.3.31 | Debian 12 with its own 6.1, Raspberry Pi OS with 6.1 or 5.15 |
 
 **An update on such a box is refused before anything is stopped.** `sudo apt
 upgrade` (and unattended upgrades) ends with an error of wanderlan, the
 version there stays, and its daemon and its tunnels go on without a break:
 
 ```
-wanderlan 1.4.0 needs Linux 6.6 or later, and this box runs 6.1.0-28-amd64.
-It was not updated: wanderlan 1.3.31 stays, its daemon and its tunnels go on.
+wanderlan 1.5.4 needs Linux 6.12 or later, and this box runs 6.8.0-163-generic.
+It was not updated: wanderlan 1.5.3 stays, its daemon and its tunnels go on.
 
   First finish what else this update brought, if anything (a new kernel, say):
     sudo apt --fix-broken install
@@ -42,7 +46,7 @@ It was not updated: wanderlan 1.3.31 stays, its daemon and its tunnels go on.
   For new versions: install a newer kernel, reboot the box and run
   `sudo apt upgrade` again.
 
-  To stay on this kernel: wanderlan 1.3.31 is the last version for it.
+  To stay on this kernel: wanderlan 1.5.3 is the last version for it.
     sudo apt-mark hold wanderlan       (updates leave it alone from then on)
 ```
 
@@ -54,15 +58,21 @@ there nothing is left half done.)
 
 Then choose one of the two:
 
-* **A newer kernel.** On Raspberry Pi OS 12 `sudo apt full-upgrade` brings
-  one; on Debian 12 the package `linux-image-amd64` (or `-arm64`) of
-  `bookworm-backports`, or an upgrade to Debian 13. Reboot, then run `sudo apt
+* **A newer kernel.** Install it as below, reboot, then run `sudo apt
   upgrade` again. Where a newer kernel is installed already and only the
   reboot is missing, the message says so and names it.
-* **Stay on 1.3.31.**
+
+  | System | Newer kernel |
+  |---|---|
+  | Ubuntu 24.04 | `sudo apt install linux-generic-hwe-24.04`, for amd64 and arm64. On a Raspberry Pi Ubuntu 24.04 has only its 6.8 (`linux-raspi`): there an upgrade to Ubuntu 26.04, or stay on 1.5.3. |
+  | Raspberry Pi OS 12 | `sudo apt full-upgrade` |
+  | Debian 12 | the package `linux-image-amd64` (or `-arm64`) of `bookworm-backports`, or an upgrade to Debian 13 |
+  | Proxmox VE 8 | `sudo apt install proxmox-kernel-6.14`, or an upgrade to Proxmox VE 9 |
+
+* **Stay on the last version for this kernel**, the one the message names.
 
   ```sh
-  sudo apt install wanderlan=1.3.31     # with an older version on the box
+  sudo apt install wanderlan=1.5.3      # with an older version on the box; before Linux 6.6: 1.3.31
   sudo apt-mark hold wanderlan          # updates leave it alone from then on
   ```
 
@@ -96,14 +106,12 @@ by itself. The service also loads `sch_fq`, for the pacing of the tunnels
 relay](how-it-works.md#the-lane-relay), which carries one TCP connection
 of a device over all WireGuard lanes of an encrypted tunnel, runs on
 x86_64 and aarch64 (a Raspberry Pi with the 64-bit Raspberry Pi OS, too)
-with Linux 6.12 or later and MPTCP on (`net.mptcp.enabled = 1`, the
-kernel's path manager); the service loads `nft_reject_ipv4`,
+with MPTCP on (`net.mptcp.enabled = 1`, the kernel's path manager); the service loads `nft_reject_ipv4`,
 `inet_diag`, `tcp_diag` and `mptcp_diag` for it (it runs without them,
 with less in the status; without `inet_diag` and `tcp_diag`, or without
 `CONFIG_INET_DIAG_DESTROY`, which the kernels of Raspberry Pi OS do not
 set, a lane takes up to a minute for its subflows after a restart of the
-daemon). Elsewhere (an older kernel, a vendor kernel
-without MPTCP) the box runs everything else as before, its TCP through
+daemon). Elsewhere (a vendor kernel without MPTCP, say) the box runs everything else as before, its TCP through
 the tunnels unsplit, and says why at every encrypted tunnel. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
 VLANs on between servers, the broadcast DHCP replies, the splitting of
@@ -121,12 +129,6 @@ network of servers runs without it); nftables for bridges is not needed
 (Raspberry Pi kernels, which lack parts of it, get the same breakout as
 all others). `wanderlan kernel` checks a box (also before it is set up,
 e.g. a small board with the kernel of its vendor) and says what it lacks.
-
-The first 6.6 kernels of **Raspberry Pi OS** (6.6.20 to 6.6.31) are built
-without the VLAN filtering of the bridge
-(`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs: `wanderlan
-kernel` lists "Bridge and tunnels" as `MISSING` there. From 6.6.47 on they
-have it; `sudo apt full-upgrade` and a reboot bring it.
 
 **No IPv6 needed for encrypted tunnels.** The VXLAN tunnels inside
 WireGuard run over IPv4 between inner addresses (240.0.0.0/5), also in a
@@ -151,6 +153,7 @@ unless it has one of its own) and the two ports after the tunnel port
 | 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
 | 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server with encrypted tunnels (between servers at both) |
 | 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
+| 51825 to 51827 (tunnel port + 3 to + 5) and 61004 to 61015 | UDP | the [WireGuard lanes](how-it-works.md#wireguard-lanes) on the box | nowhere: at the server every lane arrives at the port of the encrypted tunnels, and at the client only answers come in |
 | 51824 to 51827 and 51804 to 51815 (fixed) | TCP | the [lane relay](how-it-works.md#the-lane-relay)'s connections between the inner addresses, inside WireGuard | nowhere: they never cross the network, and nftables drops what comes to them from outside WireGuard |
 
 * **A server** must be reached by its clients and the other servers: let
@@ -205,9 +208,10 @@ Every push to `main` that passes all tests is published with a version of
 its own: 1.3.0, 1.3.1, 1.3.2 and so on (one version per push, however many
 commits it brings); the package is named exactly like the version, and
 `wanderlan --version` also names the commit (`wanderlan 1.3.2 (c463aa1)`),
-so `sudo apt upgrade` always brings the newest one (on a kernel before 6.6
-none after 1.3.31, see [Older kernels](#older-kernels)). The last 20 versions and
-every tagged release stay in the repository: `apt-cache madison wanderlan`
+so `sudo apt upgrade` always brings the newest one (on a kernel before 6.12
+none after the last version for it, see [Older kernels](#older-kernels)).
+The last 20 versions, every tagged release and the last versions for older
+kernels stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
 sites to the same version. An update restarts the daemon, which resets
 every TCP connection the [lane relay](how-it-works.md#the-lane-relay)
@@ -248,6 +252,28 @@ with one, such as `010.1.0.0/16`, where you wrote it into a file by hand (the
 `routes` and `allow_from` of a box interface): the daemon does not take a
 configuration with it any more. Put nftables rules of your own into a table of
 your own: in those of wanderlan they are removed.
+
+**Before upgrading to 1.5.4**, look at the kernel that runs (`uname -r`): it has
+to be Linux 6.12 or later, on an older one the update is refused (see [Older
+kernels](#older-kernels)). Update the servers first, then their clients. A
+network keeps its addresses and tunnels. Set a [second
+address](concepts.md#ipv4-or-ipv6) only once every server runs 1.5.4, and every
+client that has clients of its own below it with one. While an invitation is
+shown, the box asks two services on the internet for its public address;
+`ask_public_address = "off"` in `local.toml` [prevents
+that](configuration.md#the-public-address).
+
+**Back to 1.5.3 or older**. Before downgrading, take the second addresses away:
+move the clients that use one to the other family first (`wanderlan site
+address <client> <address> --confirm`), then `wanderlan site second-address
+<site> none --confirm` for each site that has one. Take `ask_public_address`
+out of `/etc/wanderlan/local.toml` on each box that has it (then `sudo
+wanderlan apply --confirm`), and reset `fast_stop` where it is set: `wanderlan
+settings fast-stop default --confirm`. Older versions reject these keys. A
+backup with one of them restores only on 1.5.4 or later. After a crash or a
+kill, start the service once and stop it normally before you downgrade (`sudo
+systemctl start wanderland`, then `sudo systemctl stop wanderland`): a stop
+takes everything of this version with it.
 
 **Back to 1.5.2 or older**. Before downgrading, reset `breakout_keep` on each
 box that has it: `wanderlan settings breakout-keep default --confirm`, and

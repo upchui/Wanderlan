@@ -21,6 +21,21 @@ codes are removed. Open codes with the time they are still valid: Sites, `I`
 The logs name only the start of a code. Codes can be created on any site; the
 new site becomes a client of that site.
 
+<a id="the-addresses-of-an-invitation"></a>An invitation shows up to four
+commands, one per address a new site can join at, in this order: the internal
+IPv4 and IPv6 address of the site (its LAN or VPN), then its public IPv4 and
+IPv6 address. A line is there only if joins are served at that address. Which
+one you take decides over what the tunnel runs: [over IPv4 or
+IPv6](concepts.md#ipv4-or-ipv6).
+
+The public lines work only if the router lets the ports of the site through:
+TCP 51821 and UDP 51821 to 51823 (with other ports, those that the
+invitation names), over IPv4 as a port forward with the same numbers. Behind a
+router the site does not know its public address and
+[asks two services on the internet](configuration.md#the-public-address). The
+internal lines are there at once, the public ones follow within two seconds.
+If the address cannot be told, only the internal ones are shown.
+
 ![Output of wanderlan invite: the invitation and the command to run on the new site](screenshots/cli-invite.svg)
 
 *`wanderlan invite`: the invitation and the command for the new site.*
@@ -49,10 +64,10 @@ clients: `wanderlan site remove <server> --with-clients` (see
 `v`, or Sites (`2`), `m`. CLI: `wanderlan site vlans lab 10,20` (`default`:
 those of the network), `wanderlan vlans native,10-50` (`all`: every VLAN).
 
-**Give a site VLANs of its own.** VLANs (`3`), `o`: VLANs on this site's
-trunk and towards its own clients, never to its server; possible even when
-only its server changes its tunnel. CLI: `wanderlan own-vlans <site> 50,60`
-(`none` removes them).
+**Give a site VLANs of its own.** Sites (`2`), `e` on the site, field "Own
+VLANs": VLANs on that site's trunk and towards its own clients, never to its
+server; the site itself may set them even when only its server changes its
+tunnel. CLI: `wanderlan own-vlans <site> 50,60` (`none` removes them).
 
 **Put untagged traffic into a VLAN, translate a VLAN.** VLANs (`3`), `n`:
 site, source VLAN (e.g. `30`), mapped VLAN `native` (or the VLAN ID on that

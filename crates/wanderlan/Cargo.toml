@@ -17,7 +17,6 @@ chacha20poly1305.workspace = true
 clap = { workspace = true, features = ["env"] }
 crossterm.workspace = true
 futures-util.workspace = true
-humantime.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

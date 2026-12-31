@@ -847,7 +847,7 @@ fn ports(a: &mut Asm, h: i16, way: u8, other: u8) {
 fn mapping(a: &mut Asm, off: i32, none: Label) {
     // (Both written in any case, though read only where there is a mapping:
     // without CAP_PERFMON the verifier follows a branch also the way the
-    // processor may guess it, and kernel 6.6 refuses what is not written
+    // processor may guess it, and Linux 6.12 refuses what is not written
     // there.)
     a.sti(Size::DW, R10, S_STRIP, 0);
     for at in (0..28).step_by(4) {

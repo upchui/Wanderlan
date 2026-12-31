@@ -138,7 +138,8 @@ was not restarted in between.
 | `network.revision` | `0` | Revision counter of the sync; raised by the daemon. |
 | `[site."<identity>"]` | | One table per site, by the identity of its box. |
 | `site.<id>.name` | | What it is called: `a-z`, `0-9` and `-`, at most 12 characters. Two sites with identities may have the same one. |
-| `site.<id>.address` | | Unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). Both ends of every tunnel have the same family: a network runs over IPv4 or over IPv6. Not a link-local, IPv4-mapped, multicast, loopback or unspecified address; IPv6 is written in the form of RFC 5952 (`2001:db8::1`). |
+| `site.<id>.address` | | Unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). The tunnels between servers run over it, so all servers have one of the same family; the tunnel of a client has the family of the client's address (see [IPv4 or IPv6](concepts.md#ipv4-or-ipv6)). Not a link-local, IPv4-mapped, multicast, loopback or unspecified address; IPv6 is written in the form of RFC 5952 (`2001:db8::1`). |
+| `site.<id>.second_address` | unset | The address of the site in the other family, IPv6 for one at an IPv4 address and the other way round: its clients over that family reach it there. The first box that joins over that family sets it; `wanderlan site second-address <site> <address>\|none`. Every server needs 1.5.4 or later: older versions refuse a file with it. |
 | `site.<id>.server` | none | The site this one is a client of (its identity); none: a server. |
 | `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state, encryption): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
 | `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
@@ -176,7 +177,7 @@ was not restarted in between.
 | `lanes_cpu`, `tunnels."<identity>".lanes_cpu` (local) | `"on"` | `"on"`: more lanes than cores only while no core is full, and back to the cores where one is and the lanes above them bring nothing. `"off"`: whatever the cores do. |
 | `lanes_retest`, `tunnels."<identity>".lanes_retest` (local) | `"auto"` | When another number of lanes is tested again: `"auto"` 30 minutes after the last test, then twice as long each time up to 8 hours (5 minutes to an hour after one without a clear result), and at once where the line became another one; a time such as `"30m"` (`"1m"` to `"7days"`) always after it; `"never"`: the first result stays until the line is another one. |
 | `lanes_gain`, `tunnels."<identity>".lanes_gain` (local) | `"10%"` | The gain from which on more lanes stay: `"3%"` to `"100%"`. |
-| `tunnels."<identity>".address` (local) | its address in the network | Where this box reaches that site: its probes, the sync, its tunnel, WireGuard and speed tests go there, on the ports of that site. For a site behind a router that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823 by default): its address in the network stays the one its LAN and VPN neighbours reach, and a box elsewhere reaches it at the router's public address (see [A server behind a router](concepts.md#a-server-behind-a-router)). `wanderlan join` writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, or another server), in the family of the network; elsewhere it is not used (a warning). `wanderlan settings tunnel-address <site> <address>\|default`, "Address" in the tunnel settings of the terminal UI (`s` in the peer details), or "Address from here" in the form of the site (Sites, `e`; through the draft). Never synced. Older versions refuse a `local.toml` with `address`: take it back (`wanderlan settings tunnel-address <site> default`) before a downgrade. |
+| `tunnels."<identity>".address` (local) | its address in the network | Where this box reaches that site: its probes, the sync, its tunnel, WireGuard and speed tests go there, on the ports of that site. For a site behind a router that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823 by default): its address in the network stays the one its LAN and VPN neighbours reach, and a box elsewhere reaches it at the router's public address (see [A server behind a router](concepts.md#a-server-behind-a-router)). `wanderlan join` writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, or another server), in the family of the tunnel there; elsewhere it is not used (a warning). `wanderlan settings tunnel-address <site> <address>\|default`, "Address" in the tunnel settings of the terminal UI (`s` in the peer details), or "Address from here" in the form of the site (Sites, `e`; through the draft). Never synced. Older versions refuse a `local.toml` with `address`: take it back (`wanderlan settings tunnel-address <site> default`) before a downgrade. |
 | `commit_timeout` (local) | `network.commit_timeout` | Time to confirm a change on this site (10 s to 1 h). |
 | `mtu_probe_interval` (local) | `network.mtu_probe_interval` | How often this site measures the path MTU (at least 10 s). |
 | `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |
@@ -190,6 +191,7 @@ was not restarted in between.
 | `breakout_check_mode` (local) | `"network"` | The mode of the breakout checks on this box: `"network"` as `check_mode` of each VLAN says, `"strict"` every check of this box is strict. A box can only be stricter than the network. A VLAN whose check has no `check_gateway`, or with `upnp`, stays in the tunnel with it. `wanderlan settings breakout-check-mode strict`. Older versions refuse a `local.toml` with it: remove the line before a downgrade. |
 | `breakout_check_outage` (local) | `"network"` | The longest `check_outage` of the strict breakout checks on this box, in seconds (0 to 86400); the shorter one of the two counts. Either works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began. Older versions refuse a `local.toml` with it: remove the line before a downgrade. |
 | `breakout_keep` (local) | `60` | How long the connections of the [local breakouts](local-breakout.md) and port forwards of this box outlive a stop of wanderlan, in seconds (0 to 60), so that [a restart or an update](local-breakout.md#restarts-and-updates) does not end them. Until the next start nothing of them passes; after that time nothing of them is left on the box. `0` or `"off"`: they end with the stop. Older versions refuse a `local.toml` with it: remove the line before a downgrade. |
+| `fast_stop` (local) | `"auto"` | Whether the kernel hurries while wanderlan stops and removes its interfaces and programs. `"auto"`: `/sys/kernel/rcu_expedited`, a setting of the whole box, is 1 for that second, then as before, also after a crash; a box that has it on already keeps it (see [Project decisions](design-decisions.md#rcu-expedited)). `"off"`: wanderlan leaves it alone, and a stop with many VLANs takes up to 4 s longer. With several networks `"off"` in one of them is enough. Older versions refuse a `local.toml` with it: remove the line before a downgrade. |
 | `tcp_congestion` (local) | `"bbr"` | The TCP congestion control with which this box itself sends, over the connections that start or end on it (the TCP of `wanderlan speedtest`, the sync, a service on the box); not that of the devices behind it, whose frames it only carries. `"bbr"` sets BBR as the default of its network namespace (`net.ipv4.tcp_congestion_control`) in place of the kernel's own (`CONFIG_DEFAULT_TCP_CONG`, nearly always `cubic`), where the kernel has it (`tcp_bbr`); a value someone else chose stays, also a `cubic` a sysctl file sets (one set by hand looks like the kernel's own). `"system"`: the box's own. The value before comes back with `"system"`, at a reset and when wanderlan stops; a container made meanwhile keeps `bbr` as its own. A box with several networks keeps its own while one of them has `"system"`. See [Performance](performance.md#tcp-of-the-box-itself). Older versions refuse a `local.toml` with it: remove the line before a downgrade. |
 | `storm` (local) | `"off"` | The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. `1000`; the rest is dropped. `"off"`: no limit. See [Broadcast storms](#broadcast-storms). |
 | `[storm_vlans]` (local) | none | VLANs with a limit of their own instead of `storm`: `<VLAN> = <frames/s>` or `"off"` (none for that VLAN), e.g. `20 = 5000`, `40 = "off"`. `wanderlan settings storm-vlan <vlan> <frames/s\|off\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). |
@@ -199,6 +201,7 @@ was not restarted in between.
 | `pmtu_guard` (local) | `"on"` | Whether ICMP messages that a packet was too big are dropped where they would lower the path MTU of wanderlan's own packets below what this box measured. `"on"`: they are, so a forged one cannot slow the tunnels down; where one is dropped, the paths are measured again (at most once in 5 minutes). `"off"`: every such message counts, for a path whose MTU often changes. Messages about other traffic of the box (IPsec, GRE, 6in4, TCP) are affected only where it goes to the address of a peer. |
 | `relay_share` (local) | `"auto"` | How many connections the [lane relay](how-it-works.md#the-lane-relay) of this box carries for one peer at once at most. `"auto"`: what the open files of the daemon leave room for (6 per connection; `LimitNOFILE` of the unit allows 524288 of them), shared alike among the peers, at least 64. A number (`16` to `1000000`): that many for each peer. The lower number of the two boxes counts. New connections beyond it go through the tunnel unsplit, on one lane, and `wanderlan status` says so. |
 | `relay_mac_check` (local) | `"on"` | Whether the [lane relay](how-it-works.md#the-lane-relay) opens a connection to a server at this site only where the server answers to the MAC of the device that asked. `"on"`: a device cannot connect with the address of another one of its VLAN; one that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) goes past the relay, at the speed of one lane. `"off"`: every answer counts, as before 1.5.2, only where every device of the VLANs is trusted. |
+| `ask_public_address` (local) | `"on"` | Whether this box asks two services on the internet for its public address while an invitation is shown (see [The public address](#the-public-address)). `"off"`: never. Only in this file, not on the Settings page. Versions before 1.5.4 refuse a file with it. |
 | `[priority]` (local) | none | The class of VLANs in the shaper of the tunnels (only with `shape`): `<VLAN> = "voice"`, `"video"` or `"bulk"`, e.g. `20 = "voice"`; every other VLAN is best effort. `wanderlan settings priority <vlan> <voice\|video\|bulk\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). See [Performance](performance.md). |
 | `[interfaces.<VLAN>]` (local) | none | An address of this box itself in a VLAN of the network (its ID, or `native`): a [box interface](box-interfaces.md), one table per VLAN with the keys below, e.g. `[interfaces.10]` with `ipv4 = "dhcp"`. `wanderlan interface add\|set\|remove`, or `b` in the VLANs of the terminal UI. Older versions refuse a `local.toml` with it: remove the interfaces before a downgrade. |
 | `[tunnels."<identity>".interfaces.<VLAN>]` (local) | none | The same in a VLAN of the trunk of its own of the tunnel to that site (only with `trunk` above). |
@@ -233,6 +236,33 @@ old form (`[[site]]`) a site with `managed_by` but without `uplink` is a
 client of its manager. `managed_by` and `self_managed` (before `changes`)
 become `changes`: a manager alone `server`, with `self_managed` `both`, the
 site itself `client`, none `both`.
+
+## The public address
+
+A box behind a router does not know the address the internet sees it at. While
+an invitation is shown, it asks for that address, so that the invitation can
+name it too: `wanderlan invite` and `wanderlan invite list`, and the window
+"Open invitations" of the terminal UI. It asks again after a minute at the
+earliest.
+
+It asks two services, each with one UDP packet (STUN, RFC 8489):
+
+| Service | Provider |
+|---------|----------|
+| `stun.cloudflare.com`, UDP 3478 | Cloudflare |
+| `stun.l.google.com`, UDP 19302 | Google |
+
+They see the public address of the box, the port of its router and the time,
+as every server does that a packet reaches. The packet contains a random number
+and nothing about wanderlan, the network or the invitation. The names are
+looked up with the DNS server of the box. The address counts only if both say
+the same one and it is an address of the internet; after two seconds the box
+gives up. Without an answer the invitation shows the internal addresses only.
+
+Nothing is asked where the box has a public address itself or does not reach
+the internet by the interface of its address in the network, nor by
+`wanderlan invite list --json`. `ask_public_address = "off"` in `local.toml`
+ends it for good.
 
 ## Broadcast storms
 

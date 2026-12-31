@@ -2,7 +2,7 @@
 # over the parts by it; nothing else reads it. A case without a line counts as
 # 120: it runs all the same, the parts are only less even. The job
 # "integration tests" of a CI run prints the seconds it measured.
-05-first-config 36
+05-first-config 100
 10-two-sites 47
 20-five-sites 47
 25-split-horizon 20
@@ -23,7 +23,9 @@
 86-signed 35
 87-lost-change 143
 92-nat 111
+93-invitation 55
 93-ipv6 71
+93-two-families 160
 94-encrypted 218
 95-breakout 232
 95-strict-box 53

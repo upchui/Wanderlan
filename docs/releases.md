@@ -20,10 +20,11 @@ tests, systemd test) is published by `publish.yml`:
   tells apart the commits that share a number;
 * into the signed repository on the branch `gh-pages` (one commit without
   history), suite `stable`; the newest 20 versions per architecture stay,
-  tagged releases forever, and so does 1.3.31, the last version for kernels
-  before 6.6 (`LAST_FOR_OLDER` in `scripts/apt-repo.sh`; the [preinst of the
-  package](../packaging/debian/preinst) and the daemon name it, and tests
-  compare them); apt fetches the indices by their hash
+  tagged releases forever, and so do the last versions for older kernels,
+  tagged or not: 1.3.31 for those before 6.6 and 1.5.3 for 6.6 to 6.11
+  (`LAST_FOR_OLDER` in `scripts/apt-repo.sh`; tests check that each version the
+  [preinst of the package](../packaging/debian/preinst) and the daemon name is
+  one of them); apt fetches the indices by their hash
   (`Acquire-By-Hash`), so a cache that still serves the `InRelease` of the
   publication before never mixes it with newer indices (those of the last
   hour stay). Before it adds anything, `scripts/apt-repo.sh` checks the

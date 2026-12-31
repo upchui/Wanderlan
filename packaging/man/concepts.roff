@@ -7,7 +7,10 @@ VLANs.
 wanderlan does not route or hand out addresses (only a local breakout
 routes, and only the public destinations of its VLANs).
 Every site is a box with an address in a \fItransport network\fR (the
-internet, a VPN or a LAN), IPv4 or IPv6; a network runs over one family.
+internet, a VPN or a LAN), IPv4 or IPv6.
+It can have a second address of the other family: the tunnel of a client runs
+over the one it joined with (\fBwanderlan join 10.8.0.1\fR or \fBwanderlan
+join 2001:db8::1\fR), those between servers over their first addresses.
 .TP
 .B Servers and clients
 The first site of a network is a \fIserver\fR.
@@ -19,8 +22,9 @@ A client that invites sites is their server (\fIclient + server\fR).
 Servers know the whole network; a client knows only itself, its server and
 the sites below it.
 A server behind a router keeps its LAN address in the network; a box
-elsewhere joins at the router's public address, which forwards the
-server's ports with the same numbers, and keeps it as
+elsewhere joins at the router's public address (the invitation shows it where
+the server finds it out), which forwards the server's ports with the same
+numbers, and keeps it as
 \fB[tunnels."<identity>"] address\fR (\fBwanderlan settings
 tunnel\-address\fR).
 .TP
@@ -49,12 +53,12 @@ Encrypted tunnels need the module \fBwireguard\fR (not IPv6: the VXLAN
 tunnels inside WireGuard run over IPv4), UDP on the tunnel port + 1 open at
 every server, and a firewall on the box that accepts what comes in at
 \fBwlg*\fR.
-An encrypted tunnel can have up to four WireGuard \fIlanes\fR, each its
+An encrypted tunnel can have up to 16 WireGuard \fIlanes\fR, each its
 own UDP flow on the path (\fBlanes\fR in local.toml), and the \fIlane
 relay\fR carries one TCP connection of a device over all of them as one
 MPTCP connection between the two boxes (see DAEMON): where neither end
-sets the lanes, a tunnel whose two boxes both run the relay has four,
-any other one.
+sets the lanes, a tunnel whose two boxes both run the relay finds its
+number (2 to 16), any other has one.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,

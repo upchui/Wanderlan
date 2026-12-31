@@ -1,8 +1,9 @@
 //! Addresses of the transport network, over IPv4 or IPv6.
 //!
-//! A network runs over one family: that of the addresses of its sites. A
-//! socket of IPv6 may still report a peer of IPv4 as an IPv4-mapped address
-//! (`::ffff:a.b.c.d`): every address is compared in its [`canonical`] form.
+//! A tunnel runs over one family, that of the addresses of its two ends; a
+//! server may have an address of each. A socket of IPv6 may still report a
+//! peer of IPv4 as an IPv4-mapped address (`::ffff:a.b.c.d`): every address
+//! is compared in its [`canonical`] form.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

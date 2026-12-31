@@ -27,7 +27,7 @@ once more before every start in case that could not run):
   their own (UDP 51822, the VNI of the two identities,
   no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
   to each of its clients and, on a server, to every other server. It sends
-  from any address of the box (over IPv6 from the site's address: `local
+  from any address of the box (over IPv6 from the site's IPv6 address: `local
   2001:db8::1` in `ip -d link`; it takes packets without a UDP checksum,
   `udp6zerocsumrx`, and sends none where it has no UDP checksum,
   `udp6zerocsumtx`); where to is its default FDB entry
@@ -57,7 +57,10 @@ once more before every start in case that could not run):
   of the box from the tunnels, as from the peers of
   plain tunnels at their tunnel port. Where the kernel cannot run them
   (no cgroup v2, a kernel without the programs), nothing keeps other users
-  of the box from the tunnels, and `wanderlan status` warns. The programs
+  of the box from the tunnels, and `wanderlan status` warns. While the box
+  has tunnels the programs are pinned next to those of the tunnels
+  (`/sys/fs/bpf/wanderlan/guard-…`), and a stop, a reset and the cleanup
+  remove the pins after the tunnels. The programs
   see the destination a program names, not the tunnel packets: what a
   program sends to another site from an [address of the box in a
   VLAN](box-interfaces.md) passes, whoever runs it. The chains `wl-forward`
@@ -735,6 +738,15 @@ connection closed at once says so ("… closed the connection at once (busy
 or a firewall)"), or that the peer runs an older wanderlan where its
 probes say so.
 
+A site with a [second address](concepts.md#ipv4-or-ipv6) listens there too,
+with the same ports, and answers a client from the address the client
+reaches it at. A site without one listens at its addresses of the other
+family (`[::]:51821`, for a site at an IPv6 address `0.0.0.0:51821`) while
+an invitation is open. Only a join is served there, TCP only. The first box
+that joins so gives the site its second address: the one its connection came
+in at. Where a server of the network runs a version before 1.5.4, the join
+is refused with that reason.
+
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
 extensions, which its peers would not know). A client whose address is not
@@ -757,6 +769,22 @@ that does not join encrypted (join protocol 5); update it first"); an
 inviting site refuses a joining box of an older version (it asks in the
 clear) and an identity of the joining box that is no key (the
 placeholder of a site named by hand, a point of small order).
+
+A join counts at the inviting site once the new site says that it is set
+up. The inviting site applies the network with the new site before it
+answers, and keeps the invitation reserved. The new site applies what it
+got, confirms it as soon as the inviting site answers its probes, and
+announces the revision of its confirmed network from then on (0 before, in
+every version since 1.2). The first such announcement after the answer
+confirms the join at the inviting site and uses the invitation up; that the
+new site answers probes does not suffice, as it does so while its setup
+still runs or fails. Both probe each other every 0.5 s until then, so this
+takes one to three seconds; a new site with 1.5.3 or older confirms after 5 s
+and takes up to 7 s. The inviting site takes no other change meanwhile.
+Without the announcement it takes the new site out again after the commit
+timeout, at least 30 s, and the code works again. The same where it starts
+again in between: it comes back with the network without the new site, which
+has to join again (`wanderlan reset` first).
 
 Every network text carries the signatures of its parts as header lines
 (`# wanderlan: sig <number> <signer> <signature> <part>`), which older
@@ -849,10 +877,23 @@ fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);
 where both changed the same (or one removed a site the other changed), the
 newer one's is kept (with the signatures: the newer signature), and the log
-names it. If nothing of the change made here is left then, or where both
-started is not known any more (e.g. many changes ago), the newer network
-applies and the change made here is kept in `network.toml.lost-<revision>`
-with a warning. A change that one of them took back meanwhile stays taken
+names it. The option who changes a tunnel and its encryption go with the
+role of a site: where one server made a site a client while another took
+new VLANs of that site, both are kept, and the client has the option and the
+encryption it was given. That is a part nobody signed as it is now, so the
+server that puts both together signs it, where both networks let it do
+that. Where one does not, it leaves the two to a server that may (the log
+says to which: the server of that client) and waits up to 30 s for what that
+one makes of them. A change that its site may not
+make as the other network has it is not kept, nor a part older than the one
+here that the server it comes from may not change itself. Where a server took
+back something it may not change, the server that may change it brings it
+back. A server that made
+neither change but only took one of them over does the same where the newer
+network would set that back. If nothing of the change made here is left
+then, or where both started is not known any more (e.g. many changes ago),
+the newer network applies and the change made here is kept in
+`network.toml.lost-<revision>` with a warning. A change that one of them took back meanwhile stays taken
 back. (It can return where two servers made the same change, neither
 knowing the other's, and only one took it back, or where servers put the
 same changes together in another order.) What a network was made from is the
@@ -1164,7 +1205,7 @@ before, and is not replaced only for that. A frame that fits passes as
 before; a count costs a lookup and an update of a BPF map.
 
 The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
-2/CM4 and Pi 5; 6.6, 6.12, 6.18), Debian 13 and Ubuntu 24.04 (arm64), each
+2/CM4 and Pi 5; 6.12, 6.18), Debian 13 and Ubuntu 24.04 (arm64), each
 booted in QEMU with its own verifier and JIT, loaded with only the
 capabilities of the service, in both variants (through helpers and
 directly):
@@ -1247,15 +1288,14 @@ core to core. The queues behind it (the GRO cells of the VXLAN interface, the
 backlogs of the veths) are one per core, and two cores empty theirs each in
 its own time. The bundles are still in order where the program puts them
 together: `behind` in the status stays 0. In VMs of three cores it was some
-10 of 10,000 datagrams at 50 Mbit/s (6.6 and 6.12) and 70 at 1.4 Gbit/s
-(6.12), four of five by one place, half of them by less than 10 µs. TCP, QUIC
-and the jitter buffer of a call take that nearly always without a loss;
+10 of 10,000 datagrams at 50 Mbit/s and 70 at 1.4 Gbit/s (6.12), four of
+five by one place, half of them by less than 10 µs. TCP, QUIC and the
+jitter buffer of a call take that nearly always without a loss;
 `iperf3 -u` counts it as out of order. From 6.16 on WireGuard receives in a
 kernel thread per peer (threaded NAPI, `threaded` says 1): with it none of
-1.9 million datagrams came late (6.18, and 6.6 and 6.12 with it switched on
-by hand). The daemon leaves the setting as the kernel has it: 6.6 and 6.12
-had the thread by default for some releases and took it back, since under
-heavy load the packets of a peer could stop for good (CVE-2026-52945).
+1.9 million datagrams came late (6.18, and 6.12 with it switched on by
+hand). The daemon leaves the setting as the kernel has it: 6.12 had the
+thread by default for some releases and took it back, since under heavy load the packets of a peer could stop for good (CVE-2026-52945).
 
 **Loss.** A lost packet costs the frames that had a piece in it, two at most;
 the next packet stands for itself. Of packets lost at random that is as many
@@ -1824,8 +1864,11 @@ its own for it.
   number is set, as the program that spreads the flows, and shortens, bundles
   and limits what goes out, has to fit into the kernel: 16 up to 50 tunnels of
   a network, 8 up to 85, four up to 140, two up to 190, then one. `wanderlan
-  status` says so. (From about 120 tunnels on there is no room for all of the
-  rest, whatever the lanes.)
+  status` says so. (From about 120 tunnels on Linux 6.12 has no room for all of
+  the rest, whatever the lanes, and on ARM Linux 6.18 and 7.0 have none either.
+  There the daemon leaves out one after the other until the kernel takes the
+  program: the short headers, the bundling, the send limits, the compression.
+  On x86 Linux 6.18 and later have room for all of it.)
 
 `wanderlan status` has a line `lanes = auto:` with the number, why and since
 when, what the next test waits for, the cores, and the settings that are not
@@ -1872,7 +1915,12 @@ reserved byte of the WireGuard header); the uplinks of the lane server
 clear the mark and hand each packet to its lane's device (`bpf_sk_assign`:
 it keeps its ports, so the firewall and the port forward see only the
 WireGuard port), and its lanes answer from that port. The client's
-uplinks give the answers back the ports its lane device expects. No
+uplinks give the answers back the ports its lane device expects, before
+connection tracking sees them: a firewall on the client finds them at the
+lane's port on the box (51825 to 51827, 61004 to 61015), as answers to what
+the box sent from there. A stateful one lets them in by itself; only one
+without connection tracking needs a rule for these ports, as it needs one
+for the answers at the WireGuard port. No
 packet waits anywhere for this: each is rewritten in place (its UDP
 checksum with it) as it passes. <a id="lanes-and-fragments"></a>None of it
 depends on fragments of the path: a frame too large for the path is split
@@ -2118,6 +2166,14 @@ wrong place. Those that did not answer are asked again when the daemon empties
 the bridges again within a minute. After a start the daemon knows no device
 yet: the first connection to each one is still unsplit.
 
+A Linux device answers a request from 192.0.0.170 only where its reverse path
+filtering lets that address in. With `rp_filter` 2 (as on Ubuntu) it does not
+where the device has no default route at all, with `rp_filter` 1 also where its
+default route leaves through another interface than the one in this VLAN. Then
+only the first connection to it after the bridges were emptied passes unsplit;
+everything else is as before. A route for that address through the VLAN lets
+the device answer: `ip route add 192.0.0.170/32 dev <its interface there>`.
+
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
 on the box, `rv<k>` in the namespace, at most 64), where the relay's
@@ -2306,7 +2362,11 @@ hello the peer answered with OK, so a split waits for no handshake; a
 split takes one that has all its subflows, each once (where none has,
 the one with the most, degraded, while the pool dials on), and the
 pool refills at once: every leg it lacks in parallel, one more for each
-split that waits. Where no warm leg is left, the split of the lane client
+split that waits. A leg that waited for 9 s or longer begins its
+congestion control anew at both ends as its split comes: BBR takes the
+round trip it measured for too old after 10 s, and would in most cases send
+only four packets at a time on the lane of the hello until it has a new one,
+for 200 ms at least. Where no warm leg is left, the split of the lane client
 dials its own and uses it once the peer answered its hello (it is that
 leg's active end and joins the announcements as they come; data sent
 before that answer could reach the peer's kernel ahead of what tells it
@@ -2333,7 +2393,7 @@ default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
 two minutes late. And while it runs, the kernel's detection of MPTCP
 blackholes is off (`net.mptcp.blackhole_timeout` at 0, 3600 s by
-default; Linux 6.12 on): where the SYNs of an MPTCP connection with
+default): where the SYNs of an MPTCP connection with
 `MP_CAPABLE` go unanswered three times and the next one, without it, is
 answered (about 3 s later, as a SYN goes again every second at first),
 the kernel takes the path for one that drops MPTCP and opens every MPTCP
@@ -2758,8 +2818,7 @@ there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.
 
-**Where it runs.** x86_64 or aarch64 with Linux 6.12 or later, `net.mptcp.enabled
-= 1`, the kernel's MPTCP path manager (not the userspace one of
+**Where it runs.** x86_64 or aarch64 with `net.mptcp.enabled = 1`, the kernel's MPTCP path manager (not the userspace one of
 `mptcpd`), no MPTCP endpoints of the box's own that do more than open
 subflows (NetworkManager's `subflow` ones are fine: the guard refuses
 them on a leg; `signal` or `fullmesh` ones keep the relay off), a
@@ -2774,8 +2833,7 @@ or without `inet_diag` and `tcp_diag` it runs, but the closed sockets of
 the run before at the lane ports (in TIME_WAIT, after a crash in FIN_WAIT2)
 stay after a restart of the daemon, and a lane takes up to a minute for its
 subflows. Where it does not run
-(another architecture, a vendor kernel without MPTCP, an older kernel,
-the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
+(another architecture, a vendor kernel without MPTCP, the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
 in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
@@ -2797,7 +2855,10 @@ and `relay.json` (what it added to the path manager, for the cleanup) in
 `/var/lib/wanderlan`. Once no network has tunnels with lanes and no leg
 is left (a reset, the last tunnel gone), all of it goes, the limits and
 the two settings back; the stop removes it all, and `wanderland
---cleanup` what a killed run left. The relay's pipes count for root's
+--cleanup` what a killed run left. Both remove the veths in one step, as
+an interface group: its number is drawn for this one step, none that an
+interface has, and only once nothing but the relay's veths is in it does
+the group go (else they go one by one). The relay's pipes count for root's
 pipe pages, its descriptors (up to 6 per split, 2 while it idles) for
 the daemon's limit, which it raises up to the unit's 524288; within 256
 of that limit, or for 10 s after an accept that ran out of descriptors,
@@ -3226,8 +3287,14 @@ decisions](design-decisions.md#cap-sys-admin)). A program is released as soon as
 interface uses it, the map of the clients with the daemon. The TCX links
 and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
 makes before the start and lets the daemon write (besides `/sys/devices`
-nothing else of `/sys`); a stop removes them and the cleanup the
-directory, so a stop leaves nothing behind. systemd restarts
+and `/sys/kernel/rcu_expedited` nothing else of `/sys`); a stop removes them
+and the cleanup the directory, so a stop leaves nothing behind. A stop takes
+a second or two: for each interface and each program that goes, the kernel
+waits until no CPU uses it any more. While the daemon stops, and while the
+cleanup removes what a run left, `/sys/kernel/rcu_expedited` is 1, so that
+the kernel asks the CPUs instead of waiting for their ticks (see [Project
+decisions](design-decisions.md#rcu-expedited));
+[`fast_stop = "off"`](configuration.md) leaves it alone. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. (Such a stop or cleanup leaves one table behind for a minute at

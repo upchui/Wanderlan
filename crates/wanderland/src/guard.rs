@@ -4,17 +4,18 @@
 //! tunnels' peers and the ports of every network before each reconcile.
 //! Sockets of other users that reach those already are closed. The box has
 //! one guard for all its networks: it goes once each of them has
-//! `user_guard = "off"` ([`want`]).
+//! `user_guard = "off"` ([`want`]). While the box has tunnels it is pinned:
+//! whatever ends the daemon, it goes after them ([`unpin`], [`cleanup`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use wanderlan_core::config::UserGuard;
 use wanderlan_core::merge::Merged;
-use wanderlan_core::sys::sock_guard::{Guard, Wanted};
+use wanderlan_core::sys::sock_guard::{Guard, Pins, Wanted};
 
 use crate::sockdiag::{
     ACKED, DUMP, Diag, Part, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, TCP4, TCP6, UDP4, UDP6, request,
@@ -23,6 +24,10 @@ use crate::sockdiag::{
 #[derive(Default)]
 struct State {
     guard: Option<Guard>,
+    /// Where its links are pinned while the box has tunnels.
+    pins: Option<Pins>,
+    /// They are.
+    pinned: bool,
     /// Why the guard is not in place.
     problem: Option<String>,
     /// Where it covers only part of the box: the cgroup it hangs on is not
@@ -60,6 +65,7 @@ impl State {
         self.left = None;
         self.partial = None;
         self.problem = None;
+        self.unpin();
         if off {
             return Some(
                 "Other users of the box are not kept from the tunnels any more (user_guard is off)",
@@ -73,6 +79,7 @@ impl State {
 
     /// Puts the guard in place; why not goes to the log and the status.
     fn attach(&mut self) {
+        self.pins = crate::sockopt::netns_cookie().ok().map(Pins::of);
         match attached() {
             Ok((guard, mount)) => {
                 self.guard = Some(guard);
@@ -86,6 +93,26 @@ impl State {
                 self.problem = Some(e);
             }
         }
+    }
+
+    /// Pins the guard, in the place of one that a run left which was killed
+    /// (where the cleanup could not run): until then both hold, and let
+    /// root through. (Without a BPF file system it goes with the daemon.)
+    fn pin(&mut self) {
+        let (Some(guard), Some(pins)) = (&self.guard, &self.pins) else {
+            return;
+        };
+        match guard.pin(pins) {
+            Ok(()) => self.pinned = true,
+            Err(e) => debug!("The guard is not pinned: {e}"),
+        }
+    }
+
+    fn unpin(&mut self) {
+        if let Some(pins) = &self.pins {
+            pins.remove();
+        }
+        self.pinned = false;
     }
 
     /// [`set`] has something to do for `wanted`: it is new, or the last
@@ -131,6 +158,30 @@ pub fn want(network: &str, wanted: Option<UserGuard>) -> Option<&'static str> {
         None => state.wishes.remove(network),
     };
     state.follow()
+}
+
+/// The box is as [`set`] said: without tunnels the guard is not pinned any
+/// more (it stays as long as the daemon).
+pub fn settled() {
+    if let Some(state) = state().as_mut()
+        && state.wanted.as_ref().is_some_and(|w| !w.has_tunnels())
+    {
+        state.unpin();
+    }
+}
+
+/// Everything wanderlan made is gone from the box, the tunnels too: as
+/// [`settled`].
+pub fn unpin() {
+    if let Some(state) = state().as_mut() {
+        state.unpin();
+    }
+}
+
+/// Removes the pins of a run that could not itself (a crash, a kill), once
+/// its tunnels are gone: whether there were any.
+pub fn cleanup() -> bool {
+    crate::sockopt::netns_cookie().is_ok_and(|netns| Pins::of(netns).remove() > 0)
 }
 
 /// Why local users are not kept from the tunnels, if they are not.
@@ -267,9 +318,7 @@ pub fn set(wanted: Wanted) {
     let Some(guard) = &state.guard else {
         return;
     };
-    if !state.due(&wanted) {
-        return;
-    }
+    let due = state.due(&wanted);
     if state.wanted.as_ref() != Some(&wanted) {
         if let Err(e) = guard.set(&wanted) {
             warn!("Local users are not kept from the tunnels: {e}");
@@ -278,6 +327,13 @@ pub fn set(wanted: Wanted) {
         }
         state.problem = None;
         state.wanted = Some(wanted.clone());
+    }
+    // (Before the tunnels come, and with all it keeps.)
+    if wanted.has_tunnels() && !state.pinned {
+        state.pin();
+    }
+    if !due {
+        return;
     }
     let swept = sweep(&wanted);
     if swept.closed > 0 {

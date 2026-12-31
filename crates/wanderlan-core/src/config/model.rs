@@ -28,6 +28,10 @@ pub const DEFAULT_CONTROL_PORT: u16 = 51821;
 pub const DEFAULT_MTU_PROBE_INTERVAL: Duration = Duration::from_secs(300);
 /// Default time to confirm a configuration change before it is rolled back.
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Least time a join has ([`crate::config::Config::join_timeout`]): nobody
+/// waits at a keyboard for it, the new site sets itself up, and on a line
+/// that loses packets its word that it is done may take several probes.
+pub const JOIN_TIMEOUT_MIN: Duration = Duration::from_secs(30);
 /// Largest network revision (network.toml holds an i64).
 pub const MAX_REVISION: u64 = i64::MAX as u64;
 
@@ -405,6 +409,27 @@ impl Network {
         }
     }
 
+    /// Puts the site `id` at `address`. A site has one address of each family
+    /// at most: moved to the other family it keeps the one it had as its
+    /// second, as long as a client reaches it there; the second one it had
+    /// goes.
+    pub fn set_address(&mut self, id: SiteId, address: IpAddr) {
+        let Some(old) = self.site(id).map(|s| s.address) else {
+            return;
+        };
+        let v6 = old.is_ipv6();
+        let needed = self
+            .sites
+            .iter()
+            .any(|s| s.uplink == Some(id) && s.address.is_ipv6() == v6);
+        if let Some(site) = self.site_mut(id) {
+            site.address = address;
+            if address.is_ipv6() != v6 {
+                site.second_address = needed.then_some(old);
+            }
+        }
+    }
+
     /// Removes the sites `gone` with everything that names them: their VLAN
     /// mappings, the limits and the encryption of their tunnels. Returns
     /// how many mappings went.
@@ -441,8 +466,13 @@ pub struct Site {
     /// Address at which the other sites reach the site (on the internet, in
     /// a LAN or a VPN), IPv4 or IPv6. The tunnels (VXLAN) run between these
     /// addresses; both ends of a tunnel have the same family (see
-    /// [`super::validate`]), so a network runs over IPv4 or over IPv6.
+    /// [`super::validate`]). The tunnels between servers run between these;
+    /// that of a client has the family of the client's address.
     pub address: IpAddr,
+    /// The address of the site in the other family than `address`: where
+    /// its clients of that family reach it ([`Self::address_toward`]).
+    /// `None` for a site with one address.
+    pub second_address: Option<IpAddr>,
     /// Identity of the box (its public key, see [`crate::identity`]): every
     /// other part of the configuration refers to the site by it, and the
     /// keys of its tunnels derive from it. A site of an older version that
@@ -491,6 +521,7 @@ impl Site {
         Self {
             name: name.to_string(),
             address: address.into(),
+            second_address: None,
             id: SiteId::provisional(name),
             vlans: None,
             own_vlans: None,
@@ -501,6 +532,37 @@ impl Site {
             breakout: Breakouts::new(),
             forward: Vec::new(),
             ports: SitePorts::default(),
+        }
+    }
+
+    /// Its addresses: one, or one of each family.
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> {
+        std::iter::once(self.address).chain(self.second_address)
+    }
+
+    /// Its addresses as shown: `10.8.0.1`, or `10.8.0.1, fd00:8::1`.
+    pub fn addresses_text(&self) -> String {
+        let all: Vec<String> = self.addresses().map(|a| a.to_string()).collect();
+        all.join(", ")
+    }
+
+    /// Its IPv6 (`v6`) or its IPv4 address, if it has one.
+    pub fn address_of(&self, v6: bool) -> Option<IpAddr> {
+        self.addresses().find(|a| a.is_ipv6() == v6)
+    }
+
+    /// Where the tunnel of this site with `peer` ends here: the peer sends
+    /// there, and what this site sends to the peer comes from there. The
+    /// tunnel of a client has the family of the client's address, for as
+    /// long as it has that address: its server ends it at its own address of
+    /// that family. (Without one the network is not valid; its only address
+    /// then.)
+    pub fn address_toward(&self, peer: &Self) -> IpAddr {
+        if peer.uplink == Some(self.id) && self.uplink != Some(peer.id) {
+            self.address_of(peer.address.is_ipv6())
+                .unwrap_or(self.address)
+        } else {
+            self.address
         }
     }
 
@@ -1930,6 +1992,8 @@ pub struct Local {
     pub breakout_check_outage: super::OwnOutage,
     /// How long the connections of the local breakouts outlive a stop.
     pub breakout_keep: super::BreakoutKeep,
+    /// Whether the kernel hurries while wanderlan stops.
+    pub fast_stop: super::FastStop,
     /// The TCP congestion control of the box.
     pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,
@@ -1950,6 +2014,9 @@ pub struct Local {
     pub relay_share: super::RelayShare,
     /// Whether the lane relay looks at the MAC a server here answers to.
     pub relay_mac_check: super::RelayMacCheck,
+    /// Whether this box asks for its public address while an invitation is
+    /// shown.
+    pub ask_public_address: super::AskPublicAddress,
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,
@@ -2121,14 +2188,14 @@ impl Local {
         self.tunnel_addresses.get(&peer).copied()
     }
 
-    /// The address set here at which this box reaches `peer`, where it is
-    /// used ([`super::Config::reach`]): not for a client of this site,
-    /// which is answered where its packets come from, nor one of another
-    /// family than its address in the network (a tunnel needs one family
-    /// at both ends). The validation warns about both.
-    pub fn reach_set(&self, peer: &Site) -> Option<IpAddr> {
+    /// The address set here at which this box reaches `peer`, which is at
+    /// `home` for it, where it is used ([`super::Config::reach`]): not for a
+    /// client of this site, which is answered where its packets come from,
+    /// nor one of another family than `home` (a tunnel needs one family at
+    /// both ends). The validation warns about both.
+    pub fn reach_set(&self, peer: &Site, home: IpAddr) -> Option<IpAddr> {
         self.tunnel_address(peer.id)
-            .filter(|a| a.is_ipv6() == peer.address.is_ipv6())
+            .filter(|a| a.is_ipv6() == home.is_ipv6())
             .filter(|_| peer.uplink.is_none() || peer.uplink != self.self_id)
     }
 

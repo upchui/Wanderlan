@@ -67,7 +67,7 @@ What that means:
 | [Loop guard](docs/how-it-works.md#loops) | Split horizon and a tree keep the network free of loops; a loop through another path shuts the port down. |
 | [Several networks per box](docs/concepts.md#several-networks-on-one-box) | One daemon, independent networks, each with its own identity, ports and trunk. |
 | [Terminal UI](docs/terminal-ui.md) and [CLI](docs/cli.md) | Keyboard first, over SSH, with live graphs; the same changes on the command line, `--json` for the status and the measurements. |
-| [BPF datapath](docs/design-decisions.md#bpf-datapath) | One small program per interface and direction, assembled by wanderlan itself: the same on every kernel from 6.6 on, Raspberry Pi and vendor kernels too. |
+| [BPF datapath](docs/design-decisions.md#bpf-datapath) | One small program per interface and direction, assembled by wanderlan itself: the same on every kernel from 6.12 on, Raspberry Pi and vendor kernels too. |
 | [Nothing left behind](docs/installation.md#stopping-updating-and-removing) | When the service stops, for whatever reason, everything it set up is removed. |
 | [Every green push in APT](docs/releases.md) | Each push to `main` that passes all tests is published as a version of its own. |
 
@@ -105,11 +105,12 @@ works](docs/how-it-works.md).
 
 ## Requirements
 
-* **Linux 6.6 or later** (`uname -r`) with **Debian 13 (trixie)**, Ubuntu
-  24.04, Proxmox VE 9 or Raspberry Pi OS (64-bit, its kernels 6.6, 6.12 and
-  6.18). The binaries are static (musl) for amd64 and arm64. On an older
+* **Linux 6.12 or later** (`uname -r`) with **Debian 13 (trixie)**, Proxmox
+  VE 9, Raspberry Pi OS (64-bit, its kernels 6.12 and 6.18) or Ubuntu 24.04
+  with its newer kernel (`linux-generic-hwe-24.04`; its own 6.8 is too old).
+  The binaries are static (musl) for amd64 and arm64. On an older
   kernel the package does not install, and a box that runs wanderlan there
-  stays on 1.3.31, the last version for it: [Older
+  stays on the last version for it, 1.5.3 or 1.3.31: [Older
   kernels](docs/installation.md#older-kernels).
 * Per site a VM or small host with a **trunk**: an interface that carries the
   VLANs tagged (and the untagged network) to the switch or hypervisor. It
@@ -143,8 +144,7 @@ works](docs/how-it-works.md).
   relay](docs/how-it-works.md#the-lane-relay), which gives one TCP
   connection through an encrypted tunnel all its WireGuard lanes, runs on
   amd64 and arm64 (a Raspberry Pi with the 64-bit Raspberry Pi OS too)
-  with Linux 6.12 or later and MPTCP on; elsewhere the tunnels run
-  without it. `wanderlan kernel` checks a box, also before
+  with MPTCP on; elsewhere the tunnels run without it. `wanderlan kernel` checks a box, also before
   it is set up: [Kernel modules and
   BPF](docs/installation.md#kernel-modules-and-bpf).
 

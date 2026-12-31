@@ -11,6 +11,7 @@ use wanderlan_core::api::{
 };
 use wanderlan_core::config::{self, Network};
 use wanderlan_core::merge3;
+use wanderlan_core::times;
 
 use crate::cli::args::ChangeArgs;
 use crate::cli::edit::{Edit, edit_network};
@@ -63,15 +64,11 @@ pub(crate) async fn history(
         "REVISION", "CONFIRMED", "HOW", "SIGNED BY"
     );
     for ((e, how), signed) in list.iter().zip(&how).zip(&signed) {
-        let time = humantime::format_rfc3339_seconds(
-            std::time::UNIX_EPOCH + Duration::from_millis(e.time_ms),
-        );
+        let time =
+            times::format_rfc3339_seconds(std::time::UNIX_EPOCH + Duration::from_millis(e.time_ms));
         println!(
             "{:>8}  {:<20}  {how:<hw$}  {signed:<sw$}  +{} -{}",
-            e.revision,
-            time.to_string(),
-            e.added,
-            e.removed
+            e.revision, time, e.added, e.removed
         );
     }
     println!(

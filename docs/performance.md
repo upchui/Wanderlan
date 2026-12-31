@@ -134,11 +134,9 @@ box itself:
   DSCP inside count. `tc -s qdisc show dev <tunnel>`
   lists the tins in the order Bulk, Best Effort, Video, Voice, with their
   packets and drops. The packets of the tunnel keep this priority on the
-  uplink: a `pfifo_fast` qdisc there, or an `fq` from kernel 6.7 on (its
-  bands), puts all but voice into its last band (`pfifo_fast` sends it
+  uplink: a `pfifo_fast` qdisc there, or an `fq` (its bands), puts all but voice into its last band (`pfifo_fast` sends it
   after the other traffic of the box, `fq` gives it the smallest share);
-  `fq` of 6.6 and `fq_codel`, the usual default, do not
-  look at it. `wanderlan settings priority 20 voice`,
+  `fq_codel`, the usual default, does not look at it. `wanderlan settings priority 20 voice`,
   `… 20 default`; in the terminal UI the field Priority of Settings `8`
   (`20=voice, 40=bulk`).
 * **`tcp_congestion`** (`bbr`, `system`; default `bbr`): the congestion
@@ -1024,9 +1022,9 @@ In a Proxmox VM most of the limits are the VM's:
   Network Device → Advanced): with one queue, one vCPU takes every packet.
   Each lane of an encrypted tunnel is one UDP flow and stays on one queue
   on each side whatever Multiqueue says: a tunnel with one lane stays on
-  one, a tunnel with four (the default where both boxes run the lane
-  relay, see below) can spread over four where the ports of its lanes
-  hash to different queues. Multiqueue also spreads the flows of the
+  one, a tunnel with four (it has several by default where both boxes run
+  the lane relay, see below) can spread over four where the ports of its
+  lanes hash to different queues. Multiqueue also spreads the flows of the
   trunk, the return trip and several tunnels. For the work after the
   unpacking `rps_tunnel = "auto"` follows local load. With one queue
   compare `rps_trunk = "on"` against off. In this lab, with off, four
@@ -1069,17 +1067,19 @@ The VXLAN tunnel inside reaches WireGuard as single segments (WireGuard
 takes no GSO for tunnels), one entry each, so the bursts of several flows
 overflow that queue: in the lab, with one peer per tunnel, 281-415
 packets per run of 10 s at four flows, in no counter (neither
-`tx_dropped` nor `tx_errors`). An encrypted tunnel has four [WireGuard
-lanes](how-it-works.md#wireguard-lanes) (`wlgx` and `wlgx1` to `wlgx3`)
-by default where both boxes run the lane relay, else one: each lane is a
+`tx_dropped` nor `tx_errors`). An encrypted tunnel has several [WireGuard
+lanes](how-it-works.md#wireguard-lanes) (`wlgx`, `wlgx1` and so on) by
+default where both boxes run the lane relay, else one: it starts with as
+many as the box with fewer cores has, two to eight, and [finds its
+number](how-it-works.md#lanes-auto) from there, 2 to 16. Each lane is a
 peer of its own, with its own worker and queue, and a UDP flow of its
 own on the wire. Each flow inside the tunnel stays in the lane it was
 pinned to: several flows spread over the lanes, one flow alone gets the
 room of one lane. The [lane relay](how-it-works.md#the-lane-relay) lifts
-that for TCP: it splits a device's IPv4 TCP connection at the two boxes
-and carries it between them as one MPTCP connection with a subflow per
-lane, so one connection uses all lanes. UDP (and so QUIC) and IPv6 are
-not split: each of their flows stays in one lane. On a real line one
+that for TCP, over IPv4 and IPv6: it splits a device's TCP connection at
+the two boxes and carries it between them as one MPTCP connection with a
+subflow per lane, so one connection uses all lanes. UDP (and so QUIC) is
+not split: each of its flows stays in one lane. On a real line one
 TCP connection through an encrypted tunnel with the relay carried
 331-392 Mbit/s up with its connections uncapped, a ping beside it at
 56-63 ms in the median (about 30 ms idle), where ten connections outside

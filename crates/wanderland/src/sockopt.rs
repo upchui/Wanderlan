@@ -146,6 +146,18 @@ pub fn prefer_public_source(socket: &impl AsRawFd) -> io::Result<()> {
     )
 }
 
+/// Keeps a socket of IPv6 to IPv6 (`IPV6_V6ONLY`): bound to every address
+/// it takes no packet of IPv4 then, and leaves the port free there.
+pub fn only_v6(socket: &impl AsRawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    set(
+        socket.as_raw_fd(),
+        libc::IPPROTO_IPV6,
+        libc::IPV6_V6ONLY,
+        &on,
+    )
+}
+
 /// The family of socket `fd` (`SO_DOMAIN`).
 #[allow(unsafe_code)]
 fn domain(fd: libc::c_int) -> io::Result<libc::c_int> {

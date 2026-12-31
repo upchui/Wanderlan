@@ -95,7 +95,7 @@ fn draw_table(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
             let texts = vec![
                 String::new(),
                 topology::tree_name(&draft.network.label(site.id), depth),
-                site.address.to_string(),
+                site.addresses_text(),
                 vlans,
                 format::role(
                     site.uplink.map(|up| draft.network.label(up)).as_deref(),

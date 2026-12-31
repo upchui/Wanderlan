@@ -12,7 +12,7 @@
 //! * the kernel takes direct access without `CAP_PERFMON`:
 //!   [`BpfWay::Direct`] (the programs read the headers directly and write
 //!   the frame through helpers);
-//! * not without it (none of 6.6 and later known; a kernel of a vendor
+//! * not without it (none from 6.12 on known; a kernel of a vendor
 //!   may), `CAP_PERFMON` could not be dropped, or
 //!   `WANDERLAN_BPF_ACCESS=helper`: [`BpfWay::Helper`].
 //!

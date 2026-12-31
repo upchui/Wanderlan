@@ -127,15 +127,14 @@
 //!
 //! The programs are loaded with only the capabilities of the service
 //! (`CAP_BPF`, never `CAP_PERFMON`): no variable offsets on the stack or
-//! added to packet pointers, and on 6.6 before its later stable releases no
-//! narrow store and no write of a helper into an 8-byte slot of the stack
-//! that holds a spilled register: after a store of 8 bytes of a constant or
-//! bounded value, or a narrow one at its start, also across the blocks (see
-//! `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
-//! verifier also follows a jump the other way than a constant decides it
-//! (a speculative execution, without `CAP_PERFMON`): on every way through
-//! the program, nothing is read (a register, a byte of the stack) that the
-//! way did not write. No loops (unrolled), no tail calls; immediates are
+//! added to packet pointers, and on Linux 6.12.0 to 6.12.4 no narrow store
+//! and no write of a helper into an 8-byte slot of the stack that holds a
+//! spilled register: after a store of 8 bytes of a constant or bounded value,
+//! or a narrow one at its start, also across the blocks (see `st8` in
+//! [`super::frag`]). On every 6.12 (not on 6.18) the verifier also follows a
+//! jump the other way than a constant decides it (a speculative execution,
+//! without `CAP_PERFMON`): on every way through the program, nothing is read
+//! (a register, a byte of the stack) that the way did not write. No loops (unrolled), no tail calls; immediates are
 //! sign-extended to 64 bits, so none is negative where it stands for a
 //! value of 32 bits (those above 2^31 are compared by jumps of 32 bits,
 //! constants of 64 bits loaded with two instructions).
@@ -1599,9 +1598,9 @@ mod tests {
         });
         // The measuring of the pacer: alone, after the MSS (every tunnel,
         // both ways), after every other block of a tunnel (incoming: the
-        // routers of a breakout, learning the devices). Only on a tunnel:
-        // with the blocks of every interface at once (above) the verifier
-        // of 6.6 gives up on the program (more than 10^6 instructions).
+        // routers of a breakout, learning the devices). Only on a tunnel, as
+        // the daemon has it: not with the blocks of every interface at once
+        // (above).
         for direction in [Direction::Ingress, Direction::Egress] {
             out.push(HookSpec {
                 pacer: true,
@@ -2945,9 +2944,9 @@ mod tests {
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
-    /// without `CAP_PERFMON` on 6.6 before its later stable releases
-    /// (6.6.62): a narrow store, or a write of a helper (byte by byte, `bpf_skb_load_bytes`),
-    /// into an 8-byte slot that may hold a spilled register. A slot holds
+    /// without `CAP_PERFMON` on Linux 6.12.0 to 6.12.4: a narrow store, or a
+    /// write of a helper (byte by byte, `bpf_skb_load_bytes`), into an
+    /// 8-byte slot that may hold a spilled register. A slot holds
     /// one after a store of 8 bytes (a bounded value is spilled; counted
     /// for every store of 8 bytes here) or a narrow one at its start, until
     /// a helper writes it. On every run through the program, all its
@@ -3256,13 +3255,13 @@ mod tests {
 
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
-        // See `st8` in `frag`. The lane relay's block spills scalars only
-        // (its keys and values) into its own slots, and the relay loads on
-        // 6.12 and later only (its gates), whose verifier refuses a narrow
-        // write into a spilled pointer only: the blocks after it may write
-        // into those slots there (only there). The same holds for the
-        // legs' packets without the MPTCP option ([`headers`]), which
-        // spill scalars only and end where they wrote any.
+        // See `st8` in `frag`. Left out is the lane relay's block: it spills
+        // scalars only (its keys and values) into its own slots, and from
+        // 6.12.5 on the verifier refuses a narrow write into a spilled
+        // pointer only, so the blocks after it may write into those slots.
+        // The same holds for the legs' packets without the MPTCP option
+        // ([`headers`]), which spill scalars only and end where they wrote
+        // any. (6.12.0 to 6.12.4 may refuse these two.)
         let own = relay_hook::SPILLED;
         for (what, insns) in programs()
             .into_iter()
@@ -3819,14 +3818,13 @@ mod tests {
             }
         }
 
-        /// Loads every spec of [`specs`] the daemon would load here
-        /// ([`loads_here`]) in the variant `access` with each of
+        /// Loads every spec of [`specs`] in the variant `access` with each of
         /// the maps of a daemon: why the kernel refused those it refused.
         /// Without a map it needs, none loads.
         fn load_all(access: Access) -> Vec<String> {
             let maps = DaemonMaps::new();
             let mut refused = Vec::new();
-            for spec in specs().into_iter().filter(loads_here) {
+            for spec in specs() {
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -3880,23 +3878,6 @@ mod tests {
             refused
         }
 
-        /// Whether the daemon would load `spec` on the running kernel, as
-        /// it decides there (every test that loads the programs of
-        /// [`specs`] skips the others): the lane relay's interception and
-        /// the packets of its legs without the MPTCP option only where the
-        /// relay runs (wanderland's `relay::can_try`,
-        /// [`crate::kernel::LANE_RELAY_KERNEL`]: on 6.6 the verifier gives
-        /// up on some of its programs at a million instructions).
-        fn loads_here(spec: &HookSpec) -> bool {
-            (spec.relay.is_none() && spec.headers.is_none()) || relay_kernel()
-        }
-
-        /// The running kernel is one the lane relay runs on
-        /// ([`crate::kernel::LANE_RELAY_KERNEL`] on).
-        fn relay_kernel() -> bool {
-            crate::kernel::running() >= Some(crate::kernel::LANE_RELAY_KERNEL)
-        }
-
         /// The way out of a WireGuard device loads with many peers too, each
         /// over a path of another size: what that costs the verifier (the
         /// instructions it follows, a million at most; a line `verifier:
@@ -3926,9 +3907,6 @@ mod tests {
                                 access,
                                 ..together(n, h, b, l)
                             };
-                            if !loads_here(&spec) {
-                                continue;
-                            }
                             let said = match load(&spec, maps.of(&spec, 0)) {
                                 Ok(fd) => {
                                     let info = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
@@ -3958,11 +3936,10 @@ mod tests {
             }
         }
 
-        /// The verifier of the running kernel takes every program the
-        /// daemon would load here ([`loads_here`]), also
-        /// blocks together that no interface has yet (VLAN rules and
-        /// splitting), in both variants with only the capabilities of the
-        /// service (the verifier's rules are stricter than for root); those
+        /// The verifier of the running kernel takes every program of the
+        /// daemon, also blocks together that no interface has yet (VLAN
+        /// rules and splitting), in both variants with only the capabilities
+        /// of the service (the verifier's rules are stricter than for root); those
         /// of the uplinks with any map of the learned endpoints. The probe
         /// of the daemon takes the direct variant. The line `BPF access on
         /// …` says so (scripts/pi-kernels.sh shows it per kernel).
@@ -4021,7 +3998,7 @@ mod tests {
                 for access in Access::ALL {
                     let many = MOST_TUNNELS.map(|n| many_tunnels(n, most_for(n), access, true));
                     let mut most = (0, String::new());
-                    for spec in specs().into_iter().chain(many).filter(loads_here) {
+                    for spec in specs().into_iter().chain(many) {
                         let spec = HookSpec { access, ..spec };
                         let insns = program(&spec);
                         // (That the kernel takes it is for other tests to say.)
@@ -4070,12 +4047,25 @@ mod tests {
         /// More than four lanes cost no tunnel anything else: with as many
         /// tunnels as a box has 16 and 8 lanes for
         /// ([`crate::lanes::most_for`]) the kernel takes the steering and all
-        /// that goes out with it in one program. (Linux 6.6 takes the short
-        /// headers with no number of tunnels.) With as many as have 4 and 2
-        /// lanes too, but for the verifier of older kernels, which gives up
-        /// after a million instructions: that is a refusal the daemon goes by
-        /// (no failure that passes), and the kernel takes the lanes with what
-        /// the daemon leaves then ([`crate::datapath::hooks`]).
+        /// that goes out with it in one program. With as many as have 4 and 2
+        /// lanes too, but for kernels whose verifier needs more than its million
+        /// instructions for that: that is a refusal the daemon goes by (no
+        /// failure that passes), and the kernel takes the lanes with what the
+        /// daemon leaves then ([`crate::datapath::hooks`]).
+        ///
+        /// The most tunnels with all of it, by the lanes of each; with one more
+        /// the daemon leaves something out (measured on 2026-12-30, tried up to
+        /// 200, the same programs on every kernel and in 1.5.3):
+        ///
+        /// | Kernel               | 16 lanes | 8 lanes | 4 lanes | 2 lanes |
+        /// |----------------------|----------|---------|---------|---------|
+        /// | 6.12, x86_64         | 67       | 102     | 118     | 126     |
+        /// | 6.12, arm64          | 67       | 102     | 118     | 126     |
+        /// | 6.18, arm64          | 67       | 102     | 118     | 126     |
+        /// | 7.0 (Ubuntu), arm64  | 67       | 102     | 118     | 126     |
+        /// | 6.18, x86_64         | 128      | 200     | 200     | 200     |
+        /// | 7.0 (Ubuntu), x86_64 | 128      | 200     | 200     | 200     |
+        /// | 7.3, x86_64          | 130      | 200     | 200     | 200     |
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_everything_beside_the_lanes_of_many_tunnels() {
@@ -4092,7 +4082,6 @@ mod tests {
                 };
                 by(Access::Direct).or_else(|_| by(Access::Helper))
             };
-            let all = |n: usize, headers| many_tunnels(n, most_for(n), Access::Helper, headers);
             // What the daemon leaves out, one after the other.
             type Leave = fn(&mut HookSpec);
             let less: [(&str, Leave); 4] = [
@@ -4101,19 +4090,20 @@ mod tests {
                 ("the send limits", |s| s.limit = None),
                 ("the compression", |s| s.compress = None),
             ];
-            let old = crate::kernel::running() < Some((6, 18));
+            // (By the table above: no kernel tried on arm64 so far has room for
+            // all of it, on x86_64 those from 6.18 on.)
+            let short = cfg!(target_arch = "aarch64") || crate::kernel::running() < Some((6, 18));
             restricted(|| {
                 let maps = DaemonMaps::new();
-                let headers = takes(&maps, &all(1, true)).is_ok();
                 for n in MOST_TUNNELS {
-                    let mut spec = all(n, headers);
-                    let what = format!("{n} tunnels, {} lanes, headers {headers}", most_for(n));
+                    let mut spec = many_tunnels(n, most_for(n), Access::Helper, true);
+                    let what = format!("{n} tunnels, {} lanes", most_for(n));
                     let mut without = Vec::new();
                     let mut left = less.iter();
                     let access = loop {
                         match takes(&maps, &spec) {
                             Ok(access) => break access,
-                            Err(e) if old && most_for(n) <= 4 && e.refused() => {
+                            Err(e) if short && most_for(n) <= 4 && e.refused() => {
                                 let Some((block, leave)) = left.next() else {
                                     panic!("{what}: not even the lanes alone: {e}");
                                 };
@@ -4365,8 +4355,7 @@ mod tests {
             Some(right)
         }
 
-        /// Both variants of every program the daemon would load on this
-        /// kernel ([`loads_here`]) give the same verdict and the same
+        /// Both variants of every program give the same verdict and the same
         /// frame for every frame of [`frames`], as forwarded from a trunk
         /// port, from a port of a breakout and from the box itself. The first
         /// part of a split
@@ -4381,7 +4370,7 @@ mod tests {
             let frames = frames();
             let mut differ = Vec::new();
             let mut runs = 0;
-            for spec in specs().into_iter().filter(loads_here) {
+            for spec in specs() {
                 let loaded: Vec<OwnedFd> = Access::ALL
                     .iter()
                     .map(|&access| {

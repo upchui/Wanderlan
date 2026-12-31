@@ -1,7 +1,6 @@
 //! What the guards of this box do on their own, and how far (`loop_guard`,
 //! `loop_guard_return`, `user_guard`, `pmtu_guard`, `relay_share`,
-//! `relay_mac_check`, only in
-//! `local.toml`).
+//! `relay_mac_check`, `ask_public_address`, only in `local.toml`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -9,6 +8,7 @@ use std::time::Duration;
 
 use super::model::STORM_MAX;
 use crate::loopguard::STORM_RATE;
+use crate::times;
 
 /// From how many broadcast and multicast frames a second that come in
 /// through a port of a loop the loop guard shuts it down (`loop_guard`).
@@ -109,7 +109,7 @@ impl LoopReturn {
         match self {
             Self::Auto => "auto (1m, then twice as long each time, up to 1h)".into(),
             Self::Never => "never (only by hand)".into(),
-            Self::After(d) => format!("after {}", humantime::format_duration(d)),
+            Self::After(d) => format!("after {}", times::format_duration(d)),
         }
     }
 }
@@ -122,7 +122,7 @@ impl fmt::Display for LoopReturn {
             Self::Never => f.write_str("never"),
             // (In one word, as every other value.)
             Self::After(d) => {
-                let text = humantime::format_duration(*d).to_string();
+                let text = times::format_duration(*d).to_string();
                 f.write_str(&text.replace(' ', ""))
             }
         }
@@ -140,7 +140,7 @@ impl FromStr for LoopReturn {
             "never" => return Ok(Self::Never),
             _ => {}
         }
-        let time = humantime::parse_duration(text)
+        let time = times::parse_duration(text)
             .ok()
             .filter(|d| (RETURN_MIN..=RETURN_MAX).contains(d) && d.subsec_nanos() == 0);
         time.map(Self::After).ok_or_else(|| {
@@ -192,6 +192,40 @@ impl FromStr for UserGuard {
         Self::ALL
             .into_iter()
             .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not on or off"))
+    }
+}
+
+/// Whether this box asks two services on the internet for its public address
+/// while an invitation is shown (`ask_public_address`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AskPublicAddress {
+    /// It does, where the address is not one of its own.
+    #[default]
+    On,
+    /// Never: an invitation shows only the addresses the box has.
+    Off,
+}
+
+impl AskPublicAddress {
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl FromStr for AskPublicAddress {
+    type Err = String;
+
+    /// `on` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        [Self::On, Self::Off]
+            .into_iter()
+            .find(|m| m.as_str() == text)
             .ok_or_else(|| format!("\"{text}\" is not on or off"))
     }
 }

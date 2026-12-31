@@ -212,16 +212,17 @@ impl Form {
     /// Form for a new site (`None`) or an existing one.
     pub fn site(draft: &Draft, index: Option<usize>) -> Self {
         let existing = index.and_then(|i| draft.network.sites.get(i));
-        let (name, address, vlans) = match existing {
+        let (name, address, second, vlans) = match existing {
             Some(s) => (
                 s.name.clone(),
                 s.address.to_string(),
+                s.second_address.map(|a| a.to_string()).unwrap_or_default(),
                 s.vlans
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_default(),
             ),
-            None => (String::new(), String::new(), String::new()),
+            None => Default::default(),
         };
         let network = &draft.network;
         let title = match existing {
@@ -276,6 +277,12 @@ impl Form {
                 "Address",
                 "IPv4 or IPv6 address the other sites reach it at",
                 address,
+            ),
+            Field::text(
+                "second_address",
+                "Second address",
+                "of the other family (IPv6 beside IPv4), for its clients over it; empty: none",
+                second,
             ),
             Field::text(
                 "vlans",
@@ -343,6 +350,10 @@ impl Form {
                     (may_change, "only as its option Changes says")
                 }
                 "name" => (may_rename, "only the site itself or its server renames it"),
+                "second_address" => (
+                    itself || may_manage,
+                    "the site itself or its server decides this",
+                ),
                 "own_vlans" => (
                     itself || may_change,
                     "the site itself, or as its option Changes says",
@@ -436,7 +447,7 @@ impl Form {
             return true;
         };
         let current = options.get(*selected).cloned();
-        // "marcel (client)": the site is the first word.
+        // "office (client)": the site is the first word.
         options.retain(|o| site_choice(&draft.network, o).is_some_and(&keep));
         *selected = current
             .and_then(|c| options.iter().position(|o| *o == c))
@@ -457,7 +468,7 @@ impl Form {
     pub fn map(draft: &Draft, index: Option<usize>, site_hint: Option<SiteId>) -> Self {
         let network = &draft.network;
         let existing = index.and_then(|i| network.maps.get(i));
-        // "hq → marcel": the tunnels of the clients, the mapping is at
+        // "hq → office": the tunnels of the clients, the mapping is at
         // their end (a server has the VLANs of the network); the site of
         // the mapping as it is, should it be a server of an earlier version.
         let sites: Vec<String> = network
@@ -1033,6 +1044,12 @@ impl Form {
                 l.breakout_keep.to_string(),
             ),
             setting_choice(
+                Setting::FastStop,
+                "Fast stop",
+                "auto: the kernel hurries while wanderlan stops (rcu_expedited, whole box); off: left alone, slower",
+                l.fast_stop.as_str(),
+            ),
+            setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
                 "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
@@ -1603,15 +1620,22 @@ impl Form {
                 // The tunnel from here: settings of this box in the draft
                 // (before a rename moves them to a new identity).
                 if let Some(id) = id {
-                    self.tunnel_from_here(draft, &mut candidate, id, site.address)?;
+                    let entry = Site {
+                        id,
+                        uplink: draft.network.site(id).and_then(|s| s.uplink),
+                        ..site.clone()
+                    };
+                    let home = home_of(draft, &entry);
+                    self.tunnel_from_here(draft, &mut candidate, id, home)?;
                 }
                 // What was not touched stays as it is now: a sync may have
                 // changed it since the form was opened.
                 let touched = |key: &str| self.field(key).is_some_and(|f| f.touched);
                 let kept = |key: &str| !touched(key);
-                let (keep_name, keep_address, keep_vlans, keep_own) = (
+                let (keep_name, keep_address, keep_second, keep_vlans, keep_own) = (
                     kept("name"),
                     kept("address"),
+                    kept("second_address"),
                     kept("vlans"),
                     kept("own_vlans"),
                 );
@@ -1659,6 +1683,9 @@ impl Form {
                         };
                         if keep_address {
                             site.address = slot.address;
+                        }
+                        if keep_second {
+                            site.second_address = slot.second_address;
                         }
                         if keep_vlans {
                             site.vlans.clone_from(&slot.vlans);
@@ -1806,10 +1833,11 @@ impl Form {
                 self.apply_settings(&mut candidate, me)?;
             }
             FormKind::Tunnel(id) => {
-                let Some(address) = draft.network.site(id).map(|s| s.address) else {
+                let Some(site) = draft.network.site(id) else {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
                 };
-                self.tunnel_from_here(draft, &mut candidate, id, address)?;
+                let home = home_of(draft, site);
+                self.tunnel_from_here(draft, &mut candidate, id, home)?;
             }
             FormKind::BoxInterface(form) => {
                 self.build_box_interface(&form, draft, &mut candidate)?;
@@ -2062,7 +2090,7 @@ impl Form {
         Some(check)
     }
 
-    /// The site chosen in a breakout form ("marcel (client)" → marcel).
+    /// The site chosen in a breakout form ("office (client)" → office).
     pub fn breakout_site(&self, draft: &Draft) -> Option<SiteId> {
         site_choice(&draft.network, &self.value("site"))
     }
@@ -2146,7 +2174,7 @@ impl Form {
         } else {
             name.to_string()
         };
-        // Of the family of the network (that of this site).
+        // Of the family of the first address of this site.
         let v6 = candidate
             .local
             .self_id
@@ -2161,7 +2189,10 @@ impl Form {
         };
         let address = (1..=254u8)
             .map(free)
-            .find(|a| candidate.network.sites.iter().all(|s| s.address != *a))
+            .find(|a| {
+                let mut taken = candidate.network.sites.iter().flat_map(Site::addresses);
+                taken.all(|b| b != *a)
+            })
             .unwrap_or_else(|| free(255));
         // An identity of its own (the joining box brings one): it may share
         // a name.
@@ -2230,18 +2261,33 @@ impl Form {
                 None
             }
         };
+        let second = self.value("second_address");
+        let second = match second.trim() {
+            "" => None,
+            text => match text.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    let msg = format!(
+                        "\"{text}\" is not an IP address (e.g. 10.8.0.1 or fd00:8::1); empty for none"
+                    );
+                    self.set_error("second_address", msg);
+                    return None;
+                }
+            },
+        };
         let address = address?;
         let vlans = vlans?;
         // Offline until the identity of its box is confirmed (o).
         name_ok.then(|| Site {
             vlans,
+            second_address: second,
             online: false,
             ..Site::new(&name, address)
         })
     }
 
     fn parse_map(&mut self, draft: &Draft) -> Option<VlanMap> {
-        // The choice reads "marcel (client)".
+        // The choice reads "office (client)".
         let site = site_choice(&draft.network, &self.value("site"));
         if site.is_none() {
             self.set_error("site", "the network has no sites");
@@ -2894,8 +2940,17 @@ const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, m
     clients); it is UDP and trusts the sender address: one device can open a port to \
     another.\noff: UPnP alone (TCP, cannot be forged)";
 
+/// The address of `site` in the network for this box (see
+/// [`settings::home_of`]).
+fn home_of(draft: &Draft, site: &Site) -> IpAddr {
+    let me = draft.local.self_id;
+    me.map_or(site.address, |me| {
+        settings::home_of(&draft.network, me, site)
+    })
+}
+
 /// The site of a choice: its label (`c1`, `c1#Ab3dK9xQ`), maybe with its
-/// kind (`marcel (client)`), or the tunnel to it (`hq → marcel`).
+/// kind (`office (client)`), or the tunnel to it (`hq → office`).
 fn site_choice(network: &Network, value: &str) -> Option<SiteId> {
     let site = value.rsplit(" → ").next().unwrap_or_default();
     let label = site.split(" (").next().unwrap_or_default().trim();
@@ -2941,6 +2996,7 @@ mod tests {
             [
                 "name",
                 "address",
+                "second_address",
                 "vlans",
                 "server",
                 "changes",
@@ -3216,7 +3272,7 @@ mod tests {
         assert!(
             error
                 .as_deref()
-                .is_some_and(|e| e.contains("a tunnel needs one family at both ends")),
+                .is_some_and(|e| e.contains("it needs one family at both ends")),
             "{error:?}"
         );
         let shop = at(&d, "shop");
@@ -3707,7 +3763,7 @@ mod tests {
         // shop maps native traffic to VLAN 20 and local 130 to 30.
         let index = d.network.sites.iter().position(|s| s.name == "shop");
         let mut form = Form::site(&d, index);
-        form.focus = 2;
+        form.focus_on("vlans");
         type_text(&mut form, &d, "x");
         assert!(
             form.field("vlans")
@@ -3862,6 +3918,7 @@ mod tests {
                 "breakout_check_mode",
                 "breakout_check_outage",
                 "breakout_keep",
+                "fast_stop",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

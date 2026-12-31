@@ -216,6 +216,7 @@ pub fn summary(name: &str, address: &str, vlans: &str) -> SiteSummary {
     SiteSummary {
         name: name.into(),
         address: address.into(),
+        second_address: None,
         vlans: vlans.into(),
         online: true,
         is_self: name == "hq",
@@ -234,6 +235,7 @@ pub fn status() -> Status {
         state: SiteState::Running,
         site: Some("hq".into()),
         address: Some("10.8.0.1".into()),
+        second_address: None,
         online: true,
         trunk: Some("ens19".into()),
         bridge: "br0".into(),
@@ -348,6 +350,7 @@ pub fn unconfigured_status() -> Status {
         state: SiteState::Unconfigured,
         site: None,
         address: None,
+        second_address: None,
         online: false,
         trunk: None,
         bridge: "br0".into(),
