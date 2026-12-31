@@ -3439,6 +3439,8 @@ async fn probe_peer(
     let mut takes: Option<Takes> = None;
     // Whether it reads notes on the lanes (`ProbeEvent::LaneNotes`).
     let mut lane_notes: Option<bool> = None;
+    // Its identity as this loop told it (`ProbeEvent::Identity`).
+    let mut identity: Option<PeerIdentity> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -3669,7 +3671,7 @@ async fn probe_peer(
         }
         let mtu_interval = shared.config.borrow().mtu_interval;
         let keyed = shared.config.borrow().keys.contains_key(&name);
-        if let Some(state) = identity_change(&table, name, keyed, outcome) {
+        if let Some(state) = identity_change(&table, name, keyed, outcome, &mut identity) {
             // Before the controller hears it and builds the tunnel: the
             // size the tunnel begins with. A connection keeps the MSS it
             // opened with, so one that opens at once needs the right one.
@@ -4488,13 +4490,16 @@ fn interface_up(interface: &str) -> bool {
 }
 
 /// Records what a probe found about the identity of a peer with a key.
-/// Returns the new state if it changed: confirmed by the first valid answer
-/// (for good, while the task runs), a wrong key only before that.
+/// Returns the new state if it is not the one the task `told` last:
+/// confirmed by the first valid answer (for good, while the task runs), a
+/// wrong key only before that. (Not if it is not the one in the table: a
+/// task that was replaced may put its own there and end before it told it.)
 fn identity_change(
     table: &ProbeTable,
     name: SiteId,
     keyed: bool,
     outcome: Outcome,
+    told: &mut Option<PeerIdentity>,
 ) -> Option<PeerIdentity> {
     let Ok(mut t) = table.write() else {
         return None;
@@ -4502,18 +4507,18 @@ fn identity_change(
     let entry = t.entry(name).or_default();
     if !keyed {
         entry.identity = None;
+        *told = None;
         return None;
     }
-    let current = entry.identity.unwrap_or_default();
+    let current = told.unwrap_or_default();
     let next = match (current, outcome) {
         (PeerIdentity::Confirmed, _) => PeerIdentity::Confirmed,
         (_, Outcome::Answered(..)) => PeerIdentity::Confirmed,
         (_, Outcome::WrongKey) => PeerIdentity::WrongKey,
         (state, Outcome::Lost | Outcome::Refused) => state,
     };
-    let changed = entry.identity != Some(next);
     entry.identity = Some(next);
-    changed.then_some(next)
+    (told.replace(next) != Some(next)).then_some(next)
 }
 
 /// Records the result of a reachability probe. Returns true if the peer
@@ -5268,6 +5273,59 @@ mod tests {
             "{told:?}"
         );
         prober.abort();
+    }
+
+    /// Another port of a peer (a box that joins names its own): its prober is
+    /// replaced. The one before may be past its last wait and goes on until
+    /// the next: it notes the identity as confirmed where the new one looks,
+    /// and ends before it tells. The new one tells what it finds itself.
+    /// (Up to 1.5.4 it took the note for told, and the tunnel stayed down
+    /// until the daemon started again.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prober_that_takes_over_tells_the_identity_itself() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.mtu_interval = Some(Duration::from_secs(300));
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let later = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        later.set_nonblocking(true).unwrap();
+        let (events, mut heard) = mpsc::channel(64);
+        let mut probers = BTreeMap::new();
+        let mut config = sa.config.borrow().clone();
+        let mut probe_at = |at: SocketAddr| {
+            config.peers.insert(OTHER, at);
+            sync_probers(&mut probers, &config, &sa, &table, &events);
+        };
+        let seen = |f: fn(&PeerProbe) -> bool| table.read().unwrap().get(&OTHER).is_some_and(f);
+        let is_identity = |e: &ProbeEvent| matches!(e, ProbeEvent::Identity { .. });
+        // The first one has its answer, and waits for the graphs.
+        let graphs = sa.history.read().unwrap();
+        probe_at(port(&sb));
+        while !seen(|p| p.reachable) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        probe_at(later.local_addr().unwrap());
+        drop(graphs);
+        assert!(soon(|| seen(|p| p.identity == Some(PeerIdentity::Confirmed))).await);
+        assert!(!drain(&mut heard).iter().any(is_identity), "it told nobody");
+        // The peer answers the second one.
+        let socket = Arc::new(UdpSocket::from_std(later).unwrap());
+        let _there = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
+        let told = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let ProbeEvent::Identity { peer, state } = heard.recv().await.unwrap() {
+                    break (peer, state);
+                }
+            }
+        });
+        assert_eq!(told.await, Ok((OTHER, PeerIdentity::Confirmed)));
+        for (_, task) in probers.into_values() {
+            task.abort();
+        }
     }
 
     /// A peer that did not answer (its daemon starts again) is asked on in
@@ -6549,19 +6607,26 @@ mod tests {
 
     #[test]
     fn a_confirmed_peer_stays_confirmed() {
+        let mut told = None;
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let ok = Outcome::Answered(Duration::from_millis(1), 0, 0);
         assert_eq!(
-            identity_change(&table, A, true, Outcome::WrongKey),
+            identity_change(&table, A, true, Outcome::WrongKey, &mut told),
             Some(PeerIdentity::WrongKey)
         );
-        assert_eq!(identity_change(&table, A, true, Outcome::Lost), None);
         assert_eq!(
-            identity_change(&table, A, true, ok),
+            identity_change(&table, A, true, Outcome::Lost, &mut told),
+            None
+        );
+        assert_eq!(
+            identity_change(&table, A, true, ok, &mut told),
             Some(PeerIdentity::Confirmed)
         );
-        assert_eq!(identity_change(&table, A, true, Outcome::WrongKey), None);
-        assert_eq!(identity_change(&table, A, false, ok), None);
+        assert_eq!(
+            identity_change(&table, A, true, Outcome::WrongKey, &mut told),
+            None
+        );
+        assert_eq!(identity_change(&table, A, false, ok, &mut told), None);
     }
 
     #[test]
