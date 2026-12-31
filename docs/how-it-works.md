@@ -2151,7 +2151,8 @@ there.
 
 The program looks the MAC up in a copy of the bridges' tables. The relay
 reads them again every second, and at once when a bridge learns a MAC at
-the port of a tunnel, but then at most ten times a second. A connection
+the port of a tunnel, but then at most ten times a second (for 2 s after a
+flush, below, as often as a tenth of its time allows). A connection
 to a MAC that is not in the copy yet passes unsplit to its end, as the
 very first to a device that had to be found by ARP does. Measured in a
 virtual machine, a learned MAC was in the copy after 0.2 to 0.6 ms (1.4 ms
