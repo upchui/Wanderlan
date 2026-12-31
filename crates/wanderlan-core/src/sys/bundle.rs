@@ -3040,7 +3040,9 @@ pub(super) mod tests {
                         "{n} offered"
                     );
                     let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / rate;
-                    let most = took + limit::WAIT_REST_NS + 5_000_000;
+                    // (What waits may be longer at a low rate; and one frame more.)
+                    let one = 1522 * 8 * 1_000_000_000 / rate;
+                    let most = took + Ctl::new(rate, 0).wait_rest + one + 5_000_000;
                     assert!(time <= most, "{time} ns of packets in {took}");
                     let got = lab.join(&out);
                     let flow = |p: u8| -> Vec<Vec<u8>> {
