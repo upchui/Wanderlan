@@ -431,7 +431,11 @@ What it does is constants in
   ruleset`, `nft delete table` or a restart of `nftables.service` (also one
   that loads a saved ruleset with older rules of wanderlan), and after a
   single chain, rule or set element deleted or replaced, or a rule put into
-  one of the chains. So rules of your own belong into a table of your own. (A
+  one of the chains. Its own changes the daemon knows by the process of its
+  `nft`. Where `nft` is a script, which may start the real one, each of them
+  also makes and deletes an empty table `wl-own-…` in the same transaction,
+  which only `nft monitor` shows. So rules of your own belong into a table of
+  your own. (A
   chain of its own that somebody adds to `ip wanderlan` stays. It can open
   nothing: what the other chains drop is dropped.) The daemon also writes the rules
   anew once at its start, so none of another version stay. A program that

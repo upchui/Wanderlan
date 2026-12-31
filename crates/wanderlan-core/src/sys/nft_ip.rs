@@ -1480,13 +1480,13 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The tables another program changed, which this process did not write anew
 /// since: each with the count of [`WRITES`] at that.
 static TOUCHED: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
-/// The last runs of `nft` that change something: their processes, and when
-/// they began.
-static RUNS: Mutex<VecDeque<(u32, Instant)>> = Mutex::new(VecDeque::new());
+/// What tells of the last runs of `nft` that change something, and when it
+/// began: the process of each, and its mark ([`marked`]).
+static RUNS: Mutex<VecDeque<(Sign, Instant)>> = Mutex::new(VecDeque::new());
 /// How many of them are kept, and how long one is taken for this process's
 /// ([`NFT_TIMEOUT`] and the moment the watch takes to hear of it): the
-/// number may be another's later.
-const RUNS_KEPT: usize = 64;
+/// number of a process may be another's later.
+const RUNS_KEPT: usize = 128;
 const RUN_COUNTS: Duration = Duration::from_secs(40);
 
 fn touched_lock() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, u64>> {
@@ -1533,21 +1533,79 @@ fn written_anew(touched: &mut BTreeMap<&'static str, u64>, script: &str, began: 
     });
 }
 
-/// True if the process `pid` is a run of `nft` of this process that changes
-/// something, or was one a moment ago.
-pub(super) fn is_own_run(pid: u32) -> bool {
+/// What a transaction of nftables says of who made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sign {
+    /// The process, or the port of its socket (the same in one PID
+    /// namespace).
+    Process(u32),
+    /// The name of a table it made and deleted again that begins with
+    /// [`MARK`].
+    Mark(String),
+}
+
+/// How the marks of the scripts of this process begin ([`marked`]).
+pub(super) const MARK: &str = "wl-own-";
+
+/// `script` with a mark of its own at the end, and that: a table with a
+/// random name, made and deleted in the same transaction. The kernel tells
+/// of both, so the watch ([`super::nft_watch`]) knows the transaction
+/// whatever process it came from: `nft` may be a script that starts the
+/// real one, whose number nobody here knows. The table is never there for
+/// anyone, before the transaction or after it.
+///
+/// Only for such a script ([`is_script`]): to delete a table the kernel waits
+/// until no CPU looks at it any more, and `nft` ends only then, so each write
+/// takes some 9 ms longer.
+pub(super) fn marked(script: &str) -> (String, Sign) {
+    // (The keys of each are random.)
+    let number = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8);
+    let mark = format!("{MARK}{number:016x}");
+    let script = format!(
+        "{}\nadd table ip {mark}\ndelete table ip {mark}\n",
+        script.trim_end_matches('\n')
+    );
+    (script, Sign::Mark(mark))
+}
+
+/// True where `name` runs a script and not a program itself: the first
+/// executable file of that name in the folders of `path`, as the one that is
+/// started, does not begin as programs do. Also where that cannot be read.
+/// (Looked at before each write, some microseconds: it may be put in place
+/// at any time.)
+fn is_script(name: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(file) = std::env::split_paths(path.unwrap_or("/bin:/usr/bin".as_ref()))
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    else {
+        return false;
+    };
+    let mut magic = [0; 4];
+    !std::fs::File::open(file)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| magic == *b"\x7fELF")
+}
+
+/// True if `sign` is that of a run of `nft` of this process that changes
+/// something, or was a moment ago.
+pub(super) fn is_own_run(sign: &Sign) -> bool {
     RUNS.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|(p, began)| *p == pid && began.elapsed() < RUN_COUNTS)
+        .any(|(own, began)| own == sign && began.elapsed() < RUN_COUNTS)
 }
 
-fn own_run(pid: u32) {
+pub(super) fn own_run(sign: Sign) {
     let mut runs = RUNS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     runs.truncate(RUNS_KEPT - 1);
-    runs.push_front((pid, Instant::now()));
+    runs.push_front((sign, Instant::now()));
 }
 
 /// The list of the tables `json` with those of `touched` shown as changed:
@@ -1601,10 +1659,18 @@ async fn read_list() -> SysResult<String> {
     Ok(json)
 }
 
-/// Runs `nft -f -` with `script`.
+/// Runs `nft -f -` with `script`, marked as this process's ([`marked`])
+/// where `nft` is a script.
 pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
     let began = WRITES.fetch_add(1, Ordering::SeqCst);
-    let result = run_script(what, script, &["-f", "-"]).await;
+    let args = ["-f", "-"];
+    let result = if is_script(NFT, std::env::var_os("PATH").as_deref()) {
+        let (own, mark) = marked(script);
+        own_run(mark);
+        run_script(what, &own, &args).await
+    } else {
+        run_script(what, script, &args).await
+    };
     WRITES.fetch_add(1, Ordering::SeqCst);
     if result.is_ok() {
         written_anew(&mut touched_lock(), script, began);
@@ -1624,7 +1690,7 @@ async fn run_script(what: &str, script: &str, args: &[&str]) -> SysResult<()> {
             .spawn()?;
         // (Before it has its script: its changes are known as its own.)
         if let Some(pid) = child.id() {
-            own_run(pid);
+            own_run(Sign::Process(pid));
         }
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(script.as_bytes()).await?;
@@ -3434,5 +3500,41 @@ mod tests {
         let mut c = b.clone();
         c.extend(&b);
         assert_eq!(c.pmtu.unwrap().floor, None);
+    }
+
+    /// Only a script in the place of nft gets the marks, which cost time:
+    /// the first file of the name counts that can be run.
+    #[test]
+    fn a_script_in_the_place_of_a_program_is_known() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let top = std::env::temp_dir().join(format!("wl-nft-script-{}", std::process::id()));
+        let folder = |name: &str, content: &[u8], mode: u32| {
+            let dir = top.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("nft");
+            std::fs::write(&file, content).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            dir
+        };
+        let real = folder("real", b"\x7fELF\x02\x01\x01", 0o755);
+        let script = folder("script", b"#!/bin/sh\n/usr/sbin/nft \"$@\"\n", 0o755);
+        let bare = folder("bare", b":", 0o755);
+        let off = folder("off", b"#!/bin/sh\n", 0o644);
+        let none = top.join("none");
+        for (dirs, want) in [
+            (vec![&real], false),
+            (vec![&script], true),
+            (vec![&bare], true),
+            (vec![&script, &real], true),
+            (vec![&real, &script], false),
+            (vec![&none, &off, &real], false),
+            (vec![&none, &off, &script], true),
+            // Nothing to run: that says the run itself.
+            (vec![&none, &off], false),
+        ] {
+            let path = std::env::join_paths(&dirs).unwrap();
+            assert_eq!(is_script("nft", Some(&path)), want, "{dirs:?}");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }
