@@ -4541,6 +4541,7 @@ mod tests {
                 for f in &sent {
                     send(&back, f);
                 }
+                let all_sent = Instant::now();
                 let came = receive(&seen, sent.len());
                 let frames: Vec<&Vec<u8>> = came.iter().map(|(_, f)| f).collect();
                 assert_eq!(
@@ -4573,9 +4574,11 @@ mod tests {
                 assert!(behind < 5.0, "the other right behind it: {behind:.2} ms");
                 let stat = maps.stat(b).unwrap().expect("the counters of the tunnel");
                 assert_eq!((stat.hold_acks, stat.hold_data), (2, 1), "{stat:?}");
+                // (Shorter by what this machine took from the data to the ACKs.)
+                let late = ms(all_sent, second);
                 assert!(
-                    stat.hold_max >= u64::from(TARGET_MS - 3) * 1000,
-                    "the longest hold {} µs",
+                    Duration::from_micros(stat.hold_max).as_secs_f64() * 1e3 >= target - 3.0 - late,
+                    "the longest hold {} µs, sent {late:.2} ms after the data",
                     stat.hold_max
                 );
                 println!(
