@@ -966,6 +966,14 @@ stays one made here: the copy of the files in the state directory is
 written last, and a start takes files newer than that copy for an edit by
 hand.
 
+A server keeps what each of its clients sent last (`client-views.json` in its
+state directory), also over a start: it may have put that together with a
+change of its own, and the client may change something again before it hears
+of that. The next change is compared with what the client had, not with an
+older network, so that a change taken back is seen as one. The file belongs to
+the network in effect: one left behind by another network, or that cannot be
+read, is not used.
+
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets
 the next one, so that it reaches the other sites; a file with a lower

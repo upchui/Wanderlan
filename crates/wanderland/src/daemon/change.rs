@@ -1474,6 +1474,7 @@ impl Controller {
             // (The last of all, see `keep_copy`; the files may hold an edit
             // of it already.)
             copied = c.paths.copy_confirmed(&cfg);
+            c.keep_views(&cfg.network);
         });
         match copied {
             Ok(()) => self.paths.clear_taken(),
@@ -1523,6 +1524,9 @@ impl Controller {
             && let Err(again) = self.files_as_before(files)
         {
             debug!("{again:#}");
+        }
+        if written.is_ok() {
+            self.keep_views(&cfg.network);
         }
         written
     }

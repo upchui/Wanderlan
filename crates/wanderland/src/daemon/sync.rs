@@ -255,8 +255,8 @@ pub(super) struct SyncState {
     pub(super) known: merge3::Known,
     /// The view each client of this site sent last that was taken over here
     /// for good: what its next change is made from, until it fetches what
-    /// became of it here.
-    client_views: BTreeMap<SiteId, Network>,
+    /// became of it here. Kept over a start (see [`super::views`]).
+    pub(super) client_views: BTreeMap<SiteId, Network>,
     /// What the confirmed network was made from.
     pub(super) ancestry: Ancestry,
     /// The text of it (a [`Kept`]) last kept in the state directory.
@@ -372,7 +372,6 @@ impl SyncState {
         self.fetch_backoff.remove(&peer);
     }
 
-    /// Nothing known yet (the start, a reset): a push may go at once (`now`).
     /// The view `sent` of the client `from` is taken over in `now`, the
     /// network confirmed here.
     pub(super) fn took_view(&mut self, from: SiteId, sent: Network, now: &Network) {
@@ -380,6 +379,7 @@ impl SyncState {
         self.client_views.insert(from, sent);
     }
 
+    /// Nothing known yet (the start, a reset): a push may go at once (`now`).
     pub(super) fn new(now: Instant) -> Self {
         Self {
             rejected: Rejected::default(),
@@ -2168,6 +2168,9 @@ impl Controller {
             }
             if let Some(sent) = sent {
                 self.sync.took_view(id, sent, &network);
+                if let Some(cfg) = &self.confirmed {
+                    self.keep_views(&cfg.network);
+                }
             }
             return TakeOver::Applied;
         }

@@ -20,6 +20,7 @@ mod signing;
 mod status;
 mod sync;
 mod taken;
+mod views;
 mod ways;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2624,6 +2625,10 @@ impl Controller {
                 let fp = config::fingerprint(&network);
                 self.sync.known.remember(&fp, &network);
             }
+            // So is the next change of a client, made from what it sent.
+            if let Some(last) = &saved {
+                self.load_views(last, &cfg.network);
+            }
             // What the network in effect last was made from: the revisions
             // its networks came about at (A, B, A) outlast a start, and that
             // it holds a change others may not have. (Of an edit too, where
@@ -2683,9 +2688,11 @@ impl Controller {
     fn keep_copy(&self) {
         if let Some(cfg) = &self.confirmed
             && self.files_hold(cfg)
-            && let Err(e) = self.paths.copy_confirmed(cfg)
         {
-            warn!("{e:#}");
+            if let Err(e) = self.paths.copy_confirmed(cfg) {
+                warn!("{e:#}");
+            }
+            self.keep_views(&cfg.network);
         }
     }
 

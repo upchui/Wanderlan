@@ -971,6 +971,113 @@ async fn a_change_after_one_put_together_with_the_servers_is_taken() {
     }
 }
 
+/// The same where the server starts again (or crashes) between the two
+/// changes: it still has what the client sent last.
+#[tokio::test]
+async fn a_change_after_one_put_together_is_taken_after_a_start_too() {
+    for starts in 1..=2 {
+        for back in [true, false] {
+            let (s, c, network) = boxes("again-start");
+            let (mut server, mut client) = settled(&s, &c, &network);
+            server.changes(network_vlans(20));
+            client.changes(offline(c.id));
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            for _ in 0..starts {
+                drop(server);
+                server = s.start();
+                (server.ctl.signing.enforced, server.ctl.signing.bump_wanted) = (true, false);
+            }
+            client.changes(|n| {
+                let site = n.site_mut(c.id).unwrap();
+                site.online = back;
+                site.own_vlans = Some("30".parse().unwrap());
+            });
+            server.takes(&c, &client.sends(s.id));
+            server.ctl.confirm(false).unwrap();
+            let both = server.network();
+            assert_eq!(both.site(c.id).unwrap().online, back);
+            assert!(both.site(c.id).unwrap().own_vlans.is_some());
+            assert!(both.vlans.contains(20));
+        }
+    }
+}
+
+/// What clients sent last is kept for the sites of the network only. A file of
+/// it that is cut off, that cannot be read, that belongs to an earlier network
+/// (an earlier version ran since) or no such file at all tells nothing, and the
+/// next change of a client writes it anew.
+#[tokio::test]
+async fn the_kept_views_of_clients_can_be_read_or_tell_nothing() {
+    let (s, c, network) = boxes("kept-views");
+    let (mut server, mut client) = settled(&s, &c, &network);
+    let mut sends = |server: &mut Daemon, vlan: u16| {
+        client.changes(|n| {
+            let own = vlan.to_string().parse().unwrap();
+            n.site_mut(c.id).unwrap().own_vlans = Some(own);
+        });
+        server.takes(&c, &client.sends(s.id));
+        server.ctl.confirm(false).unwrap();
+        client.network()
+    };
+    let again = |server: Daemon| {
+        drop(server);
+        let mut server = s.start();
+        (server.ctl.signing.enforced, server.ctl.signing.bump_wanted) = (true, false);
+        server
+    };
+    let sent = sends(&mut server, 30);
+    let mut server = again(server);
+    assert_eq!(server.ctl.sync.client_views.get(&c.id), Some(&sent));
+    let path = s.paths.client_views();
+    let first = std::fs::read_to_string(&path).unwrap();
+    for i in 0..6 {
+        let now = std::fs::read_to_string(&path).unwrap();
+        let text = match i {
+            0 => now[..now.len() / 2].to_string(),
+            1 => String::new(),
+            2 => "[]".into(),
+            // No network.
+            3 => {
+                let mut views: serde_json::Value = serde_json::from_str(&now).unwrap();
+                views["views"][c.id.to_string()] = "[site".into();
+                views.to_string()
+            }
+            // Of a site that is not there (any more).
+            4 => now.replace(&c.id.to_string(), &SiteId::provisional("gone").to_string()),
+            // Of an earlier network.
+            _ => first.clone(),
+        };
+        assert_ne!(text, now);
+        std::fs::write(&path, &text).unwrap();
+        server = again(server);
+        assert!(server.ctl.sync.client_views.is_empty(), "{text}");
+        let sent = sends(&mut server, 31 + i);
+        // (With each network in effect, not only with one of a client.)
+        server.changes(|n| {
+            let own = (3000 + i).to_string().parse().unwrap();
+            n.site_mut(s.id).unwrap().own_vlans = Some(own);
+        });
+        server = again(server);
+        let views = &server.ctl.sync.client_views;
+        assert_eq!(views.get(&c.id), Some(&sent), "{text}");
+        assert_eq!(views.len(), 1);
+    }
+    std::fs::write(&path, [0xff, 0xfe, 0]).unwrap();
+    server = again(server);
+    assert!(server.ctl.sync.client_views.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    server = again(server);
+    assert!(server.ctl.sync.client_views.is_empty());
+    // Nor does it stop anything that it cannot be written.
+    std::fs::create_dir(&path).unwrap();
+    server = again(server);
+    let sent = sends(&mut server, 50);
+    assert_eq!(server.ctl.sync.client_views.get(&c.id), Some(&sent));
+    server = again(server);
+    assert!(server.ctl.sync.client_views.is_empty());
+}
+
 /// A server put back from a backup has the content of its client at a lower
 /// revision, where the client changed something and took it back since. With
 /// the server's next probe the client goes back to it, and both go on from
