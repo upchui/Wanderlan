@@ -2201,28 +2201,43 @@ mod tests {
             both(|prog, maps| {
                 maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
                 let now = crate::sys::pacer::monotonic_ns;
-                let (begun, mut order) = (now(), Order::default());
-                let (mut waits, mut next) = (Vec::new(), begun);
-                while now() < begun + 600_000_000 {
-                    test_run_repeat(prog, &frame(17, 9, 1400), 0, 20).unwrap();
-                    if now() >= next {
-                        // (24 packets every 20 ms: a seventh of the rate.)
-                        next += 20_000_000;
-                        for _ in 0..24 {
-                            waits.extend(order.send(prog, (6, 9), 1400));
+                // (Again where a slow machine stood for so long that nothing
+                // of the flood waited any more.)
+                for tried in 1..=10 {
+                    let before = maps.counters(SLOT).unwrap();
+                    let (begun, mut order) = (now(), Order::default());
+                    let (mut waits, mut next) = (Vec::new(), begun);
+                    let (mut last, mut stood) = (begun, 0);
+                    while last < begun + 600_000_000 {
+                        test_run_repeat(prog, &frame(17, 9, 1400), 0, 20).unwrap();
+                        if now() >= next {
+                            // (24 packets every 20 ms: a seventh of the rate.)
+                            next += 20_000_000;
+                            for _ in 0..24 {
+                                waits.extend(order.send(prog, (6, 9), 1400));
+                            }
                         }
+                        let at = now();
+                        (last, stood) = (at, stood.max(at - last));
                     }
+                    let c = maps.counters(SLOT).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    if stood > WAIT_REST_NS / 2 && tried < 10 {
+                        continue;
+                    }
+                    let mut late = waits.split_off(waits.len() / 2);
+                    late.sort_unstable();
+                    // (Its own 24 take 2.8 ms.)
+                    let half = late[late.len() / 2];
+                    assert!(half < 7_000_000, "{half} ns of {late:?}, {c:?}");
+                    // Both together have the rate.
+                    let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / RATE;
+                    assert!(
+                        time > 550_000_000,
+                        "{time} ns of packets, stood {stood} ns, {c:?}"
+                    );
+                    break;
                 }
-                let c = maps.counters(SLOT).unwrap();
-                let mut late = waits.split_off(waits.len() / 2);
-                late.sort_unstable();
-                // (Its own 24 take 2.8 ms.)
-                let half = late[late.len() / 2];
-                assert!(half < 7_000_000, "{half} ns of {late:?}, {c:?}");
-                // Both together have the rate.
-                let time = c.bytes * 8 * 1_000_000_000 / RATE;
-                assert!(time > 550_000_000, "{time} ns of packets, {c:?}");
-                std::thread::sleep(std::time::Duration::from_millis(300));
             });
         }
 
