@@ -15,7 +15,7 @@ expression: render(&app)
 "│  Clients              shop                                                   █"
 "│  Changed by           every server                                           █"
 "│  Changes              shop                                                   █"
-"│Trunk per tunnel       this host only; another trunk = own segment            █"
+"│Trunk per tunnel       this host only; another trunk = own segment            ║"
 "│  to office            default (ens19)                                        ║"
 "│  to lab               ens20 (own segment wl-ens20)                           ║"
 "└──────────────────────────────────────────────────────────────────────────────┘"
