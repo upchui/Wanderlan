@@ -1628,7 +1628,8 @@ impl Legs {
             let patient = start.elapsed() < TAKE_PATIENCE;
             if let Some(taken) = self.take_now(peer, patient, &mut waits.counted) {
                 if let Some(leg) = &taken {
-                    begin_rested(&leg.stream, peer, leg.since);
+                    let path = path(&self.state, peer);
+                    begin_rested(&leg.stream, peer, leg.since, path);
                 }
                 return taken;
             }
@@ -2189,7 +2190,9 @@ async fn serve(
         }
     };
     let r = if serving {
-        split_header(&mut stream, &mut b, peer, since).await
+        let path = path(state, peer);
+        begin_rested(&stream, peer, since, path);
+        rest_of_header(&mut stream, &mut b, HEADER_WAIT).await
     } else {
         debug!("Lane relay: a warm leg from {peer} reset: this box no longer serves it");
         sock::abort(&stream);
@@ -2208,24 +2211,32 @@ async fn serve(
     }
 }
 
-/// The split a leg waited for since `since` comes: the leg sends from now on
-/// ([`sock::begin_rested`]; one that the kernel refuses goes on as it is).
-fn begin_rested(leg: &TcpStream, peer: Ipv4Addr, since: Instant) {
-    if let Err(e) = sock::begin_rested(leg, since.elapsed()) {
-        debug!("Lane relay: the congestion control of a rested leg of {peer}: {e}");
-    }
+/// What the path to `peer` takes now ([`Splitter::path`]; `None`: it is
+/// silent, [`SILENCE`]).
+fn path(state: &Mutex<State>, peer: Ipv4Addr) -> Option<Duration> {
+    let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade)?;
+    splitter.path(peer, SILENCE)
 }
 
-/// The header of the split a leg of `peer` waited for since `since`, whose
-/// first byte came (`b`): the leg answers it, and sends what the server does.
-async fn split_header(
-    stream: &mut TcpStream,
-    b: &mut [u8; HEADER_LEN],
-    peer: Ipv4Addr,
-    since: Instant,
-) -> std::io::Result<()> {
-    begin_rested(stream, peer, since);
-    rest_of_header(stream, b, HEADER_WAIT).await
+/// The split a leg waited for since `since` comes: the leg sends from now on
+/// ([`sock::begin_rested`]; one that the kernel refuses goes on as it is).
+fn begin_rested(leg: &TcpStream, peer: Ipv4Addr, since: Instant, path: Option<Duration>) {
+    let rest = since.elapsed();
+    match sock::begin_rested(leg, rest, path) {
+        Ok(anew) if rest >= sock::RESTED => debug!(
+            "Lane relay: a leg of {peer} that waited {} s {} (its shortest round trip {:?}, \
+             the last probe {path:?})",
+            rest.as_secs(),
+            if anew {
+                "begins anew"
+            } else {
+                "goes on as it is"
+            },
+            sock::floor(leg),
+        ),
+        Ok(_) => {}
+        Err(e) => debug!("Lane relay: the congestion control of a rested leg of {peer}: {e}"),
+    }
 }
 
 /// The rest of a header whose first byte came (`b`): within `wait`
@@ -3128,7 +3139,8 @@ mod tests {
             leg.write_all(&hello).await.unwrap();
             assert_eq!(sock::cc(&far).unwrap(), "reno");
             let mut b = [0u8; HEADER_LEN];
-            split_header(&mut far, &mut b, peer, since).await.unwrap();
+            begin_rested(&far, peer, since, None);
+            rest_of_header(&mut far, &mut b, SECOND).await.unwrap();
             assert_eq!(b, hello);
             assert_eq!(sock::cc(&far).unwrap(), expected, "asked after {rest:?}");
         }

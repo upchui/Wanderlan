@@ -50,6 +50,17 @@ struct Trip {
     asked: Option<Instant>,
 }
 
+/// The round trip of the later one of two answers, where it came within
+/// `lately`.
+pub fn newest(
+    one: Option<(Instant, Duration)>,
+    other: Option<(Instant, Duration)>,
+    lately: Duration,
+) -> Option<Duration> {
+    let (at, rtt) = one.into_iter().chain(other).max_by_key(|(at, _)| *at)?;
+    (at.elapsed() < lately).then_some(rtt)
+}
+
 /// The round trips of the paths to the peers.
 #[derive(Debug, Default)]
 pub struct Trips {
@@ -154,6 +165,17 @@ mod tests {
     /// The mean now (ms).
     fn mean(t: &Trips) -> u128 {
         t.peers[&PEER].mean.unwrap().0.as_millis()
+    }
+
+    #[test]
+    fn the_later_answer_says_what_the_path_takes_now() {
+        let at = |ago: u64| Instant::now().checked_sub(ms(ago)).unwrap();
+        let (new, old) = (Some((at(100), ms(200))), Some((at(4_000), ms(30))));
+        assert_eq!(newest(new, old, ms(5_000)), Some(ms(200)));
+        assert_eq!(newest(old, new, ms(5_000)), Some(ms(200)));
+        assert_eq!(newest(old, None, ms(5_000)), Some(ms(30)));
+        assert_eq!(newest(None, old, ms(3_000)), None, "too long ago");
+        assert_eq!(newest(None, None, ms(5_000)), None);
     }
 
     #[test]

@@ -873,6 +873,17 @@ impl Splitter {
         self.limits().legs
     }
 
+    /// What the path to `peer` takes now: the round trip of the last probe
+    /// that it answered, of the prober or of [`Self::sample`], where that was
+    /// within `lately`.
+    pub fn path(&self, peer: Ipv4Addr, lately: Duration) -> Option<Duration> {
+        let prober = lock(&self.round_trips)
+            .get(&peer)
+            .and_then(RoundTrips::last);
+        let sampled = lock(&self.trips).last(peer);
+        super::trips::newest(prober, sampled, lately)
+    }
+
     /// The splits each peer may have with this box, as the OK to a hello
     /// tells it ([`relay::Takes::share`]).
     pub fn share(&self) -> u32 {

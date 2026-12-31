@@ -1428,18 +1428,28 @@ impl Asker {
         tokio::time::timeout(most, rx).await.ok()?.ok()?
     }
 
-    /// The round trips to `peer`, one probe each.
-    pub fn round_trips(&self, peer: SiteId) -> RoundTrips {
-        RoundTrips(self.clone(), peer)
+    /// The round trips to `peer`, one probe each (`probes`: what its prober
+    /// measured).
+    pub fn round_trips(&self, peer: SiteId, probes: &ProbeTable) -> RoundTrips {
+        RoundTrips(self.clone(), peer, probes.clone())
     }
 }
 
 /// What measures the round trip to one peer now ([`Asker::round_trips`]):
 /// with the packets of its prober, so that both measure the same.
 #[derive(Debug, Clone)]
-pub struct RoundTrips(Asker, SiteId);
+pub struct RoundTrips(Asker, SiteId, ProbeTable);
 
 impl RoundTrips {
+    /// The last answer to the peer's prober, one every [`RTT_INTERVAL`]: when
+    /// it came, and its round trip.
+    pub fn last(&self) -> Option<(Instant, Duration)> {
+        let probes = self.2.read().ok()?;
+        let p = probes.get(&self.1)?;
+        let rtt = Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;
+        Some((p.last_reply_at?, rtt))
+    }
+
     /// The round trip of one probe; `None`: no answer within a second, or
     /// the peer is not probed. (A client that stopped answering is asked
     /// where it was for a moment still, [`LEFT`]: its legs want to know when
@@ -5718,9 +5728,10 @@ mod tests {
         let (tx, rx) = watch::channel(config.clone());
         let (events, _events) = mpsc::channel(16);
         let (asker, asks) = asker();
+        let probes = ProbeTable::default();
         let service = spawn(
             rx,
-            ProbeTable::default(),
+            probes.clone(),
             events,
             Arc::default(),
             asks,
@@ -5778,7 +5789,7 @@ mod tests {
             .unwrap()
         };
         // (It is not asked for its round trip before.)
-        let trips = asker.round_trips(OTHER);
+        let trips = asker.round_trips(OTHER, &probes);
         assert_eq!(trips.measure().await, None);
         client.send_to(&reply(&request), old).await.unwrap();
         // It is probed at once now, and is slow to answer that: its prober
@@ -5810,6 +5821,22 @@ mod tests {
         }
         assert_eq!(told, Some(old), "told from where the client still sends to");
         service.abort();
+    }
+
+    /// The last answer to a prober is known without another question.
+    #[test]
+    fn the_round_trip_of_the_last_answer_is_there_at_once() {
+        let (probes, (asker, _asks)) = (ProbeTable::default(), asker());
+        let trips = asker.round_trips(OTHER, &probes);
+        assert_eq!(trips.last(), None);
+        let at = Instant::now();
+        let probe = PeerProbe {
+            rtt_ms: Some(12.5),
+            last_reply_at: Some(at),
+            ..PeerProbe::default()
+        };
+        probes.write().unwrap().insert(OTHER, probe);
+        assert_eq!(trips.last(), Some((at, Duration::from_micros(12_500))));
     }
 
     /// A client that does not hear its server any more at the control port

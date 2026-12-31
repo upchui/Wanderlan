@@ -2423,7 +2423,12 @@ split that waits. A leg that waited for 9 s or longer begins its
 congestion control anew at both ends as its split comes: BBR takes the
 round trip it measured for too old after 10 s, and would in most cases send
 only four packets at a time on the lane of the hello until it has a new one,
-for 200 ms at least. Where no warm leg is left, the split of the lane client
+for 200 ms at least. It does not where the daemon's last probe took twice the
+leg's shortest round trip, and 10 ms more than it: another transfer keeps a
+queue on the line then, and BBR, which would take that shortest round trip for
+the one of now, for 10 s, and has two of them on the way at most, would leave
+the line to it. The kernel measures first there. Where no
+warm leg is left, the split of the lane client
 dials its own and uses it once the peer answered its hello (it is that
 leg's active end and joins the announcements as they come; data sent
 before that answer could reach the peer's kernel ahead of what tells it
