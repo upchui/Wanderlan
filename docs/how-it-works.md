@@ -2291,7 +2291,9 @@ connection is reset** (a closed port as soon as B's answer reached A, a
 host that does not answer after 10 s), and the ICMP of the server's side
 does not come back (a smaller MTU there, or an unreachable host, shows
 as a timeout). A peer that refuses three splits in a row (busy, policy,
-no reply: not the server's answers) gets no new splits for 30 s; the
+no reply: not the server's answers) gets no new splits for 30 s, or until it
+answers hellos again after it did not (it started anew; where it had refused one
+of the three itself, only once it was seen to have started again); the
 devices' connections pass unsplit meanwhile. So do new connections while
 as many are split with the peer as one of the two boxes allows
 (`relay_share`; from 1.5.2 on each tells the other its number in the

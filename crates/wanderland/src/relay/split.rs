@@ -36,8 +36,10 @@
 //!   where no other split holds them and nobody wrote them anew; the end
 //!   goes to the log at debug, one line per split.
 //! - A peer that refuses [`TRIP_AFTER`] splits in a row (busy, policy, no
-//!   reply: not the server's answers) takes no new splits for [`TRIP_FOR`]
-//!   ([`Splitter::tripped`]): the devices' connections pass unsplit.
+//!   reply: not the server's answers) takes no new splits for [`TRIP_FOR`],
+//!   or until it answers hellos again after it did not (it started anew;
+//!   where it refused one itself, once it was seen to have started again;
+//!   [`Splitter::tripped`]): the devices' connections pass unsplit.
 //! - A peer the relay no longer relays with: its splits are reset first
 //!   ([`Splitter::prune`]), before its routes go.
 //! - The status ([`Splitter::count`]): per peer the splits that run, those
@@ -329,9 +331,8 @@ pub struct Splitter {
     counted: Mutex<Counted>,
     /// Per network VLAN (bridge, VLAN) and family (of IPv6 or not).
     accepts: Mutex<BTreeMap<ListenerKey, Accept>>,
-    /// Per peer: its refusals in a row, and until when it takes no new
-    /// splits.
-    refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
+    /// What each peer refused lately.
+    refusals: Mutex<BTreeMap<Ipv4Addr, Refusals>>,
     generation: u32,
     count: AtomicU32,
     /// The send caps of the legs.
@@ -933,29 +934,26 @@ impl Splitter {
     /// The peer refused too many splits in a row lately: it takes no new
     /// ones for now.
     pub fn tripped(&self, peer: Ipv4Addr) -> bool {
-        lock(&self.refusals)
-            .get(&peer)
-            .and_then(|(_, until)| *until)
-            .is_some_and(|u| u > Instant::now())
+        let until = lock(&self.refusals).get(&peer).and_then(|r| r.until);
+        let Some((until, answered)) = until else {
+            return false;
+        };
+        trips(until, self.legs.back_at(peer, answered), Instant::now())
     }
 
-    /// A split of `peer` from this box's devices was refused by it
-    /// (`refused`) or went through.
-    fn refused(&self, peer: Ipv4Addr, refused: bool) {
-        let mut r = lock(&self.refusals);
-        let e = r.entry(peer).or_default();
-        if !refused {
-            e.0 = 0;
-            return;
-        }
-        e.0 += 1;
-        if e.0 >= TRIP_AFTER {
-            e.0 = 0;
-            e.1 = Some(Instant::now() + TRIP_FOR);
+    /// What became of a split of `peer` from this box's devices.
+    fn refused(&self, peer: Ipv4Addr, went: Went) {
+        if lock(&self.refusals)
+            .entry(peer)
+            .or_default()
+            .add(went, Instant::now())
+        {
             info!(
                 "Lane relay: {peer} refused {TRIP_AFTER} splits in a row: no new splits to it for {} s",
                 TRIP_FOR.as_secs()
             );
+            // (B1 splits to it until the relay's task looks: now.)
+            self.legs.stir().now();
         }
     }
 
@@ -1657,13 +1655,13 @@ impl Splitter {
                 How::Refused(r) if r.status == Status::OtherMac => self.go_past(&ctx),
                 How::Refused(r) => self.refused(
                     ctx.peer,
-                    !matches!(
-                        r.status,
-                        Status::Refused | Status::Unreachable | Status::Timeout
-                    ),
+                    match r.status {
+                        Status::Refused | Status::Unreachable | Status::Timeout => Went::Through,
+                        _ => Went::Refused,
+                    },
                 ),
-                How::NoReply(_) => self.refused(ctx.peer, true),
-                How::Closed => self.refused(ctx.peer, false),
+                How::NoReply(_) => self.refused(ctx.peer, Went::Unanswered),
+                How::Closed => self.refused(ctx.peer, Went::Through),
                 How::Reset(..) | How::Stopped | How::Dropped => {}
             }
         }
@@ -1698,7 +1696,7 @@ impl Splitter {
         debug!("Lane relay: {} failed: {why}", ctx.name());
         self.counted(ctx.peer, |c| c.failed += 1);
         if ctx.side == Side::Device {
-            self.refused(ctx.peer, true);
+            self.refused(ctx.peer, Went::Unanswered);
         }
         self.forget_after(ctx, FAIL_LINGER);
     }
@@ -1751,6 +1749,55 @@ fn plain(a: SocketAddr) -> SocketAddr {
 fn reset(conn: std::net::TcpStream) {
     sock::reset_on_close(&conn);
     drop(conn);
+}
+
+/// What became of a split of this box's devices at a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// It took it (whatever the server said).
+    Through,
+    /// It said that it does not.
+    Refused,
+    /// It said nothing, or there was no leg to it.
+    Unanswered,
+}
+
+/// The splits a peer refused lately.
+#[derive(Debug, Default)]
+struct Refusals {
+    /// How many in a row, and whether it answered one of them.
+    row: u32,
+    answered: bool,
+    /// Until when it takes no new ones, and whether it had answered one of
+    /// those before.
+    until: Option<(Instant, bool)>,
+}
+
+impl Refusals {
+    /// One more at `now`: whether it takes no new splits from now on.
+    fn add(&mut self, went: Went, now: Instant) -> bool {
+        if went == Went::Through {
+            (self.row, self.answered) = (0, false);
+            return false;
+        }
+        self.row += 1;
+        self.answered |= went == Went::Refused;
+        if self.row < TRIP_AFTER {
+            return false;
+        }
+        self.until = Some((now + TRIP_FOR, self.answered));
+        (self.row, self.answered) = (0, false);
+        true
+    }
+}
+
+/// A peer whose splits wait until `until` takes none at `now`: not where it
+/// is `back` since the last refusal. (A box that starts anew lets those to it
+/// fail while it is away. One that refused them itself was there, whatever
+/// happened to a leg since: it is back only when it was seen to have started
+/// again, [`Legs::back_at`].)
+fn trips(until: Instant, back: Option<Instant>, now: Instant) -> bool {
+    until > now && back.is_none_or(|back| back + TRIP_FOR <= until)
 }
 
 /// Answers a header on a leg with `reply` and resets the leg after a while
@@ -1922,6 +1969,48 @@ mod tests {
         assert_eq!(bytes(5), "5 bytes");
         assert_eq!(bytes(64 << 20), "64.0 MiB");
         assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+
+    /// A peer that refused its splits takes none for 30 s; one that started
+    /// again meanwhile takes them as soon as it answers.
+    #[test]
+    fn a_peer_that_is_back_takes_splits_at_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let until = at(100) + TRIP_FOR;
+        assert!(trips(until, None, at(101)));
+        assert!(!trips(until, None, until));
+        // It answered all along, or was back before: it refuses as it runs.
+        assert!(trips(until, Some(at(50)), at(101)));
+        assert!(trips(until, Some(at(100)), at(101)));
+        assert!(!trips(until, Some(at(103)), at(103)));
+    }
+
+    /// Three in a row, whatever they were; whether the peer answered one of
+    /// them stays known.
+    #[test]
+    fn three_refusals_in_a_row_make_the_peer_wait() {
+        use Went::{Refused, Through, Unanswered};
+        let now = Instant::now();
+        let until = |went: &[Went]| {
+            let mut r = Refusals::default();
+            let tripped: Vec<bool> = went.iter().map(|w| r.add(*w, now)).collect();
+            assert_eq!(tripped.contains(&true), r.until.is_some());
+            r.until
+        };
+        let end = now + TRIP_FOR;
+        assert_eq!(until(&[Unanswered; 3]), Some((end, false)));
+        assert_eq!(until(&[Refused; 3]), Some((end, true)));
+        assert_eq!(until(&[Refused, Unanswered, Unanswered]), Some((end, true)));
+        assert_eq!(until(&[Refused, Refused, Through, Refused]), None);
+        assert_eq!(
+            until(&[Refused, Through, Unanswered, Unanswered, Unanswered]),
+            Some((end, false))
+        );
+        assert_eq!(
+            until(&[Refused, Refused, Refused, Unanswered, Unanswered]),
+            Some((end, true))
+        );
     }
 
     /// The descriptors beside the spare ones, by the splits they make,

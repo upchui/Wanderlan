@@ -161,6 +161,11 @@ pub const READY_HOLD: Duration = Duration::from_secs(3);
 /// How soon a peer that answered busy is asked again (while it is not ready
 /// the relay's task looks then, else at its next tick).
 pub const NOT_YET: Duration = Duration::from_millis(500);
+/// The same for its first busy answers in a row, [`SOON`] of them: a box that
+/// starts is ready within a second or two, and until this box knows it every
+/// new connection to its devices passes unsplit to its end.
+const NOT_YET_SOON: Duration = Duration::from_millis(100);
+const SOON: u32 = 50;
 /// The daemon's probes of a peer went unanswered for a while where two
 /// answers are this far apart: two in a row were lost (one every
 /// [`crate::probe::RTT_INTERVAL`]).
@@ -286,6 +291,10 @@ struct Pool {
     /// [`Self::probed`]): the pool dials every leg it lacks at once, else
     /// one at a time.
     answers: bool,
+    /// When it answered so after it had not: it is there (again).
+    back: Option<Instant>,
+    /// How often in a row it was busy since it last did.
+    busy: u32,
     /// When the last such dial ended ([`Self::refused`]).
     told: Option<Instant>,
     /// When the peer's last hello came, and until when none ends a wait
@@ -298,6 +307,8 @@ struct Pool {
     /// The starts of the peer's daemon at the last tick
     /// ([`Self::started`]).
     starts: Option<u32>,
+    /// When it saw a new one.
+    began: Option<Instant>,
     /// Until when the warm legs do not rest ([`Self::rests`]).
     wary: Instant,
     /// The lanes beyond 0 that were live at the last tick.
@@ -401,11 +412,14 @@ impl Pool {
             backoff: BACKOFF_MIN,
             next_dial: now,
             answers: false,
+            back: None,
+            busy: 0,
             told: None,
             heard: None,
             heard_until: now,
             probed: None,
             starts: None,
+            began: None,
             wary: now + WARY,
             live: BTreeSet::new(),
             replace_after: now,
@@ -542,7 +556,11 @@ impl Pool {
     fn answered(&mut self, now: Instant) {
         self.told = Some(now);
         self.capable = true;
+        if !self.answers {
+            self.back = Some(now);
+        }
         self.answers = true;
+        self.busy = 0;
         self.backoff = BACKOFF_MIN;
         self.next_dial = now;
         self.heard_until = now;
@@ -556,7 +574,15 @@ impl Pool {
         self.capable = true;
         self.answers = false;
         self.backoff = BACKOFF_MIN;
-        self.next_dial = now + NOT_YET;
+        self.busy = self.busy.saturating_add(1);
+        let soon = self.busy <= SOON;
+        let next = now + if soon { NOT_YET_SOON } else { NOT_YET };
+        // (Its answers to the splits' own dials do not put off the pool's.)
+        self.next_dial = if self.next_dial > now {
+            self.next_dial.min(next)
+        } else {
+            next
+        };
         self.heard_until = now;
     }
 
@@ -613,6 +639,7 @@ impl Pool {
     /// reaching this box for a while, and be back before a [`SILENCE`].)
     fn started(&mut self, starts: u32, now: Instant) {
         if self.starts.replace(starts).is_some_and(|s| s != starts) {
+            self.began = Some(now);
             self.wary = now + WARY;
         }
     }
@@ -1452,6 +1479,15 @@ impl Legs {
             .is_some_and(|u| u > now)
     }
 
+    /// When `peer` last answered a hello with OK after it had not (it
+    /// started again, or its path is back), or for sure when it was seen to
+    /// have started again (`surely`).
+    pub fn back_at(&self, peer: Ipv4Addr, surely: bool) -> Option<Instant> {
+        let s = self.lock();
+        let pool = s.pools.get(&peer)?;
+        if surely { pool.began } else { pool.back }
+    }
+
     /// The pool of `peer` for the status.
     pub fn pool_of(&self, peer: Ipv4Addr) -> PoolView {
         let s = self.lock();
@@ -1743,8 +1779,9 @@ async fn dial(
             }
             pool.takes = Some(takes);
             debug!(
-                "Lane relay: a warm leg to {peer} ({:?})",
-                sock::info(&stream)
+                "Lane relay: a warm leg to {peer} ({:?}), dialed for {} ms",
+                sock::info(&stream),
+                now.saturating_duration_since(began).as_millis()
             );
             pool.legs.push(Leg {
                 stream,
@@ -1771,9 +1808,9 @@ async fn dial(
             pool.busy(now);
             // (It takes legs a moment after its start.)
             if !pool.told_ready {
-                let changed = changed.clone();
+                let (changed, next) = (changed.clone(), pool.next_dial);
                 tokio::spawn(async move {
-                    tokio::time::sleep(NOT_YET).await;
+                    tokio::time::sleep_until(next).await;
                     changed.now();
                 });
             }
@@ -2803,8 +2840,30 @@ mod tests {
             assert_eq!(pool.wants(settings(), at(s)), []);
             assert_eq!(pool.wants(settings(), at(s + 1)), [Dial::Refill]);
         }
+        assert_eq!(pool.back, None);
         pool.answered(at(8));
         assert_eq!(pool.wants(settings(), at(8)).len(), 4);
+        // It is back since then, not since its last answer; and anew once it
+        // did not answer in between.
+        pool.answered(at(9));
+        assert_eq!(pool.back, Some(at(8)));
+        pool.refused(at(20), at(20));
+        pool.answered(at(21));
+        assert_eq!(pool.back, Some(at(21)));
+
+        // A busy one is asked every 0.1 s for a while, then every 0.5 s.
+        let ms = |ms| t + Duration::from_millis(ms);
+        let mut pool = Pool::new(t, 4, false);
+        let (mut asked, mut now) = (Vec::new(), 0);
+        while now < 6500 {
+            if !pool.wants(settings(), ms(now)).is_empty() {
+                asked.push(now);
+                pool.busy(ms(now));
+            }
+            now += 50;
+        }
+        assert_eq!(asked[..3], [0, 100, 200]);
+        assert_eq!(asked[asked.len() - 3..], [5000, 5500, 6000]);
 
         // The peer reaches this box, not the other way round: a hello every
         // second ends one wait, the next runs its time.
