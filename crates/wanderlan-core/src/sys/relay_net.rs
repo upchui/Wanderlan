@@ -38,9 +38,11 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 
+use futures_util::TryStreamExt as _;
+use rtnetlink::packet_route::link::{InfoData, InfoVeth, LinkAttribute};
 use rtnetlink::packet_route::route::{RouteProtocol, RouteScope, RouteType};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
-use rtnetlink::{LinkUnspec, RouteMessageBuilder};
+use rtnetlink::{LinkUnspec, LinkVeth, RouteMessageBuilder};
 
 use super::netlink::Netlink;
 use super::tc::Direction;
@@ -365,13 +367,36 @@ fn failed(what: &str) -> impl FnOnce(rtnetlink::Error) -> String + '_ {
 
 /// The index of the interface `name` of `net`'s namespace.
 async fn index_of(net: &Netlink, name: &str) -> Result<Option<u32>, String> {
-    Ok(net
-        .links()
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| l.name == name)
-        .map(|l| l.index))
+    Ok(link_of(net, name).await?.map(|(index, _)| index))
+}
+
+/// The interface `name`: its index and alias. (Asked for by its name: a list
+/// of all takes the kernel and the daemon milliseconds on a box with many
+/// VLANs, and each veth pair needs seven answers.)
+async fn link_of(net: &Netlink, name: &str) -> Result<Option<(u32, Option<String>)>, String> {
+    let found = net
+        .handle()
+        .link()
+        .get()
+        .match_name(name.to_string())
+        .execute()
+        .try_next()
+        .await;
+    match found {
+        Ok(link) => Ok(link.map(|l| {
+            let alias = l.attributes.iter().find_map(|a| match a {
+                LinkAttribute::IfAlias(alias) => Some(alias.clone()),
+                _ => None,
+            });
+            (l.header.index, alias)
+        })),
+        Err(rtnetlink::Error::NetlinkError(e))
+            if e.code.is_some_and(|c| c.get() == -libc::ENODEV) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!("read the interface {name}: {e}")),
+    }
 }
 
 /// What the relay's namespace needs before its first veth: `lo` up and
@@ -436,14 +461,13 @@ fn metric6(k: u8) -> u32 {
 /// the name of the veth pair `k` but is not the relay's (its alias is not
 /// [`VETH_ALIAS`]), where there is one.
 pub async fn foreign_name(main: &Netlink, k: u8) -> Result<Option<String>, String> {
-    let names = [wlr_name(k), rv_name(k)];
-    Ok(main
-        .links()
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| names.contains(&l.name) && l.alias.as_deref() != Some(VETH_ALIAS))
-        .map(|l| l.name))
+    for name in [wlr_name(k), rv_name(k)] {
+        let link = link_of(main, &name).await?;
+        if link.is_some_and(|(_, alias)| alias.as_deref() != Some(VETH_ALIAS)) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// Makes the veth pair `k` with the MTU `mtu`: `wlr<k>` here (`main`),
@@ -468,26 +492,27 @@ pub async fn add_veth(
             main.delete_link(old).await.map_err(|e| e.to_string())?;
         }
     }
-    main.create_veth(&wlr_n, &rv_n, wlr_mac)
+    // (`rv<k>` begins in the relay's namespace: one that moves there later
+    // has the kernel wait for the callbacks of every CPU, some milliseconds at
+    // 1000 ticks a second, tens at 250, and nothing hurries that.)
+    let peer = LinkUnspec::new_with_name(&rv_n)
+        .setns_by_fd(ns.fd().as_raw_fd())
+        .build();
+    main.handle()
+        .link()
+        .add(
+            LinkVeth::new(&wlr_n, &rv_n)
+                .set_info_data(InfoData::Veth(InfoVeth::Peer(peer)))
+                .address(wlr_mac.to_vec())
+                .build(),
+        )
+        .execute()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failed(&format!("create veth pair {wlr_n} / {rv_n}")))?;
     let made = async {
         let wlr = index_of(main, &wlr_n)
             .await?
             .ok_or_else(|| format!("{wlr_n} is not there"))?;
-        let rv_here = index_of(main, &rv_n)
-            .await?
-            .ok_or_else(|| format!("{rv_n} is not there"))?;
-        main.handle()
-            .link()
-            .set(
-                LinkUnspec::new_with_index(rv_here)
-                    .setns_by_fd(ns.fd().as_raw_fd())
-                    .build(),
-            )
-            .execute()
-            .await
-            .map_err(failed(&format!("move {rv_n} into the relay's namespace")))?;
         // (No IPv6 on wlr<k>: nothing of its own goes to the relay.)
         let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{wlr_n}/disable_ipv6"), "1");
         main.handle()

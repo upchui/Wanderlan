@@ -641,12 +641,14 @@ impl Splitter {
         lock(&self.caps).wanted().next().is_some()
             || lock(&self.paths).watched().next().is_some()
             || lock(&self.trips).busy()
+            || self.legs.any_lost()
     }
 
     /// Measures the round trip to every peer where the caps want it (they
     /// hear of each answer once it is there), whose path is watched (where
-    /// it is back after an outage its subflows go on, [`resume`]), or whose
-    /// legs move much (once a second, for what they need: [`super::trips`]).
+    /// it is back after an outage its subflows go on, [`resume`]), whose
+    /// legs move much (once a second, for what they need: [`super::trips`]),
+    /// or whose legs all ended at once ([`Legs::lost`]).
     pub fn sample(self: &Arc<Self>) {
         let wanted: BTreeSet<Ipv4Addr> = lock(&self.caps).wanted().collect();
         let sent = std::time::Instant::now();
@@ -659,8 +661,10 @@ impl Splitter {
             paths.asked(sent, &peers);
         }
         {
+            let lost = self.legs.lost();
             let mut trips = lock(&self.trips);
             peers.extend(trips.wanted(sent).collect::<Vec<_>>());
+            peers.extend(lost);
             for peer in &peers {
                 trips.asked(*peer, sent);
             }

@@ -581,13 +581,36 @@ impl Intercept {
         ready: impl Fn(Ipv4Addr) -> bool,
         ipv6: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
+        let changed = self.hook(input, capable, false);
+        self.watch_attach();
+        self.mirror(net, input).await;
+        self.readiness(&ready, &ipv6);
+        if self.swept.elapsed() >= SWEEP_EVERY {
+            self.swept = Instant::now();
+            self.sweep();
+            self.log_counters();
+        }
+        changed
+    }
+
+    /// The tunnels of the peers that relay get B1 and B2 (`capable`):
+    /// whether they changed. `coming`: the veths are being made still, and
+    /// their programs go into the kernel meanwhile (nothing is split before
+    /// a peer is ready, which [`Self::tick`] says, and the peers hear busy
+    /// before, [`super::leg::Legs::made`]).
+    pub fn hook(
+        &mut self,
+        input: Option<&NetInput>,
+        capable: impl Fn(Ipv4Addr) -> bool,
+        coming: bool,
+    ) -> bool {
         let peers: BTreeSet<Ipv4Addr> = input
             .map(|i| i.peers.iter().map(|p| p.inner).collect())
             .unwrap_or_default();
         self.hooked.retain(|p| peers.contains(p));
         self.hooked
             .extend(peers.iter().copied().filter(|p| capable(*p)));
-        if self.veths.is_empty() {
+        if self.veths.is_empty() && !coming {
             self.hooked.clear();
         }
         let changed = relay::set_hooked(Some(self.hooked.clone()));
@@ -604,14 +627,6 @@ impl Intercept {
                         .join(", ")
                 }
             );
-        }
-        self.watch_attach();
-        self.mirror(net, input).await;
-        self.readiness(&ready, &ipv6);
-        if self.swept.elapsed() >= SWEEP_EVERY {
-            self.swept = Instant::now();
-            self.sweep();
-            self.log_counters();
         }
         changed
     }

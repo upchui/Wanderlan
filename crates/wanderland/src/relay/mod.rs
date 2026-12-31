@@ -885,6 +885,10 @@ impl Relay {
             {
                 break;
             }
+            // (The programs of the tunnels come meanwhile.)
+            if i.hook(input.as_ref(), |p| self.inner.legs.capable(p), true) {
+                self.inner.hooks.send_modify(|n| *n += 1);
+            }
         }
         let made = |i: &NetInput| i.segments.values().any(|s| !s.vlans.is_empty());
         if input.as_ref().is_some_and(made) {
@@ -896,6 +900,7 @@ impl Relay {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
+        self.inner.legs.made(input.is_some());
         let mut peers = (BTreeSet::new(), BTreeSet::new());
         if let Some(i) = intercept.as_mut() {
             if withdrawn {

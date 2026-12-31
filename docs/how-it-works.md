@@ -610,10 +610,13 @@ the version of wanderlan it runs (the status shows it per neighbour and
 warns where one runs another version). A neighbour that did not answer is
 asked on every 0.5 s until it does, for a minute at most, so that one that
 starts again is found at once: a server knows only from its requests where a
-client behind NAT is. (Only the probes every 5 s count as lost.) An
-answer counts for the neighbour that was asked, and only from where the
-request went (with its sequence number): a client at a new public address
-is asked there and answers its server from there. A copy of a request may
+client behind NAT is. A client whose legs of the [lane
+relay](#the-lane-relay) to a server all end at once does not wait for the next
+request to go unanswered: it asks every 0.4 s from then on until the server
+started again or takes a leg, for 20 s at most. (Only the probes every 5 s
+count as lost.) An answer counts for the neighbour that was asked, and only from
+where the request went (with its sequence number): a client at a new public
+address is asked there and answers its server from there. A copy of a request may
 come from anywhere: a server challenges a client at once where its
 requests come from, with a probe no larger than the request (at most once
 a second per address, and four times a second per client at addresses
@@ -2160,16 +2163,16 @@ virtual machine, a learned MAC was in the copy after 0.2 to 0.6 ms (1.4 ms
 at most), and after up to 100 ms where another one had been learned just
 before.
 
-The copy never has a MAC the bridge has forgotten. The bridge floods a SYN
-to such a MAC: into the tunnel, where the relay would answer it, and out of
-the ports of this box, where the device itself would if it moved here from
-the other site and has not sent anything since. The client would get two
-answers and the connection would break. So the daemon empties the copy
-before it makes the bridges forget what they learned, as it does when the
-topology changes, and fills it from what they learn afterwards. A MAC that the bridge has at another port now, or no
-more, goes from the copy as soon as the bridge says so, and one that nothing
-came from for almost the ageing time of the bridge (5 min) goes 6 s before
-the bridge forgets it. The first connection to a device after that passes
+The copy never has a MAC the bridge has forgotten. The bridge floods a SYN to
+such a MAC: into the tunnel, where the relay would answer it, and out of the
+ports of this box, where the device itself would if it moved here from the other
+site and has not sent anything since. The client would get two answers and the
+connection would break. So the daemon empties the copy before it makes the
+bridges forget what they learned, as it does when the topology changes, and
+fills it from what they learn afterwards. A MAC that the bridge has at another
+port now, or no more, goes from the copy as soon as the bridge says so, and one
+that nothing came from for almost the ageing time of the bridge (5 min) goes 6 s
+before the bridge forgets it. The first connection to a device after that passes
 unsplit to its end; from its answer the bridge learns the MAC, and the
 connections after it are split (as above: after 0.1 s at the latest). What is
 split already goes on: the copy counts for new connections only.
@@ -2203,10 +2206,10 @@ once.
 The bridges are new after a start and know no device. So the daemon keeps those
 of the copy for the next start (at its stop, a minute after its start and every
 10 minutes, in `/var/lib/wanderlan/relay-devices.json`: bridge, VLAN, MAC,
-tunnel, addresses) and asks for them as above once their tunnels are there,
-unless the file is older than a day. Those it does not know yet, such as after
-the first start, are found with the first connection to each: that one is
-unsplit.
+tunnel, addresses, when it was there last) and asks for them as above once their
+tunnels are there: for each within a day after it was there last, however often
+the box starts. Those it does not know yet, such as after the first start, are
+found with the first connection to each: that one is unsplit.
 
 A Linux device answers a request from 192.0.0.170 only where its reverse path
 filtering lets that address in. With `rp_filter` 2 (as on Ubuntu) it does not
@@ -2215,14 +2218,16 @@ default route leaves through another interface than the one in this VLAN. So a
 device that did not answer the first request is asked again in the name of
 others: up to two devices at the ports of this box, of the same VLAN and with
 the addresses nearest to its own, whose ARP came in the last 10 minutes (and
-nobody's for the same address after it). It has a way to them, and what it
-notes of the request, their address with their MAC, is true. The frame still
-comes from the tunnel's own MAC, so no switch or bridge learns theirs from it,
-and the boxes learn no address from an ARP frame whose sender's MAC is not
-that of the frame. Where the box knows no such neighbour the first connection
-to that device after the bridges were emptied passes unsplit; everything else
-is as before. A route for that address through the VLAN lets
-the device answer: `ip route add 192.0.0.170/32 dev <its interface there>`.
+nobody's for the same address after it). It has a way to them, and what it notes
+of the request, their address with their MAC, is true. The frame still comes
+from the tunnel's own MAC, so no switch or bridge learns theirs from it, and it
+has a mark in the field for the MAC asked for, which nothing reads in a request,
+by which the boxes know that it teaches no address (those up to 1.5.4 note the
+address with the tunnel's MAC until the device says it again). Where the box
+knows no such neighbour the first connection to that device after the bridges
+were emptied passes unsplit; everything else is as before. A route for that
+address through the VLAN lets the device answer: `ip route add 192.0.0.170/32
+dev <its interface there>`.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
@@ -2434,11 +2439,12 @@ whole pool. Two signs of the peer end that wait, and the box tries again
 within a second: the peer's own hello (both boxes restarted, and the one
 that was up first found no listener at the other), and an answer to the
 daemon's probes after at least two in a row went unanswered (the path is
-back). A peer that answers "busy" relays but does not have its tunnel's
-programs in place yet: it is asked again after half a second. A box puts them
-in place once the peer answered a hello or sent one. After a start no step
-waits for the next second of the relay's task: a tunnel that gets its lanes,
-an answer, a hello, the joins of the first leg and the programs in place each
+back). A peer that answers "busy" relays but does not have its veths or its
+tunnel's programs in place yet: it is asked again after 0.1 s, from the 51st
+time in a row on after half a second. A box puts the programs in place once the
+peer answered a hello or sent one, while it still makes its veths. After a start
+no step waits for the next second of the relay's task: a tunnel that gets its
+lanes, an answer, a hello, the joins of the first leg and the programs in place each
 call the next one. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
@@ -2785,7 +2791,12 @@ what they need and by the marks, not by fixed numbers:
   floor of 33 ms and 70 to 170 ms under load two or three of four downloads
   fell from 20 to 3 to 6 Mbit/s, as a smaller buffer made the leg slower and
   the lower rate its buffer smaller, until 30 MB had gone by and the window
-  counted. A leg that sent little for a
+  counted. Once nothing moved for a second and the other box has all of
+  it, that box did limit its leg, and only what was sent until then can have
+  moved the end: whatever moves it further is the window of now. (Without
+  this the first connection after a start, told 4 MiB, sent with 24 KiB
+  after a rest of 12 s, until 16 MiB had gone by in all.)
+  A leg that sent little for a
   second starts over so, with a sixteenth of what it started with, 16 to 64
   KiB. The connection in the LAN at the sender receives with twice the
   leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
