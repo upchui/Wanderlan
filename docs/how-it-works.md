@@ -506,8 +506,9 @@ them (those that learn where the clients are, those that learn the IPv6
 routers of a breakout or send IPv6 to them; the maps are not pinned, only
 the TCX links): a new daemon puts its own in their place, all that share a
 map. After a topology
-change it flushes the learned MAC addresses, again after 10 s and 30 s
-while the other sites follow.
+change it flushes the learned MAC addresses, and after 10 s and 30 s, while
+the other sites follow, once more those that did not show since (where the
+lane relay runs: it asks for its devices first, below; else all).
 
 It checks all of it every 30 s, and a second after an interface of
 someone else or an address of the box changes (a PPP or WireGuard
@@ -2165,8 +2166,7 @@ the ports of this box, where the device itself would if it moved here from
 the other site and has not sent anything since. The client would get two
 answers and the connection would break. So the daemon empties the copy
 before it makes the bridges forget what they learned, as it does when the
-topology changes and again 10 and 30 s later, and fills it from what they
-learn afterwards. A MAC that the bridge has at another port now, or no
+topology changes, and fills it from what they learn afterwards. A MAC that the bridge has at another port now, or no
 more, goes from the copy as soon as the bridge says so, and one that nothing
 came from for almost the ageing time of the bridge (5 min) goes 6 s before
 the bridge forgets it. The first connection to a device after that passes
@@ -2191,16 +2191,37 @@ device with neither, such as a router nobody asked for, stays unknown until it
 sends something, and at most 1024 are asked. What the daemon remembered
 decides nothing by itself: the bridge learns a MAC from the device's own
 answer only, so one that moved meanwhile, or is off, is not looked for in the
-wrong place. Those that did not answer are asked again when the daemon empties
-the bridges again within a minute. After a start the daemon knows no device
-yet: the first connection to each one is still unsplit.
+wrong place. Those that did not answer are asked again 10 and 30 s later.
+
+Then the bridges are to forget only what is wrong. The daemon asks for the
+devices of the copy as above, but the bridges and the copy keep them
+meanwhile, and 1.5 s after it began it removes the addresses no frame came
+from since: a device that answers, or sends anything, is known all along, and
+one that moved or is off is forgotten. Two such rounds within 2 s are made
+once.
+
+The bridges are new after a start and know no device. So the daemon keeps those
+of the copy for the next start (at its stop, a minute after its start and every
+10 minutes, in `/var/lib/wanderlan/relay-devices.json`: bridge, VLAN, MAC,
+tunnel, addresses) and asks for them as above once their tunnels are there,
+unless the file is older than a day. Those it does not know yet, such as after
+the first start, are found with the first connection to each: that one is
+unsplit.
 
 A Linux device answers a request from 192.0.0.170 only where its reverse path
 filtering lets that address in. With `rp_filter` 2 (as on Ubuntu) it does not
 where the device has no default route at all, with `rp_filter` 1 also where its
-default route leaves through another interface than the one in this VLAN. Then
-only the first connection to it after the bridges were emptied passes unsplit;
-everything else is as before. A route for that address through the VLAN lets
+default route leaves through another interface than the one in this VLAN. So a
+device that did not answer the first request is asked again in the name of
+others: up to two devices at the ports of this box, of the same VLAN and with
+the addresses nearest to its own, whose ARP came in the last 10 minutes (and
+nobody's for the same address after it). It has a way to them, and what it
+notes of the request, their address with their MAC, is true. The frame still
+comes from the tunnel's own MAC, so no switch or bridge learns theirs from it,
+and the boxes learn no address from an ARP frame whose sender's MAC is not
+that of the frame. Where the box knows no such neighbour the first connection
+to that device after the bridges were emptied passes unsplit; everything else
+is as before. A route for that address through the VLAN lets
 the device answer: `ip route add 192.0.0.170/32 dev <its interface there>`.
 
 **A split.** The box on the device's side (A) diverts the SYN into the

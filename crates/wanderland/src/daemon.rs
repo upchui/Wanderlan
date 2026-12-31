@@ -1839,7 +1839,10 @@ impl Controller {
                         "Flushing learned MAC addresses of {} again after the topology changed",
                         self.bridges.join(", ")
                     );
-                    self.flush_bridges().await;
+                    match &self.relay {
+                        Some(relay) => relay.confirm(self.bridges.clone()),
+                        None => self.flush_bridges().await,
+                    }
                 }
                 // (The others end with `services`.)
                 (name, why) = first_finished(&mut services.0) => {
@@ -7180,7 +7183,7 @@ impl Controller {
                 ));
             }
         }
-        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.updated_secs);
+        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.age_secs());
         self.mac_table_total = total;
         let mut out: Vec<MacEntry> = fdb
             .into_iter()
@@ -7198,7 +7201,7 @@ impl Controller {
                     mac: format_mac(&e.mac),
                     vlan: e.vlan,
                     port,
-                    age_secs: e.updated_secs,
+                    age_secs: e.age_secs(),
                     ips: seen.into_iter().map(|(_, ip)| ip.to_string()).collect(),
                     name: e
                         .vlan

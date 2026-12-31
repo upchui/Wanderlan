@@ -2208,12 +2208,14 @@ mod tests {
     /// are learned only from valid advertisements and within the share of
     /// their VLAN, [`crate::sys::breakout_hook`], 2 550 more; since the
     /// sender of a box that asks for a device is no device,
-    /// [`crate::sys::neigh`], 72 more, 3 in each of the 24 that learn.)
+    /// [`crate::sys::neigh`], 72 more, 3 in each of the 24 that learn; since
+    /// a question in the name of a device teaches nothing,
+    /// [`crate::sys::neigh`], 96 more, 4 in each of them.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xd942_d7e1, 502, 1_014_050));
+        assert_eq!(relay_off_digest(), (0xf83d_e461, 502, 1_014_146));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2349,17 +2351,18 @@ mod tests {
     /// [`crate::sys::pace::scr`]; the incoming ones since they count the
     /// broadcasts that come in, [`crate::sys::neigh`]; all since a window
     /// scale of 255 is read as 14, [`crate::sys::pace`]; the incoming ones
-    /// since the sender of a box that asks for a device is no device,
+    /// since the sender of a box that asks for a device is no device, and
+    /// since a question in the name of a device teaches nothing,
     /// [`crate::sys::neigh`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0xeb7a_c6fc,
-                0x7d3d_e0ea,
-                0x0831_673b,
-                0x60bc_8353,
+                0xef58_ce6d,
+                0xb228_e7fb,
+                0x37f0_c2d0,
+                0x9560_6a10,
                 0x627c_5cf6,
                 0x4671_bc98,
                 0xd835_60b5,

@@ -19,6 +19,9 @@
 //! so right while the box asks for it all the time (1.5.4 and older asked
 //! with a probe), and so does a device behind a tunnel: it is a box that
 //! started again, say.
+//!
+//! A device that has no way to [`NOBODY`] and filters like that is asked in the
+//! name of one it does have a way to ([`question_for`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -39,6 +42,12 @@ pub const ARP_START: [u8; 4] = [0, 1, 8, 0];
 /// has that itself and answers nobody who asks from it, and the devices there
 /// know it with the MAC address of their router.
 pub const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 170);
+/// What a question in the name of a device has where the MAC address of who
+/// answers would be: nothing reads that in a request (RFC 826), but the
+/// programs that learn the devices know the question by it
+/// ([`crate::sys::neigh`]). Its frame comes from the box, so they would take
+/// the MAC address of the box for that of the device.
+pub const IN_ITS_NAME: [u8; 6] = *b"\x02asked";
 /// Neighbour solicitation, and advertisement.
 const SOLICIT: u8 = 135;
 pub const ADVERT: u8 = 136;
@@ -102,6 +111,23 @@ pub fn question_to(address: IpAddr, mac: [u8; 6], source: [u8; 6], vid: u16) -> 
     }
 }
 
+/// The same for a device that answers nobody it has no way to: in the name
+/// of `other`, a device that is in its network with this address and this MAC
+/// address, so that what it notes is true. The answer goes there, past the
+/// bridge of this box on its way. The frame itself comes from `source` as
+/// ever: no bridge or switch learns the MAC address of `other` from it, where
+/// it may have moved meanwhile. The other boxes learn nothing from it
+/// ([`IN_ITS_NAME`]); those with 1.5.4 and older do.
+pub fn question_for(
+    address: Ipv4Addr,
+    mac: [u8; 6],
+    other: ([u8; 6], Ipv4Addr),
+    source: [u8; 6],
+    vid: u16,
+) -> Vec<u8> {
+    arp(mac, source, other, address, vid)
+}
+
 /// The start of a frame: addresses, tag, type.
 fn ethernet(to: [u8; 6], from: [u8; 6], vid: u16, kind: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(90);
@@ -127,7 +153,11 @@ fn arp(
     f.extend_from_slice(&[6, 4, 0, 1]);
     f.extend_from_slice(&asks);
     f.extend_from_slice(&sender.octets());
-    f.extend_from_slice(&[0; 6]);
+    f.extend_from_slice(if asks == source {
+        &[0; 6]
+    } else {
+        &IN_ITS_NAME
+    });
     f.extend_from_slice(&address.octets());
     // The least an Ethernet frame has, with its tag.
     f.resize(64, 0);
@@ -243,6 +273,14 @@ mod tests {
         assert_eq!((arp.mac, arp.from, arp.about), (BOX, NOBODY, address));
         assert_eq!(check.taken(&arp), None);
         assert_ne!(arp.from, crate::breakout::ROUTER_ADDRESS);
+        // In the name of another device: its address and its MAC address,
+        // which are true of it, in a frame from the box.
+        let (other, named) = ([2, 0, 0, 0, 0, 7], Ipv4Addr::new(10, 44, 0, 7));
+        let one = untagged(&question_for(address, GATEWAY, (other, named), BOX, 44));
+        let arp = Arp::parse(&one).unwrap();
+        assert_eq!(one[..12], [GATEWAY, BOX].concat());
+        assert_eq!((arp.mac, arp.from, arp.about), (other, named, address));
+        assert_eq!(check.taken(&arp), None);
 
         // IPv6: from an address, to the device's own, with the MAC address
         // for the answer.
