@@ -21,8 +21,8 @@ All notable changes to wanderlan are documented in this file.
   pass the box's firewall (`net.bridge.bridge-nf-call-iptables = 1`). The box
   put the fragments together and then dropped the packet as too large for the
   tunnel. 1.5.3 fixed that for the packets of the box itself. Your own firewall
-  rules keep counting for all other untagged frames; fragments pass them, as
-  frames with a tag always did (see [The box's own rules for bridged
+  rules keep counting for all other untagged frames; they do not see fragments,
+  as they never saw frames with a tag (see [The box's own rules for bridged
   frames](docs/how-it-works.md#the-boxs-own-rules-for-bridged-frames)).
 - **The breakout check no longer disturbs a gateway that is starting.** It asked
   for the gateway's MAC address the way a device asks whether an address is
