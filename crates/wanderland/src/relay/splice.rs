@@ -1927,9 +1927,11 @@ fn epoll_add(ep: &OwnedFd, fd: RawFd, events: u32, token: u64) -> io::Result<()>
 #[allow(unsafe_code)]
 fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Result<usize> {
     let max = libc::c_int::try_from(events.len()).unwrap_or(libc::c_int::MAX);
+    #[cfg(test)]
+    let from = Instant::now();
     // SAFETY: an open epoll; the events live for the call, `max` of them.
     let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), events.as_mut_ptr(), max, ms) };
-    match usize::try_from(n) {
+    let came = match usize::try_from(n) {
         Ok(n) => Ok(n),
         Err(_) => {
             let e = io::Error::last_os_error();
@@ -1939,7 +1941,10 @@ fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Re
                 Err(e)
             }
         }
-    }
+    };
+    #[cfg(test)]
+    tests::waited(from, ms, came.as_ref().is_ok_and(|n| *n == 0));
+    came
 }
 
 /// The socket's next byte is the urgent mark (`SIOCATMARK`, 0x8905).
@@ -2760,45 +2765,109 @@ mod tests {
         assert!(got.rate > 0.0 && got.bytes == took - holds, "{got:?}");
     }
 
+    /// What a worker did: it looked ([`Loop::share`]), or it waited for
+    /// events from then on, `ms` at most (`over`: they ran out).
+    #[derive(Debug, Clone, Copy)]
+    enum Did {
+        Looked(Instant),
+        Waited { from: Instant, ms: i32, over: bool },
+    }
+    type Diary = Arc<std::sync::Mutex<Vec<Did>>>;
+    thread_local! {
+        /// That of the worker on this thread, where a test reads it.
+        static DIARY: std::cell::RefCell<Option<Diary>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A worker's wait ended ([`epoll_wait`]).
+    pub(super) fn waited(from: Instant, ms: i32, over: bool) {
+        DIARY.with_borrow(|d| {
+            if let Some(d) = d {
+                d.lock().unwrap().push(Did::Waited { from, ms, over });
+            }
+        });
+    }
+
     /// A leg that gets much after a pause is looked at as often as a busy
     /// one from then on, also where no event follows (one that is full with
     /// nothing in order sets off none: it stood for a second); one at rest
-    /// once a second.
+    /// once a second. (By how long the worker means to wait, not by how many
+    /// looks a stretch of time holds: a busy computer changes that.)
     #[test]
     fn a_leg_that_gets_much_after_a_pause_is_looked_at_soon() {
-        let looks = Arc::new(AtomicU64::new(0));
-        let counted = looks.clone();
+        let diary = Diary::default();
+        let own = diary.clone();
         let (e, _ended) = engine_on(
             true,
             Arc::new(move || {
-                counted.fetch_add(1, Ordering::Relaxed);
+                // (On the worker's thread, at each look.)
+                DIARY.with_borrow_mut(|d| {
+                    let d = d.get_or_insert_with(|| own.clone());
+                    d.lock().unwrap().push(Did::Looked(Instant::now()));
+                });
                 None
             }),
         );
         let (mut device, mut server) = split(&e, 30, None);
-        let during = |ms| {
-            let before = looks.load(Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(ms));
-            looks.load(Ordering::Relaxed) - before
+        let until = |what: &str, seen: &dyn Fn(&[Did]) -> bool| {
+            let began = Instant::now();
+            while !seen(&diary.lock().unwrap()) {
+                assert!(began.elapsed() < Duration::from_secs(60), "never {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let looked = |did: &Did, since: Instant| matches!(did, Did::Looked(at) if *at >= since);
+        let over = |did: &[Did]| {
+            let over = |d: &&Did| matches!(d, Did::Waited { over: true, .. });
+            did.iter().filter(over).count()
+        };
+        // From its first look after `since` on it waits a second each time.
+        let rests = |since: Instant| {
+            let from = |d: &[Did]| d.iter().position(|d| looked(d, since));
+            until("two waits at rest", &|d| {
+                from(d).is_some_and(|n| over(&d[n..]) >= 2)
+            });
+            // (A copy: the worker goes on with its own.)
+            let d = diary.lock().unwrap().clone();
+            let did = &d[from(&d).unwrap()..];
+            let short = |d: &Did| matches!(d, Did::Waited { ms, .. } if *ms != TICK_MS);
+            assert!(!did.iter().any(short), "at rest: {did:?}");
         };
         // It moved nothing since it began.
-        std::thread::sleep(Duration::from_millis(1500));
-        let rest = during(2200);
-        assert!(rest <= 3, "{rest} looks in 2.2 s at rest");
+        rests(Instant::now() + Duration::from_millis(1500));
         // Little first (the look it sets off finds nothing to hurry for),
         // and much before the next one.
         let mut buf = vec![7; 4 * memory::JOIN_BYTES as usize];
+        let little = Instant::now();
         server.write_all(&buf[..10]).unwrap();
         device.read_exact(&mut buf[..10]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        until("a look after little came", &|d| {
+            d.iter().any(|d| looked(d, little))
+        });
+        let much = Instant::now();
         server.write_all(&buf).unwrap();
         device.read_exact(&mut buf).unwrap();
-        let after = during(700);
-        assert!(after >= 4, "{after} looks in 0.7 s after it got much");
+        // The worker passed it on: what it does from here on it does after.
+        let after = diary.lock().unwrap().len();
+        until("four waits after much came", &|d| {
+            let n = over(&d[after..]);
+            n >= 4 || n >= 1 && much.elapsed() > memory::ACTIVE_FOR
+        });
+        let did = diary.lock().unwrap()[after..].to_vec();
+        // (The first one in any case, the others as long as it lasts.)
+        let waits = did.iter().filter_map(|d| match d {
+            Did::Waited { from, ms, .. } => Some((*from, *ms)),
+            Did::Looked(_) => None,
+        });
+        let mut soon = waits
+            .enumerate()
+            .filter(|(n, (from, _))| *n == 0 || *from < much + memory::ACTIVE_FOR);
+        assert!(soon.all(|(_, (_, ms))| ms == CUT_MS), "{did:?}");
+        // Each that ran out ended in a look (that after the last one may
+        // still come).
+        let looks = did.iter().filter(|d| looked(d, much)).count();
+        assert!(looks + 1 >= over(&did), "{did:?}");
         // At rest again.
-        std::thread::sleep(memory::ACTIVE_FOR + Duration::from_secs(2));
-        let rest = during(2200);
-        assert!(rest <= 3, "{rest} looks in 2.2 s at rest again");
+        rests(Instant::now() + memory::ACTIVE_FOR + Duration::from_secs(2));
         e.stop();
     }
 
