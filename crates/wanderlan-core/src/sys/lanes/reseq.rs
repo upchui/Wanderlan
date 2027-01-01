@@ -1396,22 +1396,45 @@ mod tests {
             // emulated kernel (QEMU) more than the 1 ms between them, and
             // their order (which the hold follows) another than the ids'.
             // Those held count from it, those at once from the sending.
-            let stamped_at = Instant::now();
-            let now = tick(monotonic_ns());
-            let stamp = |behind: u32| stamped(PLAIN, now.wrapping_sub(behind)).unwrap();
-            let sent = [
-                f(stamp(MS), 2),
-                f(PLAIN, 10),
-                f(stamp(3 * MS), 0),
-                f(stamp(20 * MS), 20),
-                f(stamp(0), 3),
-                f(stamp(2 * MS), 1),
-            ];
-            let sending = Instant::now();
-            for frame in &sent {
-                send(&out, frame);
-            }
-            let came = arrive(&sock, sent.len());
+            // (Again where a slow machine stood until what it holds was due:
+            // those that come at once tell.)
+            let d = f64::from(DELAY_NS) / 1e6;
+            let counted = || {
+                let stats = kernel_maps().unwrap().stats().unwrap();
+                let of = stats.iter().find(|(k, _)| *k == (b, ia));
+                let st = of.expect("the counters of the tunnel").1;
+                [st.seen, st.held, st.late, st.cleared]
+            };
+            assert_eq!(counted(), [1, 1, 0, 0], "the first stamped frame");
+            let mut tried = 0;
+            let (stamped_at, sending, came, before) = loop {
+                tried += 1;
+                let before = counted();
+                let stamped_at = Instant::now();
+                let now = tick(monotonic_ns());
+                let stamp = |behind: u32| stamped(PLAIN, now.wrapping_sub(behind)).unwrap();
+                let sent = [
+                    f(stamp(MS), 2),
+                    f(PLAIN, 10),
+                    f(stamp(3 * MS), 0),
+                    f(stamp(20 * MS), 20),
+                    f(stamp(0), 3),
+                    f(stamp(2 * MS), 1),
+                ];
+                let sending = Instant::now();
+                for frame in &sent {
+                    send(&out, frame);
+                }
+                let all_sent = Instant::now();
+                let came = arrive(&sock, sent.len());
+                let at_once = came.iter().filter(|c| c.2 >= 10).map(|c| c.0);
+                let last = at_once.fold(all_sent, Instant::max);
+                let took = last.duration_since(stamped_at).as_secs_f64() * 1e3;
+                if took < d - 4.0 || tried == 10 {
+                    break (stamped_at, sending, came, before);
+                }
+                println!("again: the machine took {took:.2} ms");
+            };
             let ids: Vec<u32> = came.iter().map(|c| c.2).collect();
             assert_eq!(
                 ids,
@@ -1423,11 +1446,10 @@ mod tests {
             }
             let ms = |at: Instant| at.duration_since(sending).as_secs_f64() * 1e3;
             let held_ms = |at: Instant| at.duration_since(stamped_at).as_secs_f64() * 1e3;
-            let d = f64::from(DELAY_NS) / 1e6;
             // Each frame of the burst may have had the path's time before
             // it: so much later the frames may come (where the path is slow:
             // that none waited in the hold the order and the counters tell).
-            let queue = path * sent.len() as f64;
+            let queue = path * came.len() as f64;
             for c in &came[..2] {
                 assert!(
                     ms(c.0) < 5.0 + queue,
@@ -1445,17 +1467,9 @@ mod tests {
                     held_ms(c.0)
                 );
             }
-            let stats = kernel_maps().unwrap().stats().unwrap();
-            let st = stats
-                .iter()
-                .find(|(k, _)| *k == (b, ia))
-                .map(|(_, s)| *s)
-                .expect("the counters of the tunnel");
-            assert_eq!(
-                (st.seen, st.held, st.late, st.cleared),
-                (6, 5, 1, 0),
-                "{st:?}"
-            );
+            let st = counted();
+            let of_these: Vec<u64> = st.iter().zip(before).map(|(n, b)| n - b).collect();
+            assert_eq!(of_these, [5, 4, 1, 0], "seen, held, late, cleared");
             println!(
                 "the path {path:.2} ms; at once {:.2} and {:.2} ms; held {} ms after the stamps' tick (D {d} ms less 3, 2, 1, 0 ms); {st:?}",
                 ms(came[0].0),

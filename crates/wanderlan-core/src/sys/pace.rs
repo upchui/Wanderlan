@@ -3810,10 +3810,23 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn departure_times_are_never_earlier_than_t_last_or_an_own_time() {
             variants(|rig| {
-                let f = Flow::v4(40200);
-                rig.paced(f, pacing());
-                let now = crate::sys::pacer::monotonic_ns();
-                let times = rig.times(f, S0, 10);
+                // (Again with another connection where the machine stood until a
+                // segment had left: the next one is after idle then. An
+                // emulated one is slow where a program runs for the first time.)
+                let mut tried = 0;
+                let (f, before, now, times) = loop {
+                    let f = Flow::v4(40190 + tried);
+                    rig.paced(f, pacing());
+                    let before = rig.stat();
+                    let now = crate::sys::pacer::monotonic_ns();
+                    let times = rig.times(f, S0, 10);
+                    let took = crate::sys::pacer::monotonic_ns() - now;
+                    tried += 1;
+                    if took < SPACE1 || tried == 10 {
+                        break (f, before, now, times);
+                    }
+                    println!("again: the machine took {took} ns");
+                };
                 assert_eq!(times[0], 0, "after idle: at once");
                 assert!(times[1] > now);
                 let gaps: Vec<u64> = times[1..].windows(2).map(|w| w[1] - w[0]).collect();
@@ -3822,12 +3835,15 @@ mod tests {
                 let t_hi = rig.state().t_hi;
                 assert!(t_hi > times[9] && t_hi - times[9] <= 1 << 20, "t_hi");
                 let s = rig.stat();
-                let leads = [
-                    s.lead_b0, s.lead_b1, s.lead_b2, s.lead_b3, s.lead_b4, s.lead_b5,
-                ];
+                let of = |s: &TunStat| {
+                    [
+                        s.lead_b0, s.lead_b1, s.lead_b2, s.lead_b3, s.lead_b4, s.lead_b5,
+                    ]
+                };
+                let leads: Vec<u64> = of(&s).iter().zip(of(&before)).map(|(n, b)| n - b).collect();
                 assert_eq!(leads.iter().sum::<u64>(), 10, "{leads:?}");
                 assert!(
-                    s.lead_b0 >= 1 && s.lead_b5 >= 1 && s.lead_sum > 0,
+                    leads[0] >= 1 && leads[5] >= 1 && s.lead_sum > before.lead_sum,
                     "{leads:?}"
                 );
                 assert_eq!(s.seterr, 0);
