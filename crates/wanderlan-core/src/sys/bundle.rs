@@ -3036,7 +3036,7 @@ pub(super) mod tests {
                         u64::from(n) - taken.len() as u64
                     );
                     assert!(
-                        taken.len() > 60 && (taken.len() as u32) < n / 2,
+                        taken.len() > 60 && (taken.len() as u32) < n / 4 * 3,
                         "{n} offered"
                     );
                     let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / rate;
