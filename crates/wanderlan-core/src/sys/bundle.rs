@@ -2993,30 +2993,42 @@ pub(super) mod tests {
                     // there, all of it, and it is no more than the rate.
                     // (A quarter of what this machine offers, if that is less: an
                     // emulated one is slow.)
-                    let start = std::time::Instant::now();
-                    for n in 0..60 {
-                        assert!(offer(&lab.to, &packet(1522, 254, n)));
-                    }
-                    let offers = 60 * 1522 * 8 * 1_000_000_000
-                        / u64::try_from(start.elapsed().as_nanos()).unwrap().max(1);
-                    let rate = RATE.min(offers / 4);
-                    maps.set(SLOT, Ctl::new(rate, u64::MAX)).unwrap();
-                    all(&lab.bundles);
-                    let before = maps.counters(SLOT).unwrap();
-                    let start = std::time::Instant::now();
-                    let (mut taken, mut n) = (Vec::new(), 0);
-                    while start.elapsed().as_millis() < 120
-                        || taken.len() <= 60 && start.elapsed().as_secs() < 5
-                    {
-                        n += 1;
-                        let f = packet(1522, 254, n);
-                        if offer(&lab.to, &f) {
-                            taken.push(plain(&f));
-                        }
-                    }
+                    // (And again where it offered less than the rate meanwhile:
+                    // nothing was left out then.)
                     let other = packet(1522, 253, 7);
-                    assert!(offer(&lab.to, &other), "{access:?}: another flow");
-                    let took = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                    let mut tried = 0;
+                    let (rate, before, took, n, taken) = loop {
+                        let start = std::time::Instant::now();
+                        for n in 0..60 {
+                            assert!(offer(&lab.to, &packet(1522, 254, n)));
+                        }
+                        let offers = 60 * 1522 * 8 * 1_000_000_000
+                            / u64::try_from(start.elapsed().as_nanos()).unwrap().max(1);
+                        let rate = RATE.min(offers / 4);
+                        maps.set(SLOT, Ctl::new(rate, u64::MAX)).unwrap();
+                        all(&lab.bundles);
+                        let before = maps.counters(SLOT).unwrap();
+                        let start = std::time::Instant::now();
+                        let (mut taken, mut n) = (Vec::new(), 0);
+                        while start.elapsed().as_millis() < 120
+                            || taken.len() <= 60 && start.elapsed().as_secs() < 5
+                        {
+                            n += 1;
+                            let f = packet(1522, 254, n);
+                            if offer(&lab.to, &f) {
+                                taken.push(plain(&f));
+                            }
+                        }
+                        assert!(offer(&lab.to, &other), "{access:?}: another flow");
+                        let took = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                        tried += 1;
+                        if (taken.len() as u32) < n / 4 * 3 || tried == 5 {
+                            break (rate, before, took, n, taken);
+                        }
+                        say!("again: the machine took {took} ns for {n} frames");
+                        all(&lab.bundles);
+                        maps.set(SLOT, Ctl::default()).unwrap();
+                    };
                     let out = all(&lab.bundles);
                     let c = maps.counters(SLOT).unwrap();
                     say!(

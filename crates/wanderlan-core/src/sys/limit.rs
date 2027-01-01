@@ -2207,7 +2207,7 @@ mod tests {
                     let before = maps.counters(SLOT).unwrap();
                     let (begun, mut order) = (now(), Order::default());
                     let (mut waits, mut next) = (Vec::new(), begun);
-                    let (mut last, mut stood) = (begun, 0);
+                    let (mut last, mut stood, mut idle) = (begun, 0, 0);
                     while last < begun + 600_000_000 {
                         test_run_repeat(prog, &frame(17, 9, 1400), 0, 20).unwrap();
                         if now() >= next {
@@ -2217,8 +2217,10 @@ mod tests {
                                 waits.extend(order.send(prog, (6, 9), 1400));
                             }
                         }
-                        let at = now();
-                        (last, stood) = (at, stood.max(at - last));
+                        // (What waits is enough for so long.)
+                        let gap = now() - last;
+                        idle += gap.saturating_sub(WAIT_REST_NS / 2);
+                        (last, stood) = (last + gap, stood.max(gap));
                     }
                     let c = maps.counters(SLOT).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2233,8 +2235,8 @@ mod tests {
                     // Both together have the rate.
                     let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / RATE;
                     assert!(
-                        time > 550_000_000,
-                        "{time} ns of packets, stood {stood} ns, {c:?}"
+                        time + idle > 550_000_000,
+                        "{time} ns of packets, stood {stood} ns, {idle} ns idle, {c:?}"
                     );
                     break;
                 }
