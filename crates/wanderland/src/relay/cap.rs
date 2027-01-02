@@ -286,6 +286,12 @@ const IDLE_KEPT: usize = 120;
 /// or more, and the legs stay 10 % below the line; of 120 next to none.)
 const IDLE_MIN: usize = 5;
 const IDLE_WANTED: usize = 120;
+/// From when on after the start of the relay those asked for count to
+/// [`IDLE_WANTED`]. (Up to 1.5.4 a peer was ready that late: the relay that
+/// is ready sooner had asked for all of them before the first transfers came,
+/// where the older one still asked, and these heard of their round trip
+/// nearly a second later. All of them tell the path from the first on.)
+const IDLE_FROM: Duration = Duration::from_millis(9_800);
 /// How long the subflows carried next to nothing to the peer and back, and
 /// no leg was busy, before a probe counts as one without load (the queue of
 /// a transfer is gone).
@@ -811,6 +817,9 @@ pub struct Caps {
     /// [`Self::set_limits`]), and the legs that sent in the last tick.
     limits: BTreeMap<Ipv4Addr, u64>,
     sending: BTreeSet<u64>,
+    /// From when on the probes without load count to those wanted
+    /// ([`IDLE_FROM`]).
+    from: Instant,
     /// What those limits let out: their counters at the last tick, and what
     /// they counted up to it since the one before ([`Self::let_out`]).
     counted: BTreeMap<Ipv4Addr, Passed>,
@@ -1225,6 +1234,8 @@ struct Peer {
 struct Idle {
     /// The last of them (µs), the oldest first.
     rtts: VecDeque<u32>,
+    /// How many of them came from [`IDLE_FROM`] on, those dropped since too.
+    told: usize,
     /// Those while no leg to the peer was busy, but its splits moved more
     /// than next to nothing (a stream beside, the peer's transfer): they
     /// tell the path where too few of the others do. (After a start beside
@@ -1281,7 +1292,8 @@ impl Idle {
 
     /// The last probe answered (when, its round trip): it counts once, where
     /// the path was without load before it (or no leg was busy).
-    fn probed(&mut self, at: Instant, rtt: Duration) {
+    /// It counts to those wanted `from` then on.
+    fn probed(&mut self, at: Instant, rtt: Duration, from: Instant) {
         if self.at.is_some_and(|last| at <= last) {
             return;
         }
@@ -1292,6 +1304,7 @@ impl Idle {
             self.lately = [self.lately[1], Some((at, rtt.as_secs_f64() * 1e6))];
         }
         let rtts = if after(self.since) {
+            self.told += usize::from(at >= from);
             &mut self.rtts
         } else if after(self.calm) {
             &mut self.guess
@@ -2696,6 +2709,7 @@ impl Caps {
             queues: BTreeMap::new(),
             limits: BTreeMap::new(),
             sending: BTreeSet::new(),
+            from: Instant::now() + IDLE_FROM,
             counted: BTreeMap::new(),
             passed: BTreeMap::new(),
             began: HashMap::new(),
@@ -2956,7 +2970,7 @@ impl Caps {
     pub fn probed(&mut self, probes: &BTreeMap<Ipv4Addr, (Instant, Duration)>) {
         for (peer, (at, rtt)) in probes {
             if let Some(p) = self.peers.get_mut(peer) {
-                p.idle.probed(*at, *rtt);
+                p.idle.probed(*at, *rtt, self.from);
             }
         }
     }
@@ -3033,7 +3047,7 @@ impl Caps {
                 // (Of a peer that answered one at all.)
                 let (idle, rtts) = (&p.idle, p.idle.rtts.len());
                 let answers = idle.at.is_some();
-                let unknown = answers && idle.since.is_some() && rtts < IDLE_WANTED;
+                let unknown = answers && idle.since.is_some() && idle.told < IDLE_WANTED;
                 let guess = answers && idle.calm.is_some() && rtts < IDLE_MIN;
                 let guess = guess && idle.guess.len() < IDLE_WANTED;
                 p.busy > 0 || !p.fresh.is_empty() || unknown || guess
@@ -3060,7 +3074,7 @@ impl Caps {
         if per.get(&peer).is_some_and(|l| l.ns >= ns(BUSY_MIN) / 5) {
             p.idle.busy();
         }
-        p.idle.probed(now, rtt);
+        p.idle.probed(now, rtt, self.from);
         if queue_ms == 0 {
             return;
         }
@@ -4143,12 +4157,16 @@ mod tests {
     }
 
     impl Lab {
+        /// (Its peer is ready only when the probes count, [`IDLE_FROM`].)
         fn new(line: Line) -> Self {
+            let at = Instant::now();
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            caps.from = at;
             Self {
-                caps: Caps::new(10, relay::LEG_SNDBUF),
+                caps,
                 line,
                 legs: Vec::new(),
-                at: Instant::now(),
+                at,
                 ids: 0,
                 share: 1.0,
                 over: 1.0,
@@ -4967,6 +4985,24 @@ mod tests {
         let mut idle = Idle::default();
         idle.moved(at, [0, 0], true);
         assert!(idle.since.is_none() && idle.calm.is_none());
+    }
+
+    /// A peer that is ready at once after the start is asked as long as one
+    /// that was ready only after [`IDLE_FROM`]: a transfer in that time still
+    /// hears of its round trip at once. What the path takes without load is
+    /// known as soon as before, and told by as many probes.
+    #[test]
+    fn a_peer_that_is_ready_early_is_asked_as_long_as_one_that_was_ready_late() {
+        let mut lab = Lab::new(Line::new(40.0, 42.0, 70.0));
+        lab.caps.from = lab.at + IDLE_FROM;
+        lab.idle(6);
+        assert!(lab.caps.peers[&PEER].unloaded().is_some());
+        // (9.8 s, and 120 of them at five a second.)
+        lab.idle(26);
+        assert_eq!(lab.caps.wanted().count(), 1, "1.5.4 still asks then");
+        assert_eq!(lab.caps.peers[&PEER].idle.rtts.len(), IDLE_KEPT);
+        lab.idle(3);
+        assert_eq!(lab.caps.wanted().count(), 0, "and no longer");
     }
 
     #[test]
