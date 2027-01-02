@@ -204,6 +204,10 @@ declare -A filter91
 for s in natc1 site2; do
   x "$s" "rm -f /run/lanes91"
   sysctl91 "$s" mptcp/blackhole_timeout 0 >/dev/null
+  # As the daemon sets it where /proc/sys can be written: an announcement the
+  # other kernel dropped comes again after 1 s. With the 120 s of Linux 6.12
+  # a leg rides without one of its lanes for as long.
+  sysctl91 "$s" mptcp/add_addr_timeout 1 >/dev/null
   # (Loose, as most distributions have it; a container takes the value of
   # the computer it runs on. Where a box filters strictly, the subflows of
   # the relay stay on all lanes: below.)
@@ -255,6 +259,7 @@ if [ "$relays" = yes ] && part91 sent; then
   # A fixed count can exceed the kernel limit on subflows per connection.
   spread91=$(peer91 natc1 site2 '.relay.lanes | length')
   check "the relay reports its usable lanes" test "$spread91" -ge 4
+  whole91 "lanes sent on" natc1 site2 "$spread91"
 
   begin "The number of lanes changes: the lanes sent on, under relayed TCP"
 
@@ -348,6 +353,8 @@ if [ "$relays" = yes ] && part91 sent; then
   check "lanes sent on: UDP: without a change less than one of 100 comes behind a later one" \
     test "$sent" -gt 0 -a $((still * 100)) -lt "$sent"
   check "lanes sent on: UDP: a change brings no more of them" test "$moved" -le "$most"
+  force91 4
+  sleep 3
   # Those may both be on the first lane, which is always sent on: 40 flows on
   # all four lanes stay there too once only one is sent on.
   x c-site2 "(timeout 40 iperf3 -s -1 -p 5293 >/dev/null 2>&1 &); sleep 1"
