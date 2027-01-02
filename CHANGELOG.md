@@ -32,8 +32,8 @@ shut its port for some seconds.
   relay-fresh-start default --confirm`, `wanderlan settings spanning-tree
   default --confirm`. 1.5.4 refuses files and backups with them (see [Versions
   and updates](docs/installation.md#versions-and-updates)). Nothing else is
-  needed: the new files `relay-devices.json` and `spanning-tree.json` in the
-  state directory can stay, 1.5.4 does not read them.
+  needed: the new files `relay-devices.json`, `spanning-tree.json` and
+  `client-views.json` in the state directory can stay, 1.5.4 does not read them.
 
 ### Connections right after a start
 
@@ -102,6 +102,18 @@ shut its port for some seconds.
   (`the identity of site ... is not confirmed yet`), although both reached each
   other; only a new start of its daemon helped. The version of the inviting
   site counts.
+- **A site that leaves the network and comes back within a few minutes gets its
+  encrypted tunnel again**, as where its removal is taken back. The tunnel could
+  stay down, waiting for the WireGuard key of that site, until the daemon was
+  restarted: 1.5.4 named that as a known limitation. The version of the box that
+  waits for the key counts.
+- **A change made at a client is no longer lost because its server starts again
+  within seconds of it**, while something was changed at the server too. Most of
+  all that happened to one that took back what the client had changed just
+  before: 1.5.4 named it as a known limitation. Where both changed the same, the
+  server's still counts, and the client says so. The server keeps what its
+  clients sent last in `client-views.json` in its state directory. It is the
+  version of the server that counts.
 - **A tunnel without encryption works again within seconds after its client
   moved behind a NAT** (another line, a mobile one). After some seconds the
   server sent directly again, although nothing of that arrived, and the tunnel
@@ -146,7 +158,8 @@ shut its port for some seconds.
 
 ### Crates
 
-- `tokio` 1.55.1 and `curve25519-dalek` 5.1.1. Nothing changes for a network.
+- `tokio` 1.55.1, `curve25519-dalek` 5.1.1 and `thiserror` 2.0.28. Nothing
+  changes for a network.
 
 ## [1.5.4] - 2026-12-31
 
