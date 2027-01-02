@@ -72,11 +72,11 @@ shut its port for some seconds.
 
 - **A transfer over the relay holds its own beside an upload past the tunnel
   that keeps a long queue on the line.** With 1.5.4 it was slower than with
-  1.5.3: in the lab 17 Mbit/s instead of 53 beside a queue of 170 ms. A
+  1.5.3: in the lab 19 Mbit/s instead of 48 beside a queue of 170 ms. A
   connection that the relay had kept ready for 9 s or more took the shortest
   round trip of the last minutes for that of now when its transfer came, and
   sent too little. Now it does so only where no such queue stands on the line:
-  beside the queue it gets 51 Mbit/s, and without one the first transfer starts
+  beside the queue it gets 47 Mbit/s, and without one the first transfer starts
   as fast as with 1.5.4.
 
 ### Transfers on disturbed lines
