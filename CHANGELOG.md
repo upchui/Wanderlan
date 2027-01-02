@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.5.5]
+## [1.5.5] - 2027-01-02
 
 After a restart of a box, new connections use the lane relay and all lanes
 again after two to six seconds; before, most of them did not for half a minute.
