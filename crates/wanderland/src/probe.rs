@@ -1428,18 +1428,28 @@ impl Asker {
         tokio::time::timeout(most, rx).await.ok()?.ok()?
     }
 
-    /// The round trips to `peer`, one probe each.
-    pub fn round_trips(&self, peer: SiteId) -> RoundTrips {
-        RoundTrips(self.clone(), peer)
+    /// The round trips to `peer`, one probe each (`probes`: what its prober
+    /// measured).
+    pub fn round_trips(&self, peer: SiteId, probes: &ProbeTable) -> RoundTrips {
+        RoundTrips(self.clone(), peer, probes.clone())
     }
 }
 
 /// What measures the round trip to one peer now ([`Asker::round_trips`]):
 /// with the packets of its prober, so that both measure the same.
 #[derive(Debug, Clone)]
-pub struct RoundTrips(Asker, SiteId);
+pub struct RoundTrips(Asker, SiteId, ProbeTable);
 
 impl RoundTrips {
+    /// The last answer to the peer's prober, one every [`RTT_INTERVAL`]: when
+    /// it came, and its round trip.
+    pub fn last(&self) -> Option<(Instant, Duration)> {
+        let probes = self.2.read().ok()?;
+        let p = probes.get(&self.1)?;
+        let rtt = Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;
+        Some((p.last_reply_at?, rtt))
+    }
+
     /// The round trip of one probe; `None`: no answer within a second, or
     /// the peer is not probed. (A client that stopped answering is asked
     /// where it was for a moment still, [`LEFT`]: its legs want to know when
@@ -2266,6 +2276,14 @@ fn sync_probers(
         let Some(current) = target(name) else {
             continue;
         };
+        // Back after it left: until now it was answered as one that is gone,
+        // and what it said of itself then (its ports, its WireGuard key) was
+        // told to a daemon that keeps nothing of such a site. It is noted
+        // as told all the same: forgotten, so that it is told again with
+        // its next request.
+        if let Ok(mut t) = table.write() {
+            t.remove(name);
+        }
         let (shared, table, events) = (shared.clone(), table.clone(), events.clone());
         let task = match current {
             Target::Probe(..) => tokio::spawn(probe_peer(shared, *name, *addr, table, events)),
@@ -2928,10 +2946,13 @@ async fn serve_direct(
     let test = test.filter(|_| !pinned);
     let (vni, port) = (test.map(|(v, _)| v), test.map_or(0, |(_, p)| p));
     let now = Instant::now();
-    let (packet, tested) = {
+    let (packet, before, tested) = {
         let Ok(mut tests) = shared.tests.lock() else {
             return false;
         };
+        // (What the client says is about the test before this request, never
+        // about the one it asks for.)
+        let before = tests.get(&peer).map(|(ip, ..)| *ip);
         // One test per gap and run of the client (a restarted client is
         // tested at once).
         let recent = tests.get(&peer).is_some_and(|(_, at, nonce)| {
@@ -2949,7 +2970,7 @@ async fn serve_direct(
             }
             _ => None,
         };
-        (packet, tests.get(&peer).map(|(ip, ..)| *ip))
+        (packet, before, tests.contains_key(&peer))
     };
     let to = SocketAddr::new(from.ip(), port);
     let test_socket = shared
@@ -2967,10 +2988,10 @@ async fn serve_direct(
             ),
         }
     }
-    let at = reached_at(request, from, tested, running, pinned);
+    let at = reached_at(request, from, before, running, pinned);
     if let Ok(mut t) = table.write() {
         t.entry(peer).or_default().direct_test = Some(DirectTest {
-            tested: tested.is_some() || running.is_some(),
+            tested: tested || running.is_some(),
             reached: at.is_some(),
             next: None,
         });
@@ -3436,6 +3457,8 @@ async fn probe_peer(
     let mut takes: Option<Takes> = None;
     // Whether it reads notes on the lanes (`ProbeEvent::LaneNotes`).
     let mut lane_notes: Option<bool> = None;
+    // Its identity as this loop told it (`ProbeEvent::Identity`).
+    let mut identity: Option<PeerIdentity> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -3580,6 +3603,7 @@ async fn probe_peer(
                 }
                 seen => seen,
             };
+            let reached = seen == Some(true);
             if let Some(seen) = seen {
                 match t.result(seen, now) {
                     Some(true) => info!(
@@ -3595,7 +3619,7 @@ async fn probe_peer(
                 }
             }
             if let Outcome::Answered(_, reply_flags, _) = outcome {
-                t.answer(reply_flags, now);
+                t.answer(reply_flags, reached, now);
             }
             if let Ok(mut table) = table.write() {
                 table.entry(name).or_default().direct_test = Some(t.status());
@@ -3665,7 +3689,7 @@ async fn probe_peer(
         }
         let mtu_interval = shared.config.borrow().mtu_interval;
         let keyed = shared.config.borrow().keys.contains_key(&name);
-        if let Some(state) = identity_change(&table, name, keyed, outcome) {
+        if let Some(state) = identity_change(&table, name, keyed, outcome, &mut identity) {
             // Before the controller hears it and builds the tunnel: the
             // size the tunnel begins with. A connection keeps the MSS it
             // opened with, so one that opens at once needs the right one.
@@ -4417,12 +4441,22 @@ impl UplinkTest {
         None
     }
 
-    /// Takes the flags of a valid answer of the server. A server that no
-    /// longer runs the tunnel direct (it sees this site at another address,
-    /// it was reset) gets a new test soon.
-    fn answer(&mut self, flags: u8, now: Instant) {
+    /// Takes the flags of a valid answer of the server; `seen`: the test
+    /// frame for the same request came. A server that no longer runs the
+    /// tunnel direct sees this site at another address (it moved, maybe
+    /// behind a NAT) or was reset: what the tests found before says nothing
+    /// about that address, so this site is not reached until a test gets
+    /// through, and one is made soon. (Said on, the server took it for the
+    /// new address once it had sent a test there, whether it arrived or not:
+    /// the tunnel ran direct into the NAT until two tests had failed. A
+    /// server that only started again still runs it direct,
+    /// [`crate::direct`].)
+    fn answer(&mut self, flags: u8, seen: bool, now: Instant) {
         let direct = flags & wire::FLAG_DIRECT != 0;
-        if self.server_direct && !direct && self.reached {
+        if self.server_direct && !direct && self.reached && !seen {
+            self.reached = false;
+            self.reached_since = None;
+            self.failures = 0;
             let earliest = self
                 .last
                 .map_or(now, |l| l + TEST_MIN_GAP + Duration::from_secs(1));
@@ -4474,13 +4508,16 @@ fn interface_up(interface: &str) -> bool {
 }
 
 /// Records what a probe found about the identity of a peer with a key.
-/// Returns the new state if it changed: confirmed by the first valid answer
-/// (for good, while the task runs), a wrong key only before that.
+/// Returns the new state if it is not the one the task `told` last:
+/// confirmed by the first valid answer (for good, while the task runs), a
+/// wrong key only before that. (Not if it is not the one in the table: a
+/// task that was replaced may put its own there and end before it told it.)
 fn identity_change(
     table: &ProbeTable,
     name: SiteId,
     keyed: bool,
     outcome: Outcome,
+    told: &mut Option<PeerIdentity>,
 ) -> Option<PeerIdentity> {
     let Ok(mut t) = table.write() else {
         return None;
@@ -4488,18 +4525,18 @@ fn identity_change(
     let entry = t.entry(name).or_default();
     if !keyed {
         entry.identity = None;
+        *told = None;
         return None;
     }
-    let current = entry.identity.unwrap_or_default();
+    let current = told.unwrap_or_default();
     let next = match (current, outcome) {
         (PeerIdentity::Confirmed, _) => PeerIdentity::Confirmed,
         (_, Outcome::Answered(..)) => PeerIdentity::Confirmed,
         (_, Outcome::WrongKey) => PeerIdentity::WrongKey,
         (state, Outcome::Lost | Outcome::Refused) => state,
     };
-    let changed = entry.identity != Some(next);
     entry.identity = Some(next);
-    changed.then_some(next)
+    (told.replace(next) != Some(next)).then_some(next)
 }
 
 /// Records the result of a reachability probe. Returns true if the peer
@@ -5256,6 +5293,59 @@ mod tests {
         prober.abort();
     }
 
+    /// Another port of a peer (a box that joins names its own): its prober is
+    /// replaced. The one before may be past its last wait and goes on until
+    /// the next: it notes the identity as confirmed where the new one looks,
+    /// and ends before it tells. The new one tells what it finds itself.
+    /// (Up to 1.5.4 it took the note for told, and the tunnel stayed down
+    /// until the daemon started again.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prober_that_takes_over_tells_the_identity_itself() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, table, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.mtu_interval = Some(Duration::from_secs(300));
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let later = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        later.set_nonblocking(true).unwrap();
+        let (events, mut heard) = mpsc::channel(64);
+        let mut probers = BTreeMap::new();
+        let mut config = sa.config.borrow().clone();
+        let mut probe_at = |at: SocketAddr| {
+            config.peers.insert(OTHER, at);
+            sync_probers(&mut probers, &config, &sa, &table, &events);
+        };
+        let seen = |f: fn(&PeerProbe) -> bool| table.read().unwrap().get(&OTHER).is_some_and(f);
+        let is_identity = |e: &ProbeEvent| matches!(e, ProbeEvent::Identity { .. });
+        // The first one has its answer, and waits for the graphs.
+        let graphs = sa.history.read().unwrap();
+        probe_at(port(&sb));
+        while !seen(|p| p.reachable) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        probe_at(later.local_addr().unwrap());
+        drop(graphs);
+        assert!(soon(|| seen(|p| p.identity == Some(PeerIdentity::Confirmed))).await);
+        assert!(!drain(&mut heard).iter().any(is_identity), "it told nobody");
+        // The peer answers the second one.
+        let socket = Arc::new(UdpSocket::from_std(later).unwrap());
+        let _there = service_on(socket, new_nonce(), &b, Some(a.id()), |_| {});
+        let told = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let ProbeEvent::Identity { peer, state } = heard.recv().await.unwrap() {
+                    break (peer, state);
+                }
+            }
+        });
+        assert_eq!(told.await, Ok((OTHER, PeerIdentity::Confirmed)));
+        for (_, task) in probers.into_values() {
+            task.abort();
+        }
+    }
+
     /// A peer that did not answer (its daemon starts again) is asked on in
     /// the pause to the next probe: its first answer is there soon after it
     /// listens, not up to 6 s later. Only the probes themselves count.
@@ -5646,9 +5736,10 @@ mod tests {
         let (tx, rx) = watch::channel(config.clone());
         let (events, _events) = mpsc::channel(16);
         let (asker, asks) = asker();
+        let probes = ProbeTable::default();
         let service = spawn(
             rx,
-            ProbeTable::default(),
+            probes.clone(),
             events,
             Arc::default(),
             asks,
@@ -5706,7 +5797,7 @@ mod tests {
             .unwrap()
         };
         // (It is not asked for its round trip before.)
-        let trips = asker.round_trips(OTHER);
+        let trips = asker.round_trips(OTHER, &probes);
         assert_eq!(trips.measure().await, None);
         client.send_to(&reply(&request), old).await.unwrap();
         // It is probed at once now, and is slow to answer that: its prober
@@ -5738,6 +5829,22 @@ mod tests {
         }
         assert_eq!(told, Some(old), "told from where the client still sends to");
         service.abort();
+    }
+
+    /// The last answer to a prober is known without another question.
+    #[test]
+    fn the_round_trip_of_the_last_answer_is_there_at_once() {
+        let (probes, (asker, _asks)) = (ProbeTable::default(), asker());
+        let trips = asker.round_trips(OTHER, &probes);
+        assert_eq!(trips.last(), None);
+        let at = Instant::now();
+        let probe = PeerProbe {
+            rtt_ms: Some(12.5),
+            last_reply_at: Some(at),
+            ..PeerProbe::default()
+        };
+        probes.write().unwrap().insert(OTHER, probe);
+        assert_eq!(trips.last(), Some((at, Duration::from_micros(12_500))));
     }
 
     /// A client that does not hear its server any more at the control port
@@ -6024,6 +6131,76 @@ mod tests {
         assert_eq!(told, ["lanes", "key"]);
     }
 
+    /// A peer that left the network is still answered for a while, and says
+    /// what it always says (its ports, its version, its lanes, its key). The
+    /// daemon keeps nothing of a site that is gone: back in the network, the
+    /// peer is heard anew, also where nothing tidied up in between.
+    #[tokio::test]
+    async fn a_peer_that_comes_back_tells_everything_again() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, ..) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.ports = Some(wire::Ports {
+                control: 51818,
+                tunnel: 51819,
+            });
+            c.lanes.insert(OTHER, LaneOffer::new(None, 4));
+        })
+        .await
+        .unwrap();
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let there = ProbeConfig {
+            bind: Some(at),
+            peers: [(OTHER, port(&sa))].into(),
+            me: Some(Me(b.clone())),
+            keys: [(OTHER, keys_to(&b, a.id()))].into(),
+            ..ProbeConfig::default()
+        };
+        let gone = ProbeConfig {
+            peers: BTreeMap::new(),
+            responders: [(OTHER, at.ip())].into(),
+            ..there.clone()
+        };
+        let (tx, rx) = watch::channel(there.clone());
+        let (events, mut heard) = mpsc::channel(64);
+        let table = ProbeTable::default();
+        let (_asker, asks) = asker();
+        let tells = teller(None).1;
+        let service = spawn(rx, table.clone(), events, Arc::default(), asks, tells);
+        // What b hears of the next requests of a, until it is everything.
+        // (Those of a run it does not know yet count once a answered a
+        // challenge, of which there is one a second.)
+        let mut told = async || {
+            let mut told = BTreeSet::new();
+            for _ in 0..40 {
+                let wait = Duration::from_millis(100);
+                probe_once(&sa, OTHER, at, RTT_SIZE, wait).await;
+                tokio::time::sleep(wait).await;
+                told.extend(drain(&mut heard).iter().filter_map(|e| match e {
+                    ProbeEvent::Ports { .. } => Some("ports"),
+                    ProbeEvent::Version { .. } => Some("version"),
+                    ProbeEvent::Lanes { offer: Some(_), .. } => Some("lanes"),
+                    ProbeEvent::WireguardKey { .. } => Some("key"),
+                    _ => None,
+                }));
+                if told.len() == 4 {
+                    break;
+                }
+            }
+            told
+        };
+        let everything = BTreeSet::from(["ports", "version", "lanes", "key"]);
+        assert_eq!(told().await, everything, "at first");
+        tx.send_replace(gone);
+        assert!(soon(|| !table.read().unwrap().contains_key(&OTHER)).await);
+        assert_eq!(told().await, everything, "as one that is gone");
+        tx.send_replace(there);
+        assert_eq!(told().await, everything, "back");
+        service.abort();
+    }
+
     #[tokio::test]
     async fn authenticated_probes_confirm_the_right_box_only() {
         let a = Arc::new(Identity::from_secret([1; 32]));
@@ -6135,6 +6312,33 @@ mod tests {
             "{told:?}"
         );
         assert_eq!(ss.tests.lock().unwrap().get(&OTHER), None);
+    }
+
+    /// The first request of a client from another address asks for a test as
+    /// it says that the last one reached it: that one went to the address
+    /// before. It is reached at the new one once it says so after a test
+    /// there.
+    #[tokio::test]
+    async fn what_a_client_says_is_never_about_the_test_it_asks_for() {
+        let server = Arc::new(Identity::from_secret([1; 32]));
+        let client = Identity::from_secret([2; 32]);
+        let (ss, table, _) = service_with(&server, Some(client.id()), "127.0.0.1:0", |c| {
+            c.tests.insert(OTHER, (7, 4789));
+            c.direct.insert(OTHER, IpAddr::from([192, 0, 2, 7]));
+        })
+        .await
+        .unwrap();
+        let (keys, nonce) = (client.pair(&server.id()).unwrap(), new_nonce());
+        let (events, _told) = mpsc::channel(16);
+        let from = SocketAddr::from(([192, 0, 2, 8], 51821));
+        let claims = wire::FLAG_REACHED;
+        let mut direct = Vec::new();
+        for (seq, flags) in [(1, claims | wire::FLAG_TEST_ME), (2, 0), (3, claims)] {
+            let announce = wire::Announce::default();
+            let request = own_request(seq, flags, announce, &client, nonce, None);
+            direct.push(serve_direct(&ss, &table, &events, OTHER, from, &request, &keys).await);
+        }
+        assert_eq!(direct, [false, false, true]);
     }
 
     /// Copies of an old request of a client sent again and again from
@@ -6508,19 +6712,26 @@ mod tests {
 
     #[test]
     fn a_confirmed_peer_stays_confirmed() {
+        let mut told = None;
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let ok = Outcome::Answered(Duration::from_millis(1), 0, 0);
         assert_eq!(
-            identity_change(&table, A, true, Outcome::WrongKey),
+            identity_change(&table, A, true, Outcome::WrongKey, &mut told),
             Some(PeerIdentity::WrongKey)
         );
-        assert_eq!(identity_change(&table, A, true, Outcome::Lost), None);
         assert_eq!(
-            identity_change(&table, A, true, ok),
+            identity_change(&table, A, true, Outcome::Lost, &mut told),
+            None
+        );
+        assert_eq!(
+            identity_change(&table, A, true, ok, &mut told),
             Some(PeerIdentity::Confirmed)
         );
-        assert_eq!(identity_change(&table, A, true, Outcome::WrongKey), None);
-        assert_eq!(identity_change(&table, A, false, ok), None);
+        assert_eq!(
+            identity_change(&table, A, true, Outcome::WrongKey, &mut told),
+            None
+        );
+        assert_eq!(identity_change(&table, A, false, ok, &mut told), None);
     }
 
     #[test]
@@ -6535,7 +6746,7 @@ mod tests {
         assert_eq!(t.flags(), wire::FLAG_REACHED);
         // Direct only once the server says so too.
         assert!(!t.direct());
-        t.answer(wire::FLAG_DIRECT, now);
+        t.answer(wire::FLAG_DIRECT, false, now);
         assert!(t.direct());
         // One failed test: still direct, tested again soon.
         assert_eq!(t.result(false, now), None);
@@ -6554,9 +6765,94 @@ mod tests {
         // A server that stops running direct: tested again after the gap.
         let mut t = UplinkTest::new(true);
         t.result(true, now);
-        t.answer(0, now);
+        t.answer(0, false, now);
         assert!(!t.direct());
         assert_eq!(t.next, now + TEST_MIN_GAP + Duration::from_secs(1));
+    }
+
+    /// A client whose tunnel runs direct at `A` is seen at `B` from now on.
+    /// The modes at both ends (server, client) after each of its requests;
+    /// `asks`: the test that is due falls on the first of them; `through`:
+    /// the tests get through to `B`.
+    fn after_a_move(asks: bool, through: bool) -> Vec<(bool, bool)> {
+        let [a, b] = [7, 8].map(|n| SocketAddr::from(([192, 0, 2, n], 51821)));
+        let mut now = Instant::now();
+        let mut client = UplinkTest::new(true);
+        client.result(true, now);
+        client.next = now + if asks { RTT_INTERVAL } else { TEST_DIRECT };
+        // At the server: where it runs direct, and its last test.
+        let (mut running, mut tested) = (Some(a.ip()), Some(a.ip()));
+        let mut modes = Vec::new();
+        for _ in 0..60 {
+            now += RTT_INTERVAL;
+            let ask = now >= client.next;
+            let request = wire::Request {
+                seq: 1,
+                len: usize::from(RTT_SIZE),
+                flags: client.flags() | if ask { wire::FLAG_TEST_ME } else { 0 },
+                announce: wire::Announce::default(),
+                sender: A,
+                nonce: [1; wire::NONCE_LEN],
+                ports: None,
+                wireguard: [0; 32],
+                version: String::new(),
+            };
+            running = reached_at(&request, b, tested, running, false);
+            if ask {
+                tested = Some(b.ip());
+                client.result(through, now);
+            }
+            let said = if running.is_some() {
+                wire::FLAG_DIRECT
+            } else {
+                0
+            };
+            client.answer(said, ask && through, now);
+            modes.push((running.is_some(), client.direct()));
+        }
+        modes
+    }
+
+    #[test]
+    fn a_client_that_moved_behind_a_nat_runs_direct_no_more_until_a_test_gets_through() {
+        for asks in [false, true] {
+            // Behind a NAT: through it from the first request on, for good.
+            assert_eq!(after_a_move(asks, false), [(false, false); 60]);
+            // At an address that is reached too: direct again after a test.
+            let modes = after_a_move(asks, true);
+            assert_eq!(modes[0], (false, false));
+            let back = modes.iter().position(|m| *m == (true, true)).unwrap();
+            assert!(back <= 6, "{back}");
+            assert!(modes[back..].iter().all(|m| *m == (true, true)));
+        }
+    }
+
+    /// The daemon of the server starts again, the client stays where it is:
+    /// the server knows what ran direct ([`crate::direct`]), and nothing
+    /// changes at either end.
+    #[test]
+    fn a_server_that_starts_again_still_runs_its_client_direct() {
+        let now = Instant::now();
+        let from = SocketAddr::from(([192, 0, 2, 7], 51821));
+        let mut client = UplinkTest::new(true);
+        client.result(true, now);
+        let request = wire::Request {
+            seq: 1,
+            len: usize::from(RTT_SIZE),
+            flags: client.flags(),
+            announce: wire::Announce::default(),
+            sender: A,
+            nonce: [1; wire::NONCE_LEN],
+            ports: None,
+            wireguard: [0; 32],
+            version: String::new(),
+        };
+        // (No test since its start.)
+        let running = reached_at(&request, from, None, Some(from.ip()), false);
+        assert_eq!(running, Some(from.ip()));
+        client.answer(wire::FLAG_DIRECT, false, now);
+        assert!(client.direct());
+        assert_eq!(client.next, now + TEST_DIRECT);
     }
 
     #[test]

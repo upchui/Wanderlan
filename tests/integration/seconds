@@ -7,8 +7,9 @@
 20-five-sites 47
 25-split-horizon 20
 30-restart 18
-40-vlan-mapping 17
+40-vlan-mapping 27
 45-shared-switch 125
+46-spanning-tree 49
 47-storm 9
 48-priority 3
 50-mtu 81
@@ -29,8 +30,8 @@
 94-encrypted 218
 95-breakout 232
 95-strict-box 53
-95-strict 301
+95-strict 370
 96-relay 1801
-97-networks 132
+97-networks 136
 98-lane-fragments 270
 99-stop 13

@@ -1918,7 +1918,9 @@ pub trait BreakoutOps: Send + Sync {
     /// True if the bridge hands the untagged IP frames it gets to netfilter
     /// (`br_netfilter` with `bridge-nf-call-iptables` or `-ip6tables`, as
     /// Docker sets it): the frames of a router and those of a box interface
-    /// get their tag before ([`super::hook::BreakoutHook::tag`]).
+    /// get their tag before ([`super::hook::BreakoutHook::tag`]), and so do
+    /// the untagged fragments that come in on a trunk port
+    /// ([`super::hook::HookSpec::tag_fragments`]).
     fn bridge_netfilter(&self) -> bool {
         false
     }

@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
@@ -32,8 +33,15 @@ pub struct FdbEntry {
     pub bridge: Option<u32>,
     /// Static or local entry (not learned).
     pub permanent: bool,
-    /// Seconds since the entry was last updated.
-    pub updated_secs: Option<u64>,
+    /// How long ago the bridge last saw the address (in steps of 10 ms).
+    pub updated: Option<Duration>,
+}
+
+impl FdbEntry {
+    /// Seconds since the bridge last saw the address.
+    pub fn age_secs(&self) -> Option<u64> {
+        self.updated.map(|age| age.as_secs())
+    }
 }
 
 /// Traffic of one VLAN on one bridge port, counted by the bridge (needs

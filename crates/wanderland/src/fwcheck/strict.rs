@@ -850,7 +850,7 @@ impl Strict {
             if g.next(now).is_none_or(|at| at > now) {
                 continue;
             }
-            let addresses = g.ask();
+            let questions = g.ask(now);
             // (Also while the tunnel does not carry yet: the first answer
             // shows that it does.)
             let away = |w: &Way| self.away.get(&w.server).copied();
@@ -860,9 +860,10 @@ impl Strict {
                 continue;
             };
             let (router, setting, found) = (t.router.clone(), g.setting(), self.found.clone());
-            let (vid, source) = (t.vid, t.source);
+            let (vid, source, sys) = (t.vid, t.source, self.sys.clone());
             tokio::task::spawn_blocking(move || {
-                let heard = gateway::ask_for(&way.tunnel, vid, source, &addresses)
+                let devices = || super::devices_heard(&sys);
+                let heard = gateway::ask_for(&way.tunnel, vid, source, &questions, devices)
                     .inspect_err(|e| debug!("breakout check: the gateways of {router}: {e}"))
                     .ok();
                 let _ = found.send((router, setting, heard));
@@ -877,7 +878,7 @@ impl Strict {
         if g.setting() != setting {
             return;
         }
-        let answered = heard.as_ref().is_some_and(|h| !h.is_empty());
+        let answered = heard.as_ref().is_some_and(|h| !h.macs.is_empty());
         let changed = g.heard(heard.as_ref(), Instant::now());
         let known = g.status();
         if changed {
@@ -917,10 +918,14 @@ impl Strict {
             return self.give(held.id, Give::Drop);
         };
         let wait = Duration::from_millis(u64::from(target.check.wait_ms));
+        let router = target.router.clone();
         let Ok(flow) = fwcheck::parse_flow(&held.packet) else {
             self.refuse_without(id, "protocol", held.id);
             return;
         };
+        if let Some(g) = self.gateways.get_mut(&router) {
+            g.seen(device, flow.key.device, now);
+        }
         let to = To {
             id,
             key: flow.verdict_key(),
@@ -1278,7 +1283,8 @@ impl Strict {
         if verdict == Verdict::Unanswered
             && let Some(g) = self.gateways.get_mut(&t.router)
         {
-            g.doubt(now);
+            let to = sent.as_ref().filter(|_| without.is_none());
+            g.doubt(to.map(|s| s.gateway), now);
         }
         let key = &to.key;
         let answer = match &verdict {
@@ -1399,7 +1405,9 @@ impl Strict {
             }
             self.tunnel_down.remove(&t.id);
         }
-        match self.gateways.get(&t.router).and_then(|g| g.missing()) {
+        // (While it is only not known yet, for want of a device to ask in the
+        // name of, the connections wait: the first of them is one.)
+        match self.gateways.get(&t.router).and_then(|g| g.fault()) {
             None => {
                 self.missing.remove(&t.id);
                 None

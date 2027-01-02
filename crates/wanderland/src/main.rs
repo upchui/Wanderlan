@@ -45,6 +45,7 @@ mod relay;
 mod reseq;
 mod reserved;
 mod revisions;
+mod roots;
 mod secure;
 mod sendlimit;
 mod shaping;

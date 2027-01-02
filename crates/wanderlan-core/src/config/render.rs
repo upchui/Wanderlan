@@ -14,11 +14,14 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::box_interface::BoxInterfaces;
-use super::guards::{AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, UserGuard};
+use super::guards::{
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayFreshStart, RelayMacCheck, UserGuard,
+};
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
+use super::spantree::SpanningTree;
 use super::stop::FastStop;
 use super::strict::{BreakoutKeep, OwnPace};
 use crate::identity::SiteId;
@@ -488,6 +491,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.fast_stop != FastStop::default() {
         let _ = writeln!(out, "fast_stop = \"{}\"", local.fast_stop.as_str());
     }
+    if local.spanning_tree != SpanningTree::default() {
+        let _ = writeln!(out, "spanning_tree = \"{}\"", local.spanning_tree.as_str());
+    }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(
             out,
@@ -520,6 +526,10 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.relay_mac_check != RelayMacCheck::default() {
         let check = local.relay_mac_check.as_str();
         let _ = writeln!(out, "relay_mac_check = \"{check}\"");
+    }
+    if local.relay_fresh_start != RelayFreshStart::default() {
+        let fresh = local.relay_fresh_start.as_str();
+        let _ = writeln!(out, "relay_fresh_start = \"{fresh}\"");
     }
     if local.ask_public_address != AskPublicAddress::default() {
         let ask = local.ask_public_address.as_str();

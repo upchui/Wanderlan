@@ -324,6 +324,7 @@ impl Draft {
                 breakout_check_outage: local_setting!(breakout_check_outage),
                 breakout_keep: local_setting!(breakout_keep),
                 fast_stop: local_setting!(fast_stop),
+                spanning_tree: local_setting!(spanning_tree),
                 tcp_congestion: local_setting!(tcp_congestion),
                 storm: local_setting!(storm),
                 storm_vlans: local_setting!(storm_vlans),
@@ -333,6 +334,7 @@ impl Draft {
                 pmtu_guard: local_setting!(pmtu_guard),
                 relay_share: local_setting!(relay_share),
                 relay_mac_check: local_setting!(relay_mac_check),
+                relay_fresh_start: local_setting!(relay_fresh_start),
                 ask_public_address: local_setting!(ask_public_address),
                 priority: local_setting!(priority),
                 interfaces: local_setting!(interfaces),
@@ -511,6 +513,7 @@ impl Draft {
                 + usize::from(l.breakout_check_outage != self.local.breakout_check_outage)
                 + usize::from(l.breakout_keep != self.local.breakout_keep)
                 + usize::from(l.fast_stop != self.local.fast_stop)
+                + usize::from(l.spanning_tree != self.local.spanning_tree)
                 + usize::from(l.tcp_congestion != self.local.tcp_congestion)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
@@ -520,6 +523,7 @@ impl Draft {
                 + usize::from(l.pmtu_guard != self.local.pmtu_guard)
                 + usize::from(l.relay_share != self.local.relay_share)
                 + usize::from(l.relay_mac_check != self.local.relay_mac_check)
+                + usize::from(l.relay_fresh_start != self.local.relay_fresh_start)
                 + usize::from(l.ask_public_address != self.local.ask_public_address)
                 + usize::from(l.priority != self.local.priority)
                 + usize::from(l.box_lanes != self.local.box_lanes)

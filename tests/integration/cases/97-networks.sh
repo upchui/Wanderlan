@@ -187,6 +187,12 @@ if [ -n "$up3" ]; then
   wait_for 60 "site3 writes the table of lab's check again" \
     x site3 "nft list table inet wanderlan-fwcheck | grep -q wlbo60"
 fi
+# (nft is a script here that starts the real one, as some install it: the
+# daemon knows its own changes all the same, by the mark in each. Up to 1.5.4
+# they all looked like another program's: the rules were written anew with
+# every look, and the removal of a network ended in an error.)
+said97() { x site3 "grep -c 'Another program changed the firewall' /var/log/wanderland.log; true"; }
+said=$(said97)
 put site3 /usr/local/sbin/nft <<'EOF'
 #!/bin/bash
 if [ "$*" = "-f -" ]; then
@@ -200,10 +206,10 @@ if [ "$*" = "-f -" ]; then
       sleep 14
     fi
   fi
-  # (In the process the daemon started: it knows its own changes by that.)
-  exec /usr/sbin/nft -f - <<<"$script"
+  /usr/sbin/nft -f - <<<"$script"
+  exit
 fi
-exec /usr/sbin/nft "$@"
+/usr/sbin/nft "$@"
 EOF
 x site3 "chmod +x /usr/local/sbin/nft"
 check "site1: the verdicts of the check at site3 hold for 5 s" \
@@ -213,6 +219,12 @@ check "site3 removes lab meanwhile" x site3 "wanderlan networks remove lab --yes
 # Once no call of nft of the check runs any more (ended, or killed).
 wait_for 60 "site3: lab left no table of its breakout check" \
   x site3 "while read -r _ pid; do ! kill -0 \$pid 2>/dev/null || exit 1; done </run/nft-slow && ! nft list table inet wanderlan-fwcheck 2>/dev/null"
+check "site3 took none of its own changes for another program's" test "$(said97)" = "$said"
+check "no mark of them stays behind" x site3 "! nft list tables | grep -q wl-own"
+x site3 "/usr/sbin/nft flush table ip wanderlan"
+wait_for 20 "a change of another program is heard, and its rules come back" \
+  x site3 "nft list table ip wanderlan | grep -q 'comment \"wl '"
+check "the log says so" test "$(said97)" -gt "$said"
 x site3 "rm -f /usr/local/sbin/nft /run/nft-slow"
 
 begin "Networks: removed again, the default network is as before"

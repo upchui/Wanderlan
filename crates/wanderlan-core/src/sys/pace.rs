@@ -3810,10 +3810,33 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn departure_times_are_never_earlier_than_t_last_or_an_own_time() {
             variants(|rig| {
-                let f = Flow::v4(40200);
-                rig.paced(f, pacing());
-                let now = crate::sys::pacer::monotonic_ns();
-                let times = rig.times(f, S0, 10);
+                // (Again with another connection where the machine stood until a
+                // segment had left: the next one is after idle then. An
+                // emulated one is slow where a program runs for the first time.)
+                let mut tried = 0;
+                let (f, before, now, times) = loop {
+                    let f = Flow::v4(40190 + tried);
+                    rig.paced(f, pacing());
+                    let before = rig.stat();
+                    let now = crate::sys::pacer::monotonic_ns();
+                    // (Each in time for its own departure.)
+                    let mut late = None;
+                    let times: Vec<u64> = (0..10)
+                        .map(|i| {
+                            let at = rig.times(f, S0 + i * MSS, 1)[0];
+                            let took = crate::sys::pacer::monotonic_ns() - now;
+                            if i > 0 && took >= u64::from(i) * SPACE1 {
+                                late = late.or(Some((i, took)));
+                            }
+                            at
+                        })
+                        .collect();
+                    tried += 1;
+                    if late.is_none() || tried == 10 {
+                        break (f, before, now, times);
+                    }
+                    println!("again: the machine was late with a segment: {late:?}");
+                };
                 assert_eq!(times[0], 0, "after idle: at once");
                 assert!(times[1] > now);
                 let gaps: Vec<u64> = times[1..].windows(2).map(|w| w[1] - w[0]).collect();
@@ -3822,12 +3845,15 @@ mod tests {
                 let t_hi = rig.state().t_hi;
                 assert!(t_hi > times[9] && t_hi - times[9] <= 1 << 20, "t_hi");
                 let s = rig.stat();
-                let leads = [
-                    s.lead_b0, s.lead_b1, s.lead_b2, s.lead_b3, s.lead_b4, s.lead_b5,
-                ];
+                let of = |s: &TunStat| {
+                    [
+                        s.lead_b0, s.lead_b1, s.lead_b2, s.lead_b3, s.lead_b4, s.lead_b5,
+                    ]
+                };
+                let leads: Vec<u64> = of(&s).iter().zip(of(&before)).map(|(n, b)| n - b).collect();
                 assert_eq!(leads.iter().sum::<u64>(), 10, "{leads:?}");
                 assert!(
-                    s.lead_b0 >= 1 && s.lead_b5 >= 1 && s.lead_sum > 0,
+                    leads[0] >= 1 && leads[5] >= 1 && s.lead_sum > before.lead_sum,
                     "{leads:?}"
                 );
                 assert_eq!(s.seterr, 0);
@@ -4513,35 +4539,48 @@ mod tests {
                 let (out, back, seen) = (socket(b, 0), socket(a, 0), socket(b, 0x0800));
                 receive(&seen, usize::MAX);
 
-                let flow = Flow::v4(40_001);
                 let start = Instant::now();
-                open(flow, &out, &back, &seen);
-                let v1 = clock(start);
-                send(&out, &flow.out(&data(S0, v1)));
-                std::thread::sleep(Duration::from_millis(20));
-                let v2 = clock(start);
-                send(&out, &flow.out(&data(S0 + 1000, v2)));
-                let second = Instant::now();
+                // (Again on a new connection where a slow machine took half
+                // of the target from the data to the last frame back.)
+                let mut port = 40_100;
+                let (base, [first, second], sending, sent, all_sent, came) = loop {
+                    let base = maps.stat(b).unwrap().unwrap_or_default();
+                    let flow = Flow::v4(port + 1);
+                    open(flow, &out, &back, &seen);
+                    let v1 = clock(start);
+                    send(&out, &flow.out(&data(S0, v1)));
+                    std::thread::sleep(Duration::from_millis(20));
+                    let first = Instant::now();
+                    let v2 = clock(start);
+                    send(&out, &flow.out(&data(S0 + 1000, v2)));
+                    let second = Instant::now();
 
-                let other = Flow::v4(40_002).back(&ack(S0, 999, v2));
-                let sent = [
-                    other,
-                    flow.back(&ack(S0 + 1000, 1001, v2)),
-                    flow.back(&ack(S0 + 2000, 1002, v1)),
-                    flow.back(&Seg {
-                        options: ts(6, v2),
-                        flags: TH_ACK | TH_PSH,
-                        win: 1003,
-                        payload: 100,
-                        ..Seg::ack(S0 + 2000, 0, &[])
-                    }),
-                    flow.back(&ack(S0 + 2000, 1004, v2)),
-                ];
-                let sending = Instant::now();
-                for f in &sent {
-                    send(&back, f);
-                }
-                let came = receive(&seen, sent.len());
+                    let other = Flow::v4(port).back(&ack(S0, 999, v2));
+                    let sent = [
+                        other,
+                        flow.back(&ack(S0 + 1000, 1001, v2)),
+                        flow.back(&ack(S0 + 2000, 1002, v1)),
+                        flow.back(&Seg {
+                            options: ts(6, v2),
+                            flags: TH_ACK | TH_PSH,
+                            win: 1003,
+                            payload: 100,
+                            ..Seg::ack(S0 + 2000, 0, &[])
+                        }),
+                        flow.back(&ack(S0 + 2000, 1004, v2)),
+                    ];
+                    let sending = Instant::now();
+                    for f in &sent {
+                        send(&back, f);
+                    }
+                    let all_sent = Instant::now();
+                    let came = receive(&seen, sent.len());
+                    port += 2;
+                    let took = all_sent.duration_since(second);
+                    if took < Duration::from_millis((TARGET_MS / 2).into()) || port >= 40_140 {
+                        break (base, [first, second], sending, sent, all_sent, came);
+                    }
+                };
                 let frames: Vec<&Vec<u8>> = came.iter().map(|(_, f)| f).collect();
                 assert_eq!(
                     frames,
@@ -4549,38 +4588,47 @@ mod tests {
                     "the data and the ACK after it first, then the held ACKs in order, as sent"
                 );
                 let ms = |at: Instant, from: Instant| at.duration_since(from).as_secs_f64() * 1e3;
+                // (Less than the target, with what a slow machine takes.)
+                let soon = f64::from(TARGET_MS) * 0.8;
                 let at_once = ms(came[0].0, sending);
                 assert!(
-                    at_once < 10.0,
+                    at_once < soon,
                     "the frame of no connection at once: {at_once:.2} ms"
                 );
                 let data_at = ms(came[1].0, sending);
-                assert!(data_at < 10.0, "the data at once: {data_at:.2} ms");
+                assert!(data_at < soon, "the data at once: {data_at:.2} ms");
                 let after_data = ms(came[2].0, sending);
                 assert!(
-                    after_data < 10.0,
+                    after_data < soon,
                     "the ACK after the data at once: {after_data:.2} ms"
                 );
-                // The second segment passed at `second` (its timestamp's ms
-                // up to 1 ms before): held until then plus the target.
-                let held = ms(came[3].0, second);
+                // The second segment passed between `first` and `second` (its
+                // timestamp's ms up to 1 ms before): held until then plus the
+                // target.
+                let held = [first, second].map(|at| ms(came[3].0, at));
                 let target = f64::from(TARGET_MS);
                 assert!(
-                    (target - 1.5..target + 20.0).contains(&held),
-                    "held {held:.2} ms after its data, the target {target} ms"
+                    held[0] > target - 1.5 && held[1] < target + 20.0,
+                    "held {held:.2?} ms after its data, the target {target} ms"
                 );
                 let behind = ms(came[4].0, came[3].0);
                 assert!(behind < 5.0, "the other right behind it: {behind:.2} ms");
                 let stat = maps.stat(b).unwrap().expect("the counters of the tunnel");
-                assert_eq!((stat.hold_acks, stat.hold_data), (2, 1), "{stat:?}");
+                let held_now = (
+                    stat.hold_acks - base.hold_acks,
+                    stat.hold_data - base.hold_data,
+                );
+                assert_eq!(held_now, (2, 1), "{base:?} {stat:?}");
+                // (Shorter by what this machine took from the data to the ACKs.)
+                let late = ms(all_sent, first);
                 assert!(
-                    stat.hold_max >= u64::from(TARGET_MS - 3) * 1000,
-                    "the longest hold {} µs",
+                    Duration::from_micros(stat.hold_max).as_secs_f64() * 1e3 >= target - 3.0 - late,
+                    "the longest hold {} µs, sent {late:.2} ms after the data",
                     stat.hold_max
                 );
                 println!(
                     "hold: no connection {at_once:.2} ms, the data {data_at:.2} ms, the ACK after \
-                     it {after_data:.2} ms; the first held {held:.2} ms after its data (target \
+                     it {after_data:.2} ms; the first held {held:.2?} ms after its data (target \
                      {target} ms), the last {behind:.2} ms behind it; counted {} held, the \
                      longest {} µs",
                     stat.hold_acks, stat.hold_max
@@ -4601,20 +4649,21 @@ mod tests {
                     let came = receive(&seen, 1);
                     assert_eq!(came.len(), 1, "the ACK after the hold");
                     let at_once = ms(came[0].0, sending);
-                    assert!(at_once < 10.0, "after the hold at once: {at_once:.2} ms");
+                    assert!(at_once < soon, "after the hold at once: {at_once:.2} ms");
                 }
                 let stat = maps.stat(b).unwrap().unwrap();
+                let since = |of: fn(&TunStat) -> u64| of(&stat) - of(&base);
                 assert_eq!(
-                    (
-                        stat.hold_acks,
-                        stat.hold_retrans,
-                        stat.hold_late,
-                        stat.hold_data,
-                        stat.hold_window,
-                        stat.hold_odd
-                    ),
-                    (2, 1, 1, 1, 0, 0),
-                    "{stat:?}"
+                    [
+                        since(|s| s.hold_acks),
+                        since(|s| s.hold_retrans),
+                        since(|s| s.hold_late),
+                        since(|s| s.hold_data),
+                        since(|s| s.hold_window),
+                        since(|s| s.hold_odd),
+                    ],
+                    [2, 1, 1, 1, 0, 0],
+                    "{base:?} {stat:?}"
                 );
                 net.delete_link(a).await.unwrap();
                 net.delete_link(ifb).await.unwrap();

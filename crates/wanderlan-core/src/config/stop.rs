@@ -1,11 +1,11 @@
-//! How this box takes down what wanderlan made (`fast_stop`, only in
-//! `local.toml`).
+//! How this box makes what wanderlan needs at a start, and takes it down
+//! (`fast_stop`, only in `local.toml`).
 
 use std::str::FromStr;
 
-/// Whether the kernel hurries while a stop or the cleanup removes the
-/// interfaces and programs (`fast_stop`): it waits for each until no CPU
-/// uses it any more.
+/// Whether the kernel hurries while a start makes the interfaces and
+/// programs, and while a stop or the cleanup removes them (`fast_stop`): it
+/// waits for each until no CPU uses what was there any more.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FastStop {
     /// It does: `/sys/kernel/rcu_expedited`, a setting of the whole box, is
@@ -32,7 +32,7 @@ impl FastStop {
     /// For displays.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "auto (the kernel hurries while wanderlan stops)",
+            Self::Auto => "auto (the kernel hurries while wanderlan starts or stops)",
             Self::Off => "off (the kernel's settings stay as they are)",
         }
     }

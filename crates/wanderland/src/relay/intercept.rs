@@ -28,7 +28,8 @@
 //!   moved here: it would answer beside the relay. So the mirror has no MAC
 //!   the bridge has not: those of a bridge go before the daemon flushes its
 //!   FDB ([`Intercept::flushing`]; the devices are asked for right after
-//!   it: [`super::again`]), one goes before it ages out
+//!   it: [`super::again`]) or has it forget those that did not show
+//!   ([`super::Relay::confirm`]), one goes before it ages out
 //!   ([`AGE_MARGIN`]), and at once where the bridge says it is elsewhere or
 //!   nowhere now ([`Left`]);
 //!   entries of flows no split holds go after [`SWEEP_AGE`]; the
@@ -580,13 +581,36 @@ impl Intercept {
         ready: impl Fn(Ipv4Addr) -> bool,
         ipv6: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
+        let changed = self.hook(input, capable, false);
+        self.watch_attach();
+        self.mirror(net, input).await;
+        self.readiness(&ready, &ipv6);
+        if self.swept.elapsed() >= SWEEP_EVERY {
+            self.swept = Instant::now();
+            self.sweep();
+            self.log_counters();
+        }
+        changed
+    }
+
+    /// The tunnels of the peers that relay get B1 and B2 (`capable`):
+    /// whether they changed. `coming`: the veths are being made still, and
+    /// their programs go into the kernel meanwhile (nothing is split before
+    /// a peer is ready, which [`Self::tick`] says, and the peers hear busy
+    /// before, [`super::leg::Legs::made`]).
+    pub fn hook(
+        &mut self,
+        input: Option<&NetInput>,
+        capable: impl Fn(Ipv4Addr) -> bool,
+        coming: bool,
+    ) -> bool {
         let peers: BTreeSet<Ipv4Addr> = input
             .map(|i| i.peers.iter().map(|p| p.inner).collect())
             .unwrap_or_default();
         self.hooked.retain(|p| peers.contains(p));
         self.hooked
             .extend(peers.iter().copied().filter(|p| capable(*p)));
-        if self.veths.is_empty() {
+        if self.veths.is_empty() && !coming {
             self.hooked.clear();
         }
         let changed = relay::set_hooked(Some(self.hooked.clone()));
@@ -603,14 +627,6 @@ impl Intercept {
                         .join(", ")
                 }
             );
-        }
-        self.watch_attach();
-        self.mirror(net, input).await;
-        self.readiness(&ready, &ipv6);
-        if self.swept.elapsed() >= SWEEP_EVERY {
-            self.swept = Instant::now();
-            self.sweep();
-            self.log_counters();
         }
         changed
     }
@@ -669,14 +685,23 @@ impl Intercept {
             .await;
     }
 
+    /// All that is mirrored, with the tunnels.
+    pub fn all_mirrored(&self) -> BTreeMap<FdbKey, u32> {
+        self.mirror.of(|_| true)
+    }
+
+    /// What is mirrored of `bridges`, with the tunnels.
+    pub fn mirrored(&self, bridges: &[u32]) -> BTreeMap<FdbKey, u32> {
+        self.mirror.of(|b| bridges.contains(&b))
+    }
+
     /// Before the FDBs of `bridges` are flushed: nothing of them is
     /// mirrored, so B1 splits no SYN they then flood. (No reading runs until
     /// the flush is done: [`super::Relay::flushing`].) What was mirrored of
     /// them until now, with the tunnels.
     pub fn flushing(&mut self, bridges: &[u32]) -> BTreeMap<FdbKey, u32> {
-        let these = |b| bridges.contains(&b);
-        let mirrored = self.mirror.of(these);
-        self.mirror.clear(these, &*self.maps);
+        let mirrored = self.mirrored(bridges);
+        self.mirror.clear(|b| bridges.contains(&b), &*self.maps);
         mirrored
     }
 
@@ -1058,7 +1083,7 @@ fn behind(
         .filter_map(|e| {
             let (bridge, vlan) = (*ports.get(&e.port)?, e.vlan?);
             let ageing = ageing.get(&bridge).copied().unwrap_or(AGEING);
-            let stays = e.permanent || e.updated_secs.unwrap_or(0) + AGE_MARGIN <= ageing;
+            let stays = e.permanent || e.age_secs().unwrap_or(0) + AGE_MARGIN <= ageing;
             (stays && e.bridge.is_none_or(|b| b == bridge)).then_some((
                 FdbKey {
                     net: bridge,
@@ -1082,7 +1107,7 @@ mod tests {
             port,
             bridge,
             permanent: false,
-            updated_secs: Some(0),
+            updated: Some(Duration::ZERO),
         }
     }
 
@@ -1117,7 +1142,7 @@ mod tests {
         let ports: BTreeMap<u32, u32> = [(11, 10)].into();
         let ageing = [(10, 300)].into();
         let aged = |mac, secs| FdbEntry {
-            updated_secs: secs,
+            updated: Option::map(secs, Duration::from_secs),
             ..entry(mac, Some(14), 11, Some(10))
         };
         let fdb = [

@@ -9,12 +9,12 @@ an update, a crash or a kill: systemd then runs `wanderland --cleanup`, and
 once more before every start in case that could not run):
 
 * `br0` (another name where `bridge` in `local.toml` gives one, see
-  [Configuration](configuration.md)): a bridge with VLAN filtering, STP
-  off, no default VLAN and no netfilter calls of its own (if
-  `br_netfilter` is loaded, e.g. by Docker,
-  with `net.bridge.bridge-nf-call-iptables = 1`, untagged frames still pass
-  iptables; the daemon warns about it, and the downloads of a local breakout
-  are kept out of it, see below), counting the traffic per VLAN and port
+  [Configuration](configuration.md)): a bridge with VLAN filtering, no
+  spanning tree of its own (it passes the messages of the switches on, see
+  [The spanning tree of the switches](#the-spanning-tree-of-the-switches)),
+  no default VLAN and no netfilter calls of its own (but see
+  [the box's own rules](#the-boxs-own-rules-for-bridged-frames)), counting
+  the traffic per VLAN and port
   (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
   counters only from a new bridge, so a bridge of an older version is built
   anew once (a short interruption); on a kernel without them the bridge
@@ -433,7 +433,11 @@ What it does is constants in
   ruleset`, `nft delete table` or a restart of `nftables.service` (also one
   that loads a saved ruleset with older rules of wanderlan), and after a
   single chain, rule or set element deleted or replaced, or a rule put into
-  one of the chains. So rules of your own belong into a table of your own. (A
+  one of the chains. Its own changes the daemon knows by the process of its
+  `nft`. Where `nft` is a script, which may start the real one, each of them
+  also makes and deletes an empty table `wl-own-…` in the same transaction,
+  which only `nft monitor` shows. So rules of your own belong into a table of
+  your own. (A
   chain of its own that somebody adds to `ip wanderlan` stays. It can open
   nothing: what the other chains drop is dropped.) The daemon also writes the rules
   anew once at its start, so none of another version stay. A program that
@@ -504,13 +508,40 @@ them (those that learn where the clients are, those that learn the IPv6
 routers of a breakout or send IPv6 to them; the maps are not pinned, only
 the TCX links): a new daemon puts its own in their place, all that share a
 map. After a topology
-change it flushes the learned MAC addresses, again after 10 s and 30 s
-while the other sites follow.
+change it flushes the learned MAC addresses, and after 10 s and 30 s, while
+the other sites follow, once more those that did not show since (where the
+lane relay runs: it asks for its devices first, below; else all).
 
 It checks all of it every 30 s, and a second after an interface of
 someone else or an address of the box changes (a PPP or WireGuard
 interface made anew is an uplink with its program at once); not after
 what it changes itself, and not for its own interfaces.
+
+### The box's own rules for bridged frames
+
+wanderlan's bridges hand nothing to iptables or nftables' IP families by
+themselves. Where `br_netfilter` is loaded with
+`net.bridge.bridge-nf-call-iptables = 1` (Docker sets it), the kernel takes
+every frame that comes into a bridge **without a VLAN tag** through
+`PREROUTING` and connection tracking of the box, whatever wanderlan sets, and
+through `FORWARD` and `POSTROUTING` where it leaves by a port without a tag
+again. The daemon warns about it, since it costs throughput. A firewall rule
+of the box for those packets counts, with these exceptions, which get the tag
+of their VLAN before the bridge looks (from the programs `fragtag=` of a trunk
+port and `botag=` of a port of the box, there only while the switch is on):
+
+* **fragments** of large packets, IPv4 and IPv6, that devices send without a
+  tag. Connection tracking would put them together, the bridge does not cut
+  the whole again for a tunnel, and it would be dropped as too large (up to
+  1.5.4 it was: UDP packets of more than 1472 bytes never arrived);
+* the downloads of a [local breakout](local-breakout.md);
+* the frames of the box itself from a [box
+  interface](box-interfaces.md) (`OUTPUT` and `POSTROUTING` see them before
+  they get to the bridge).
+
+Frames with a VLAN tag never pass these rules. To filter bridged traffic
+without exceptions, use the family `bridge` of nftables: it sees every
+frame, with and without a tag.
 
 ## Tunnel modes and flows
 
@@ -581,10 +612,13 @@ the version of wanderlan it runs (the status shows it per neighbour and
 warns where one runs another version). A neighbour that did not answer is
 asked on every 0.5 s until it does, for a minute at most, so that one that
 starts again is found at once: a server knows only from its requests where a
-client behind NAT is. (Only the probes every 5 s count as lost.) An
-answer counts for the neighbour that was asked, and only from where the
-request went (with its sequence number): a client at a new public address
-is asked there and answers its server from there. A copy of a request may
+client behind NAT is. A client whose legs of the [lane
+relay](#the-lane-relay) to a server all end at once does not wait for the next
+request to go unanswered: it asks every 0.4 s from then on until the server
+started again or takes a leg, for 20 s at most. (Only the probes every 5 s
+count as lost.) An answer counts for the neighbour that was asked, and only from
+where the request went (with its sequence number): a client at a new public
+address is asked there and answers its server from there. A copy of a request may
 come from anywhere: a server challenges a client at once where its
 requests come from, with a probe no larger than the request (at most once
 a second per address, and four times a second per client at addresses
@@ -931,6 +965,14 @@ again, also where the server took it back meanwhile.) A change made here
 stays one made here: the copy of the files in the state directory is
 written last, and a start takes files newer than that copy for an edit by
 hand.
+
+A server keeps what each of its clients sent last (`client-views.json` in its
+state directory), also over a start: it may have put that together with a
+change of its own, and the client may change something again before it hears
+of that. The next change is compared with what the client had, not with an
+older network, so that a change taken back is seen as one. The file belongs to
+the network in effect: one left behind by another network, or that cannot be
+read, is not used.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets
@@ -2123,24 +2165,24 @@ there.
 
 The program looks the MAC up in a copy of the bridges' tables. The relay
 reads them again every second, and at once when a bridge learns a MAC at
-the port of a tunnel, but then at most ten times a second. A connection
+the port of a tunnel, but then at most ten times a second (for 2 s after a
+flush, below, as often as a tenth of its time allows). A connection
 to a MAC that is not in the copy yet passes unsplit to its end, as the
 very first to a device that had to be found by ARP does. Measured in a
 virtual machine, a learned MAC was in the copy after 0.2 to 0.6 ms (1.4 ms
 at most), and after up to 100 ms where another one had been learned just
 before.
 
-The copy never has a MAC the bridge has forgotten. The bridge floods a SYN
-to such a MAC: into the tunnel, where the relay would answer it, and out of
-the ports of this box, where the device itself would if it moved here from
-the other site and has not sent anything since. The client would get two
-answers and the connection would break. So the daemon empties the copy
-before it makes the bridges forget what they learned, as it does when the
-topology changes and again 10 and 30 s later, and fills it from what they
-learn afterwards. A MAC that the bridge has at another port now, or no
-more, goes from the copy as soon as the bridge says so, and one that nothing
-came from for almost the ageing time of the bridge (5 min) goes 6 s before
-the bridge forgets it. The first connection to a device after that passes
+The copy never has a MAC the bridge has forgotten. The bridge floods a SYN to
+such a MAC: into the tunnel, where the relay would answer it, and out of the
+ports of this box, where the device itself would if it moved here from the other
+site and has not sent anything since. The client would get two answers and the
+connection would break. So the daemon empties the copy before it makes the
+bridges forget what they learned, as it does when the topology changes, and
+fills it from what they learn afterwards. A MAC that the bridge has at another
+port now, or no more, goes from the copy as soon as the bridge says so, and one
+that nothing came from for almost the ageing time of the bridge (5 min) goes 6 s
+before the bridge forgets it. The first connection to a device after that passes
 unsplit to its end; from its answer the bridge learns the MAC, and the
 connections after it are split (as above: after 0.1 s at the latest). What is
 split already goes on: the copy counts for new connections only.
@@ -2162,17 +2204,40 @@ device with neither, such as a router nobody asked for, stays unknown until it
 sends something, and at most 1024 are asked. What the daemon remembered
 decides nothing by itself: the bridge learns a MAC from the device's own
 answer only, so one that moved meanwhile, or is off, is not looked for in the
-wrong place. Those that did not answer are asked again when the daemon empties
-the bridges again within a minute. After a start the daemon knows no device
-yet: the first connection to each one is still unsplit.
+wrong place. Those that did not answer are asked again 10 and 30 s later.
+
+Then the bridges are to forget only what is wrong. The daemon asks for the
+devices of the copy as above, but the bridges and the copy keep them
+meanwhile, and 1.5 s after it began it removes the addresses no frame came
+from since: a device that answers, or sends anything, is known all along, and
+one that moved or is off is forgotten. Two such rounds within 2 s are made
+once.
+
+The bridges are new after a start and know no device. So the daemon keeps those
+of the copy for the next start (at its stop, a minute after its start and every
+10 minutes, in `/var/lib/wanderlan/relay-devices.json`: bridge, VLAN, MAC,
+tunnel, addresses, when it was there last) and asks for them as above once their
+tunnels are there: for each within a day after it was there last, however often
+the box starts. Those it does not know yet, such as after the first start, are
+found with the first connection to each: that one is unsplit.
 
 A Linux device answers a request from 192.0.0.170 only where its reverse path
 filtering lets that address in. With `rp_filter` 2 (as on Ubuntu) it does not
 where the device has no default route at all, with `rp_filter` 1 also where its
-default route leaves through another interface than the one in this VLAN. Then
-only the first connection to it after the bridges were emptied passes unsplit;
-everything else is as before. A route for that address through the VLAN lets
-the device answer: `ip route add 192.0.0.170/32 dev <its interface there>`.
+default route leaves through another interface than the one in this VLAN. So a
+device that did not answer the first request is asked again in the name of
+others: up to two devices at the ports of this box, of the same VLAN and with
+the addresses nearest to its own, whose ARP came in the last 10 minutes (and
+nobody's for the same address after it). It has a way to them, and what it notes
+of the request, their address with their MAC, is true. The frame still comes
+from the tunnel's own MAC, so no switch or bridge learns theirs from it, and it
+has a mark in the field for the MAC asked for, which nothing reads in a request,
+by which the boxes know that it teaches no address (those up to 1.5.4 note the
+address with the tunnel's MAC until the device says it again). Where the box
+knows no such neighbour the first connection to that device after the bridges
+were emptied passes unsplit; everything else is as before. A route for that
+address through the VLAN lets the device answer: `ip route add 192.0.0.170/32
+dev <its interface there>`.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
@@ -2241,7 +2306,9 @@ connection is reset** (a closed port as soon as B's answer reached A, a
 host that does not answer after 10 s), and the ICMP of the server's side
 does not come back (a smaller MTU there, or an unreachable host, shows
 as a timeout). A peer that refuses three splits in a row (busy, policy,
-no reply: not the server's answers) gets no new splits for 30 s; the
+no reply: not the server's answers) gets no new splits for 30 s, or until it
+answers hellos again after it did not (it started anew; where it had refused one
+of the three itself, only once it was seen to have started again); the
 devices' connections pass unsplit meanwhile. So do new connections while
 as many are split with the peer as one of the two boxes allows
 (`relay_share`; from 1.5.2 on each tells the other its number in the
@@ -2366,7 +2433,12 @@ split that waits. A leg that waited for 9 s or longer begins its
 congestion control anew at both ends as its split comes: BBR takes the
 round trip it measured for too old after 10 s, and would in most cases send
 only four packets at a time on the lane of the hello until it has a new one,
-for 200 ms at least. Where no warm leg is left, the split of the lane client
+for 200 ms at least. It does not where the daemon's last probe took twice the
+leg's shortest round trip, and 10 ms more than it: another transfer keeps a
+queue on the line then, and BBR, which would take that shortest round trip for
+the one of now, for 10 s, and has two of them on the way at most, would leave
+the line to it. The kernel measures first there. Where no
+warm leg is left, the split of the lane client
 dials its own and uses it once the peer answered its hello (it is that
 leg's active end and joins the announcements as they come; data sent
 before that answer could reach the peer's kernel ahead of what tells it
@@ -2382,11 +2454,12 @@ whole pool. Two signs of the peer end that wait, and the box tries again
 within a second: the peer's own hello (both boxes restarted, and the one
 that was up first found no listener at the other), and an answer to the
 daemon's probes after at least two in a row went unanswered (the path is
-back). A peer that answers "busy" relays but does not have its tunnel's
-programs in place yet: it is asked again after half a second. A box puts them
-in place once the peer answered a hello or sent one. After a start no step
-waits for the next second of the relay's task: a tunnel that gets its lanes,
-an answer, a hello, the joins of the first leg and the programs in place each
+back). A peer that answers "busy" relays but does not have its veths or its
+tunnel's programs in place yet: it is asked again after 0.1 s, from the 51st
+time in a row on after half a second. A box puts the programs in place once the
+peer answered a hello or sent one, while it still makes its veths. After a start
+no step waits for the next second of the relay's task: a tunnel that gets its
+lanes, an answer, a hello, the joins of the first leg and the programs in place each
 call the next one. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
@@ -2733,7 +2806,12 @@ what they need and by the marks, not by fixed numbers:
   floor of 33 ms and 70 to 170 ms under load two or three of four downloads
   fell from 20 to 3 to 6 Mbit/s, as a smaller buffer made the leg slower and
   the lower rate its buffer smaller, until 30 MB had gone by and the window
-  counted. A leg that sent little for a
+  counted. Once nothing moved for a second and the other box has all of
+  it, that box did limit its leg, and only what was sent until then can have
+  moved the end: whatever moves it further is the window of now. (Without
+  this the first connection after a start, told 4 MiB, sent with 24 KiB
+  after a rest of 12 s, until 16 MiB had gone by in all.)
+  A leg that sent little for a
   second starts over so, with a sixteenth of what it started with, 16 to 64
   KiB. The connection in the LAN at the sender receives with twice the
   leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
@@ -2938,6 +3016,39 @@ ends`), which end's number holds, and why a tunnel has fewer than four lanes;
 the line `lanes = auto:` what [`auto`](#lanes-auto) does. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
 it.
+
+### Slow starts
+
+Where a lane loses a fifth of its packets for some round trips, as at a start on
+a disturbed line, BBR takes the line for one that limits it, and sends on that
+lane at the rate that came through then for 48 round trips, whatever the line
+carries since. The connection waits for what that lane was given, for seconds.
+With [`relay_fresh_start = "auto"`](configuration.md) the relay then lets the
+congestion control of the leg begin anew, as that of a new connection, on all
+its subflows (the kernel does it only for all of them).
+
+Only in the first 10 seconds of a connection, up to three times: the relay looks
+at the subflows of a leg that sends five times a second then. One that sent a
+byte again for every eight that came through at least, but none for the last 16
+kB, and whose rate, 1 Mbit/s at most, stays the same to the byte for nine round
+trips (0.5 s at least) while its data is acknowledged and more waits for it, is
+held so. (On a line that is too full or policed the lanes lose on, and are left
+to BBR.) In the first 10 seconds of the leg itself, which may be older than the
+connection, 1.2 s are enough, unless nine of its shortest round trips take
+longer: until then BBR goes by the one it began with, and changes the rate of a
+healthy lane more often than that. Later the relay leaves it to the kernel:
+where others keep a queue on the line, a lane that begins anew has too small a
+window for 10 seconds, as BBR takes the shortest round trip of the last minutes
+for that of now.
+
+Where more than 32 connections send in their first 10 seconds at once, the relay
+looks at each more rarely, by as much: 300 it looks at every 1.9 s. So the looks
+never take more than those at 32 do, and a held lane is found a few seconds
+later there.
+
+The setting is about what this box sends, and about these lanes alone. The relay
+also lets a leg begin anew that waited for its connection for 9 seconds or more,
+before it sends the first byte, and those of a peer whose send cap goes away.
 
 ### The legs' packets without the MPTCP option
 
@@ -3238,7 +3349,8 @@ DHCP rewrite there), which the log and `wanderlan status` say. The programs know
 its interface index, so while a tunnel of such a site is new (or built
 anew), the other tunnels of its groups get their VLANs only once the
 programs know it, one round of the reconcile later.
-The LANs of two sites may still be connected by another path.
+The LANs of two sites may still be connected by another path: where their
+switches run a spanning tree, they block it (see below).
 The loop guard watches the forwarding database of every bridge for MAC
 addresses that move between the trunk and a tunnel, between two tunnels or
 between two trunk ports. One address that moves 20 times within 10 s while
@@ -3268,6 +3380,64 @@ again at once and shows it in the TUI ("vx-lab, again in 4m (3rd)") until
 then, `wanderlan unblock <site|port>` (`u` on the peer in the TUI; a
 blocked trunk port: `U`) or a confirmed change.
 
+### The spanning tree of the switches
+
+The bridges of wanderlan run no spanning tree, but they pass its messages on
+(BPDUs of STP, RSTP and MSTP, frames to `01:80:c2:00:00:00`), like every other
+frame of the VLAN they come in with: untagged ones in the VLAN of the
+untagged frames of the trunk, tagged ones in theirs. So the switches of all
+sites that share that VLAN make one tree with one root, and where their LANs
+are connected by another path too, they block a port of it. A site whose
+trunk has no VLAN for untagged frames, or whose tunnel does not carry it,
+keeps a tree of its own. (The messages of Cisco's PVST+ go to another address
+and pass as ordinary multicast.)
+
+A restart of a box interrupts these messages for some seconds. The switches
+that hear the root through its tunnel then take themselves for the root (after
+three missed hellos of 2 s) and say so. The switch at the other site knows
+better, but one with RSTP answers such a message with care: it takes its port
+out of forwarding until the other one has agreed. Behind that port is the
+box, and often its uplink: then the answer cannot arrive, and the port stays
+shut for 3 to 4 s. So the box compares what the switches say, per bridge and
+VLAN, as they do (the root with the lowest identifier is the best one):
+
+* The best claim is the lowest root a designated port named within the last
+  6 s, whichever trunk port or tunnel it came in on.
+* While the best claim is from a switch of its own site (a trunk port), a
+  claim of a worse root from another port waits: the box drops it until
+  that switch has heard the better one and names the same root, usually after
+  one hello, and for 10 s at most. Then it passes, whatever the reason. The
+  other boxes on the way pass it at once, so these 10 s do not add up.
+* Everything else passes at once: the better claim, every claim of the same
+  root, the answers of root and alternate ports, topology changes, and a new
+  root at the site whose old root failed.
+
+The switches of two sites with another path between them agree on one root
+over that path, so their claims pass and one of them blocks a port as before.
+That holds also where the box knows of a better root that is gone by then: a
+claim passes at once when a second port names the same root.
+
+The first hello of the box's own switch can come later than the wrong claim
+through the tunnel. So the daemon keeps the root its own switches name, per
+bridge and VLAN, in `spanning-tree.json` in its state directory (it looks
+every 10 s), and a start begins with it: for 2.5 s from the first worse claim
+on, unless its own switch speaks before. The box never sends a message of its
+own. The log says once that a claim waited, with its port, VLAN and root.
+
+It is the version of the box at the site of the root that counts, whichever
+box restarts. Ordinary frames cost nothing more: the program of every trunk
+port and tunnel looks at the protocol of each frame anyway, and only what is
+neither IPv4, IPv6 nor ARP goes on to the comparison.
+[`spanning_tree = "pass"`](configuration.md) lets every message through at
+once, as versions before 1.5.5 do.
+
+Known limitation, with switches at three sites or more: while the root is
+away, the switches of the other sites agree on one of their own. Once it is
+back, one of them can name itself for a moment longer than another one, which
+has heard the root already. The box of that one passes the message, since the
+root is not at its site. Some switches remember it and take the port out of
+forwarding for some seconds at the next interruption.
+
 ## Operation
 
 `wanderland` runs as the systemd service `wanderland`, as root with
@@ -3290,9 +3460,10 @@ makes before the start and lets the daemon write (besides `/sys/devices`
 and `/sys/kernel/rcu_expedited` nothing else of `/sys`); a stop removes them
 and the cleanup the directory, so a stop leaves nothing behind. A stop takes
 a second or two: for each interface and each program that goes, the kernel
-waits until no CPU uses it any more. While the daemon stops, and while the
-cleanup removes what a run left, `/sys/kernel/rcu_expedited` is 1, so that
-the kernel asks the CPUs instead of waiting for their ticks (see [Project
+waits until no CPU uses it any more. While the daemon stops, while the
+cleanup removes what a run left, and at a start until the lane relay has its
+veths (10 s at most), `/sys/kernel/rcu_expedited` is 1, so that the kernel
+asks the CPUs instead of waiting for their ticks (see [Project
 decisions](design-decisions.md#rcu-expedited));
 [`fast_stop = "off"`](configuration.md) leaves it alone. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new

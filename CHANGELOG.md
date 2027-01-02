@@ -2,6 +2,165 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.5] - 2027-01-02
+
+After a restart of a box, new connections use the lane relay and all lanes
+again after two to six seconds; before, most of them did not for half a minute.
+A transfer that starts on a disturbed line no longer waits for seconds on one
+lane that the kernel keeps slow. An encrypted tunnel no longer stays down after
+a join, one without encryption works again within seconds after its client moved
+behind a NAT, and large packets of devices without a VLAN tag arrive where the
+box runs Docker. A restart of a box no longer makes a switch at another site
+shut its port for some seconds.
+
+### Before you upgrade from 1.5.4
+
+- **There is nothing to prepare.** Boxes with 1.5.4 and 1.5.5 work together, so
+  update them in any order; the files of a network stay as they are. Each fix
+  works from the update of the box that its entry names, or of the box itself
+  where it names none. After a restart both ends have a part in how soon the
+  relay carries new connections: all of it counts once both run 1.5.5.
+- **Until all boxes run 1.5.5**, `wanderlan macs` on one with an older version
+  can show the IP address of a device at a wrong MAC address, that of the box
+  that asked in the name of the device, until the device says its address again.
+  The traffic of the devices is not affected.
+- **`fast_stop` also holds for the start of the daemon now** (see Connections
+  right after a start). `relay_fresh_start` is new (see Transfers on disturbed
+  lines), and so is `spanning_tree` (see The spanning tree of the switches).
+- **Before you go back to 1.5.4**, reset `relay_fresh_start` and
+  `spanning_tree` on each box where you set them: `wanderlan settings
+  relay-fresh-start default --confirm`, `wanderlan settings spanning-tree
+  default --confirm`. 1.5.4 refuses files and backups with them (see [Versions
+  and updates](docs/installation.md#versions-and-updates)). Nothing else is
+  needed: the new files `relay-devices.json`, `spanning-tree.json` and
+  `client-views.json` in the state directory can stay, 1.5.4 does not read them.
+
+### Connections right after a start
+
+- **The bridges forget only the devices that do not answer.** After a start,
+  and after each change of the topology, they forgot all devices twice more, 10
+  and 30 s later, and a connection to a device passed the [lane
+  relay](docs/how-it-works.md#the-lane-relay) unsplit, at the speed of one lane,
+  until the device was known again. Now the daemon asks for the devices first. A
+  device that moved to another site is still found.
+- **A box that starts knows its devices from before.** It keeps them in
+  `/var/lib/wanderlan/relay-devices.json` (bridge, VLAN, MAC, tunnel, addresses
+  and when it was there last, nothing else) for a day and asks for them as soon
+  as their tunnels are there. The first connection to a device that the box
+  never saw still passes unsplit.
+- **Silent devices are no longer left out.** A device that does not answer the
+  relay's own address, such as one with `rp_filter` 2 and no default route, is
+  asked again in the name of a neighbour at the same site. Where the box knows
+  no such neighbour, the first connection to it still passes unsplit.
+- **A box that restarted gets connections over the relay at once.** The other
+  end sent it none for 30 s when three of them had failed meanwhile. A box that
+  runs and refuses connections gets none for 30 s, as before.
+- **The daemon starts faster.** It makes the pairs of interfaces of the relay,
+  one for each VLAN and up to 64, in a second or less (it took up to 6 s): the
+  inner end begins in the relay's namespace, where it was moved to before, and
+  the kernel waited for each. For the start, as for a stop since 1.5.4, the
+  kernel does not wait for the ticks of its CPUs (`/sys/kernel/rcu_expedited` is
+  1 until the interfaces are there, 10 s at most); [`fast_stop =
+  "off"`](docs/configuration.md) leaves that alone.
+- **A client whose server restarts finds it again sooner.** It asks every 0.4 s
+  for up to 20 s once all its connections to the server ended at once. At other
+  times it asks no more often than before.
+- **The first connections after a start go on after a rest like any other.**
+  Until 16 MiB had gone through in all, they went on slowly.
+
+### Transfers beside others
+
+- **A transfer over the relay holds its own beside an upload past the tunnel
+  that keeps a long queue on the line.** With 1.5.4 it was slower than with
+  1.5.3: in the lab 19 Mbit/s instead of 48 beside a queue of 170 ms. A
+  connection that the relay had kept ready for 9 s or more took the shortest
+  round trip of the last minutes for that of now when its transfer came, and
+  sent too little. Now it does so only where no such queue stands on the line:
+  beside the queue it gets 47 Mbit/s, and without one the first transfer starts
+  as fast as with 1.5.4.
+
+### Transfers on disturbed lines
+
+- **A lane that the kernel keeps slow begins anew.** Where one lane lost about a
+  fifth of its packets for a moment, as a start on a disturbed line may do, the
+  kernel's BBR took the line for a limited one and sent on that lane at a few
+  hundred kbit/s for seconds, and the whole transfer waited for it. In the first
+  10 s of a connection the relay sees that and lets its congestion control begin
+  anew, three times at most, where the lane is kept at 1 Mbit/s or less: in the
+  lab no lane stayed so for longer than 1.3 s (with 1.5.4 for up to 6.2 s, and
+  for 1.5 s or longer in 19 of 28 disturbed starts). Later, and where a line
+  really has a limit, all is left to BBR.
+- **The new setting `relay_fresh_start = "off"`** in `local.toml` (`wanderlan
+  settings relay-fresh-start off`, or Settings `8`) leaves this to the kernel
+  alone, for what this box sends. The default is `"auto"`. See [Slow
+  starts](docs/how-it-works.md#slow-starts).
+
+### Tunnels, joins and the firewall of the box
+
+- **An encrypted tunnel no longer stays down after a join.** In rare cases the
+  inviting site never took note that the new box had proved its identity
+  (`the identity of site ... is not confirmed yet`), although both reached each
+  other; only a new start of its daemon helped. The version of the inviting
+  site counts.
+- **A site that leaves the network and comes back within a few minutes gets its
+  encrypted tunnel again**, as where its removal is taken back. The tunnel could
+  stay down, waiting for the WireGuard key of that site, until the daemon was
+  restarted: 1.5.4 named that as a known limitation. The version of the box that
+  waits for the key counts.
+- **A change made at a client is no longer lost because its server starts again
+  within seconds of it**, while something was changed at the server too. Most of
+  all that happened to one that took back what the client had changed just
+  before: 1.5.4 named it as a known limitation. Where both changed the same, the
+  server's still counts, and the client says so. The server keeps what its
+  clients sent last in `client-views.json` in its state directory. It is the
+  version of the server that counts.
+- **A tunnel without encryption works again within seconds after its client
+  moved behind a NAT** (another line, a mobile one). After some seconds the
+  server sent directly again, although nothing of that arrived, and the tunnel
+  carried no data for about 40 s. The version of the client counts; its server
+  can be older.
+- **Large UDP packets and other IP fragments of devices without a VLAN tag
+  arrive where the box runs Docker**, or anything else that has bridged frames
+  pass the box's firewall (`net.bridge.bridge-nf-call-iptables = 1`). The box
+  put the fragments together and then dropped the packet as too large for the
+  tunnel. 1.5.3 fixed that for the packets of the box itself. Your own firewall
+  rules keep counting for all other untagged frames; they do not see fragments,
+  as they never saw frames with a tag (see [The box's own rules for bridged
+  frames](docs/how-it-works.md#the-boxs-own-rules-for-bridged-frames)).
+- **The breakout check no longer disturbs a gateway that is starting.** It asked
+  for the gateway's MAC address the way a device asks whether an address is
+  free. A gateway that checked its own IPv4 address at that moment could take it
+  for used and give it up. Now the box asks in a way that claims no address, and
+  for gateways that answer only their own subnet also in the name of a device of
+  the VLAN. A healthy gateway no longer counts as gone because no device was
+  there to ask for.
+- **Where `nft` is a script that starts the real one, wanderlan knows its own
+  changes again.** It took each of them for another program's, wrote its rules
+  again at every sync and reported an error when a network was removed. Changes
+  of other programs are noticed as before.
+
+### The spanning tree of the switches
+
+- **A restart of a box no longer makes a switch shut its port for some
+  seconds.** The tunnels pass the spanning tree messages of the switches on. A
+  switch that missed them during a restart took itself for the root, and the
+  RSTP switch at the other site then shut the port towards the box for 3 to
+  4 s, with the uplink of the box behind it. Now such a message waits until its
+  switch has heard the better one again, for 10 s at most. All other messages
+  pass at once as before, and a second path between two sites is still blocked
+  (see [The spanning tree of the
+  switches](docs/how-it-works.md#the-spanning-tree-of-the-switches)). The
+  version of the box at the site of the root counts. `spanning_tree = "pass"`
+  in `local.toml` (`wanderlan settings spanning-tree pass`, Settings `8`) lets
+  everything pass as before. Known limitation: with switches at three sites or
+  more, the port at a site without the root can still be shut for some seconds
+  when the box at the root's site restarts.
+
+### Crates
+
+- `tokio` 1.55.1, `curve25519-dalek` 5.1.1 and `thiserror` 2.0.28. Nothing
+  changes for a network.
+
 ## [1.5.4] - 2026-12-31
 
 A network can have sites over IPv4 and over IPv6: the address a box joins at

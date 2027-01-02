@@ -1050,6 +1050,12 @@ impl Form {
                 l.fast_stop.as_str(),
             ),
             setting_choice(
+                Setting::SpanningTree,
+                "Spanning tree",
+                "auto: a switch with a worse root waits for the better one, at most 10 s; pass: every message at once",
+                l.spanning_tree.as_str(),
+            ),
+            setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
                 "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
@@ -1106,6 +1112,12 @@ impl Form {
                 "Relay MAC check",
                 "on: a server here has to answer to the MAC of the device that asked; off: every answer counts",
                 l.relay_mac_check.as_str(),
+            ),
+            setting_choice(
+                Setting::RelayFreshStart,
+                "Relay fresh start",
+                "auto: connections start fast again after a rest or losses; off: left to the kernel",
+                l.relay_fresh_start.as_str(),
             ),
             Field::text(
                 Setting::Priority.key(),
@@ -3919,6 +3931,7 @@ mod tests {
                 "breakout_check_outage",
                 "breakout_keep",
                 "fast_stop",
+                "spanning_tree",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",
@@ -3928,6 +3941,7 @@ mod tests {
                 "pmtu_guard",
                 "relay_share",
                 "relay_mac_check",
+                "relay_fresh_start",
                 "priority",
                 "lanes",
                 "lanes_min",

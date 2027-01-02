@@ -30,6 +30,9 @@ pub(super) struct Taken {
     via: String,
     /// The signatures that came with it.
     signatures: Option<Signatures>,
+    /// The client that sent it, and the view it sent.
+    #[serde(default)]
+    sent: Option<(SiteId, String)>,
 }
 
 /// An [`Incoming`], as noted.
@@ -93,6 +96,10 @@ impl Controller {
                 upstream: i.upstream,
                 added: texts(&i.added),
             }),
+            sent: pending
+                .peer
+                .zip(pending.sent.as_ref())
+                .map(|(client, sent)| (client, render_network(sent))),
         };
         crate::files::write_atomic(&self.paths.taken(), &serde_json::to_string(&taken)?)
     }
@@ -143,6 +150,13 @@ impl Controller {
         let kept = crate::files::read_optional(&self.paths.ancestry())?;
         if kept.split_whitespace().next() != Some(fp) {
             crate::files::write_atomic(&self.paths.ancestry(), &taken.kept)?;
+        }
+        if let Some(sent) = &taken.sent
+            && let Some(now) = taken.network()
+        {
+            let views = self.kept_views();
+            let before = taken.before.as_deref();
+            self.write_views(&views.followed_by(before, &now, sent.clone()));
         }
         if copied {
             return Ok(());
@@ -481,6 +495,46 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// The view of the client that sent the change is there where the change
+    /// is, wherever the daemon died; until then, the one before.
+    #[tokio::test]
+    async fn the_view_of_a_client_comes_with_its_change_after_a_crash() {
+        for step in 0.. {
+            let site = TestBox::new("view");
+            let views = |ctl: &Controller| ctl.sync.client_views.get(&site.b.id()).cloned();
+            let mut ctl = site.start();
+            assert_eq!(views(&ctl), None);
+            let old = site.config(5, false).network;
+            ctl.sync.took_view(site.b.id(), old.clone(), &old);
+            ctl.keep_views(&old);
+            let new = site.config(6, true);
+            let mut sent = new.network.clone();
+            sent.revision = 7;
+            let pending = Pending {
+                source: ChangeSource::Sync { peer: "b".into() },
+                peer: Some(site.b.id()),
+                sent: Some(sent.clone()),
+                ..pending_here(&ctl, &new)
+            };
+            let died = confirm_dies(&mut ctl, new, pending, step);
+            drop(ctl);
+            let holds = site.text().contains("revision = 6");
+            for start in 0..2 {
+                let ctl = site.start();
+                let expected = if holds { &sent } else { &old };
+                assert_eq!(
+                    views(&ctl).as_ref(),
+                    Some(expected),
+                    "step {step}, start {start}"
+                );
+            }
+            if !died {
+                assert!(holds && step >= 9, "cut off at {step} steps only");
+                return;
+            }
+        }
     }
 
     #[tokio::test]

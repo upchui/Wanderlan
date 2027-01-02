@@ -3708,6 +3708,35 @@ async fn the_tag_of_a_box_interface_follows_the_bridge_netfilter() {
     }
 }
 
+/// And for the fragments of the devices without a VLAN tag, without any
+/// breakout or box interface: at the trunk port with an untagged VLAN.
+#[tokio::test]
+async fn the_tag_of_untagged_fragments_follows_the_bridge_netfilter() {
+    let net = fresh();
+    let local = "self = \"haus3\"\ntrunk = \"ens19\"\n";
+    let Loaded::Configured(config) = load(NETWORK, local).unwrap().loaded else {
+        panic!("configured")
+    };
+    let d = derive(&config, &Runtime::default());
+    logged(&net, &d).await;
+    let tag = || {
+        net.hook("ens19", Direction::Ingress)
+            .and_then(|h| h.tag_fragments)
+    };
+    assert_eq!(tag(), None);
+    for (on, want) in [(true, Some(20)), (false, None)] {
+        net.set_bridge_netfilter(on);
+        let log = logged(&net, &d).await;
+        assert_eq!(tag(), want);
+        assert!(
+            log.iter()
+                .all(|c| matches!(c, Change::SetHook { dev, .. } if dev == "ens19")),
+            "{log:?}"
+        );
+        assert!(logged(&net, &d).await.is_empty(), "nothing left to do");
+    }
+}
+
 /// The answers of a strict breakout come in with its mark: the source
 /// checks of the uplink and the router go by it, or the VLAN stays in the
 /// tunnel.

@@ -3,10 +3,11 @@
 //! RTNLGRP_LINK and the groups of the addresses for the link watch).
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
-    DefaultNla, NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+    DefaultNla, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
 };
 use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
@@ -130,7 +131,7 @@ fn parse(msg: &NeighbourMessage) -> Option<FdbEntry> {
     let mut mac = None;
     let mut vlan = None;
     let mut bridge = None;
-    let mut updated_secs = None;
+    let mut updated = None;
     for attr in &msg.attributes {
         match attr {
             NeighbourAttribute::LinkLayerAddress(addr) => {
@@ -142,7 +143,9 @@ fn parse(msg: &NeighbourMessage) -> Option<FdbEntry> {
             NeighbourAttribute::Vlan(v) => vlan = Some(*v),
             NeighbourAttribute::Controller(m) => bridge = Some(*m),
             NeighbourAttribute::CacheInfo(ci) => {
-                updated_secs = Some(u64::from(ci.updated) / USER_HZ);
+                updated = Some(Duration::from_millis(
+                    u64::from(ci.updated) * 1000 / USER_HZ,
+                ));
             }
             _ => {}
         }
@@ -160,7 +163,7 @@ fn parse(msg: &NeighbourMessage) -> Option<FdbEntry> {
             msg.header.state,
             NeighbourState::Permanent | NeighbourState::Noarp
         ),
-        updated_secs,
+        updated,
     })
 }
 
@@ -296,6 +299,33 @@ impl Netlink {
             }
         }
         Ok(None)
+    }
+
+    /// The bridge forgets `entry`, one it learned: only at the port it has
+    /// there, so not where the address moved meanwhile. (Its watch tells of
+    /// it, [`FdbEvent::Removed`].)
+    pub async fn forget_fdb(&self, entry: &FdbEntry) -> SysResult<()> {
+        let mut msg = NeighbourMessage::default();
+        msg.header.family = AddressFamily::Bridge;
+        msg.header.ifindex = entry.port;
+        msg.header.flags = NeighbourFlags::Controller;
+        msg.attributes
+            .push(NeighbourAttribute::LinkLayerAddress(entry.mac.to_vec()));
+        msg.attributes
+            .extend(entry.vlan.map(NeighbourAttribute::Vlan));
+        let mut req = NetlinkMessage::from(RouteNetlinkMessage::DelNeighbour(msg));
+        req.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+        let fail = |e| SysError::new("forget a learned MAC address", e);
+        let mut handle = self.handle().clone();
+        let mut responses = handle.request(req).map_err(fail)?;
+        while let Some(resp) = responses.next().await {
+            if let NetlinkPayload::Error(err) = resp.payload
+                && err.code.is_some()
+            {
+                return Err(fail(rtnetlink::Error::NetlinkError(err)));
+            }
+        }
+        Ok(())
     }
 
     /// Fresh RTM_GETROUTE for an outer UDP packet, including the kernel's

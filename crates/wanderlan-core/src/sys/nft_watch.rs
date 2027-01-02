@@ -10,13 +10,15 @@
 //! `NFNLGRP_NFTABLES`, one transaction after the other, each ended by
 //! `NFT_MSG_NEWGEN`, which names the program. What this process changes
 //! itself is none of it: the transactions of its runs of `nft`
-//! ([`nft_ip::is_own_run`]).
+//! ([`nft_ip::is_own_run`]), known by their process and, where `nft` is a
+//! script that may start the real one, by the mark each has in it.
 
 use std::collections::BTreeSet;
 
 use rtnetlink::sys::protocols::NETLINK_NETFILTER;
 use rtnetlink::sys::{AsyncSocket as _, AsyncSocketExt as _, TokioSocket};
 
+use super::nft_ip::Sign;
 use super::{SysError, SysResult, breakout, nft_ip};
 
 /// The tables of wanderlan, whatever their family. (Not the ones it only
@@ -45,6 +47,8 @@ const TABLE_NAME: u16 = 1;
 /// namespace) and its name.
 const GEN_PROC_PID: u16 = 2;
 const GEN_PROC_NAME: u16 = 3;
+/// The marks looked at in one transaction at most.
+const MARKS_MAX: usize = 8;
 /// `ENOBUFS`: messages were lost.
 const ENOBUFS: i32 = 105;
 /// Receive buffer (a large ruleset loaded anew: thousands of messages).
@@ -70,10 +74,12 @@ pub struct Changed {
     pub by: Option<String>,
 }
 
-/// The tables of [`TABLES`] a transaction changed so far.
+/// The tables of [`TABLES`] a transaction changed so far, and the marks in
+/// it ([`Sign::Mark`]).
 #[derive(Debug, Default)]
 struct Transaction {
     tables: BTreeSet<&'static str>,
+    marks: Vec<Sign>,
 }
 
 impl Transaction {
@@ -81,13 +87,13 @@ impl Transaction {
     /// what follows the header). What was changed, at the end of a
     /// transaction that changed a table and is not `own` (asked with the port
     /// of its socket and with its process, which are the same where both are
-    /// in one PID namespace).
+    /// in one PID namespace, and with its marks).
     fn message(
         &mut self,
         kind: u16,
         port: u32,
         body: &[u8],
-        own: &impl Fn(u32) -> bool,
+        own: &impl Fn(&Sign) -> bool,
     ) -> Option<Changed> {
         if kind >> 8 != NFNL_SUBSYS_NFTABLES {
             return None;
@@ -96,25 +102,31 @@ impl Transaction {
         let attrs = body.get(4..).unwrap_or_default();
         let kind = kind & 0xff;
         if kind == NEWGEN {
-            let tables = std::mem::take(self).tables;
+            let Self { tables, mut marks } = std::mem::take(self);
             let pid = attribute(attrs, GEN_PROC_PID)
                 .and_then(|v| Some(u32::from_be_bytes(v.try_into().ok()?)));
-            if tables.is_empty() || own(port) || pid.is_some_and(own) {
+            marks.extend([Some(port), pid].into_iter().flatten().map(Sign::Process));
+            if tables.is_empty() || marks.iter().any(own) {
                 return None;
             }
             let by = attribute(attrs, GEN_PROC_NAME).map(text);
             return Some(Changed { tables, by });
         }
         if kind <= DELFLOWTABLE {
-            let table = attribute(attrs, TABLE_NAME)
-                .and_then(|name| TABLES.into_iter().find(|t| t.as_bytes() == unended(name)));
+            let name = attribute(attrs, TABLE_NAME).map_or(&[][..], unended);
+            let table = TABLES.into_iter().find(|t| t.as_bytes() == name);
             self.tables.extend(table);
+            // (A foreign ruleset may have any number of tables called so: it
+            // is asked for one of its own, which comes once or twice.)
+            if name.starts_with(nft_ip::MARK.as_bytes()) && self.marks.len() < MARKS_MAX {
+                self.marks.push(Sign::Mark(text(name)));
+            }
         }
         None
     }
 
     /// The messages in one datagram; each [`Changed`] as [`Self::message`].
-    fn datagram(&mut self, mut got: &[u8], own: &impl Fn(u32) -> bool) -> Vec<Changed> {
+    fn datagram(&mut self, mut got: &[u8], own: &impl Fn(&Sign) -> bool) -> Vec<Changed> {
         let mut out = Vec::new();
         while let Some(header) = got.get(..16) {
             let word = |at: usize| {
@@ -212,6 +224,11 @@ mod tests {
     const THEIRS: u32 = 4000;
     const OURS: u32 = 5000;
 
+    /// Known by the process, or by the mark `wl-own-1`.
+    fn ours(sign: &Sign) -> bool {
+        [Sign::Process(OURS), Sign::Mark("wl-own-1".into())].contains(sign)
+    }
+
     fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
         let mut out = u16::try_from(4 + value.len())
             .unwrap()
@@ -269,7 +286,7 @@ mod tests {
             .flat_map(|(kind, family, table)| of_table(*kind, port, *family, table))
             .collect();
         all.extend(end(port, pid));
-        Transaction::default().datagram(&all, &|p| p == OURS)
+        Transaction::default().datagram(&all, &ours)
     }
 
     fn tables(messages: &[(u16, u8, &str)]) -> Vec<&'static str> {
@@ -341,9 +358,63 @@ mod tests {
         let mut changed = Vec::new();
         // (Each in a datagram of its own.)
         for datagram in &both {
-            changed.extend(transaction.datagram(datagram, &|p| p == OURS));
+            changed.extend(transaction.datagram(datagram, &ours));
         }
         assert_eq!(changed.len(), 1);
+    }
+
+    /// `nft` is a script that starts the real one: neither the port nor the
+    /// process is known, the mark in the transaction is. It counts for that
+    /// transaction alone, and nobody else's mark counts.
+    #[test]
+    fn a_transaction_is_known_by_its_mark() {
+        let written = |mark: &'static str| {
+            [
+                (2, INET, breakout::TABLE),
+                (0, INET, breakout::TABLE),
+                (6, INET, breakout::TABLE),
+                (0, IP, mark),
+                (2, IP, mark),
+            ]
+        };
+        assert!(heard(THEIRS, THEIRS, &written("wl-own-1")).is_empty());
+        let foreign = Changed {
+            tables: [breakout::TABLE].into(),
+            by: Some("nft".into()),
+        };
+        for other in ["wl-own-2", "wl-own-", "wl-own-11", "own-1"] {
+            let got = heard(THEIRS, THEIRS, &written(other));
+            assert_eq!(got, std::slice::from_ref(&foreign));
+        }
+        let mut all: Vec<u8> = (written("wl-own-1").iter())
+            .flat_map(|(kind, family, table)| of_table(*kind, THEIRS, *family, table))
+            .collect();
+        all.extend(end(THEIRS, THEIRS));
+        all.extend(of_table(8, THEIRS, INET, breakout::TABLE));
+        all.extend(end(THEIRS, THEIRS));
+        assert_eq!(Transaction::default().datagram(&all, &ours), [foreign]);
+    }
+
+    /// Each script has a mark nobody can guess, in its own transaction, and
+    /// the run is known by it from then on; the table goes with the script.
+    #[test]
+    fn every_script_has_its_own_mark() {
+        let (one, first) = nft_ip::marked("add table inet x\n");
+        let (two, second) = nft_ip::marked("add table inet x");
+        assert_ne!(first, second);
+        for (script, sign) in [(one, first), (two, second)] {
+            let Sign::Mark(mark) = &sign else {
+                panic!("{sign:?}")
+            };
+            assert_eq!(mark.len(), nft_ip::MARK.len() + 16);
+            assert_eq!(
+                script,
+                format!("add table inet x\nadd table ip {mark}\ndelete table ip {mark}\n")
+            );
+            assert!(!nft_ip::is_own_run(&sign));
+            nft_ip::own_run(sign.clone());
+            assert!(nft_ip::is_own_run(&sign));
+        }
     }
 
     #[test]

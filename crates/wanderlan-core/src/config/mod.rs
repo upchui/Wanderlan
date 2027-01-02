@@ -15,6 +15,7 @@ mod model;
 mod raw;
 mod render;
 pub mod settings;
+mod spantree;
 mod stop;
 mod strict;
 mod validate;
@@ -24,7 +25,8 @@ pub use box_interface::*;
 pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
 pub use guards::{
-    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayMacCheck, RelayShare, UserGuard,
+    AskPublicAddress, LoopLimit, LoopReturn, PathGuard, RelayFreshStart, RelayMacCheck, RelayShare,
+    UserGuard,
 };
 pub use lanes::{
     LANE_GAIN, LANE_GAIN_MAX, LANE_GAIN_MIN, LaneAuto, LaneFrom, LaneKey, LaneRetest, LaneSettings,
@@ -37,6 +39,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
+pub use spantree::SpanningTree;
 pub use stop::FastStop;
 pub use strict::{BreakoutKeep, CheckPace, OwnOutage, OwnPace};
 pub use validate::{

@@ -426,6 +426,10 @@ pub struct Desired {
     /// The programs of the trunk ports and tunnels learn the devices
     /// ([`Runtime::learn_devices`]).
     pub learn_devices: bool,
+    /// Whether they compare the spanning tree messages of the switches
+    /// (`spanning_tree`, [`crate::sys::spantree`]; with the learning of the
+    /// devices, whose block reads these frames).
+    pub spanning_tree: crate::config::SpanningTree,
     /// The WireGuard devices of the encrypted tunnels: one per network
     /// with such a tunnel (the box puts the networks together).
     pub wireguard: Vec<WgSpec>,
@@ -1632,6 +1636,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         whole,
         bundled,
         learn_devices: runtime.learn_devices,
+        spanning_tree: cfg.local.spanning_tree,
         dhcp,
         split: passing
             .split

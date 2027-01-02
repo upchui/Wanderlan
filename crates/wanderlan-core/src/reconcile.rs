@@ -80,8 +80,7 @@ pub struct Actual {
     /// Why they could not be read.
     pub breakout_error: Option<String>,
     /// The bridge hands its untagged frames to netfilter
-    /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]; read only
-    /// with breakouts or a box interface).
+    /// ([`crate::sys::breakout::BreakoutOps::bridge_netfilter`]).
     pub bridge_netfilter: bool,
     /// Why this kernel runs no BPF programs of wanderlan
     /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
@@ -230,12 +229,7 @@ impl Actual {
         let left = links
             .values()
             .any(|l| is_owned(l) && is_breakout_name(&l.name));
-        let boxed = || {
-            links
-                .values()
-                .any(|l| is_owned(l) && crate::boxif::is_port_name(&l.name))
-        };
-        let bridge_netfilter = (breakout.is_some() || boxed()) && net.bridge_netfilter();
+        let bridge_netfilter = net.bridge_netfilter();
         let (breakout, breakout_error) = match breakout {
             Some(sysctls) => net.breakout_state(sysctls).await,
             None if left => net.breakout_state(&[]).await,

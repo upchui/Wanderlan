@@ -36,8 +36,10 @@
 //!   where no other split holds them and nobody wrote them anew; the end
 //!   goes to the log at debug, one line per split.
 //! - A peer that refuses [`TRIP_AFTER`] splits in a row (busy, policy, no
-//!   reply: not the server's answers) takes no new splits for [`TRIP_FOR`]
-//!   ([`Splitter::tripped`]): the devices' connections pass unsplit.
+//!   reply: not the server's answers) takes no new splits for [`TRIP_FOR`],
+//!   or until it answers hellos again after it did not (it started anew;
+//!   where it refused one itself, once it was seen to have started again;
+//!   [`Splitter::tripped`]): the devices' connections pass unsplit.
 //! - A peer the relay no longer relays with: its splits are reset first
 //!   ([`Splitter::prune`]), before its routes go.
 //! - The status ([`Splitter::count`]): per peer the splits that run, those
@@ -291,6 +293,9 @@ struct View {
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
     /// The server's answers are not looked at ([`NetInput::mac_check`]).
     unchecked: bool,
+    /// The congestion control of the legs is left alone
+    /// ([`NetInput::fresh_start`]).
+    left: bool,
 }
 
 /// A listener of the interception: its network VLAN (bridge, VLAN) and
@@ -329,9 +334,8 @@ pub struct Splitter {
     counted: Mutex<Counted>,
     /// Per network VLAN (bridge, VLAN) and family (of IPv6 or not).
     accepts: Mutex<BTreeMap<ListenerKey, Accept>>,
-    /// Per peer: its refusals in a row, and until when it takes no new
-    /// splits.
-    refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
+    /// What each peer refused lately.
+    refusals: Mutex<BTreeMap<Ipv4Addr, Refusals>>,
     generation: u32,
     count: AtomicU32,
     /// The send caps of the legs.
@@ -460,6 +464,7 @@ impl Splitter {
             v.own = input.map(|i| i.own);
             v.share = input.and_then(|i| i.share);
             v.unchecked = input.is_some_and(|i| !i.mac_check);
+            v.left = input.is_some_and(|i| !i.fresh_start);
             v.tunnels = input
                 .map(|i| {
                     i.peers
@@ -597,6 +602,7 @@ impl Splitter {
         waiting: BTreeSet<Ipv4Addr>,
     ) {
         let legs = self.running();
+        let left = lock(&self.view).left;
         // (The floor of each peer's lanes, for what its legs need.)
         let mut floor: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
         for ((peer, _), us) in floors {
@@ -611,6 +617,7 @@ impl Splitter {
             }));
             for (_, peer, c) in &legs {
                 c.path(floor.get(peer).copied(), trips.mean(*peer));
+                c.left.store(left, Ordering::Relaxed);
             }
         }
         *lock(&self.floors) = floor;
@@ -640,12 +647,14 @@ impl Splitter {
         lock(&self.caps).wanted().next().is_some()
             || lock(&self.paths).watched().next().is_some()
             || lock(&self.trips).busy()
+            || self.legs.any_lost()
     }
 
     /// Measures the round trip to every peer where the caps want it (they
     /// hear of each answer once it is there), whose path is watched (where
-    /// it is back after an outage its subflows go on, [`resume`]), or whose
-    /// legs move much (once a second, for what they need: [`super::trips`]).
+    /// it is back after an outage its subflows go on, [`resume`]), whose
+    /// legs move much (once a second, for what they need: [`super::trips`]),
+    /// or whose legs all ended at once ([`Legs::lost`]).
     pub fn sample(self: &Arc<Self>) {
         let wanted: BTreeSet<Ipv4Addr> = lock(&self.caps).wanted().collect();
         let sent = std::time::Instant::now();
@@ -658,8 +667,10 @@ impl Splitter {
             paths.asked(sent, &peers);
         }
         {
+            let lost = self.legs.lost();
             let mut trips = lock(&self.trips);
             peers.extend(trips.wanted(sent).collect::<Vec<_>>());
+            peers.extend(lost);
             for peer in &peers {
                 trips.asked(*peer, sent);
             }
@@ -868,6 +879,17 @@ impl Splitter {
         self.limits().legs
     }
 
+    /// What the path to `peer` takes now: the round trip of the last probe
+    /// that it answered, of the prober or of [`Self::sample`], where that was
+    /// within `lately`.
+    pub fn path(&self, peer: Ipv4Addr, lately: Duration) -> Option<Duration> {
+        let prober = lock(&self.round_trips)
+            .get(&peer)
+            .and_then(RoundTrips::last);
+        let sampled = lock(&self.trips).last(peer);
+        super::trips::newest(prober, sampled, lately)
+    }
+
     /// The splits each peer may have with this box, as the OK to a hello
     /// tells it ([`relay::Takes::share`]).
     pub fn share(&self) -> u32 {
@@ -933,29 +955,26 @@ impl Splitter {
     /// The peer refused too many splits in a row lately: it takes no new
     /// ones for now.
     pub fn tripped(&self, peer: Ipv4Addr) -> bool {
-        lock(&self.refusals)
-            .get(&peer)
-            .and_then(|(_, until)| *until)
-            .is_some_and(|u| u > Instant::now())
+        let until = lock(&self.refusals).get(&peer).and_then(|r| r.until);
+        let Some((until, answered)) = until else {
+            return false;
+        };
+        trips(until, self.legs.back_at(peer, answered), Instant::now())
     }
 
-    /// A split of `peer` from this box's devices was refused by it
-    /// (`refused`) or went through.
-    fn refused(&self, peer: Ipv4Addr, refused: bool) {
-        let mut r = lock(&self.refusals);
-        let e = r.entry(peer).or_default();
-        if !refused {
-            e.0 = 0;
-            return;
-        }
-        e.0 += 1;
-        if e.0 >= TRIP_AFTER {
-            e.0 = 0;
-            e.1 = Some(Instant::now() + TRIP_FOR);
+    /// What became of a split of `peer` from this box's devices.
+    fn refused(&self, peer: Ipv4Addr, went: Went) {
+        if lock(&self.refusals)
+            .entry(peer)
+            .or_default()
+            .add(went, Instant::now())
+        {
             info!(
                 "Lane relay: {peer} refused {TRIP_AFTER} splits in a row: no new splits to it for {} s",
                 TRIP_FOR.as_secs()
             );
+            // (B1 splits to it until the relay's task looks: now.)
+            self.legs.stir().now();
         }
     }
 
@@ -1155,7 +1174,7 @@ impl Splitter {
         };
         // A warm leg, else a new one (the device has its SYN-ACK: it only
         // waits for the bytes of the server).
-        let (mut stream, tells) = match self.legs.take(ctx.peer).await {
+        let (mut stream, tells, measured) = match self.legs.take(ctx.peer).await {
             Some(l) => {
                 debug!(
                     "Lane relay: {} takes a warm leg to {} ({:.0} s old)",
@@ -1163,14 +1182,15 @@ impl Splitter {
                     l.peer,
                     l.since.elapsed().as_secs_f64()
                 );
-                (l.stream, self.legs.tells_receive(ctx.peer) == Some(true))
+                let tells = self.legs.tells_receive(ctx.peer) == Some(true);
+                (l.stream, tells, l.measured)
             }
             // (With a hello first, as a warm one, though it takes a round
             // trip: data sent at once would be lost with the third packet
             // of the handshake, and the kernel of the peer then takes the
             // whole connection for plain TCP, see `leg::open`.)
             None => match leg::open(own, ctx.peer, self.settings).await {
-                Ok((s, takes)) => (s, takes.receive.is_some()),
+                Ok((s, takes)) => (s, takes.receive.is_some(), std::time::Instant::now()),
                 Err(e) => {
                     reset(conn);
                     self.fail(&ctx, &format!("no leg: {}", e.why));
@@ -1208,6 +1228,7 @@ impl Splitter {
                 id,
                 lan: OwnedFd::from(conn),
                 leg,
+                measured,
                 reply_of: Some(id),
                 counts: Arc::default(),
                 receive: buffers.share,
@@ -1449,6 +1470,7 @@ impl Splitter {
                 id,
                 lan,
                 leg,
+                measured: held.measured,
                 reply_of: None,
                 counts: Arc::default(),
                 receive: buffers.share,
@@ -1587,6 +1609,8 @@ impl Splitter {
         job.counts = ctx.counts.clone();
         let floor = lock(&self.floors).get(&ctx.peer).copied();
         job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
+        let left = lock(&self.view).left;
+        job.counts.left.store(left, Ordering::Relaxed);
         if lock(&self.caps).start(ctx.peer, &job.counts) {
             self.look_at_shares(ctx.peer);
         }
@@ -1657,13 +1681,13 @@ impl Splitter {
                 How::Refused(r) if r.status == Status::OtherMac => self.go_past(&ctx),
                 How::Refused(r) => self.refused(
                     ctx.peer,
-                    !matches!(
-                        r.status,
-                        Status::Refused | Status::Unreachable | Status::Timeout
-                    ),
+                    match r.status {
+                        Status::Refused | Status::Unreachable | Status::Timeout => Went::Through,
+                        _ => Went::Refused,
+                    },
                 ),
-                How::NoReply(_) => self.refused(ctx.peer, true),
-                How::Closed => self.refused(ctx.peer, false),
+                How::NoReply(_) => self.refused(ctx.peer, Went::Unanswered),
+                How::Closed => self.refused(ctx.peer, Went::Through),
                 How::Reset(..) | How::Stopped | How::Dropped => {}
             }
         }
@@ -1698,7 +1722,7 @@ impl Splitter {
         debug!("Lane relay: {} failed: {why}", ctx.name());
         self.counted(ctx.peer, |c| c.failed += 1);
         if ctx.side == Side::Device {
-            self.refused(ctx.peer, true);
+            self.refused(ctx.peer, Went::Unanswered);
         }
         self.forget_after(ctx, FAIL_LINGER);
     }
@@ -1751,6 +1775,55 @@ fn plain(a: SocketAddr) -> SocketAddr {
 fn reset(conn: std::net::TcpStream) {
     sock::reset_on_close(&conn);
     drop(conn);
+}
+
+/// What became of a split of this box's devices at a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// It took it (whatever the server said).
+    Through,
+    /// It said that it does not.
+    Refused,
+    /// It said nothing, or there was no leg to it.
+    Unanswered,
+}
+
+/// The splits a peer refused lately.
+#[derive(Debug, Default)]
+struct Refusals {
+    /// How many in a row, and whether it answered one of them.
+    row: u32,
+    answered: bool,
+    /// Until when it takes no new ones, and whether it had answered one of
+    /// those before.
+    until: Option<(Instant, bool)>,
+}
+
+impl Refusals {
+    /// One more at `now`: whether it takes no new splits from now on.
+    fn add(&mut self, went: Went, now: Instant) -> bool {
+        if went == Went::Through {
+            (self.row, self.answered) = (0, false);
+            return false;
+        }
+        self.row += 1;
+        self.answered |= went == Went::Refused;
+        if self.row < TRIP_AFTER {
+            return false;
+        }
+        self.until = Some((now + TRIP_FOR, self.answered));
+        (self.row, self.answered) = (0, false);
+        true
+    }
+}
+
+/// A peer whose splits wait until `until` takes none at `now`: not where it
+/// is `back` since the last refusal. (A box that starts anew lets those to it
+/// fail while it is away. One that refused them itself was there, whatever
+/// happened to a leg since: it is back only when it was seen to have started
+/// again, [`Legs::back_at`].)
+fn trips(until: Instant, back: Option<Instant>, now: Instant) -> bool {
+    until > now && back.is_none_or(|back| back + TRIP_FOR <= until)
 }
 
 /// Answers a header on a leg with `reply` and resets the leg after a while
@@ -1922,6 +1995,48 @@ mod tests {
         assert_eq!(bytes(5), "5 bytes");
         assert_eq!(bytes(64 << 20), "64.0 MiB");
         assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+
+    /// A peer that refused its splits takes none for 30 s; one that started
+    /// again meanwhile takes them as soon as it answers.
+    #[test]
+    fn a_peer_that_is_back_takes_splits_at_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let until = at(100) + TRIP_FOR;
+        assert!(trips(until, None, at(101)));
+        assert!(!trips(until, None, until));
+        // It answered all along, or was back before: it refuses as it runs.
+        assert!(trips(until, Some(at(50)), at(101)));
+        assert!(trips(until, Some(at(100)), at(101)));
+        assert!(!trips(until, Some(at(103)), at(103)));
+    }
+
+    /// Three in a row, whatever they were; whether the peer answered one of
+    /// them stays known.
+    #[test]
+    fn three_refusals_in_a_row_make_the_peer_wait() {
+        use Went::{Refused, Through, Unanswered};
+        let now = Instant::now();
+        let until = |went: &[Went]| {
+            let mut r = Refusals::default();
+            let tripped: Vec<bool> = went.iter().map(|w| r.add(*w, now)).collect();
+            assert_eq!(tripped.contains(&true), r.until.is_some());
+            r.until
+        };
+        let end = now + TRIP_FOR;
+        assert_eq!(until(&[Unanswered; 3]), Some((end, false)));
+        assert_eq!(until(&[Refused; 3]), Some((end, true)));
+        assert_eq!(until(&[Refused, Unanswered, Unanswered]), Some((end, true)));
+        assert_eq!(until(&[Refused, Refused, Through, Refused]), None);
+        assert_eq!(
+            until(&[Refused, Through, Unanswered, Unanswered, Unanswered]),
+            Some((end, false))
+        );
+        assert_eq!(
+            until(&[Refused, Refused, Refused, Unanswered, Unanswered]),
+            Some((end, true))
+        );
     }
 
     /// The descriptors beside the spare ones, by the splits they make,

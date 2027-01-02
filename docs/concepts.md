@@ -107,7 +107,10 @@ the server a tunnel that does not run `direct` says `nat: not tested yet`
 until then, a moment. If it arrives, both ends switch the tunnel to
 `direct`; after two failed tests in a row they go back to `nat`, and the
 pause before the next test doubles (up to a day), so a NAT that only stays
-open while the client sends from the tunnel port cannot make it flap. Behind
+open while the client sends from the tunnel port cannot make it flap. Where
+the server sees the client at another address (it moved to another network,
+maybe behind a NAT), both ends go back to `nat` at once, until a test gets
+through to the new address. Behind
 NAT the test frame simply ends at the NAT. An older server or client never
 tests: its tunnels stay `nat`. The mode and why show in `wanderlan status`
 (`Tunnel to … : VXLAN direct: reached at …`), in the peer details of the

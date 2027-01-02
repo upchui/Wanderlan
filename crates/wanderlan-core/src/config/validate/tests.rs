@@ -99,7 +99,7 @@ fn render_roundtrip_is_identical() {
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     use crate::config::{
         AskPublicAddress, ConntrackSkip, FastStop, LoopLimit, LoopReturn, PathGuard, Priority,
-        RelayMacCheck, RelayShare, RpsMode, Shape, Storm, UserGuard,
+        RelayFreshStart, RelayMacCheck, RelayShare, RpsMode, Shape, Storm, UserGuard,
     };
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
@@ -112,11 +112,13 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "skip_conntrack",
         "shape",
         "fast_stop",
+        "spanning_tree",
         "loop_guard",
         "user_guard",
         "pmtu_guard",
         "relay_share",
         "relay_mac_check",
+        "relay_fresh_start",
         "ask_public_address",
     ] {
         assert!(!text.contains(key), "{key} in {text}");
@@ -142,10 +144,12 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.loop_guard = LoopLimit::Rate(300);
     local.loop_guard_return = LoopReturn::After(std::time::Duration::from_secs(5400));
     local.fast_stop = FastStop::Off;
+    local.spanning_tree = crate::config::SpanningTree::Pass;
     local.user_guard = UserGuard::Off;
     local.pmtu_guard = PathGuard::Off;
     local.relay_share = RelayShare::Count(4000);
     local.relay_mac_check = RelayMacCheck::Off;
+    local.relay_fresh_start = RelayFreshStart::Off;
     local.ask_public_address = AskPublicAddress::Off;
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
@@ -160,10 +164,12 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "loop_guard = 300\n",
         "loop_guard_return = \"1h30m\"\n",
         "fast_stop = \"off\"\n",
+        "spanning_tree = \"pass\"\n",
         "user_guard = \"off\"\n",
         "pmtu_guard = \"off\"\n",
         "relay_share = 4000\n",
         "relay_mac_check = \"off\"\n",
+        "relay_fresh_start = \"off\"\n",
         "ask_public_address = \"off\"\n",
         "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
@@ -213,6 +219,10 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         ),
         ("fast_stop = \"on\"", "fast_stop: \"on\" is not auto or off"),
         (
+            "spanning_tree = \"drop\"",
+            "spanning_tree: \"drop\" is not auto or pass",
+        ),
+        (
             "user_guard = \"auto\"",
             "user_guard: \"auto\" is not on or off",
         ),
@@ -227,6 +237,10 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         (
             "relay_mac_check = \"auto\"",
             "relay_mac_check: \"auto\" is not on or off",
+        ),
+        (
+            "relay_fresh_start = \"on\"",
+            "relay_fresh_start: \"on\" is not auto or off",
         ),
         (
             "ask_public_address = \"never\"",

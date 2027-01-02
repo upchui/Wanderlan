@@ -66,7 +66,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 use wanderlan_core::relay::{self, REPLY_LEN, Reply};
 
 use super::memory::{self, TcpMemory};
@@ -114,6 +114,9 @@ pub struct Job {
     pub lan: OwnedFd,
     /// The leg (the MPTCP connection between the boxes).
     pub leg: OwnedFd,
+    /// Since when its congestion control goes by the round trip it has
+    /// ([`super::leg::Leg::measured`]).
+    pub measured: Instant,
     /// At the device's side: the split id whose reply comes first on the
     /// leg ([`REPLY_LEN`] bytes, read before the leg's way starts).
     pub reply_of: Option<u64>,
@@ -158,6 +161,8 @@ pub struct Counts {
     /// Where this changes, the congestion control of the leg begins anew
     /// ([`super::sock::begin_cc`]).
     pub anew: AtomicU32,
+    /// It does not where BBR holds a lane (`relay_fresh_start = "off"`).
+    pub left: AtomicBool,
     /// The round trip floor of the lanes to the peer (µs; 0: none known
     /// yet), and the mean round trip of its probes lately, the less and the
     /// more of the last two ([`super::trips::Mean`]; the same), for what the
@@ -292,15 +297,16 @@ impl Engine {
         ended: Ended,
     ) -> io::Result<Self> {
         let mut out = Vec::new();
+        let looked = super::held::Looked::default();
         for i in 0..workers.max(1) {
             let wake = eventfd()?;
             let theirs = wake.try_clone()?;
             let (tx, rx) = mpsc::channel();
-            let (memory, ended) = (memory.clone(), ended.clone());
+            let (memory, looked, ended) = (memory.clone(), looked.clone(), ended.clone());
             std::thread::Builder::new()
                 .name(format!("relay-splice-{i}"))
                 .spawn(move || {
-                    if let Err(e) = Loop::new(pipe, bound_leg, memory, ended)
+                    if let Err(e) = Loop::new(pipe, bound_leg, memory, looked, ended)
                         .and_then(|mut l| l.run(&rx, &theirs))
                     {
                         warn!("Lane relay: a splice worker failed: {e}");
@@ -689,6 +695,13 @@ impl Ready {
     }
 }
 
+/// How long nothing moved before the other box surely limited its leg
+/// ([`Stale::rested`]).
+const STALE_REST: Duration = Duration::from_secs(1);
+/// What may have moved the end of a window beside the bytes of the split:
+/// the greeting of the leg ([`Stale::rested`]).
+const STALE_SLACK: u64 = 4096;
+
 /// A window that was offered before the other box gave the leg the buffer
 /// it has now ([`Split::stale`]).
 #[derive(Debug, Clone, Copy)]
@@ -697,6 +710,8 @@ struct Stale {
     /// window has to end to be that of the buffer.
     end: u64,
     by: u64,
+    /// What the split had sent when it was offered ([`Way::bytes`]).
+    sent: u64,
     /// The send buffer of the leg at least, by half for each second since
     /// the leg sent much ([`Split::sleep`]; `None`: not yet).
     least: u32,
@@ -704,20 +719,35 @@ struct Stale {
 }
 
 impl Stale {
-    /// The window offered to `leg` now, which sends with `send` (as set)
-    /// next, at least with `least`. What moved before the other box limits
-    /// its leg ([`memory::JOIN_BYTES`], and what was on the way) still moves
-    /// the end. `None`: the kernel says no end (a leg that fell back to
-    /// TCP).
-    fn now(leg: &OwnedFd, send: u32, least: u32) -> Option<Self> {
+    /// The window offered to `leg` now, which took `sent` bytes so far and
+    /// sends with `send` (as set) next, at least with `least`. What moved
+    /// before the other box limits its leg ([`memory::JOIN_BYTES`], and what
+    /// was on the way) still moves the end. `None`: the kernel says no end
+    /// (a leg that fell back to TCP).
+    fn now(leg: &OwnedFd, sent: u64, send: u32, least: u32) -> Option<Self> {
         let end = super::sock::peer_window(leg)?.end?;
         let by = 2 * memory::JOIN_BYTES + 4 * u64::from(send);
         Some(Self {
             end,
             by,
+            sent,
             least,
             woke: None,
         })
+    }
+
+    /// The leg took `sent` bytes so far, the other box got all of them, and
+    /// nothing moved for `rest`. That box limits its leg soon after the
+    /// first [`memory::JOIN_BYTES`] since that window was offered, so by now
+    /// it did, and no more than what the leg sent since moved the end
+    /// before: any later end is that of the buffer. (Else the first
+    /// connection after a start, which may send much at once, would crawl
+    /// after a rest until four times its first buffer went through.)
+    fn rested(&mut self, sent: u64, rest: Duration) {
+        let sent = sent.saturating_sub(self.sent);
+        if rest >= STALE_REST && sent >= 2 * memory::JOIN_BYTES {
+            self.by = self.by.min(sent + STALE_SLACK);
+        }
     }
 
     /// What the leg sends with at least at `now`.
@@ -814,6 +844,10 @@ struct Split {
     told: (u32, Instant),
     /// What it sends with when it wakes ([`Self::sleep`]).
     wake: u32,
+    /// Its subflows that BBR holds at a fixed rate ([`Self::unhold`]).
+    held: super::held::Held,
+    /// The bytes of the way out at the last look at that.
+    looked: u64,
 }
 
 /// A rate as a worker follows it: up at once, down by a quarter of the way.
@@ -991,7 +1025,7 @@ impl Split {
         }
         let least = self.wake;
         // (One that fell back to TCP has no such end.)
-        if let Some(stale) = Stale::now(&self.leg, least, least) {
+        if let Some(stale) = Stale::now(&self.leg, self.out.bytes, least, least) {
             self.stale = Some(stale);
             self.send = self.send.min(least);
             self.told = (0, now);
@@ -1055,6 +1089,29 @@ impl Split {
         }
     }
 
+    /// Where BBR holds a subflow of the leg at a fixed rate in its first
+    /// seconds, its congestion control begins anew ([`super::held`]).
+    fn unhold(&mut self, now: Instant) {
+        let looks = !self.counts.left.load(Ordering::Relaxed) && relay::leg_cc() == "bbr";
+        let sent = looks && self.out.bytes != self.looked;
+        if self.wait.is_some() || !self.held.due(now, sent) || !looks {
+            return;
+        }
+        self.looked = self.out.bytes;
+        let Some(paces) = super::sock::paces(&self.leg) else {
+            return;
+        };
+        if let Some(rate) = self.held.see(now, &paces) {
+            let done = super::sock::begin_cc(&self.leg);
+            debug!(
+                "Lane relay: BBR held a subflow of split {} at {} kbit/s: its leg begins anew{}",
+                self.id,
+                rate / 125,
+                done.map_or_else(|e| format!(" (refused: {e})"), |()| String::new())
+            );
+        }
+    }
+
     /// The buffers of the leg by what it needs: to receive
     /// ([`memory::need_of`]: what the way back delivered lately, the round
     /// trip of its path) and to send ([`memory::send_need_of`]), together as
@@ -1098,8 +1155,15 @@ impl Split {
             self.rate = follow(self.rate, back);
             self.rate_out = follow(self.rate_out, out);
             // (Where the kernel does not say: what the leg took.)
-            let holds = super::sock::unacknowledged(&self.leg).unwrap_or(0);
-            self.got.look(self.out.bytes, holds, since);
+            let holds = super::sock::unacknowledged(&self.leg);
+            self.got.look(self.out.bytes, holds.unwrap_or(0), since);
+            if let Some(stale) = &mut self.stale
+                && holds == Some(0)
+                && self.out.fill == 0
+                && self.moved.0 == self.out.bytes + self.back.bytes
+            {
+                stale.rested(self.out.bytes, now.saturating_duration_since(self.moved.1));
+            }
             self.rated = (self.back.bytes, self.out.bytes, now);
         }
         // (Both boxes size by it: where the tunnel's is not known yet, what
@@ -1411,7 +1475,7 @@ impl Split {
             self.told = (self.send, Instant::now());
             self.wake = memory::wake_send_of(self.send);
             if self.share.kept().is_none() {
-                self.stale = Stale::now(&self.leg, self.send, memory::SEND_MIN);
+                self.stale = Stale::now(&self.leg, self.out.bytes, self.send, memory::SEND_MIN);
             }
             self.cap();
         }
@@ -1438,6 +1502,8 @@ struct Loop {
     /// A splice from a leg asks for what the leg holds ([`leg_bounded`]).
     bound_leg: bool,
     memory: Memory,
+    /// The legs all workers look at ([`Split::unhold`]).
+    looked: super::held::Looked,
     /// When it last looked ([`Self::share`]), and whether the memory was
     /// short ([`TcpMemory::short`]).
     shared: Instant,
@@ -1456,7 +1522,13 @@ static OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 static SHORT: AtomicBool = AtomicBool::new(false);
 
 impl Loop {
-    fn new(pipe: usize, bound_leg: bool, memory: Memory, ended: Ended) -> io::Result<Self> {
+    fn new(
+        pipe: usize,
+        bound_leg: bool,
+        memory: Memory,
+        looked: super::held::Looked,
+        ended: Ended,
+    ) -> io::Result<Self> {
         Ok(Self {
             ep: epoll()?,
             slots: Vec::new(),
@@ -1465,6 +1537,7 @@ impl Loop {
             pipes: Pipes::new(pipe),
             bound_leg,
             memory,
+            looked,
             shared: Instant::now(),
             short: false,
             cut: false,
@@ -1561,7 +1634,7 @@ impl Loop {
             .unwrap_or(now);
         // (A leg waits warm with its full buffer, whatever the split gets.)
         let stale = match job.receive.kept() {
-            None => Stale::now(&job.leg, job.send, memory::SEND_MIN),
+            None => Stale::now(&job.leg, 0, job.send, memory::SEND_MIN),
             Some(_) => None,
         };
         let split = Split {
@@ -1616,6 +1689,8 @@ impl Loop {
             window_before: 0,
             told: (job.send, Instant::now()),
             wake: memory::wake_send_of(job.send),
+            held: super::held::Held::new(Instant::now(), job.measured, &self.looked),
+            looked: 0,
         };
         self.slots[slot] = Some(split);
         if let Err(e) = registered {
@@ -1678,7 +1753,8 @@ impl Loop {
             {
                 ended.push((slot, how));
             }
-            self.cut |= s.cut || s.comes;
+            s.unhold(now);
+            self.cut |= s.cut || s.comes || s.held.sends();
         }
         for (slot, how) in ended {
             self.finish(slot, how);
@@ -1857,9 +1933,11 @@ fn epoll_add(ep: &OwnedFd, fd: RawFd, events: u32, token: u64) -> io::Result<()>
 #[allow(unsafe_code)]
 fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Result<usize> {
     let max = libc::c_int::try_from(events.len()).unwrap_or(libc::c_int::MAX);
+    #[cfg(test)]
+    let from = Instant::now();
     // SAFETY: an open epoll; the events live for the call, `max` of them.
     let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), events.as_mut_ptr(), max, ms) };
-    match usize::try_from(n) {
+    let came = match usize::try_from(n) {
         Ok(n) => Ok(n),
         Err(_) => {
             let e = io::Error::last_os_error();
@@ -1869,7 +1947,10 @@ fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Re
                 Err(e)
             }
         }
-    }
+    };
+    #[cfg(test)]
+    tests::waited(from, ms, came.as_ref().ok());
+    came
 }
 
 /// The socket's next byte is the urgent mark (`SIOCATMARK`, 0x8905).
@@ -2023,6 +2104,7 @@ mod tests {
             id,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of,
             counts: Arc::default(),
             receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -2142,6 +2224,7 @@ mod tests {
                 id,
                 lan: lan.into(),
                 leg: leg.into(),
+                measured: Instant::now(),
                 reply_of: None,
                 counts: Arc::default(),
                 receive: memory::Share::fixed(MADE, relay::LEG_SNDBUF),
@@ -2222,6 +2305,7 @@ mod tests {
             id: 1,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: Arc::default(),
             receive: memory::Share::start(LIMIT, relay::LEG_SNDBUF),
@@ -2504,6 +2588,7 @@ mod tests {
             id: 9,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: counts.clone(),
             receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -2514,24 +2599,48 @@ mod tests {
         })
         .unwrap();
         let up = bytes(16 << 20, 4);
-        let n = up.len();
-        let writer = std::thread::spawn(move || device.write_all(&up).map(|()| device));
+        for s in [&device, &server] {
+            s.set_nonblocking(true).unwrap();
+        }
+        // (One thread is both ends, so no scheduler decides which of them is
+        // ahead: the device has written all that fits whenever the server
+        // reads a little, and the leg stays backlogged.)
+        let mut sent = 0;
+        let mut fill = || {
+            while sent < up.len()
+                && let Ok(n) = device.write(&up[sent..])
+            {
+                sent += n;
+            }
+        };
+        let end = Instant::now() + Duration::from_secs(60);
         // (The server reads nothing yet: everything on the way fills, what
         // its socket acknowledged counts; the worker's tick counts the
         // time.)
-        std::thread::sleep(Duration::from_millis(1500));
-        let ns = counts.backlog_ns.load(Ordering::Relaxed);
-        assert!(ns >= 300_000_000, "backlogged {ns} ns");
-        let before = counts.backlog_bytes.load(Ordering::Relaxed);
-        let size = buffer(&probe, libc::SO_SNDBUF);
-        assert_eq!(size, 128 << 10, "the cap, doubled by the kernel");
-        let mut got = vec![0u8; n];
-        server.read_exact(&mut got).unwrap();
-        drop(writer.join().unwrap().unwrap());
+        let ns = || counts.backlog_ns.load(Ordering::Relaxed);
+        let size = || buffer(&probe, libc::SO_SNDBUF);
+        // (The cap, doubled by the kernel.)
+        while ns() < 300_000_000 || size() != 128 << 10 {
+            let (ns, size) = (ns(), size());
+            assert!(Instant::now() < end, "backlogged {ns} ns, capped {size}");
+            fill();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let counted = || counts.backlog_bytes.load(Ordering::Relaxed);
+        let before = counted();
+        let (mut got, mut read) = (vec![0u8; 64 << 10], 0);
         // (What the server read went into the leg while it was backlogged,
-        // all but what the leg and the server's socket held before.)
-        let after = counts.backlog_bytes.load(Ordering::Relaxed);
-        assert!(after > before + (8 << 20), "{before} → {after}");
+        // all but what the leg and the server's socket held before. The
+        // worker counts a little after it moved the bytes.)
+        while read < up.len() || counted() <= before + (10 << 20) {
+            let after = counted();
+            assert!(Instant::now() < end, "{read} read, {before} → {after}");
+            fill();
+            match server.read(&mut got) {
+                Ok(n) => read += n,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
         e.stop();
     }
 
@@ -2566,6 +2675,7 @@ mod tests {
             id: 1,
             lan: lan.into(),
             leg: leg.into(),
+            measured: Instant::now(),
             reply_of: None,
             counts: counts.clone(),
             receive: memory::Share::start(1 << 20, relay::LEG_SNDBUF),
@@ -2661,46 +2771,156 @@ mod tests {
         assert!(got.rate > 0.0 && got.bytes == took - holds, "{got:?}");
     }
 
+    /// What a worker did: it looked ([`Loop::share`]), or it waited for
+    /// events from then on, `ms` at most (`over`: they ran out).
+    #[derive(Debug, Clone, Copy)]
+    enum Did {
+        Looked(Instant),
+        Waited { from: Instant, ms: i32, over: bool },
+    }
+    type Diary = Arc<std::sync::Mutex<Vec<Did>>>;
+    thread_local! {
+        /// That of the worker on this thread, where a test reads it.
+        static DIARY: std::cell::RefCell<Option<Diary>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A worker's wait ended with `came` events ([`epoll_wait`]). (None came
+    /// also where a signal ended it early, as that of a child of another
+    /// test: its time did not run out then.)
+    pub(super) fn waited(from: Instant, ms: i32, came: Option<&usize>) {
+        let all = Duration::from_millis(ms.unsigned_abs().into());
+        let over = came == Some(&0) && from.elapsed() >= all;
+        DIARY.with_borrow(|d| {
+            if let Some(d) = d {
+                d.lock().unwrap().push(Did::Waited { from, ms, over });
+            }
+        });
+    }
+
     /// A leg that gets much after a pause is looked at as often as a busy
     /// one from then on, also where no event follows (one that is full with
     /// nothing in order sets off none: it stood for a second); one at rest
-    /// once a second.
+    /// once a second. (By how long the worker means to wait, not by how many
+    /// looks a stretch of time holds: a busy computer changes that.)
     #[test]
     fn a_leg_that_gets_much_after_a_pause_is_looked_at_soon() {
-        let looks = Arc::new(AtomicU64::new(0));
-        let counted = looks.clone();
+        let diary = Diary::default();
+        let own = diary.clone();
         let (e, _ended) = engine_on(
             true,
             Arc::new(move || {
-                counted.fetch_add(1, Ordering::Relaxed);
+                // (On the worker's thread, at each look.)
+                DIARY.with_borrow_mut(|d| {
+                    let d = d.get_or_insert_with(|| own.clone());
+                    d.lock().unwrap().push(Did::Looked(Instant::now()));
+                });
                 None
             }),
         );
         let (mut device, mut server) = split(&e, 30, None);
-        let during = |ms| {
-            let before = looks.load(Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(ms));
-            looks.load(Ordering::Relaxed) - before
+        let until = |what: &str, seen: &dyn Fn(&[Did]) -> bool| {
+            let began = Instant::now();
+            while !seen(&diary.lock().unwrap()) {
+                assert!(began.elapsed() < Duration::from_secs(60), "never {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let looked = |did: &Did, since: Instant| matches!(did, Did::Looked(at) if *at >= since);
+        let over = |did: &[Did]| {
+            let over = |d: &&Did| matches!(d, Did::Waited { over: true, .. });
+            did.iter().filter(over).count()
+        };
+        // From its first look after `since` on it waits a second each time.
+        let rests = |since: Instant| {
+            let from = |d: &[Did]| d.iter().position(|d| looked(d, since));
+            until("two waits at rest", &|d| {
+                from(d).is_some_and(|n| over(&d[n..]) >= 2)
+            });
+            // (A copy: the worker goes on with its own.)
+            let d = diary.lock().unwrap().clone();
+            let did = &d[from(&d).unwrap()..];
+            let short = |d: &Did| matches!(d, Did::Waited { ms, .. } if *ms != TICK_MS);
+            assert!(!did.iter().any(short), "at rest: {did:?}");
         };
         // It moved nothing since it began.
-        std::thread::sleep(Duration::from_millis(1500));
-        let rest = during(2200);
-        assert!(rest <= 3, "{rest} looks in 2.2 s at rest");
+        rests(Instant::now() + Duration::from_millis(1500));
         // Little first (the look it sets off finds nothing to hurry for),
         // and much before the next one.
         let mut buf = vec![7; 4 * memory::JOIN_BYTES as usize];
+        let little = Instant::now();
         server.write_all(&buf[..10]).unwrap();
         device.read_exact(&mut buf[..10]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        until("a look after little came", &|d| {
+            d.iter().any(|d| looked(d, little))
+        });
+        let much = Instant::now();
         server.write_all(&buf).unwrap();
         device.read_exact(&mut buf).unwrap();
-        let after = during(700);
-        assert!(after >= 4, "{after} looks in 0.7 s after it got much");
+        // The worker passed it on: what it does from here on it does after.
+        let after = diary.lock().unwrap().len();
+        until("four waits after much came", &|d| {
+            let n = over(&d[after..]);
+            n >= 4 || n >= 1 && much.elapsed() > memory::ACTIVE_FOR
+        });
+        let did = diary.lock().unwrap()[after..].to_vec();
+        // (The first one in any case, the others as long as it lasts.)
+        let waits = did.iter().filter_map(|d| match d {
+            Did::Waited { from, ms, .. } => Some((*from, *ms)),
+            Did::Looked(_) => None,
+        });
+        let mut soon = waits
+            .enumerate()
+            .filter(|(n, (from, _))| *n == 0 || *from < much + memory::ACTIVE_FOR);
+        assert!(soon.all(|(_, (_, ms))| ms == CUT_MS), "{did:?}");
+        // Each that ran out ended in a look (that after the last one may
+        // still come).
+        let looks = did.iter().filter(|d| looked(d, much)).count();
+        assert!(looks + 1 >= over(&did), "{did:?}");
         // At rest again.
-        std::thread::sleep(memory::ACTIVE_FOR + Duration::from_secs(2));
-        let rest = during(2200);
-        assert!(rest <= 3, "{rest} looks in 2.2 s at rest again");
+        rests(Instant::now() + memory::ACTIVE_FOR + Duration::from_secs(2));
         e.stop();
+    }
+
+    /// A window of a leg's start is the one of its buffer as soon as it ends
+    /// later than what the leg sent before a rest could move it; no sooner
+    /// where the other box may not have limited its leg yet.
+    #[test]
+    fn after_a_rest_the_next_later_window_is_that_of_the_buffer() {
+        const SENT: u64 = 5 << 20;
+        let window = |end| super::super::sock::Window {
+            bytes: 1 << 20,
+            end: Some(end),
+            floor: None,
+        };
+        // (As `Stale::now` for a leg told 4 MiB, after a way that had sent
+        // some already.)
+        let began = Stale {
+            end: 1000,
+            by: 2 * memory::JOIN_BYTES + 4 * (4 << 20),
+            sent: 300,
+            least: memory::SEND_MIN,
+            woke: None,
+        };
+        let later = |s: Stale, by| window(s.end + by).moved(s.end, s.by);
+        assert!(!later(began, 2 * SENT));
+        let mut rested = began;
+        rested.rested(300 + SENT, STALE_REST);
+        assert!(!later(rested, SENT + STALE_SLACK));
+        assert!(later(rested, SENT + STALE_SLACK + 1));
+        // Not after a short pause, nor after too little to be limited.
+        for (sent, rest) in [
+            (300 + SENT, STALE_REST / 2),
+            (300 + 2 * memory::JOIN_BYTES - 1, 10 * STALE_REST),
+            (0, 10 * STALE_REST),
+        ] {
+            let mut s = began;
+            s.rested(sent, rest);
+            assert_eq!(s.by, began.by, "{sent} bytes, {rest:?}");
+        }
+        // Never later than before.
+        let mut much = began;
+        much.rested(1 << 30, STALE_REST);
+        assert_eq!(much.by, began.by);
     }
 
     /// The server ends first (its half close reaches the device), the
@@ -2886,6 +3106,7 @@ mod tests {
                     id,
                     lan: lan.into(),
                     leg: here.into(),
+                    measured: Instant::now(),
                     reply_of: None,
                     counts: Arc::default(),
                     receive: memory::Share::fixed(relay::LEG_RCVBUF, relay::LEG_SNDBUF),
@@ -2944,6 +3165,7 @@ mod tests {
                     id,
                     lan: lan.into(),
                     leg: leg.into(),
+                    measured: Instant::now(),
                     reply_of: None,
                     counts: Arc::default(),
                     receive: memory::Share::start(limit, memory::SEND_MIN),

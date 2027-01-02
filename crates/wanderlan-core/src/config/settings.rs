@@ -14,9 +14,9 @@ use std::time::Duration;
 use super::{
     BreakoutKeep, ConntrackSkip, FastStop, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey,
     LaneSettings, Local, LoopLimit, LoopReturn, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
-    OwnPace, PathGuard, Priority, RelayMacCheck, RelayQueue, RelayShare, RpsMode,
-    SHAPE_AUTO_PERCENT, Shape, SitePorts, SplitSize, Storm, TcpCongestion, TunnelPin, UserGuard,
-    VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    OwnPace, PathGuard, Priority, RelayFreshStart, RelayMacCheck, RelayQueue, RelayShare, RpsMode,
+    SHAPE_AUTO_PERCENT, Shape, SitePorts, SpanningTree, SplitSize, Storm, TcpCongestion, TunnelPin,
+    UserGuard, VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::times;
@@ -57,6 +57,7 @@ pub enum Setting {
     BreakoutKeep,
     /// Whether the kernel hurries while wanderlan stops.
     FastStop,
+    SpanningTree,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -77,6 +78,9 @@ pub enum Setting {
     RelayShare,
     /// Whether the lane relay looks at the MAC a server here answers to.
     RelayMacCheck,
+    /// Whether the lane relay lets a connection that BBR would keep slow begin
+    /// anew.
+    RelayFreshStart,
     /// The classes of VLANs in the shaper.
     Priority,
     /// How a tunnel without a fixed number of WireGuard lanes finds its
@@ -88,7 +92,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 36] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -105,6 +109,7 @@ impl Setting {
         Self::BreakoutCheckOutage,
         Self::BreakoutKeep,
         Self::FastStop,
+        Self::SpanningTree,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -115,6 +120,7 @@ impl Setting {
         Self::PmtuGuard,
         Self::RelayShare,
         Self::RelayMacCheck,
+        Self::RelayFreshStart,
         Self::Priority,
         Self::LaneCount,
         Self::Lanes(LaneKey::Min),
@@ -144,6 +150,7 @@ impl Setting {
             Self::BreakoutCheckOutage => "breakout_check_outage",
             Self::BreakoutKeep => "breakout_keep",
             Self::FastStop => "fast_stop",
+            Self::SpanningTree => "spanning_tree",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -154,6 +161,7 @@ impl Setting {
             Self::PmtuGuard => "pmtu_guard",
             Self::RelayShare => "relay_share",
             Self::RelayMacCheck => "relay_mac_check",
+            Self::RelayFreshStart => "relay_fresh_start",
             Self::Priority => "priority",
             Self::LaneCount => "lanes",
             Self::Lanes(key) => key.key(),
@@ -177,10 +185,12 @@ impl Setting {
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::FastStop => FastStop::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::SpanningTree => SpanningTree::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             Self::UserGuard => UserGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::PmtuGuard => PathGuard::ALL.iter().map(|m| m.as_str()).collect(),
             Self::RelayMacCheck => RelayMacCheck::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::RelayFreshStart => RelayFreshStart::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Lanes(LaneKey::Cpu) => vec!["on", "off"],
             _ => Vec::new(),
         }
@@ -224,6 +234,8 @@ pub enum Value {
     BreakoutKeep(BreakoutKeep),
     /// [`Setting::FastStop`].
     FastStop(FastStop),
+    /// [`Setting::SpanningTree`].
+    SpanningTree(SpanningTree),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -244,6 +256,8 @@ pub enum Value {
     RelayShare(RelayShare),
     /// [`Setting::RelayMacCheck`].
     RelayMacCheck(RelayMacCheck),
+    /// [`Setting::RelayFreshStart`].
+    RelayFreshStart(RelayFreshStart),
     /// [`Setting::Priority`]: all of them.
     Priority(BTreeMap<u16, Priority>),
     /// [`Setting::Lanes`]: its value as [`LaneSettings::set`] reads it.
@@ -292,6 +306,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
         Setting::BreakoutKeep => Value::BreakoutKeep(choice(text, default)?),
         Setting::FastStop => Value::FastStop(choice(text, default)?),
+        Setting::SpanningTree => Value::SpanningTree(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -307,6 +322,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::PmtuGuard => Value::PmtuGuard(choice(text, default)?),
         Setting::RelayShare => Value::RelayShare(choice(text, default)?),
         Setting::RelayMacCheck => Value::RelayMacCheck(choice(text, default)?),
+        Setting::RelayFreshStart => Value::RelayFreshStart(choice(text, default)?),
         Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
         Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
         Setting::LaneCount if default || text == "auto" => Value::LaneCount(None),
@@ -504,6 +520,13 @@ pub fn apply(
                 FastStop::Off => "wanderlan leaves /sys/kernel/rcu_expedited alone while it stops: a stop takes longer".to_string(),
             }
         }
+        Value::SpanningTree(tree) => {
+            local.spanning_tree = tree;
+            match tree {
+                SpanningTree::Auto => "A switch that names a worse spanning tree root than one on another port waits until it heard the better one, at most 10 s".to_string(),
+                SpanningTree::Pass => "Every spanning tree message of the switches goes through at once".to_string(),
+            }
+        }
         Value::TcpCongestion(congestion) => {
             local.tcp_congestion = congestion;
             format!(
@@ -591,6 +614,18 @@ pub fn apply(
                 }
                 RelayMacCheck::Off => {
                     "The lane relay takes every answer of a server here: a device can use the address of another one of its VLAN"
+                }
+            }
+            .to_string()
+        }
+        Value::RelayFreshStart(fresh) => {
+            local.relay_fresh_start = fresh;
+            match fresh {
+                RelayFreshStart::Auto => {
+                    "The lane relay lets a connection this box sends on start anew where BBR holds a lane at a low rate after losses in its first seconds"
+                }
+                RelayFreshStart::Off => {
+                    "The lane relay leaves a lane that BBR holds at a low rate to the kernel: a connection this box sends on may stay slow for seconds after losses at its start"
                 }
             }
             .to_string()
@@ -1490,6 +1525,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.fast_stop.label(),
             local.fast_stop == FastStop::default(),
         ),
+        Setting::SpanningTree => marked(
+            local.spanning_tree.label(),
+            local.spanning_tree == SpanningTree::default(),
+        ),
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),
             local.tcp_congestion == TcpCongestion::default(),
@@ -1526,6 +1565,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::RelayMacCheck => marked(
             local.relay_mac_check.label(),
             local.relay_mac_check == RelayMacCheck::default(),
+        ),
+        Setting::RelayFreshStart => marked(
+            local.relay_fresh_start.label(),
+            local.relay_fresh_start == RelayFreshStart::default(),
         ),
         Setting::Priority => format!(
             "{}{}",

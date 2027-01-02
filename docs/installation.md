@@ -263,6 +263,11 @@ shown, the box asks two services on the internet for its public address;
 `ask_public_address = "off"` in `local.toml` [prevents
 that](configuration.md#the-public-address).
 
+**Back to 1.5.4 or older**. Before downgrading, reset `relay_fresh_start` and
+`spanning_tree` on each box that has them: `wanderlan settings
+relay-fresh-start default --confirm` and `wanderlan settings spanning-tree
+default --confirm`. Older versions reject these keys.
+
 **Back to 1.5.3 or older**. Before downgrading, take the second addresses away:
 move the clients that use one to the other family first (`wanderlan site
 address <client> <address> --confirm`), then `wanderlan site second-address

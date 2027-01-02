@@ -20,11 +20,13 @@ mod signing;
 mod status;
 mod sync;
 mod taken;
+mod views;
 mod ways;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,6 +91,12 @@ use self::sync::{Kept, SyncState};
 /// configuration a few seconds apart; until all have switched, a bridge can
 /// learn addresses behind ports that are wrong in the new topology.
 const FOLLOW_UP_FLUSHES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+/// Of two such flushes closer together than this only the later one is made
+/// ([`follow_up`]): it forgets all the earlier one would.
+const FLUSHES_APART: Duration = Duration::from_secs(2);
+/// How long the kernel hurries at a start on a box without the lane relay
+/// ([`crate::hurry`]): its tunnels are there then.
+const START_ALONE: Duration = Duration::from_secs(3);
 /// How long a removed peer may still fetch the configuration from us.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -822,6 +830,13 @@ struct Controller {
     /// was read for them last ([`Self::mac_table`]).
     names: crate::devices::Names,
     names_at: Instant,
+    /// The roots of the spanning trees the switches agreed on
+    /// (`spanning-tree.json`, [`crate::roots`]), the claims that waited and
+    /// are in the log, and when the map was read last.
+    roots: crate::roots::Roots,
+    roots_told: BTreeMap<wanderlan_core::sys::spantree::Best, u64>,
+    roots_at: Instant,
+    roots_quiet: Option<Instant>,
     /// The entries of the MAC table at its last answer, where it held only
     /// the newest of them.
     mac_table_total: Option<usize>,
@@ -1166,6 +1181,14 @@ pub async fn run(args: Args) -> Result<()> {
     // The lane relay (on where the box can), the same: the
     // programs of the lanes keep its subflows.
     let relay = crate::relay::start(&sys.net, &args.state_dir).await;
+    // (Its veths are the last and the most of what a start makes.)
+    let settled = relay.clone();
+    let starting = crate::hurry::begin_start(layout_of(&args).fast_stop(), async move {
+        match settled {
+            Some(relay) => relay.settled().await,
+            None => tokio::time::sleep(START_ALONE).await,
+        }
+    });
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
     let mut sighup = signal(SignalKind::hangup()).context("cannot handle SIGHUP")?;
@@ -1337,7 +1360,10 @@ pub async fn run(args: Args) -> Result<()> {
         stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
     // From here on interfaces and programs go, until the end of the stop.
-    let hurry = crate::hurry::begin(layout_of(&args).fast_stop());
+    let hurry = crate::hurry::take(&starting).unwrap_or_else(|| {
+        let fast = layout_of(&args).fast_stop();
+        crate::hurry::begin(fast, "until everything is removed")
+    });
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
     if let Some(r) = &shared.relay {
@@ -1580,6 +1606,7 @@ impl Controller {
         let revisions = Revisions::load(&paths.state_dir);
         let upnp_saved = crate::upnp::load(&paths.upnp());
         let names = crate::devices::load(&paths.names());
+        let roots = crate::roots::load(&paths.roots());
         // What was measured before the restart: `shape = "auto"` has its
         // rate at once, and `split_size = "auto"` its size.
         let runtime = Runtime {
@@ -1656,6 +1683,10 @@ impl Controller {
             fdb_cache: std::sync::Mutex::new(None),
             names,
             names_at: Instant::now(),
+            roots,
+            roots_told: BTreeMap::new(),
+            roots_at: Instant::now(),
+            roots_quiet: None,
             mac_table_total: None,
             config_id: 0,
             derived: std::sync::Mutex::new(None),
@@ -1781,6 +1812,15 @@ impl Controller {
         {
             self.events.warn(warning);
         }
+        // Before the first program: its own switch says hello every 2 s, and
+        // the wrong claim of another may be there sooner.
+        if self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.local.spanning_tree == config::SpanningTree::Auto)
+        {
+            crate::roots::remember(&self.roots);
+        }
         for warning in check_kernel(self.has_encrypted()) {
             self.events.warn(warning);
         }
@@ -1835,7 +1875,10 @@ impl Controller {
                         "Flushing learned MAC addresses of {} again after the topology changed",
                         self.bridges.join(", ")
                     );
-                    self.flush_bridges().await;
+                    match &self.relay {
+                        Some(relay) => relay.confirm(self.bridges.clone()),
+                        None => self.flush_bridges().await,
+                    }
                 }
                 // (The others end with `services`.)
                 (name, why) = first_finished(&mut services.0) => {
@@ -2176,7 +2219,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::hurry::restore_recorded();
     let hurry = something_left(&sys.net)
         .await
-        .then(|| crate::hurry::begin(layout_of(args).fast_stop()));
+        .then(|| crate::hurry::begin(layout_of(args).fast_stop(), "until everything is removed"));
     // The box interfaces first: what they have besides their links (rules,
     // tables) is none of the teardown's. One that stays fails the cleanup.
     let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {
@@ -2327,15 +2370,16 @@ async fn something_left(net: &impl wanderlan_core::sys::NetOps) -> bool {
 /// A warning if br_netfilter sends bridged frames through iptables (Docker
 /// loads it with `bridge-nf-call-iptables = 1`): the bridge option of
 /// wanderlan can only add to that, not switch it off, so untagged frames of
-/// the trunk then pass iptables and conntrack. That puts the fragments of a
-/// large packet together, and the bridge does not cut it again for a tunnel,
-/// where its frames are tagged (those of the box itself and of a router get
-/// their tag before: [`wanderlan_core::sys::hook::BreakoutHook::tag`]).
+/// the trunk then pass iptables and conntrack. (Not the fragments of large
+/// packets, which would not leave them again, and not the frames of the box
+/// itself and of a router: they get their tag before,
+/// [`wanderlan_core::sys::hook::HookSpec::tag_fragments`],
+/// [`wanderlan_core::sys::hook::BreakoutHook::tag`].)
 fn bridge_netfilter_warning() -> Option<String> {
     let calls = wanderlan_core::sys::bridge_netfilter();
     (!calls.is_empty()).then(|| {
         format!(
-            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput, and UDP packets of more than 1472 bytes that devices send without a VLAN tag do not reach the other sites. Set net.bridge.{} = 0 if nothing on this host needs it.",
+            "br_netfilter is loaded with {} = 1 (e.g. by Docker): untagged frames on the trunk pass iptables and conntrack, which costs throughput. Set net.bridge.{} = 0 if nothing on this host needs it.",
             calls.join(", "),
             calls[0]
         )
@@ -2581,6 +2625,10 @@ impl Controller {
                 let fp = config::fingerprint(&network);
                 self.sync.known.remember(&fp, &network);
             }
+            // So is the next change of a client, made from what it sent.
+            if let Some(last) = &saved {
+                self.load_views(last, &cfg.network);
+            }
             // What the network in effect last was made from: the revisions
             // its networks came about at (A, B, A) outlast a start, and that
             // it holds a change others may not have. (Of an edit too, where
@@ -2640,9 +2688,11 @@ impl Controller {
     fn keep_copy(&self) {
         if let Some(cfg) = &self.confirmed
             && self.files_hold(cfg)
-            && let Err(e) = self.paths.copy_confirmed(cfg)
         {
-            warn!("{e:#}");
+            if let Err(e) = self.paths.copy_confirmed(cfg) {
+                warn!("{e:#}");
+            }
+            self.keep_views(&cfg.network);
         }
     }
 
@@ -4870,6 +4920,7 @@ impl Controller {
         if self.names_at.elapsed() >= NAMES_EVERY {
             let _ = self.mac_table().await;
         }
+        self.follow_roots().await;
         self.retire_former_binds();
         self.maybe_enforce();
         if let Some(p) = &self.pending
@@ -5548,8 +5599,7 @@ impl Controller {
             );
             self.flush_bridges().await;
             let now = Instant::now();
-            self.flushes
-                .extend(FOLLOW_UP_FLUSHES.iter().map(|d| now + *d));
+            follow_up(&mut self.flushes, now);
         }
         self.applied_key = Some(key);
         if self.last_error.take().is_some() || !changes.is_empty() {
@@ -6128,6 +6178,79 @@ impl Controller {
                 "Cannot keep the UPnP ports for the next start in {}: {e:#}",
                 path.display()
             )),
+        }
+    }
+
+    /// Reads what the programs know of the spanning trees
+    /// ([`crate::roots`]): a new root goes to `spanning-tree.json`, a claim
+    /// that waited into the log.
+    async fn follow_roots(&mut self) {
+        use wanderlan_core::sys::spantree::Seen;
+        if self.roots_at.elapsed() < crate::roots::EVERY {
+            return;
+        }
+        self.roots_at = Instant::now();
+        // (No map: no program compares them.)
+        let Some(map) = wanderlan_core::sys::spantree::made_claim_map() else {
+            return;
+        };
+        let now = wanderlan_core::sys::pacer::monotonic_ns();
+        let Seen { best, held } = match wanderlan_core::sys::spantree::read(&map, now) {
+            Ok(read) => read,
+            Err(e) => {
+                debug!("The claims of the spanning trees cannot be read: {e}");
+                return;
+            }
+        };
+        if best.is_empty() && held.is_empty() {
+            return;
+        }
+        let Ok(links) = self.links(KERNEL_TTL).await else {
+            return;
+        };
+        let bridges: BTreeSet<String> = self
+            .own_bridges(&links)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let port = |index: u32| {
+            links
+                .iter()
+                .find(|l| l.index == index)
+                .map_or_else(|| format!("#{index}"), |l| l.name.clone())
+        };
+        // (A few lines a minute: anyone in a VLAN can name roots.)
+        if self
+            .roots_quiet
+            .is_none_or(|at| at.elapsed() >= crate::roots::QUIET)
+        {
+            let lines = crate::roots::lines(&held, &mut self.roots_told, &bridges, now, port);
+            if !lines.is_empty() {
+                self.roots_quiet = Some(Instant::now());
+            }
+            for line in lines {
+                self.events.info(line);
+            }
+        }
+        // (Without a bridge of its own the network is not built now.)
+        if bridges.is_empty() {
+            return;
+        }
+        let roots = crate::roots::updated(&self.roots, &best, &bridges);
+        if roots != self.roots {
+            self.roots = roots;
+            self.save_roots();
+        }
+    }
+
+    /// Keeps the roots for the next start (none: the file goes).
+    fn save_roots(&mut self) {
+        let path = self.paths.roots();
+        if let Err(e) = crate::roots::save(&path, &self.roots) {
+            self.error_once(format!(
+                "Cannot keep the spanning tree roots for the next start in {}: {e:#}",
+                path.display()
+            ));
         }
     }
 
@@ -7176,7 +7299,7 @@ impl Controller {
                 ));
             }
         }
-        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.updated_secs);
+        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.age_secs());
         self.mac_table_total = total;
         let mut out: Vec<MacEntry> = fdb
             .into_iter()
@@ -7194,7 +7317,7 @@ impl Controller {
                     mac: format_mac(&e.mac),
                     vlan: e.vlan,
                     port,
-                    age_secs: e.updated_secs,
+                    age_secs: e.age_secs(),
                     ips: seen.into_iter().map(|(_, ip)| ip.to_string()).collect(),
                     name: e
                         .vlan
@@ -7381,6 +7504,21 @@ fn gateway_saved(
     })
 }
 
+/// Plans the flushes that follow a topology change at `now`
+/// ([`FOLLOW_UP_FLUSHES`]) beside those `planned`: of two within
+/// [`FLUSHES_APART`] the later one. (A start changes the topology a few times
+/// within a second or two, and each flush leaves a gap in what the bridges
+/// know.)
+fn follow_up(planned: &mut BTreeSet<Instant>, now: Instant) {
+    planned.extend(FOLLOW_UP_FLUSHES.map(|d| now + d));
+    let all = planned.clone();
+    planned.retain(|at| {
+        let after = (Bound::Excluded(*at), Bound::Unbounded);
+        let next = all.range(after).next();
+        next.is_none_or(|next| *next - *at >= FLUSHES_APART)
+    });
+}
+
 /// The gateways of [`Controller::update_upnp`]: `with_upnp` the breakouts
 /// with UPnP (router end, number), `list` the gateways that run from now
 /// on (their uplink is there), `before` those that ran, `saved` what waits
@@ -7559,6 +7697,33 @@ impl PmtuWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_two_follow_up_flushes_close_together_the_later_one_is_made() {
+        let start = Instant::now();
+        let ms = |t| start + Duration::from_millis(t);
+        let mut planned = BTreeSet::new();
+        // The changes of a start: each forgets at once by itself.
+        for t in [0, 300, 1100] {
+            follow_up(&mut planned, ms(t));
+        }
+        assert_eq!(planned, [ms(11_100), ms(31_100)].into());
+        // One long after them has its own, and none of theirs goes that is
+        // not close to one of them.
+        follow_up(&mut planned, ms(5_000));
+        let all = [11_100, 15_000, 31_100, 35_000];
+        assert_eq!(planned, all.map(ms).into());
+        // The later one may be that of the earlier change.
+        planned.remove(&ms(11_100));
+        follow_up(&mut planned, ms(20_000));
+        assert_eq!(planned, [15_000, 31_100, 35_000, 50_000].map(ms).into());
+        // Changes in a row put them off only as long as they last.
+        let mut planned = BTreeSet::new();
+        for t in 0..20 {
+            follow_up(&mut planned, ms(t * 1500));
+        }
+        assert_eq!(planned, [ms(28_500 + 10_000), ms(28_500 + 30_000)].into());
+    }
 
     #[test]
     fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {

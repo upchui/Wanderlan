@@ -198,6 +198,8 @@ pub(super) const MAP_STORM: i32 = 8;
 pub(super) const MAP_NEIGH: i32 = 10;
 pub(super) const MAP_DHCP_SEEN: i32 = 11;
 pub(super) const MAP_DHCP_SCRATCH: i32 = 12;
+/// The claims of the spanning trees ([`super::spantree::CLAIM_MAP`]).
+pub(super) const MAP_CLAIMS: i32 = 57;
 /// The maps of the pacer of the tunnels ([`super::pacer`]): the
 /// connections ([`super::pacer::CONN_MAP`]), what the daemon says to the
 /// programs of a tunnel ([`super::pacer::CTL_MAP`]), their counters

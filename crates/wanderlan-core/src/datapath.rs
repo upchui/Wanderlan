@@ -45,6 +45,12 @@
 //!   ([`Desired::learn_devices`]): on its ingress, the IP addresses and DHCP
 //!   names of the devices are learned for the MAC table
 //!   ([`crate::sys::neigh`]); untagged frames of a trunk port in its PVID.
+//!   The same block compares the spanning tree messages of the switches
+//!   ([`Desired::spanning_tree`], [`crate::sys::spantree`]).
+//! * Every trunk port with an untagged VLAN, while the bridge hands untagged
+//!   frames to netfilter ([`Actual::bridge_netfilter`]): on its ingress,
+//!   untagged fragments get the tag of that VLAN
+//!   ([`crate::sys::hook::HookSpec::tag_fragments`]).
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one. Every program
@@ -58,6 +64,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::breakout::is_breakout_name;
+use crate::config::SpanningTree;
 use crate::desired::{Desired, TrunkSpec, TunnelSpec};
 
 /// True for a trunk port that carries tagged VLANs beside an untagged one:
@@ -70,13 +77,13 @@ use crate::reconcile::{Actual, is_owned};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
-    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, LanePeer, LaneServe, LaneWire, Learn,
-    Mss, Neigh, SplitFrom, Steer, SteerPeer, ToPort, TunnelPackets, UplinkLanes,
+    BreakoutHook, BreakoutVlan, Claims, DhcpFrom, Divert, HookSpec, LanePeer, LaneServe, LaneWire,
+    Learn, Mss, Neigh, SplitFrom, Steer, SteerPeer, ToPort, TunnelPackets, UplinkLanes,
 };
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::nft_ip::FixedRule;
 use crate::sys::tc::Direction;
-use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, VlanFlags, vlan};
+use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, VlanFlags, spantree, vlan};
 use crate::topology::is_tunnel_name;
 
 /// The programs the desired state asks for, by interface and direction;
@@ -856,16 +863,47 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     }
     // The devices are learned as their frames come in, through a trunk port
     // (untagged ones in its PVID) or a tunnel (every frame tagged).
-    let trunks = desired.trunks.iter().map(|t| {
-        let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
-        (t.name.as_str(), pvid)
-    });
-    let tunnels = desired.tunnels.iter().map(|t| (t.name.as_str(), None));
-    for (name, untagged_vid) in trunks.chain(tunnels) {
+    let trunks: Vec<(&str, &str, Option<u16>)> = desired
+        .trunks
+        .iter()
+        .map(|t| {
+            let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
+            (t.name.as_str(), t.bridge.as_str(), pvid)
+        })
+        .collect();
+    let ports = trunks
+        .iter()
+        .map(|(name, bridge, pvid)| (*name, *bridge, true, *pvid));
+    let tunnels = desired
+        .tunnels
+        .iter()
+        .map(|t| (t.name.as_str(), t.bridge.as_str(), false, None));
+    for (name, bridge, trunk, untagged_vid) in ports.chain(tunnels) {
+        // (The spanning tree messages of the switches, compared per bridge.)
+        let claims = (desired.spanning_tree == SpanningTree::Auto).then(|| Claims {
+            bridge: spantree::bridge_id(bridge),
+            trunk,
+        });
         if desired.learn_devices && actual.links.contains_key(name) {
             out.entry((name.to_string(), Direction::Ingress))
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
-                .neigh = Some(Neigh { untagged_vid });
+                .neigh = Some(Neigh {
+                untagged_vid,
+                claims,
+            });
+        }
+    }
+    // The untagged fragments of the devices get their tag before the bridge
+    // hands them to netfilter, where it does: put together there, they are
+    // too large for every tunnel. (The other untagged frames of a trunk go
+    // that way as before.)
+    if actual.bridge_netfilter {
+        for (name, _, pvid) in trunks {
+            if pvid.is_some() && actual.links.contains_key(name) {
+                out.entry((name.to_string(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                    .tag_fragments = pvid;
+            }
         }
     }
     out.retain(|_, spec| !spec.is_empty());
@@ -2621,7 +2659,7 @@ mod tests {
 
     /// The frames of the routers get their tag at their ports only where the
     /// bridge hands untagged ones to netfilter, and only at the ports there
-    /// are; nothing else changes with it.
+    /// are; nothing else of the breakouts changes with it.
     #[test]
     fn the_frames_of_a_router_are_tagged_where_the_bridge_calls_netfilter() {
         let (d, there) = breakouts();
@@ -2640,6 +2678,10 @@ mod tests {
             assert_eq!(spec.breakout, tag);
             assert!(spec.name().ends_with(&format!(" botag={vid}")));
         }
+        // (And the untagged fragments that come in on the trunk port.)
+        let trunk = ("ens19".to_string(), Direction::Ingress);
+        let tag = with.get_mut(&trunk).unwrap().tag_fragments.take();
+        assert_eq!(tag, Some(20));
         assert_eq!(with, without);
     }
 
@@ -3764,9 +3806,22 @@ mod tests {
         let trunk = ("ens19".to_string(), Direction::Ingress);
         let tunnel = (d.tunnels[0].name.clone(), Direction::Ingress);
         // Untagged frames of the trunk are in VLAN 20 (mapped native).
-        let untagged_vid = Some(20);
-        assert_eq!(all[&trunk].neigh, Some(Neigh { untagged_vid }));
-        assert_eq!(all[&tunnel].neigh, Some(Neigh { untagged_vid: None }));
+        let neigh = |untagged_vid, trunk| {
+            let bridge = spantree::bridge_id("br0");
+            Some(Neigh {
+                untagged_vid,
+                claims: Some(Claims { bridge, trunk }),
+            })
+        };
+        assert_eq!(all[&trunk].neigh, neigh(Some(20), true));
+        assert_eq!(all[&tunnel].neigh, neigh(None, false));
+        // Every message of the switches goes through at once.
+        let mut pass = d.clone();
+        pass.spanning_tree = SpanningTree::Pass;
+        let passing = hooks(&pass, &there);
+        for port in [&trunk, &tunnel] {
+            assert_eq!(passing[port].neigh.unwrap().claims, None);
+        }
         assert!(reduced_notes(&d, &there).is_empty());
         // The kernel refused the program of the trunk: it goes without.
         let mut refused = there.clone();
@@ -3784,9 +3839,35 @@ mod tests {
         d.learn_devices = true;
         let mut there = actual(&d, &[]);
         let trunk = &hooks(&d, &there)[&("ens19".to_string(), Direction::Ingress)];
-        assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
+        assert_eq!(trunk.neigh, neigh(None, true));
         there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
+    }
+
+    /// The untagged fragments of the devices get their tag at the trunk port
+    /// only where the bridge hands untagged frames to netfilter, and only
+    /// where the port has an untagged VLAN; nothing else changes with it.
+    #[test]
+    fn untagged_fragments_are_tagged_where_the_bridge_calls_netfilter() {
+        let trunk = ("ens19".to_string(), Direction::Ingress);
+        for learn_devices in [false, true] {
+            let mut d = desired("haus3");
+            d.learn_devices = learn_devices;
+            let there = actual(&d, &[]);
+            let without = hooks(&d, &there);
+            assert_eq!(without[&trunk].tag_fragments, None);
+            let mut called = there.clone();
+            called.bridge_netfilter = true;
+            let mut with = hooks(&d, &called);
+            let place = with.get_mut(&trunk).unwrap();
+            assert_eq!(place.tag_fragments.take(), Some(20), "its PVID");
+            assert_eq!(with, without);
+        }
+        // heim has no untagged VLAN: no program for it.
+        let d = desired("heim");
+        let mut there = actual(&d, &[]);
+        there.bridge_netfilter = true;
+        assert!(!hooks(&d, &there).contains_key(&trunk));
     }
 
     #[test]

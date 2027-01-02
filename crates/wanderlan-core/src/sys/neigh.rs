@@ -8,7 +8,11 @@
 //!
 //! * ARP (requests and replies): the source MAC and the sender's address
 //!   (not 0.0.0.0, a probe, and not that of a box that asks without one,
-//!   [`crate::fwcheck::ask::NOBODY`]);
+//!   [`crate::fwcheck::ask::NOBODY`], or in the name of a device,
+//!   [`crate::fwcheck::ask::IN_ITS_NAME`]). That the sender names another
+//!   MAC than the source is no reason to learn nothing: a pair with a shared
+//!   address, a bridge of a wireless network do so for good, and the source
+//!   is what the FDB knows;
 //! * neighbour discovery to a group (router and neighbour solicitations and
 //!   advertisements, ICMPv6 133 to 136): the source MAC and the source
 //!   address (not `::`, the duplicate address detection);
@@ -32,6 +36,9 @@
 //! options loaded straight into it (as many bytes as the frame has, up to
 //! the most).
 //!
+//! On the way it hands the frames of 802.2 to the block of the spanning
+//! tree ([`super::spantree`]), where the port has one ([`Neigh::claims`]).
+//!
 //! What it costs: a frame of another protocol, a unicast IPv4 or IPv6
 //! frame, an IPv4 multicast frame leave after 4 to 6 instructions, from the
 //! metadata. Only ARP, IPv6 to a group and IPv4 broadcasts read the frame
@@ -53,7 +60,8 @@ use std::time::Duration;
 
 use super::bpf::*;
 use super::hook::{Count, DHCP_OPTIONS_MAX, NEIGH_REFRESH_SECS, Neigh};
-use crate::fwcheck::ask::NOBODY;
+use super::spantree;
+use crate::fwcheck::ask::{IN_ITS_NAME, NOBODY};
 
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
@@ -71,9 +79,9 @@ const BOOTP: i32 = ETH + 20 + 8;
 const OPTIONS: i32 = BOOTP + 236;
 /// The magic cookie of DHCP.
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
-/// What each kind reads of the frame: ARP to the sender's address, IPv6 to
+/// What each kind reads of the frame: ARP to the target's MAC, IPv6 to
 /// the type of ICMPv6, IPv4 to the client's MAC in BOOTP.
-const ARP_LEN: i32 = 32;
+const ARP_LEN: i32 = 38;
 const ND_LEN: i32 = 56;
 const DHCP_LEN: i32 = BOOTP + 34;
 /// An entry is written again once it is this old, in nanoseconds.
@@ -82,10 +90,11 @@ const REFRESH_NS: u64 = NEIGH_REFRESH_SECS * 1_000_000_000;
 // The stack, below what the other blocks of incoming frames use (down to
 // -144, the counters of `hookgen`). The headers at an offset of 2 modulo
 // 8: the source address of IPv6 (22) aligned for loads of 8 bytes, the
-// source MAC (6, 10), the relay and the client's MAC of BOOTP (66, 70, 74)
-// for theirs, the rest for loads of 2 bytes. Only the helper writes there;
-// the key and the value of the maps are written with stores of 8 bytes,
-// then only read, by helpers (see `st8` in [`super::frag`]).
+// source MAC (6, 10), the relay and the client's MAC of BOOTP (66, 70, 74) and
+// the end of the target's MAC of ARP (34) for theirs, the rest for loads of
+// 2 bytes. Only the helper writes there; the key and the value of the maps
+// are written with stores of 8 bytes, then only read, by helpers (see `st8`
+// in [`super::frag`]).
 const S_HDR: i16 = -238;
 const S_KEY: i16 = -264;
 const S_VAL: i16 = -280;
@@ -93,9 +102,17 @@ const S_DKEY: i16 = -296;
 const S_ZERO: i16 = -304;
 
 /// The block, r6 the skb: on to `next` with the frame as it was, always.
-/// With `count` the broadcast and multicast frames are counted first.
-/// Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next: Label) {
+/// (A spanning tree message that waits, on to `drop`.) With `count` the
+/// broadcast and multicast frames are counted first. Nothing is left in the
+/// registers.
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    neigh: &Neigh,
+    count: bool,
+    next: Label,
+    drop: Label,
+) {
     if count {
         let counted = a.label();
         a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
@@ -114,7 +131,13 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JEQ, R2, be16(ETH_P_ARP), arp);
     a.jmpi(JEQ, R2, be16(ETH_P_IPV6), nd);
-    a.jmpi(JNE, R2, be16(ETH_P_IP), next);
+    let other = neigh.claims.map(|claims| (claims, a.label()));
+    a.jmpi(
+        JNE,
+        R2,
+        be16(ETH_P_IP),
+        other.map_or(next, |(_, other)| other),
+    );
     // IPv4: a DHCP request to everyone.
     a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
     a.jmpi(JNE, R2, PACKET_BROADCAST, next);
@@ -151,6 +174,14 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
     a.jmpi(JNE, R2, be16(ETH_P_IP), next);
     h.ldx(a, Size::H, R2, 18);
     a.jmpi(JNE, R2, i32::from(u16::from_ne_bytes([6, 4])), next);
+    // The question of a box in the name of a device: from the box's MAC.
+    let own = a.label();
+    let [m0, m1, m2, m3, m4, m5] = IN_ITS_NAME;
+    h.ldx(a, Size::H, R2, 32);
+    a.jmpi(JNE, R2, i32::from(u16::from_ne_bytes([m0, m1])), own);
+    h.ldx(a, Size::W, R2, 34);
+    a.jmpi(JEQ, R2, i32::from_ne_bytes([m2, m3, m4, m5]), next);
+    a.bind(own);
     h.ldx(a, Size::H, R2, 28);
     h.ldx(a, Size::H, R3, 30);
     a.alui(LSH, R3, 16);
@@ -172,6 +203,15 @@ pub(super) fn emit(a: &mut Asm, access: Access, neigh: &Neigh, count: bool, next
 
     a.bind(learn);
     learn_address(a, next);
+
+    // None of these: a message of the spanning tree?
+    if let Some((claims, other)) = other {
+        a.bind(other);
+        a.jmpi(JNE, R2, be16(spantree::ETH_P_802_2), next);
+        vlan(a, untagged, next);
+        let h = read(a, access, (0, spantree::READ), S_HDR, R8, next);
+        spantree::emit(a, h, claims, next, drop);
+    }
 }
 
 /// r7 = the VLAN of the frame in the bridge (see the module doc), from its
@@ -551,6 +591,7 @@ mod tests {
         use std::os::fd::{AsRawFd as _, OwnedFd};
 
         use super::*;
+        use crate::fwcheck::ask;
         use crate::sys::bpf::{Map, SKB_CHANGE_TYPE, restricted, test_run_from};
         use crate::sys::hook::{
             DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE, DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, HookSpec,
@@ -562,6 +603,7 @@ mod tests {
         const PASS: u32 = TC_ACT_UNSPEC as u32;
         const DEVICE: [u8; 6] = [2, 0, 0, 0, 0x0d, 1];
         const OTHER: [u8; 6] = [2, 0, 0, 0, 0x0d, 2];
+        const THIRD: [u8; 6] = [2, 0, 0, 0, 0x0d, 3];
 
         struct Maps {
             neigh: Map,
@@ -619,6 +661,7 @@ mod tests {
             let spec = HookSpec {
                 neigh: Some(Neigh {
                     untagged_vid: Some(30),
+                    claims: None,
                 }),
                 access,
                 ..HookSpec::new(Direction::Ingress)
@@ -704,10 +747,12 @@ mod tests {
         /// Frames of each kind into a trunk port (`BPF_PROG_TEST_RUN`, in
         /// both variants): every one passes as it was; ARP, neighbour discovery to a group and DHCP requests to
         /// everyone teach the address, the name, under the VLAN of the
-        /// tag or the PVID; a probe, a question of a box without an address,
+        /// tag or the PVID; a probe, a question of a box without an address or
+        /// in the name of a device,
         /// the duplicate address detection, a unicast advertisement, a request to a server, a tag of 802.1ad
         /// teach nothing. An address that counts is written again only for
-        /// another MAC.
+        /// another MAC. A device whose frames come from another MAC than it
+        /// names in ARP (a shared address) is learned under that of the frame.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn devices_are_learned_from_their_frames() {
@@ -728,6 +773,16 @@ mod tests {
                 send(q(20), arp(DEVICE, [10, 20, 0, 5], 2));
                 send(q(20), arp(OTHER, [0, 0, 0, 0], 1));
                 send(q(20), arp(OTHER, NOBODY.octets(), 1));
+                let device = (DEVICE, [10, 20, 0, 5].into());
+                let mut named = ask::question_for([10, 20, 0, 1].into(), THIRD, device, OTHER, 20);
+                named.drain(12..16);
+                assert_eq!(named[22..32], [&DEVICE[..], &[10, 20, 0, 5]].concat());
+                send(q(20), named);
+                for (address, op) in [(7, 1), (8, 2)] {
+                    let mut shared = arp(DEVICE, [10, 20, 0, address], op);
+                    shared[22..28].copy_from_slice(&[0, 0, 0x5e, 0, 1, 7]);
+                    send(q(20), shared);
+                }
                 send(Some((true, 20)), arp(OTHER, [10, 20, 0, 9], 1));
                 send(q(0x2000), arp(OTHER, [10, 30, 0, 9], 1));
                 send(q(20), nd(solicited, DEVICE, global, 135));
@@ -742,6 +797,8 @@ mod tests {
                     maps.addresses(),
                     BTreeMap::from([
                         ((20, v4(10, 20, 0, 5)), DEVICE),
+                        ((20, v4(10, 20, 0, 7)), DEVICE),
+                        ((20, v4(10, 20, 0, 8)), DEVICE),
                         ((20, IpAddr::V6(global)), DEVICE),
                         ((30, v4(10, 30, 0, 5)), DEVICE),
                         ((30, v4(10, 30, 0, 9)), OTHER),
@@ -791,6 +848,7 @@ mod tests {
                 let spec = HookSpec {
                     neigh: Some(Neigh {
                         untagged_vid: Some(30),
+                        claims: None,
                     }),
                     count,
                     access,

@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 36] = [
+pub const ROWS: [SettingRow; 38] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -142,7 +142,13 @@ pub const ROWS: [SettingRow; 36] = [
         key: "fast_stop",
         label: "Fast stop",
         scope: Scope::Local,
-        help: "Whether the kernel hurries while wanderlan stops and removes its interfaces and programs. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer. With several networks off in one of them is enough.",
+        help: "Whether the kernel hurries while wanderlan starts and makes its interfaces and programs, and while it stops and removes them. auto: /sys/kernel/rcu_expedited is 1 for that second, then as before (also after a crash); a stop with many VLANs takes about 1 s. It is a setting of the whole box: the kernel interrupts all CPUs more often meanwhile, for some microseconds each. off: wanderlan leaves it alone, for a box where that disturbs something; a stop then takes up to 4 s longer, and after a start new connections use all lanes up to 3 s later. With several networks off in one of them is enough.",
+    },
+    SettingRow {
+        key: "spanning_tree",
+        label: "Spanning tree",
+        scope: Scope::Local,
+        help: "The spanning tree messages of the switches: the tunnels pass them on, so the switches of all sites make one tree and block a second way between the sites. auto: a switch that names a worse root than one on another port waits until it heard the better one, at most 10 s. That happens after a restart of a box: a switch that missed the messages for some seconds takes itself for the root, and the switch at the other site would block its port for about 4 s, with the uplink of the box behind it. All else goes through at once. pass: every message goes through at once, as before 1.5.5.",
     },
     SettingRow {
         key: "tcp_congestion",
@@ -197,6 +203,12 @@ pub const ROWS: [SettingRow; 36] = [
         label: "Relay MAC check",
         scope: Scope::Local,
         help: "Whether the lane relay opens a connection to a server at this site only where the server answers to the MAC of the device that asked. on: a device cannot connect with the address of another one of its VLAN. One that sends from another MAC than it is answered at (a router with VRRP or CARP, some bonded network cards) has a connection reset once, then its connections go past the relay for 24 hours, at the speed of one lane. off: every answer counts, and such a device keeps the speed of all lanes; only where every device of the VLANs is trusted.",
+    },
+    SettingRow {
+        key: "relay_fresh_start",
+        label: "Relay fresh start",
+        scope: Scope::Local,
+        help: "Whether the lane relay lets the congestion control of a connection begin anew where BBR holds one of its lanes at a low rate. auto: where a lane lost so many packets in the first 10 seconds that BBR takes the line for a limited one and holds the lane at 1 Mbit/s or less, it begins anew within about a second, instead of after 48 round trips. off: such a lane is left to the kernel, as before. For what this box sends; the other box has its own setting.",
     },
     SettingRow {
         key: "priority",

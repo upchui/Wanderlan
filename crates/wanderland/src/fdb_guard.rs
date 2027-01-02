@@ -562,7 +562,7 @@ mod tests {
                     port: if i % 2 == 0 { a } else { b },
                     bridge: Some(1),
                     permanent: false,
-                    updated_secs: None,
+                    updated: None,
                 };
                 let found = look(guards, FdbEvent::Learned(entry), map, now);
                 first = first.or(found);
@@ -589,7 +589,7 @@ mod tests {
             port,
             bridge,
             permanent,
-            updated_secs: None,
+            updated: None,
         };
         let learned = |e| learned_behind(&FdbEvent::Learned(e), &map());
         assert_eq!(learned(entry(10, Some(1), false)), Some(10));
@@ -616,7 +616,7 @@ mod tests {
                 port,
                 bridge,
                 permanent: false,
-                updated_secs: None,
+                updated: None,
             })
         };
         let removed = |bridge| FdbEvent::Removed {

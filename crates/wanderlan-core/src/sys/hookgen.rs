@@ -67,9 +67,13 @@
 //!   ([`super::breakout_hook`]): as the prerouting hook of the bridge
 //!   saw a frame after tc ingress, with the VLAN the rules translated it to
 //!   (a frame they drop never gets there);
-//! * learning the IP addresses and DHCP names of the devices, incoming on a
+//! * the tag for untagged fragments, incoming on a trunk port
+//!   ([`super::breakout_hook::emit_fragments`]): after the VLAN rules, which
+//!   take a frame with a tag for one that came with it;
+//! * learning the IP addresses and DHCP names of the devices, and comparing
+//!   the spanning tree messages ([`super::spantree`]), incoming on a
 //!   trunk port and a tunnel ([`super::neigh`]): with the VLAN of the
-//!   network; it never changes or drops a frame;
+//!   network; it never changes a frame, and drops only such a message;
 //! * compressing the VXLAN packets to the peers that decode, outgoing on a
 //!   WireGuard device ([`super::compress`]): after the steering of
 //!   the lanes (which redirects a packet to the lane device, whose program
@@ -358,9 +362,17 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let next = a.label();
     breakout_hook::emit_ingress(&mut a, spec.access, &spec.breakout, next);
     a.bind(next);
+    if let Some(vid) = spec
+        .tag_fragments
+        .filter(|_| spec.direction == Direction::Ingress)
+    {
+        let next = a.label();
+        breakout_hook::emit_fragments(&mut a, spec.access, vid, next);
+        a.bind(next);
+    }
     if let Some(n) = &spec.neigh {
         let next = a.label();
-        neigh::emit(&mut a, spec.access, n, spec.count, next);
+        neigh::emit(&mut a, spec.access, n, spec.count, next, drop);
         a.bind(next);
     }
     // A packet is compressed after everything else looked at it.
@@ -462,6 +474,12 @@ pub fn uses_lanes(spec: &HookSpec) -> bool {
         || (spec.pacer && spec.pacer_lanes.is_some())
         || (spec.direction == Direction::Ingress
             && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty()))
+}
+
+/// True if the program for `spec` compares the spanning trees
+/// ([`super::spantree`]) and uses the map of their claims.
+pub fn uses_claims(spec: &HookSpec) -> bool {
+    spec.neigh.is_some_and(|n| n.claims.is_some())
 }
 
 /// True if the program for `spec` uses the maps of the resequencing of
@@ -566,6 +584,8 @@ pub struct Maps<'a> {
     pub storm: Option<BorrowedFd<'a>>,
     /// The maps of the devices ([`super::neigh`]).
     pub neigh: Option<NeighMaps<'a>>,
+    /// The claims of the spanning trees ([`super::spantree::CLAIM_MAP`]).
+    pub claims: Option<BorrowedFd<'a>>,
     /// The maps of the pacer of the tunnels ([`super::pacer`]).
     pub pacer: Option<PacerFds<'a>>,
     /// The maps of the WireGuard lanes ([`super::lanes`]).
@@ -658,6 +678,15 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_NEIGH, m.addresses.as_raw_fd()));
         fds.push((MAP_DHCP_SEEN, m.requests.as_raw_fd()));
         fds.push((MAP_DHCP_SCRATCH, m.scratch.as_raw_fd()));
+    }
+    if uses_claims(spec) {
+        let Some(map) = maps.claims else {
+            return Err(LoadError::other(
+                "load the BPF program: it compares the spanning trees, but has no map for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_CLAIMS, map.as_raw_fd()));
     }
     if spec.pacer {
         let Some(m) = maps.pacer else {
@@ -799,8 +828,8 @@ mod tests {
     use super::*;
     use crate::config::Priority;
     use crate::sys::hook::{
-        AckHold, BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, Neigh,
-        SplitFrom, ToPort, TunnelPackets,
+        AckHold, BreakoutHook, BreakoutVlan, Claims, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss,
+        Neigh, SplitFrom, ToPort, TunnelPackets,
     };
     use crate::sys::storm::StormLimits;
     use crate::sys::tc::{Direction, TcAction};
@@ -1532,6 +1561,7 @@ mod tests {
             breakout: checked,
             neigh: Some(Neigh {
                 untagged_vid: Some(30),
+                claims: None,
             }),
             ..HookSpec::new(Direction::Ingress)
         });
@@ -1618,7 +1648,10 @@ mod tests {
                 learn6: trunk_in(0).learn6,
                 ..BreakoutHook::default()
             },
-            neigh: Some(Neigh { untagged_vid: None }),
+            neigh: Some(Neigh {
+                untagged_vid: None,
+                claims: None,
+            }),
             pacer: true,
             ..HookSpec::new(Direction::Ingress)
         });
@@ -1651,7 +1684,10 @@ mod tests {
                     learn6: trunk_in(0).learn6,
                     ..BreakoutHook::default()
                 },
-                neigh: Some(Neigh { untagged_vid: None }),
+                neigh: Some(Neigh {
+                    untagged_vid: None,
+                    claims: None,
+                }),
                 pacer: true,
                 pacer_lanes,
                 pacer_hold: Some(hold),
@@ -1666,11 +1702,10 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
-        // Learning the devices: alone (a trunk port without a PVID, a
-        // tunnel), after the VLAN rules and the breakouts of a trunk port
-        // (its PVID 30), after the MSS and the routers of a tunnel.
+        // The tag for untagged fragments: alone, and with all a trunk port
+        // has.
         out.push(HookSpec {
-            neigh: Some(Neigh { untagged_vid: None }),
+            tag_fragments: Some(30),
             ..HookSpec::new(Direction::Ingress)
         });
         out.push(HookSpec {
@@ -1678,6 +1713,30 @@ mod tests {
             breakout: trunk_in(2),
             neigh: Some(Neigh {
                 untagged_vid: Some(30),
+                claims: Some(Claims {
+                    bridge: 7,
+                    trunk: true,
+                }),
+            }),
+            tag_fragments: Some(30),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        // Learning the devices: alone (a trunk port without a PVID, a
+        // tunnel), after the VLAN rules and the breakouts of a trunk port
+        // (its PVID 30), after the MSS and the routers of a tunnel.
+        out.push(HookSpec {
+            neigh: Some(Neigh {
+                untagged_vid: None,
+                claims: None,
+            }),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+            breakout: trunk_in(2),
+            neigh: Some(Neigh {
+                untagged_vid: Some(30),
+                claims: None,
             }),
             ..HookSpec::new(Direction::Ingress)
         });
@@ -1687,9 +1746,25 @@ mod tests {
                 learn6: trunk_in(0).learn6,
                 ..BreakoutHook::default()
             },
-            neigh: Some(Neigh { untagged_vid: None }),
+            neigh: Some(Neigh {
+                untagged_vid: None,
+                claims: None,
+            }),
             ..HookSpec::new(Direction::Ingress)
         });
+        // The same with the spanning trees compared: a tunnel, a trunk port.
+        for untagged_vid in [None, Some(30)] {
+            out.push(HookSpec {
+                neigh: Some(Neigh {
+                    untagged_vid,
+                    claims: Some(Claims {
+                        bridge: 0x9000_0007,
+                        trunk: untagged_vid.is_some(),
+                    }),
+                }),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
         // The lane relay's interception: B1 first in a tunnel's outgoing
         // program (a peer whose key is above 2^31, one trunk port or three
         // and a list of ports, with the blocks of a tunnel), B2 first in
@@ -1731,7 +1806,10 @@ mod tests {
             relay: Some(relay_hook::RelayHook::Skip),
             vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
             mss: Some(MSS),
-            neigh: Some(Neigh { untagged_vid: None }),
+            neigh: Some(Neigh {
+                untagged_vid: None,
+                claims: None,
+            }),
             pacer: true,
             pacer_lanes: Some(PACER_LANES),
             ..HookSpec::new(Direction::Ingress)
@@ -2109,8 +2187,9 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression, no bundling, no detour and no send limit, with their
-    /// number and that of their instructions.
+    /// compression, no bundling, no detour, no send limit, no tag for
+    /// fragments and no spanning tree, with their number and that of their
+    /// instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -2132,6 +2211,8 @@ mod tests {
                         || t == "detour"
                         || t.starts_with("hdr=")
                         || t.starts_with("limit=")
+                        || t.starts_with("fragtag=")
+                        || t == "stp"
                 })
             })
             .collect();
@@ -2181,12 +2262,14 @@ mod tests {
     /// are learned only from valid advertisements and within the share of
     /// their VLAN, [`crate::sys::breakout_hook`], 2 550 more; since the
     /// sender of a box that asks for a device is no device,
-    /// [`crate::sys::neigh`], 72 more, 3 in each of the 24 that learn.)
+    /// [`crate::sys::neigh`], 72 more, 3 in each of the 24 that learn; since
+    /// a question in the name of a device teaches nothing,
+    /// [`crate::sys::neigh`], 96 more, 4 in each of them.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xd942_d7e1, 502, 1_014_050));
+        assert_eq!(relay_off_digest(), (0xf83d_e461, 502, 1_014_146));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2294,8 +2377,10 @@ mod tests {
                     let spec = HookSpec {
                         mss: Some(MSS),
                         flow_hash: direction == Direction::Egress,
-                        neigh: (direction == Direction::Ingress)
-                            .then_some(Neigh { untagged_vid: None }),
+                        neigh: (direction == Direction::Ingress).then_some(Neigh {
+                            untagged_vid: None,
+                            claims: None,
+                        }),
                         pacer: true,
                         pacer_lanes,
                         access,
@@ -2322,17 +2407,18 @@ mod tests {
     /// [`crate::sys::pace::scr`]; the incoming ones since they count the
     /// broadcasts that come in, [`crate::sys::neigh`]; all since a window
     /// scale of 255 is read as 14, [`crate::sys::pace`]; the incoming ones
-    /// since the sender of a box that asks for a device is no device,
+    /// since the sender of a box that asks for a device is no device, and
+    /// since a question in the name of a device teaches nothing,
     /// [`crate::sys::neigh`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0xeb7a_c6fc,
-                0x7d3d_e0ea,
-                0x0831_673b,
-                0x60bc_8353,
+                0xef58_ce6d,
+                0xb228_e7fb,
+                0x37f0_c2d0,
+                0x9560_6a10,
                 0x627c_5cf6,
                 0x4671_bc98,
                 0xd835_60b5,
@@ -3489,6 +3575,7 @@ mod tests {
                         Some(Reg::Map(MAP_DHCP)) => (12, 32),
                         Some(Reg::Map(MAP_STORM)) => (8, 16),
                         Some(Reg::Map(MAP_NEIGH)) => (24, 16),
+                        Some(Reg::Map(MAP_CLAIMS)) => (16, 24),
                         // (Its value is one of the scratch map, not on the
                         // stack.)
                         Some(Reg::Map(MAP_DHCP_SEEN)) => (16, 0),
@@ -3715,6 +3802,7 @@ mod tests {
             NEIGH_VALUE_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
         };
         use crate::sys::pacer::{CF_MEASURE, KernelMaps, PacerMaps as _, TunCtl};
+        use crate::sys::spantree::{CLAIM_KEY_SIZE, CLAIM_MAP, CLAIM_MAP_SIZE, CLAIM_VALUE_SIZE};
         use crate::sys::storm::{STORM_KEY_SIZE, STORM_MAP, STORM_MAP_SIZE, STORM_VALUE_SIZE};
 
         /// The maps of a daemon, twice (a program takes any of them); the
@@ -3726,6 +3814,7 @@ mod tests {
             count: [Map; 2],
             storm: [Map; 2],
             neigh: [[Map; 3]; 2],
+            claims: [Map; 2],
             pacer: [KernelMaps; 2],
             lanes: [crate::sys::lanes::LaneMaps; 2],
             reseq: [crate::sys::lanes::reseq::ReseqMaps; 2],
@@ -3763,6 +3852,10 @@ mod tests {
                                 .unwrap(),
                             Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1).unwrap(),
                         ]
+                    }),
+                    claims: two(&|| {
+                        Map::lru_hash(CLAIM_MAP, CLAIM_KEY_SIZE, CLAIM_VALUE_SIZE, CLAIM_MAP_SIZE)
+                            .unwrap()
                     }),
                     pacer: [(), ()].map(|()| {
                         let maps = KernelMaps::create().unwrap();
@@ -3805,6 +3898,7 @@ mod tests {
                     count: counts(spec).then(|| self.count[k].fd()),
                     storm: spec.storm.is_some().then(|| self.storm[k].fd()),
                     neigh: spec.neigh.is_some().then(|| self.neigh(k)),
+                    claims: uses_claims(spec).then(|| self.claims[k].fd()),
                     pacer: spec.pacer.then(|| self.pacer[k].fds()),
                     lanes: uses_lanes(spec).then(|| self.lanes[k].fds()),
                     reseq: uses_reseq(spec).then(|| self.reseq[k].fds()),
@@ -3832,6 +3926,7 @@ mod tests {
                     count: Some(maps.count[0].fd()),
                     storm: Some(maps.storm[0].fd()),
                     neigh: Some(maps.neigh(0)),
+                    claims: Some(maps.claims[0].fd()),
                     pacer: Some(maps.pacer[0].fds()),
                     lanes: Some(maps.lanes[0].fds()),
                     reseq: Some(maps.reseq[0].fds()),
@@ -3852,6 +3947,10 @@ mod tests {
                     needs.count.map(|_| Maps { count: None, ..all }),
                     needs.storm.map(|_| Maps { storm: None, ..all }),
                     needs.neigh.map(|_| Maps { neigh: None, ..all }),
+                    needs.claims.map(|_| Maps {
+                        claims: None,
+                        ..all
+                    }),
                     needs.pacer.map(|_| Maps { pacer: None, ..all }),
                     needs.lanes.map(|_| Maps { lanes: None, ..all }),
                     needs.reseq.map(|_| Maps { reseq: None, ..all }),
@@ -4777,14 +4876,20 @@ mod tests {
                 (
                     "devices (trunk or tunnel, in)",
                     HookSpec {
-                        neigh: Some(Neigh { untagged_vid: None }),
+                        neigh: Some(Neigh {
+                            untagged_vid: None,
+                            claims: None,
+                        }),
                         ..HookSpec::new(Direction::Ingress)
                     },
                 ),
                 (
                     "devices + broadcast count (trunk or tunnel, in)",
                     HookSpec {
-                        neigh: Some(Neigh { untagged_vid: None }),
+                        neigh: Some(Neigh {
+                            untagged_vid: None,
+                            claims: None,
+                        }),
                         count: true,
                         ..HookSpec::new(Direction::Ingress)
                     },
@@ -4818,6 +4923,7 @@ mod tests {
                 count: None,
                 storm: None,
                 neigh: None,
+                claims: None,
                 pacer: None,
                 lanes: None,
                 reseq: None,
@@ -4867,6 +4973,7 @@ mod tests {
                 routers6: Some(routers.fd()),
                 count: Some(count.fd()),
                 storm: None,
+                claims: None,
                 neigh: Some(NeighMaps {
                     addresses: addresses.fd(),
                     requests: requests.fd(),

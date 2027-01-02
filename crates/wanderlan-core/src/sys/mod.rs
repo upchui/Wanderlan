@@ -61,6 +61,7 @@ pub mod relay_net;
 pub mod resume;
 pub mod shape;
 pub mod sock_guard;
+pub mod spantree;
 pub mod speed;
 pub mod split;
 pub mod storm;

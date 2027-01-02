@@ -112,6 +112,7 @@
 mod again;
 mod cap;
 mod headers;
+mod held;
 mod intercept;
 pub mod leg;
 mod memory;
@@ -133,12 +134,14 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use wanderlan_core::api::RelayStatus;
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_BACKUP, FLAG_IMPLICIT, FLAG_SUBFLOW};
+use wanderlan_core::sys::observe::{FdbEntry, ObserveOps as _};
+use wanderlan_core::sys::{NetOps as _, SysResult};
 use wanderlan_core::sys::{relay_hook, relay_net};
 
 use crate::logging::log_change;
@@ -154,6 +157,15 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// a tenth of its time at most, also with large tables on a small box.
 const REREAD_GAP: Duration = Duration::from_millis(100);
 const REREAD_SHARE: u32 = 10;
+/// For so long after a flush of the bridges only that share counts, not the
+/// time: the devices asked for then ([`again`]) come back one after the
+/// other, and a connection to one that is back passes unsplit until it is
+/// read.
+const COME_BACK: Duration = Duration::from_secs(2);
+/// How often the devices are kept for the next start, beside the stop
+/// ([`again::Again::keep`]): for one after a crash. The first time a minute
+/// after the start.
+const KEEP_DEVICES: Duration = Duration::from_secs(600);
 /// How often the round trip to a peer is measured where the caps of the
 /// legs want it ([`cap`]): while they are busy.
 const SAMPLE: Duration = Duration::from_millis(200);
@@ -197,6 +209,9 @@ pub struct NetInput {
     /// A server here has to answer to the MAC of the device that asked
     /// (`relay_mac_check` in `local.toml`).
     pub mac_check: bool,
+    /// A connection that BBR would keep slow begins its congestion control
+    /// anew (`relay_fresh_start` in `local.toml`).
+    pub fresh_start: bool,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -444,7 +459,8 @@ pub struct Relay {
 struct Inner {
     net: Netlink,
     settings: Settings,
-    /// The record ([`RECORD`]).
+    /// The state directory, and the record there ([`RECORD`]).
+    state_dir: PathBuf,
     record: PathBuf,
     /// What the networks fed last, with when.
     inputs: Mutex<Inputs>,
@@ -475,6 +491,10 @@ struct Inner {
     moves: tokio::sync::Notify,
     /// A bridge learned a MAC behind a tunnel ([`Relay::learned`]).
     learned: tokio::sync::Notify,
+    /// When the bridges last forgot what they learned ([`Relay::flushing`]).
+    flushed: tokio::sync::watch::Sender<Option<Instant>>,
+    /// The veths of a network were made ([`Relay::settled`]).
+    settled: tokio::sync::watch::Sender<bool>,
     /// Something a peer waits for: the next tick comes now ([`spawn`]).
     early: Arc<pm_events::Stir>,
 }
@@ -736,6 +756,7 @@ impl Relay {
         let mut intercept = self.inner.intercept.lock().await;
         let mirrored = intercept.as_mut().map(|i| i.flushing(bridges));
         flush.await;
+        self.inner.flushed.send_replace(Some(Instant::now()));
         drop(intercept);
         let Some(mirrored) = mirrored else {
             return;
@@ -745,6 +766,67 @@ impl Relay {
             let back = |key| inner.maps.fdb_of(key).is_ok_and(|vx| vx.is_some());
             inner.shared.again.ask(&inner.net, mirrored, back).await;
         });
+    }
+
+    /// Makes `bridges` forget the devices they learned that do not show
+    /// from now on ([`again::CONFIRMED`]), in a task of its own: as after a
+    /// flush now, what they have then is where it was seen since. Those
+    /// behind the tunnels are asked, and one that answers stays known all
+    /// along. Where the FDBs cannot be read all is flushed.
+    pub fn confirm(&self, bridges: Vec<String>) {
+        let relay = self.clone();
+        tokio::spawn(async move {
+            let (inner, began) = (&relay.inner, Instant::now());
+            let of = bridges.iter().map(|b| crate::sockopt::ifindex(b));
+            let of: Vec<u32> = of.collect();
+            let intercept = inner.intercept.lock().await;
+            let mirrored = intercept.as_ref().map(|i| i.mirrored(&of));
+            drop(intercept);
+            let asked = inner
+                .shared
+                .again
+                .confirm(&inner.net, mirrored.unwrap_or_default(), began);
+            let ((), ()) = tokio::join!(asked, tokio::time::sleep(again::CONFIRMED));
+            if let Err(e) = relay.forget_unseen(&of, began).await {
+                warn!("The bridges forget all they learned: {e}");
+                let flush = async {
+                    for (name, index) in bridges.iter().zip(&of) {
+                        if let Err(e) = inner.net.flush_fdb(*index, name).await {
+                            warn!("{e}");
+                        }
+                    }
+                };
+                relay.flushing(&of, flush).await;
+            }
+        });
+    }
+
+    /// The `bridges` forget what they learned and did not see since `began`.
+    /// (As in [`Self::flushing`]: first the mirror, and no reading until the
+    /// end.)
+    async fn forget_unseen(&self, bridges: &[u32], began: Instant) -> SysResult<()> {
+        let _still = self.inner.intercept.lock().await;
+        let since = began.elapsed();
+        let mut entries = self.inner.net.fdb().await?;
+        let ours = |e: &FdbEntry| e.bridge.is_some_and(|b| bridges.contains(&b));
+        entries.retain(|e| ours(e) && !e.permanent);
+        let learned = entries.len();
+        entries.retain(|e| again::unseen(e, since));
+        for entry in &entries {
+            if let Some(key) = again::key_of(entry) {
+                self.left(key, None);
+            }
+            // (One that moved or went meanwhile is not there.)
+            if let Err(e) = self.inner.net.forget_fdb(entry).await {
+                trace!("{e}");
+            }
+        }
+        debug!(
+            "The bridges forgot {} of {learned} addresses that did not show for {} ms",
+            entries.len(),
+            since.as_millis()
+        );
+        Ok(())
     }
 
     /// The mirror of the FDBs read again between two ticks, all else as the
@@ -807,11 +889,22 @@ impl Relay {
             {
                 break;
             }
+            // (The programs of the tunnels come meanwhile.)
+            if i.hook(input.as_ref(), |p| self.inner.legs.capable(p), true) {
+                self.inner.hooks.send_modify(|n| *n += 1);
+            }
+        }
+        let made = |i: &NetInput| i.segments.values().any(|s| !s.vlans.is_empty());
+        if input.as_ref().is_some_and(made) {
+            self.inner
+                .settled
+                .send_if_modified(|s| !std::mem::replace(s, true));
         }
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
+        self.inner.legs.made(input.is_some());
         let mut peers = (BTreeSet::new(), BTreeSet::new());
         if let Some(i) = intercept.as_mut() {
             if withdrawn {
@@ -1232,15 +1325,35 @@ impl Relay {
         self.inner.hooks.subscribe()
     }
 
+    /// Until the relay has made what it needs in the kernel for a network
+    /// (never where none has tunnels it serves).
+    pub async fn settled(&self) {
+        let mut settled = self.inner.settled.subscribe();
+        let _ = settled.wait_for(|s| *s).await;
+    }
+
     /// A network reconciled for a new count of [`Self::hooks`]: the relay
     /// goes on with it now.
     pub fn hooked(&self) {
         self.inner.early.now();
     }
 
+    /// The devices behind the tunnels, kept for the next start ([`again`]).
+    async fn keep_devices(&self) {
+        let intercept = self.inner.intercept.lock().await;
+        let Some(mirrored) = intercept.as_ref().map(intercept::Intercept::all_mirrored) else {
+            return;
+        };
+        drop(intercept);
+        let (net, dir) = (&self.inner.net, &self.inner.state_dir);
+        self.inner.shared.again.keep(net, mirrored, dir).await;
+    }
+
     /// At the stop: the legs closed, what the relay added to the kernel
     /// removed, the limits back.
     pub async fn stop(&self) {
+        // (While the bridges and the tunnels are there.)
+        self.keep_devices().await;
         self.inner.stopped.store(true, Ordering::SeqCst);
         // (After a tick that runs.) Every socket of a leg reset while its
         // routes and guards are there, then they go. (No peer sends packets
@@ -1424,8 +1537,10 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     );
     let ((_, maps), left) = (intercept.kernel(), intercept.left());
     let shared = intercept.shared();
+    shared.again.restore(state_dir);
     Some(Relay {
         inner: Arc::new(Inner {
+            state_dir: state_dir.to_path_buf(),
             net: net.clone(),
             settings,
             record,
@@ -1444,6 +1559,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             applied: Mutex::default(),
             moves: tokio::sync::Notify::new(),
             learned: tokio::sync::Notify::new(),
+            flushed: tokio::sync::watch::Sender::new(None),
+            settled: tokio::sync::watch::Sender::new(false),
             early,
         }),
     })
@@ -1587,24 +1704,49 @@ async fn gates(net: &Netlink) -> Result<(), String> {
 
 /// When the FDBs are read between the ticks: at once where a MAC was
 /// learned, but [`REREAD_GAP`] and [`REREAD_SHARE`] after such a reading at
-/// the earliest.
-#[derive(Debug, Default)]
+/// the earliest (for [`COME_BACK`] after a flush only the latter).
+#[derive(Debug)]
 struct Rereads {
     /// A MAC was learned that no reading has yet.
     due: bool,
-    /// Not before.
-    after: Option<Instant>,
+    /// When the last reading for one began, and how long it took.
+    last: Option<(Instant, Duration)>,
+    /// When the bridges were flushed last.
+    flushed: tokio::sync::watch::Receiver<Option<Instant>>,
 }
 
 impl Rereads {
+    fn new(flushed: &tokio::sync::watch::Sender<Option<Instant>>) -> Self {
+        Self {
+            due: false,
+            last: None,
+            flushed: flushed.subscribe(),
+        }
+    }
+
+    /// Not before (none: at once).
+    fn after(&self) -> Option<Instant> {
+        let (began, took) = self.last?;
+        let share = took * REREAD_SHARE;
+        let quick = |flush: Instant| began < flush + COME_BACK;
+        Some(match *self.flushed.borrow() {
+            Some(flush) if quick(flush) => began + share,
+            _ => began + share.max(REREAD_GAP),
+        })
+    }
+
     /// Waits until they are to be read (a wait given up forgets nothing).
     async fn wait(&mut self, learned: &tokio::sync::Notify) {
         if !self.due {
             learned.notified().await;
             self.due = true;
         }
-        if let Some(after) = self.after {
-            tokio::time::sleep_until(after).await;
+        while let Some(after) = self.after().filter(|after| *after > Instant::now()) {
+            tokio::select! {
+                () = tokio::time::sleep_until(after) => {}
+                // (A flush meanwhile: sooner. Its end is that of the relay.)
+                Ok(()) = self.flushed.changed() => {}
+            }
         }
     }
 
@@ -1617,8 +1759,7 @@ impl Rereads {
 
     /// They were read for a learned MAC, from `began` to `now`.
     fn read(&mut self, began: Instant, now: Instant) {
-        let took = now.saturating_duration_since(began);
-        self.after = Some(began + REREAD_GAP.max(took * REREAD_SHARE));
+        self.last = Some((began, now.saturating_duration_since(began)));
     }
 }
 
@@ -1629,8 +1770,13 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut sample = tokio::time::interval(SAMPLE);
         sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut rereads = Rereads::default();
-        let (early, mut soon) = (relay.inner.early.clone(), Rereads::default());
+        let mut rereads = Rereads::new(&relay.inner.flushed);
+        // (The early ticks keep their gap: no flush makes a peer ready.)
+        let unflushed = tokio::sync::watch::Sender::new(None);
+        let (early, mut soon) = (relay.inner.early.clone(), Rereads::new(&unflushed));
+        let first = Instant::now() + Duration::from_secs(60);
+        let mut keep = tokio::time::interval_at(first, KEEP_DEVICES);
+        keep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let sampled = relay.inner.splitter.as_ref().filter(|s| s.samples());
             tokio::select! {
@@ -1653,6 +1799,10 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
                     rereads.read(began, Instant::now());
                 }
                 () = relay.inner.moves.notified() => relay.move_subflows().await,
+                _ = keep.tick() => {
+                    let relay = relay.clone();
+                    tokio::spawn(async move { relay.keep_devices().await });
+                }
                 _ = sample.tick(), if sampled.is_some() => {
                     if let Some(splitter) = sampled {
                         splitter.sample();
@@ -1702,6 +1852,7 @@ mod tests {
             unrelayed: BTreeMap::new(),
             share: None,
             mac_check: true,
+            fresh_start: true,
         }
     }
 
@@ -1710,6 +1861,7 @@ mod tests {
     /// for a learned MAC began.
     async fn turns(
         learned: &tokio::sync::Notify,
+        flushed: &tokio::sync::watch::Sender<Option<Instant>>,
         took: Duration,
         time: Duration,
     ) -> (Vec<Duration>, Vec<Duration>) {
@@ -1718,7 +1870,7 @@ mod tests {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // (Another turn that gives up the wait again and again.)
         let mut other = tokio::time::interval(Duration::from_millis(7));
-        let mut rereads = Rereads::default();
+        let mut rereads = Rereads::new(flushed);
         let (mut ticks, mut between) = (Vec::new(), Vec::new());
         while start.elapsed() < time {
             tokio::select! {
@@ -1756,16 +1908,52 @@ mod tests {
             tokio::time::sleep_until(Instant::now() + ms(681)).await;
             learned.notify_one();
         };
-        let ((ticks, between), ()) = tokio::join!(turns(&learned, ms(2), ms(1900)), macs);
+        let never = tokio::sync::watch::Sender::new(None);
+        let turns = turns(&learned, &never, ms(2), ms(1900));
+        let ((ticks, between), ()) = tokio::join!(turns, macs);
         assert_eq!(ticks, [ms(0), ms(1000)]);
         assert_eq!(between, [ms(300), ms(400), ms(1002)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn devices_that_come_back_after_a_flush_are_read_one_by_one() {
+        let ms = Duration::from_millis;
+        let learned = tokio::sync::Notify::new();
+        let flushed = tokio::sync::watch::Sender::new(None);
+        let start = Instant::now();
+        let at = |t| tokio::time::sleep_until(start + ms(t));
+        let macs = async {
+            at(300).await;
+            learned.notify_one();
+            // One that waits for the gap when the flush comes: at once then.
+            at(320).await;
+            learned.notify_one();
+            at(330).await;
+            flushed.send_replace(Some(Instant::now()));
+            // The answers, one each 30 ms; the last two within the share of
+            // the one before.
+            for t in [360, 390, 420, 425] {
+                at(t).await;
+                learned.notify_one();
+            }
+            // Long after the flush the gap holds again.
+            for t in [2400, 2430] {
+                at(t).await;
+                learned.notify_one();
+            }
+        };
+        let turns = turns(&learned, &flushed, ms(2), ms(2800));
+        let ((_, between), ()) = tokio::join!(turns, macs);
+        let want = [300, 330, 360, 390, 420, 440, 2400, 2500];
+        assert_eq!(between, want.map(ms));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_mac_whose_event_was_lost_waits_for_the_tick_alone() {
         let ms = Duration::from_millis;
         let learned = tokio::sync::Notify::new();
-        let (ticks, between) = turns(&learned, ms(2), ms(3500)).await;
+        let never = tokio::sync::watch::Sender::new(None);
+        let (ticks, between) = turns(&learned, &never, ms(2), ms(3500)).await;
         assert_eq!(ticks, [ms(0), ms(1000), ms(2000), ms(3000)]);
         assert!(between.is_empty());
     }
@@ -1773,9 +1961,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_storm_of_learned_macs_leaves_the_task_its_ticks() {
         let ms = Duration::from_millis;
-        // A small table, and one whose reading takes 50 ms.
-        for (took, most) in [(ms(1), 100), (ms(50), 20)] {
+        // A small table, and one whose reading takes 50 ms; and the small one
+        // with a flush at the start: a tenth of the time for 2 s.
+        for (took, most, flush) in [(ms(1), 100, false), (ms(50), 20, false), (ms(1), 280, true)] {
             let learned = tokio::sync::Notify::new();
+            let flushed = tokio::sync::watch::Sender::new(flush.then(Instant::now));
             let storm = async {
                 loop {
                     learned.notify_one();
@@ -1783,7 +1973,7 @@ mod tests {
                 }
             };
             let (ticks, between) = tokio::select! {
-                t = turns(&learned, took, ms(10_000)) => t,
+                t = turns(&learned, &flushed, took, ms(10_000)) => t,
                 () = storm => unreachable!(),
             };
             assert!(ticks.len() >= 10, "{took:?}: {ticks:?}");

@@ -590,6 +590,19 @@ takes longer. With several networks `"off"` in one of them is enough. Older \
 versions refuse a local.toml with it. `wanderlan settings fast-stop`."""
 
 [[table.key]]
+key = "spanning_tree"
+type = "\"auto\" or \"pass\""
+default = "auto"
+meaning = """
+The spanning tree messages of the switches, which the tunnels pass on (the \
+switches of all sites make one tree): `"auto"` a switch that names a worse \
+root than one on another port, as after a restart of a box, waits until it \
+heard the better one, at most 10 s, so that no switch blocks its port for \
+that; all else goes through at once. `"pass"`: every message goes through at \
+once. Older versions refuse a local.toml with it. `wanderlan settings \
+spanning-tree`."""
+
+[[table.key]]
 key = "tcp_congestion"
 type = "\"bbr\" or \"system\""
 default = "bbr"
@@ -688,6 +701,17 @@ sends from another MAC than it is answered at (a router with VRRP or CARP, \
 some bonded network cards) goes past the relay, at the speed of one lane. \
 `"off"`: every answer counts, only where every device of the VLANs is \
 trusted. `wanderlan settings relay-mac-check`."""
+
+[[table.key]]
+key = "relay_fresh_start"
+type = "\"auto\" or \"off\""
+default = "auto"
+meaning = """
+Whether the lane relay lets the congestion control of a connection begin \
+anew where BBR holds one of its lanes at a low rate after losses in the first \
+10 seconds. `"off"`: such a lane is left to the kernel. For what this box \
+sends; the other box has its own setting. `wanderlan settings \
+relay-fresh-start`."""
 
 [[table.key]]
 key = "ask_public_address"

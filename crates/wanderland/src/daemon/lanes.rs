@@ -1068,7 +1068,7 @@ impl Controller {
                         .ok()
                         .and_then(|probes| probes.get(&t.peer).map(|p| p.starts))
                         .unwrap_or(0),
-                    round_trips: Some(self.asker.round_trips(t.peer)),
+                    round_trips: Some(self.asker.round_trips(t.peer, &self.probes)),
                 })
             })
             .collect();
@@ -1081,6 +1081,7 @@ impl Controller {
             unrelayed,
             share: cfg.local.relay_share.count(),
             mac_check: cfg.local.relay_mac_check == config::RelayMacCheck::On,
+            fresh_start: cfg.local.relay_fresh_start == config::RelayFreshStart::Auto,
         })
     }
 

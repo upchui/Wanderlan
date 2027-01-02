@@ -446,6 +446,12 @@ impl Paths {
         self.state_dir.join("names.json")
     }
 
+    /// The roots the switches agreed on (see `crate::roots`), for the next
+    /// start.
+    pub fn roots(&self) -> PathBuf {
+        self.state_dir.join("spanning-tree.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }
@@ -779,6 +785,11 @@ impl Paths {
         self.state_dir.join("ancestry")
     }
 
+    /// The view each client of this site sent last, kept for the next start.
+    pub fn client_views(&self) -> PathBuf {
+        self.state_dir.join("client-views.json")
+    }
+
     /// The private key of this box (its identity).
     pub fn identity(&self) -> PathBuf {
         self.state_dir.join("identity")
@@ -842,6 +853,8 @@ impl Paths {
                 (false, false) => write_atomic(&path, text)?,
             }
         }
+        // (What clients sent since the backup is not in it.)
+        remove_optional(&self.client_views())?;
         write_config(&self.network(), &files.network)?;
         write_config(&self.local(), &files.local)?;
         self.save_copy()
