@@ -180,6 +180,7 @@ udp91() {
       test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * (100 - most)))
     check "$tag: UDP to $to: each with its content, once" test "${wrong:-x} ${twice:-x}" = "0 0"
     UDP_BEHIND91=$((${UDP_BEHIND91:-0} + ${behind:-0}))
+    UDP_SENT91=$((${UDP_SENT91:-0} + ${sent:-0}))
   done
 }
 # nothing_left91 <tag> <lanes>: the devices, peers, sockets, routes of both
@@ -312,7 +313,9 @@ if [ "$relays" = yes ] && part91 sent; then
 
   # (Nothing else runs: the lane with many packets is the flow's. Its order
   # says less: a veth swaps two packets now and then where the sender
-  # changes its core, so the same time without a change is there to compare.)
+  # changes its core, next to none on Linux 7.3 and one of 400 on 6.12, and
+  # from minute to minute that changes by half. So three times in turns as
+  # long without a change and with.)
   force_all91() {
     local n
     for n in "$@"; do
@@ -321,17 +324,30 @@ if [ "$relays" = yes ] && part91 sent; then
       FLOW91+="$(on91 natc1 1500)/$(on91 site2 1500) "
     done
   }
-  force91 4
-  sleep 3
-  UDP_BEHIND91=0 FLOW91=""
-  udp91 "lanes sent on, no change" 45 0 force_all91 4 4 4 4 4
-  still=$UDP_BEHIND91
-  UDP_BEHIND91=0 FLOW91=""
-  udp91 "lanes sent on" 45 0 force_all91 2 4 1 3 4
-  info "lanes sent on: UDP: the lanes of the flows of natc1/site2 at each number: $FLOW91; behind a later one: $UDP_BEHIND91, without a change $still"
-  check "lanes sent on: UDP: a running flow stays on its lane" \
-    test "$(tr ' ' '\n' <<<"$FLOW91" | grep . | sort | uniq -c | awk '{ print $1, gsub("[0-9]+", "", $2) }')" = "5 2"
-  check "lanes sent on: UDP: in order, but for a packet now and then" test "$UDP_BEHIND91" -le $((still + 5))
+  # turn91 <tag> <number> <number>: 20 s of it, from 4 lanes on
+  turn91() {
+    force91 4
+    sleep 3
+    UDP_BEHIND91=0 UDP_SENT91=0 FLOW91=""
+    udp91 "$1" 20 0 force_all91 "$2" "$3"
+  }
+  still=0 sent=0 moved=0 flows="" stays=yes
+  for pair in "2 4" "1 3" "3 1"; do
+    turn91 "lanes sent on, no change" 4 4
+    still=$((still + UDP_BEHIND91)) sent=$((sent + UDP_SENT91))
+    turn91 "lanes sent on, 4 then ${pair/ / then }" "${pair% *}" "${pair#* }"
+    moved=$((moved + UDP_BEHIND91)) flows+="$FLOW91"
+    # (The same lane at both numbers, one of each box.)
+    [[ "$FLOW91" =~ ^([0-9]+/[0-9]+)\ ([0-9]+/[0-9]+)\ $ && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]] || stays=no
+  done
+  # What two such halves differ by without a fault: in twelve pairs on 6.12,
+  # of 1.5.4 and 1.5.5, 1.8 times the root of their number. Four times that.
+  most=$(awk -v n="$still" 'BEGIN { print int(n + 5 + 7 * sqrt(n)) }')
+  info "lanes sent on: UDP: the lanes of the flows of natc1/site2 at each number: $flows; behind a later one: $moved, without a change $still of $sent: at most $most"
+  check "lanes sent on: UDP: a running flow stays on its lane" test "$stays" = yes
+  check "lanes sent on: UDP: without a change less than one of 100 comes behind a later one" \
+    test "$sent" -gt 0 -a $((still * 100)) -lt "$sent"
+  check "lanes sent on: UDP: a change brings no more of them" test "$moved" -le "$most"
   # Those may both be on the first lane, which is always sent on: 40 flows on
   # all four lanes stay there too once only one is sent on.
   x c-site2 "(timeout 40 iperf3 -s -1 -p 5293 >/dev/null 2>&1 &); sleep 1"
